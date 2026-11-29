@@ -862,6 +862,8 @@ export function computeCost(opts = {}) {
       : { usd: 0, basis: 'subscription' };
   }
   if (basis === 'metered') {
+    // The provider's own figure (`usage.cost`, adapter `reportsCost`) beats tokens x a price table.
+    if (usage && Number.isFinite(usage.costUsd) && usage.costUsd >= 0) return { usd: usage.costUsd, basis: 'metered', reported: true };
     const rates = matchPrice(pricing, adapter, model, { upstreamModel, anyAdapter: false });
     if (rates) return { usd: tokensToUsd(usage, rates), basis: 'metered' };
   }

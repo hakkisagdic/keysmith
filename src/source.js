@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { expand } from './config.js';
+import { expand, resolveSecret } from './config.js';
 import { getProfile, SOURCE_FACTS } from './profiles.js';
 import { checkAdapter } from './gateway.js';
 import { backupFile, getPath, readRaw, setPath, unsetPath, writeJsonAtomic } from './config-edit.js';
@@ -166,6 +166,18 @@ export async function sourceEnable(cfgFile, name, flags = {}) {
       notes.push(`note: ${name}: no --model; chose ${models[0]} from the provider's list (chat, small, newest)`);
     }
   }
+  // A paid source's private header value (an organization id): a reference to where it lives
+  // locally, never the value; it is written to the user's own config only, as that reference.
+  if (facts.headerRef) {
+    const ref = flags.headerRef;
+    if (ref !== undefined) {
+      if (typeof ref !== 'string' || !/^\{(env|file|dotenv|json):[^}]+\}$/.test(ref)) throw new Error(`--header-ref takes a reference such as '{file:~/.config/keysmith/org-id}' or '{env:NAME}', not a value`);
+      let resolved = null;
+      try { resolved = resolveSecret(ref); } catch (e) { throw new Error(`--header-ref: ${e.message}`); }
+      if (!resolved) throw new Error(`--header-ref ${ref} resolves to nothing right now: nothing written`);
+      entry.headers = { ...(entry.headers || {}), [facts.headerRef]: ref };
+    }
+  }
   entry.apiKey = `{exec:/usr/bin/security find-generic-password -s ${service} -a ${account} -w}`;
   entry.explicitOnly = true;
   if (facts.freeOnly) entry.freeOnly = true;
@@ -176,6 +188,18 @@ export async function sourceEnable(cfgFile, name, flags = {}) {
   const lines = [...notes];
   setPath(doc, `adapters.${id}`, entry);
   lines.push(`+ adapters.${id}  ${entry.baseUrl}, key from Keychain "${service}", explicitOnly${facts.freeOnly ? ', freeOnly' : ', modelsOnly'}${models.length ? `, models ${models.join(',')}` : ''}`);
+  if (facts.spendCapUsd && getPath(doc, `limits.spend.adapters.${id}`) === undefined) {
+    setPath(doc, `limits.spend.adapters.${id}`, facts.spendCapUsd);
+    lines.push(`+ limits.spend.adapters.${id}  ${facts.spendCapUsd} (USD a month, UTC; its requests get 429 once spent)`);
+  }
+  if (facts.paid) {
+    // No free-tier catalogue row or discovery for a paid source: nothing here is free.
+    if (flags.dryRun) return { lines: [...lines, '(dry run: nothing written)'] };
+    const backup = backupFile(cfgFile, 'source');
+    writeJsonAtomic(cfgFile, doc);
+    lines.push(`backup ${backup}`, 'restart the gateway for this to take effect (keysmith stop && keysmith start); address it as ' + `${id}/<model>`);
+    return { lines };
+  }
   if (getPath(doc, 'discovery.enabled') !== true) { setPath(doc, 'discovery.enabled', true); lines.push('+ discovery.enabled  true'); }
   if (facts.prices) { setPath(doc, `discovery.${id}`, { ...facts.prices }); lines.push(`+ discovery.${id}  ${JSON.stringify(facts.prices)}`); }
 

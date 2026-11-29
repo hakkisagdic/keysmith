@@ -2170,6 +2170,7 @@ function mergeUsage(a, b) {
     cacheRead: Math.max(a.cacheRead || 0, b.cacheRead || 0),
     cacheWrite: Math.max(a.cacheWrite || 0, b.cacheWrite || 0),
     ...(a.cacheWrite1h || b.cacheWrite1h ? { cacheWrite1h: Math.max(a.cacheWrite1h || 0, b.cacheWrite1h || 0) } : {}),
+    ...(a.costUsd != null || b.costUsd != null ? { costUsd: Math.max(a.costUsd || 0, b.costUsd || 0) } : {}),
     ...(a.reasoning || b.reasoning ? { reasoning: Math.max(a.reasoning || 0, b.reasoning || 0) } : {}),
     ...(a.total || b.total ? { total: Math.max(a.total || 0, b.total || 0) } : {}),
   };
@@ -2343,6 +2344,20 @@ export function prepareAdapter(id, raw) {
       throw new Error(`no credentials${hint}`);
     }
     cfg._apiKey = resolved;
+  }
+  // Header values may be references too ({env:…}, {file:…}, {exec:…}): resolved here, so a private
+  // value (an organization id) lives in the local config or environment, not in a profile. A
+  // reference that resolves to nothing leaves its header off the request.
+  if (cfg.headers && typeof cfg.headers === 'object' && !Array.isArray(cfg.headers)) {
+    const headers = {};
+    for (const [name, value] of Object.entries(cfg.headers)) {
+      if (typeof value === 'string' && /^\{\w+:[\s\S]*\}$/.test(value)) {
+        let r = null;
+        try { r = resolveSecret(value); } catch (e) { throw new Error(`header ${name}: ${e.message}`); }
+        if (r) headers[name] = r;
+      } else headers[name] = value;
+    }
+    cfg.headers = headers;
   }
   if (cfg.apiKeyEnv && !cfg._apiKey) cfg._apiKey = process.env[cfg.apiKeyEnv] || null;
   if (cfg.kind === 'cli' && !which(cfg.bin || id)) cfg._missingBin = cfg.bin || id;

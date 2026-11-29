@@ -49,6 +49,8 @@ export class HttpAdapter {
     this._traycerModels = null; // Map<modelId, { provider, upstreamModelId, efforts, defaultEffort }>
     this.defaultModel = cfg.defaultModel || null;
     this.note = cfg.note || null;
+    // The upstream's own `usage.cost` (USD) is the request's cost, in place of tokens x a price table.
+    this.reportsCost = cfg.reportsCost === true;
     this.costBasis = cfg.costBasis || (this.wire === 'traycer' ? 'subscription' : 'metered');
     // Answers only a request that names it: never an alias leg, never probed (Gateway.resolve).
     this.explicitOnly = !!cfg.explicitOnly;
@@ -691,7 +693,7 @@ export class HttpAdapter {
         ? parseUhpStream(res, { expectTools: !!(tools && tools.length), adapter: this })
         : isAnthropic
           ? parseAnthropicStream(res.body)
-          : parseOpenaiStream(res.body);
+          : parseOpenaiStream(res.body, { reportsCost: this.reportsCost });
       let sawUsage = false;
       for await (const evt of events) {
         if (!upstreamId && isUhp && evt.type === 'session' && evt.id) {
@@ -1265,7 +1267,7 @@ function anthropicWireMessages(messages, adapterId) {
   return out;
 }
 
-async function* parseOpenaiStream(body) {
+async function* parseOpenaiStream(body, { reportsCost = false } = {}) {
   let finishReason = 'stop';
   for await (const data of sseEvents(body)) {
     if (data === '[DONE]') return void (yield { type: 'done', finishReason });
@@ -1309,6 +1311,7 @@ async function* parseOpenaiStream(body) {
           cacheRead,
           cacheWrite,
         };
+        if (reportsCost && d.usage.cost != null && Number.isFinite(Number(d.usage.cost)) && Number(d.usage.cost) >= 0) u.costUsd = Number(d.usage.cost);
         if (hasPromptTokens) Object.defineProperty(u, 'cacheInclusive', { value: true, enumerable: false });
         if (d.usage.total_tokens != null) {
           Object.defineProperty(u, 'total', { value: Number(d.usage.total_tokens) || 0, enumerable: false });

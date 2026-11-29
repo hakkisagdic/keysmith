@@ -81,9 +81,10 @@ const HELP = `keysmith ${PKG.version} — forge an API key out of any coding CLI
   keysmith config get|set|unset <key> [value] [--dry-run]
                                      top-level settings (discovery.enabled, catalogue, tunnel.*, limits.*, port …);
                                      a dated backup first, 0600; an unknown key is refused with the list
-  keysmith source enable <profile> --key-ref <Keychain service> [--model id[,id]] [--models-url <url>] [--account-id id] [--as id] [--dry-run]
+  keysmith source enable <profile> --key-ref <Keychain service> [--model id[,id]] [--models-url <url>] [--account-id id] [--header-ref '{file:…}'] [--as id] [--dry-run]
                                      --models-url lists models from that address instead of <baseUrl>/models; the key
                                      goes along only to an https address with the baseUrl's own origin (else none)
+                                     --header-ref: where a paid source's private header value lives (kilo-gateway's organization id)
                                      open a free-tier source (tokenrouter, groq, mistral, cloudflare): adapter with a Keychain
                                      key reference, out of every alias, catalogue limits, discovery on
   keysmith source disable <profile> [--as id] [--dry-run]

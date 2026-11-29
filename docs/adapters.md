@@ -882,6 +882,7 @@ right before the prompt — it would take the prompt as a tool name.
 | `freeOnly` | `false` | only models on the list `keysmith discover <adapter>` wrote (`<data>/discovered/<adapter>.json`, re-read when it changes) are answered; any other id is a 400. Needs `discovery.enabled` in the config to run `discover` |
 | `tokenrouter` profile | — | `baseUrl` `https://api.tokenrouter.com/v1`, `wire: "openai"`, `apiKey` `{env:TOKENROUTER_API_KEY}`; checked against a stub only |
 | `mistral` profile | — | `baseUrl` `https://api.mistral.ai/v1`, `wire: "openai"`, `apiKey` `{env:MISTRAL_API_KEY}`; checked against a stub only |
+| `kilo-gateway` profile | — | `baseUrl` `https://api.kilo.ai/api/gateway`, `wire: "openai"`, paid and metered, explicit-only (`kilo-gateway/<model>`, in no alias); `reportsCost` takes the response's `usage.cost` (USD) as the request's cost; the organization header `X-KiloCode-OrganizationId` is a reference (`{env:KILOCODE_ORG_ID}`; `keysmith source enable kilo-gateway --key-ref <service> --model <id> --header-ref '{file:…}'` writes a local one), never a value in this repo, and a header whose reference resolves to nothing is left off; `source enable` also sets a 25 USD monthly cap (`limits.spend.adapters.kilo-gateway`) |
 
 Upstream statuses: 401/403 stay auth errors, 429 and 503 keep their status (with
 `retry-after` when the provider sent one) on the plain-completion path too; anything else

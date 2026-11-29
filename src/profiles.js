@@ -903,6 +903,23 @@ export const HTTP_PROFILES = {
   openrouter: { kind: 'http', wire: 'openai', baseUrl: 'https://openrouter.ai/api/v1', apiKey: '{env:OPENROUTER_API_KEY}' },
   groq: { kind: 'http', wire: 'openai', baseUrl: 'https://api.groq.com/openai/v1', apiKey: '{env:GROQ_API_KEY}', health: { path: '/models', method: 'GET' } },
   tokenrouter: { kind: 'http', wire: 'openai', baseUrl: 'https://api.tokenrouter.com/v1', apiKey: '{env:TOKENROUTER_API_KEY}' },
+  // Kilo Code's gateway: paid, metered, OpenAI-compatible. A personal balance of 0 is billed to an
+  // organization only when the request carries `X-KiloCode-OrganizationId`; that id is private and
+  // is never written here — it is a reference (an env var by default; `source enable --header-ref`
+  // or `keysmith set kilo-gateway headers` points it at a local file or Keychain item). A header
+  // whose reference resolves to nothing is left off the request.
+  'kilo-gateway': {
+    kind: 'http',
+    wire: 'openai',
+    baseUrl: 'https://api.kilo.ai/api/gateway',
+    apiKey: '{env:KILOCODE_API_KEY}',
+    headers: { 'X-KiloCode-OrganizationId': '{env:KILOCODE_ORG_ID}' },
+    health: { path: '/models', method: 'GET' },
+    costBasis: 'metered',
+    reportsCost: true,
+    explicitOnly: true,
+    note: 'Kilo Code gateway (OpenAI-compatible, 400+ models). Paid and metered, so explicit-only: it answers kilo-gateway/<model> and is in no alias. Each response carries usage.cost in USD; keysmith records that as the request\'s cost (reportsCost). The organization id header comes from a reference, never from this file.',
+  },
   mistral: { kind: 'http', wire: 'openai', baseUrl: 'https://api.mistral.ai/v1', apiKey: '{env:MISTRAL_API_KEY}', health: { path: '/models', method: 'GET' } },
   // Workers AI's OpenAI-compatible endpoint: the account id sits in the URL, so `{account}` is
   // filled in by `keysmith add cloudflare --account-id <id>` / `source enable cloudflare --account-id <id>`.
@@ -988,6 +1005,15 @@ export const HTTP_PROFILES = {
  * Allowances are from the providers' pricing/limits pages as last read, not checked live here.
  */
 export const SOURCE_FACTS = {
+  // Paid, not free-tier: `paid` keeps `source enable` from writing a free-tier catalogue row, and
+  // `spendCapUsd` is the monthly cap it sets (limits.spend.adapters.<id>) unless one already exists.
+  'kilo-gateway': {
+    freeOnly: false,
+    paid: true,
+    spendCapUsd: 25,
+    headerRef: 'X-KiloCode-OrganizationId',
+    note: 'paid, metered; capped at 25 USD a month by default; the organization header needs --header-ref',
+  },
   tokenrouter: {
     freeOnly: true,
     prices: { inputPricePath: 'pricing.prompt', outputPricePath: 'pricing.completion' },
