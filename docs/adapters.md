@@ -5,20 +5,21 @@ built-in profiles in [`src/profiles.js`](../src/profiles.js) are the same shape 
 anything you write by hand, which is how a CLI nobody has heard of becomes a five-line
 edit.
 
-Two kinds:
+Three kinds:
 
 ```jsonc
-{ "kind": "cli",  "bin": "cmd", "args": [...], "parser": "cmd-ndjson" }
-{ "kind": "http", "baseUrl": "https://…/v1", "wire": "openai", "apiKey": "{env:KEY}" }
+{ "kind": "cli",      "bin": "cmd", "args": [...], "parser": "cmd-ndjson" }
+{ "kind": "http",     "baseUrl": "https://…/v1", "wire": "openai", "apiKey": "{env:KEY}" }
+{ "kind": "decision", "baseUrl": "http://127.0.0.1:11435", "apiKey": false, "priority": 50 }
 ```
 
-`kind` may be omitted: `bin` present means CLI, `baseUrl` present means HTTP.
+`kind` may be omitted for CLI and HTTP: `bin` present means CLI, `baseUrl` present means HTTP; `decision` requires `"kind": "decision"`.
 
 ## Shared fields
 
 | Field | Default | Meaning |
 |---|---|---|
-| `kind` | inferred | `cli` or `http` |
+| `kind` | inferred | `cli`, `http`, or `decision` |
 | `priority` | cli 200, http 100 | orders the flat `/v1/models` listing only. **It does not order an alias chain** — declared order wins there, because you wrote the chain. |
 | `disabled` | `false` | keeps the entry, takes it out of service |
 | `timeoutMs` | cli 300000, http 120000 | SIGTERM, then SIGKILL five seconds later; for HTTP it is `AbortSignal.timeout` |
@@ -1093,3 +1094,23 @@ write; pays back from the second read). `minTokens`: a prefix estimated shorter 
 An adapter on the `openai` wire (the OpenAI-compatible endpoint of Anthropic included) cannot carry
 `cache_control`: keysmith warns on start and adds nothing. Switch its wire to `anthropic` to cache.
 `keysmith usage` shows the share of input read from the cache and the saving at list price.
+
+## Decision adapters (ollaya)
+
+A `kind: "decision"` adapter (built-in profile `ollaya`, default `baseUrl`: `http://127.0.0.1:11435`, `apiKey: false`, `priority: 50`) exposes translation-free pass-through routes for local decision runtimes such as ollaya:
+
+```json
+{
+  "kind": "decision",
+  "baseUrl": "http://127.0.0.1:11435",
+  "apiKey": false,
+  "priority": 50,
+  "models": ["laya-1", "clef-1"]
+}
+```
+
+- **Endpoints**: `POST /v1/systemone` and `POST /v1/decisions` forward the raw request JSON bytes unchanged to `<baseUrl>/v1/systemone` or `<baseUrl>/v1/decisions` and return the upstream status, `content-type`, and body bytes untouched. `GET /v1/keysmith/decision/models` forwards to `<baseUrl>/v1/models` (or takes `?adapter=<id>` when multiple decision sources are enabled).
+- **Model routing**: If a single decision source is enabled and its `models` list is empty, all decision requests route to it. When multiple decision sources are enabled, each must declare a distinct `models` list; requests whose `model` matches no unique owner return `400`.
+- **Chat isolation**: Decision adapters never appear in `GET /v1/models`, `GET /v1/harnesses`, alias chains, virtual models, or chat failover, and `keysmith doctor` reports them without probing chat endpoints. Calling `/v1/chat/completions` with a decision adapter or one of its declared models returns `400` (`ollaya serves decisions, not chat completions; use /v1/decisions or /v1/systemone`).
+- **Access control & metering**: Key scoping (`allow` / `deny`) and rate/daily limits (`perDay`, `perMinute`) apply to `/v1/systemone`, `/v1/decisions`, and `/v1/keysmith/decision/models`.
+- **No translation, cache, retry, or guards**: Requests are not cached, retried, or failed over. Secret and PII guards do not inspect or rewrite decision payloads (masking a typed question changes its meaning); clients must mask sensitive text before calling keysmith. Usage logs record only measures (`ts`, `model`, `ms`, `status`, `httpStatus`, `via`, and `questions` count when `questions` is an array) — never request/response bodies, option text, or probabilities.

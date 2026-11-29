@@ -770,10 +770,19 @@ label, `[image omitted by keysmith]`, `[PDF omitted by keysmith]` … The `claud
 gets it with `keysmith upgrade <id> --apply`. Details:
 [docs/adapters.md](docs/adapters.md#media-images-pdfs-audio-video).
 
-**Ollaya** ([ollaya.dev](https://ollaya.dev)) is out of scope: it is a local runtime for
-decision models — typed questions answered with calibrated probabilities over their
-options, on `/v1/decisions` and `/v1/systemone` — not a chat-completion API, so there is no
-`/v1/chat/completions` for an adapter to forward to.
+**Ollaya** ([ollaya.dev](https://ollaya.dev)) runs as a `kind: "decision"` pass-through
+(`keysmith add ollaya`, default `http://127.0.0.1:11435`): `POST /v1/systemone` and
+`POST /v1/decisions` forward your JSON bytes unchanged and return ollaya's status,
+`content-type` and body bytes untouched, while `GET /v1/keysmith/decision/models` lists
+ollaya's own `/v1/models` without modifying `/v1/models`. A decision source is never a
+chat adapter, alias leg or failover target (`POST /v1/chat/completions` on it answers
+`400`); there is no translation, caching, retry or streaming. Both POST routes respect
+key scoping and count against `perDay` and `perMinute`, and usage logs record only
+measures (`ts`, `model`, `ms`, `status`, `httpStatus`, `via`, `questions` count — never
+request/response bodies, option text or probabilities). Because masking a typed decision
+question would change its meaning, secret/PII guards do not run on decision routes:
+clients must mask sensitive text before calling keysmith. Details:
+[docs/adapters.md](docs/adapters.md#decision-adapters-ollaya).
 
 ## Secrets stay out of the config
 
