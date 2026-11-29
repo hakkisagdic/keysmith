@@ -995,6 +995,16 @@ export const HTTP_PROFILES = {
   },
 };
 
+export const DECISION_PROFILES = {
+  ollaya: {
+    kind: 'decision',
+    baseUrl: 'http://127.0.0.1:11435',
+    apiKey: false,
+    priority: 50,
+    note: 'Local ollaya decision runtime (/v1/systemone, /v1/decisions; models at /v1/keysmith/decision/models). Not a chat-completion API.',
+  },
+};
+
 /**
  * What `keysmith source enable` knows about a source that has a free tier. `documented` is the
  * free allowance as the provider states it (the most restrictive model, when it differs by model);
@@ -1056,11 +1066,12 @@ export function getProfile(name) {
   const canonical = Object.hasOwn(PROFILE_ALIASES, name) ? PROFILE_ALIASES[name] : name;
   if (Object.hasOwn(CLI_PROFILES, canonical)) return CLI_PROFILES[canonical];
   if (Object.hasOwn(HTTP_PROFILES, canonical)) return HTTP_PROFILES[canonical];
+  if (Object.hasOwn(DECISION_PROFILES, canonical)) return DECISION_PROFILES[canonical];
   return null;
 }
 
 export function profileNames() {
-  return [...Object.keys(CLI_PROFILES), ...Object.keys(HTTP_PROFILES)];
+  return [...Object.keys(CLI_PROFILES), ...Object.keys(HTTP_PROFILES), ...Object.keys(DECISION_PROFILES)];
 }
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);

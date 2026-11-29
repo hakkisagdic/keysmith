@@ -21,6 +21,7 @@ import { redactSecrets, registerSecrets } from './redact.js';
 import { pickChatRelayFields, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
 import { toolPath } from './tools/router.js';
 import { failureOf, legMetaOf, scopeError } from './gateway.js';
+import { handleDecision, handleDecisionModels } from './decision-route.js';
 import { authEnabled, describeScope, hashKey, isKeyExpired, parseKeys, scopeWarnings, targetDecision } from './keys.js';
 import { DailyQuota, MinuteLimiter, overCapMessage, overMinuteMessage, overTokensMessage, rowTokens } from './quota.js';
 import { requestEffort } from './effort.js';
@@ -56,7 +57,7 @@ const UHP_VERSIONS = ['2026-10-19', '2026-09-28', '2026-09-12', '2026-08-11'];
  * what a key's daily cap counts (quota.js). Listing models or routes, the status page, and
  * `GET /v1/keysmith/metrics` are not — a scrape must not spend `perDay`.
  */
-const METERED = new Set(['/v1/chat/completions', '/v1/messages', '/v1/responses', '/v1/embeddings']);
+const METERED = new Set(['/v1/chat/completions', '/v1/messages', '/v1/responses', '/v1/embeddings', '/v1/systemone', '/v1/decisions']);
 
 export const LEGACY_MAX_CONCURRENT_WARNING =
   'limits.maxConcurrent is 4 (the legacy value written by older keysmith init and examples/config.json): treating it as 32; set any other integer in config.json (e.g. 5 or 32) to enforce an explicit limit';
@@ -489,7 +490,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       }
       if ((route === '/v1/harnesses' || route === '/harnesses') && req.method === 'GET') {
         const harnesses = gateway.publicAdapters
-          .filter((a) => gateway.adapterVisible(a.id, scope))
+          .filter((a) => a.kind !== 'decision' && gateway.adapterVisible(a.id, scope))
           .map((a) => describeHarness(a));
         return json(res, 200, { object: 'list', data: harnesses });
       }
@@ -497,7 +498,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       if (harnessModelsMatch && req.method === 'GET') {
         const hid = decodeURIComponent(harnessModelsMatch[1]);
         const adapter = gateway.adapters.get(hid);
-        if (!adapter || adapter.disabled || !gateway.adapterVisible(hid, scope)) {
+        if (!adapter || adapter.disabled || adapter.kind === 'decision' || !gateway.adapterVisible(hid, scope)) {
           throw new LlmError(`unknown harness "${hid}"`, { status: 404, type: 'not_found_error' });
         }
         const { models } = await gateway.listModels({ refresh: url.searchParams.has('refresh'), scope });
@@ -508,7 +509,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       if (harnessMatch && req.method === 'GET') {
         const hid = decodeURIComponent(harnessMatch[1]);
         const adapter = gateway.adapters.get(hid);
-        if (!adapter || adapter.disabled || !gateway.adapterVisible(hid, scope)) {
+        if (!adapter || adapter.disabled || adapter.kind === 'decision' || !gateway.adapterVisible(hid, scope)) {
           throw new LlmError(`unknown harness "${hid}"`, { status: 404, type: 'not_found_error' });
         }
         return json(res, 200, describeHarness(adapter));
@@ -635,6 +636,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       if (route === '/v1/messages' && req.method === 'POST') return await handleAnthropic(req, res, gateway, { usage: stamped, log, caller, holdMs, keepaliveMs, scope, holdSpend, guard: secretGuardMode });
       if (route === '/v1/responses' && req.method === 'POST') return await handleResponses(req, res, gateway, { usage: stamped, log, caller, holdMs, keepaliveMs, scope, responseStore, idempotencyStore, holdSpend, guard: secretGuardMode, structuredOutput: structuredResolved });
       if (route === '/v1/embeddings' && req.method === 'POST') return await handleEmbeddings(req, res, gateway, { usage: stamped, scope, holdSpend, guard: secretGuardMode });
+      if ((route === '/v1/systemone' || route === '/v1/decisions') && req.method === 'POST') return await handleDecision(req, res, gateway, { usage: stamped, scope, route });
+      if (route === '/v1/keysmith/decision/models' && req.method === 'GET') return await handleDecisionModels(req, res, gateway, { scope, url });
       return json(res, 404, errorBody(`no route for ${req.method}`, faceName === 'messages' ? 'not_found_error' : 'invalid_request_error', 404, null, faceName));
     } catch (e) {
       const status = e instanceof LlmError ? e.status : 500;
@@ -1083,7 +1086,7 @@ function describeAdapters(gateway, scope = null) {
     explicit_only: !!a.explicitOnly,
     unsafe_tools: !!a.unsafeTools,
     // How it takes a request that offers tools: a CLI's toolMode, an HTTP upstream's relay.
-    tool_mode: a.kind === 'cli' ? a.toolMode || 'off' : a.wire === 'traycer' ? ((a.toolMode || 'auto') === 'off' ? 'off' : 'emulate') : (a.wire || 'openai') === 'openai' || a.wire === 'uhp' ? 'passthrough' : 'off',
+    tool_mode: a.kind === 'decision' ? 'off' : a.kind === 'cli' ? a.toolMode || 'off' : a.wire === 'traycer' ? ((a.toolMode || 'auto') === 'off' ? 'off' : 'emulate') : (a.wire || 'openai') === 'openai' || a.wire === 'uhp' ? 'passthrough' : 'off',
     // The media it takes (image, pdf, audio, video); one it does not take reads as a text label.
     vision: !!a.vision,
     media: a.media || [],
@@ -2724,6 +2727,7 @@ function faceFromRoute(route, via = null) {
   if (r === '/v1/messages' || r.startsWith('/v1/messages/')) return 'messages';
   if (r === '/v1/responses') return 'responses';
   if (r === '/v1/embeddings') return 'embeddings';
+  if (r === '/v1/systemone' || r === '/v1/decisions') return 'decision';
   return null;
 }
 
