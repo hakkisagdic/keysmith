@@ -47,6 +47,78 @@ export {
 };
 
 /**
+ * Reason returned when a chat endpoint is asked for a `kind: 'decision'` adapter.
+ */
+export function decisionChatReason(id) {
+  return `${id} serves decisions, not chat completions; use /v1/decisions or /v1/systemone`;
+}
+
+/**
+ * Adapter for local decision runtimes (e.g. ollaya) served via pass-through routes.
+ */
+export class DecisionAdapter {
+  constructor(id, cfg = {}) {
+    this.id = id;
+    this.kind = 'decision';
+    this.wire = null;
+    const rawUrl = String(cfg.baseUrl || '').replace(/\/+$/, '');
+    if (!rawUrl) throw new Error(`adapter "${id}": baseUrl is required`);
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(rawUrl);
+    } catch {
+      throw new Error(`adapter "${id}": baseUrl is not a valid URL`);
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      throw new Error(`adapter "${id}": baseUrl must use http or https`);
+    }
+    this.baseUrl = rawUrl;
+    this.host = hostOf(this.baseUrl);
+    this.account = credentialAccount(cfg);
+    this.headers = cfg.headers && typeof cfg.headers === 'object' && !Array.isArray(cfg.headers) ? { ...cfg.headers } : {};
+    this._apiKey = cfg._apiKey ?? null;
+    const rawTimeout = cfg.timeoutMs ?? 120_000;
+    if (typeof rawTimeout !== 'number' || !Number.isFinite(rawTimeout) || rawTimeout <= 0) {
+      throw new Error(`adapter "${id}": timeoutMs must be a positive number`);
+    }
+    this.timeoutMs = rawTimeout;
+    this.priority = cfg.priority ?? 50;
+    this.disabled = !!cfg.disabled;
+    this.note = cfg.note || null;
+    this.costBasis = cfg.costBasis || null;
+    this.explicitOnly = false;
+    this.unsafeTools = false;
+    this.creditGuard = null;
+    this.media = [];
+    this.vision = false;
+    this._declared = cfg.models;
+    if (cfg.models == null) {
+      this.declaredModels = [];
+    } else if (Array.isArray(cfg.models)) {
+      this.declaredModels = cfg.models
+        .map((m) => (typeof m === 'string' ? m.trim() : typeof m?.id === 'string' ? m.id.trim() : ''))
+        .filter(Boolean);
+    } else if (typeof cfg.models === 'object') {
+      this.declaredModels = Object.keys(cfg.models).filter(Boolean);
+    } else {
+      throw new Error(`adapter "${id}": models must be an array of model names`);
+    }
+  }
+
+  authHeaders() {
+    return this._apiKey ? { authorization: `Bearer ${this._apiKey}` } : {};
+  }
+
+  ownsModel(name) {
+    return typeof name === 'string' && name.length > 0 && this.declaredModels.includes(name);
+  }
+
+  async models() {
+    return [];
+  }
+}
+
+/**
  * The gateway: config in, one model catalogue + one streaming `complete()` out.
  *
  * Namespacing rule: `<adapter>/<upstream model>`. Upstream ids may themselves
@@ -121,10 +193,16 @@ export class Gateway {
         registerSecrets([prepared._apiKey]);
         registerSecrets(headerSecrets(prepared.headers));
         registerSecrets(headerSecrets(prepared.mediaHeaders));
-        if (prepared.kind !== 'cli' && prepared.thoughtSignatures) prepared._signatureStore = this._signatureStore(prepared);
+        const kind = kindOf(prepared);
+        if (kind === 'http' && prepared.thoughtSignatures) prepared._signatureStore = this._signatureStore(prepared);
         // Whether a media URL a request sends is fetched (public addresses only) or refused: the gateway's call, not an adapter's.
         prepared._fetchMedia = cfg.fetchMedia !== false;
-        const adapter = prepared.kind === 'cli' ? new CliAdapter(id, prepared) : new HttpAdapter(id, prepared);
+        const adapter =
+          kind === 'cli'
+            ? new CliAdapter(id, prepared)
+            : kind === 'decision'
+              ? new DecisionAdapter(id, prepared)
+              : new HttpAdapter(id, prepared);
         if (adapter instanceof HttpAdapter) adapter.limiter = this.catalogue;
         this.adapters.set(id, adapter);
         if (adapter.unsafeTools && !adapter.disabled) this.log(`adapter "${id}" can run commands and edit files (unsafeTools) and is enabled: it answers requests that name it, never an alias`);
@@ -473,6 +551,10 @@ export class Gateway {
             problems.push(`${leg}: adapter "${adapterId}" is disabled`);
             continue;
           }
+          if (adapter.kind === 'decision') {
+            problems.push(`${leg}: ${decisionChatReason(adapterId)} — decision adapters cannot be alias legs`);
+            continue;
+          }
           if (adapter.unsafeTools || (adapter.explicitOnly && !allowExplicit)) {
             problems.push(`${leg}: ${keptOutOfAliases(adapterId, adapter)} — keysmith skips this leg`);
             continue;
@@ -539,6 +621,10 @@ export class Gateway {
 
   get publicAdapters() {
     return [...this.adapters.values()].filter((a) => !a.disabled);
+  }
+
+  get decisionAdapters() {
+    return [...this.adapters.values()].filter((a) => !a.disabled && a.kind === 'decision');
   }
 
   /**
@@ -668,6 +754,10 @@ export class Gateway {
           problems.push(`${label} (${leg.target}): adapter "${leg.adapterId}" is disabled`);
           return;
         }
+        if (adapter.kind === 'decision') {
+          problems.push(`${label} (${leg.target}): ${decisionChatReason(leg.adapterId)}`);
+          return;
+        }
         const known = knownModels(adapter);
         if (leg.model && known && !known.ids.includes(leg.model)) {
           problems.push(`${label} (${leg.target}): "${leg.model}" is not among ${leg.adapterId}'s ${known.from}`);
@@ -697,7 +787,7 @@ export class Gateway {
     const errors = [];
     for (const [id, msg] of Object.entries(this.loadErrors)) if (this.adapterVisible(id, scope)) errors.push(`${id}: configured but did not load — ${msg}`);
     await Promise.all(
-      this.publicAdapters.filter((a) => this.adapterVisible(a.id, scope)).map(async (a) => {
+      this.publicAdapters.filter((a) => a.kind !== 'decision' && this.adapterVisible(a.id, scope)).map(async (a) => {
         if (refresh) a._modelCache = null;
         if (a.kind === 'cli' && a._isOpencode && !a._versionProbed) {
           a._versionProbed = true;
@@ -840,7 +930,7 @@ export class Gateway {
         let err = null;
         if (!adapter) {
           const why = this.loadError(adapterId);
-          const live = [...this.adapters.keys()].filter((id) => this.adapterVisible(id, scope));
+          const live = [...this.adapters.values()].filter((a) => a.kind !== 'decision' && this.adapterVisible(a.id, scope)).map((a) => a.id);
           err = new LlmError(
             why
               ? `adapter "${adapterId}" is configured but did not load: ${why}`
@@ -849,6 +939,8 @@ export class Gateway {
           );
         } else if (adapter.disabled) {
           err = new LlmError(`adapter "${adapterId}" is disabled`, { status: 503, provider: adapterId });
+        } else if (adapter.kind === 'decision') {
+          err = new LlmError(`virtual model "${requested}": ${decisionChatReason(adapterId)}`, { status: 400, type: 'invalid_request_error', provider: null });
         } else if (adapter.explicitOnly) {
           err = new LlmError(`virtual model "${requested}": ${keptOutOfAliases(adapterId, adapter)}`, { status: 403, provider: null });
         }
@@ -916,11 +1008,25 @@ export class Gateway {
       const adapter = this.adapters.get(adapterId);
       let err = null;
       if (!adapter) {
+        if (!isAlias && slash < 0) {
+          const owner = this.decisionAdapters.find((a) => a.ownsModel(entry));
+          if (owner && this.adapterVisible(owner.id, scope)) {
+            if (scope) {
+              const d = this.checkTarget(owner.id, entry, scope);
+              if (!d.ok) throw scopeError(d.reason, owner.id);
+            }
+            throw new LlmError(decisionChatReason(owner.id), { status: 400, type: 'invalid_request_error', provider: owner.id });
+          }
+        }
         const why = this.loadError(adapterId);
-        const live = [...this.adapters.keys()].filter((id) => this.adapterVisible(id, scope));
+        const live = [...this.adapters.values()].filter((a) => a.kind !== 'decision' && this.adapterVisible(a.id, scope)).map((a) => a.id);
         err = new LlmError(why ? `adapter "${adapterId}" is configured but did not load: ${why}` : `no adapter named "${adapterId}" — try one of: ${live.join(', ')}`, { status: why ? 503 : 404, provider: why ? adapterId : null });
       } else if (adapter.disabled) {
         err = new LlmError(`adapter "${adapterId}" is disabled`, { status: 503, provider: adapterId });
+      } else if (adapter.kind === 'decision') {
+        err = isAlias
+          ? new LlmError(`alias "${requested}": ${decisionChatReason(adapterId)}`, { status: 400, type: 'invalid_request_error', provider: null })
+          : new LlmError(decisionChatReason(adapterId), { status: 400, type: 'invalid_request_error', provider: adapterId });
       } else if (isAlias && adapter.unsafeTools) {
         err = new LlmError(`alias "${requested}": ${keptOutOfAliases(adapterId, adapter)}`, { status: 403, provider: null });
       } else if (isAlias && adapter.explicitOnly && !aliasAllowsExplicitOnly(this.cfg, requested)) {
@@ -2275,7 +2381,8 @@ export function own(obj, name) {
 export function checkAdapter(id, raw) {
   const cfg = { ...raw, _rawKeyRef: raw?.apiKey ?? raw?.key ?? null, _apiKey: null };
   delete cfg.key;
-  return cfg.kind === 'cli' ? new CliAdapter(id, cfg) : new HttpAdapter(id, cfg);
+  const kind = kindOf(cfg);
+  return kind === 'cli' ? new CliAdapter(id, cfg) : kind === 'decision' ? new DecisionAdapter(id, cfg) : new HttpAdapter(id, cfg);
 }
 
 function adapterOf(target) {
@@ -2365,7 +2472,8 @@ export function prepareAdapter(id, raw) {
 }
 
 export function kindOf(cfg) {
-  return cfg.kind === 'cli' || cfg.bin ? 'cli' : 'http';
+  if (cfg?.kind === 'decision') return 'decision';
+  return cfg?.kind === 'cli' || cfg?.bin ? 'cli' : 'http';
 }
 
 function countPromptChars(val) {

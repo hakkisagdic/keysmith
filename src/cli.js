@@ -11,7 +11,7 @@ import { resolveCacheConfig } from './response-cache.js';
 import { resolveBreakerConfig } from './circuit-breaker.js';
 import { resolveStructuredConfig } from './structured-output.js';
 import { UsageLog, accountHmacKey, entryFilter, execAccountMigrationWarnings, formatUsageCsv, formatUsageTable, parseFilterNumber } from './usage.js';
-import { CLI_PROFILES, FORMER_PARSERS, HTTP_PROFILES, getProfile, profileNames } from './profiles.js';
+import { CLI_PROFILES, DECISION_PROFILES, FORMER_PARSERS, HTTP_PROFILES, getProfile, profileNames } from './profiles.js';
 import { autoApproveFlag, which } from './cli-adapter.js';
 import { CreditGuard, readCreditState } from './credit-guard.js';
 import { breakerLines, carriageLines, creditGuardLines, creditGuardRows, guardShiftLines, recentSkips, skipLines, toolCarriage } from './failover-report.js';
@@ -267,7 +267,7 @@ function loadOrFail(opts = {}) {
 function cmdAdd(flags) {
   const name = flags._[0];
   if (!name) {
-    return out(`profiles:\n\n  cli : ${Object.keys(CLI_PROFILES).join(', ')}\n  http: ${Object.keys(HTTP_PROFILES).join(', ')}\n\nusage: keysmith add <profile> [--as <id>] [--key <ref|literal>] [--base-url <url>]\n\n  a CLI nobody ships a profile for:\n  keysmith add custom --as myagent --bin myagent --args '["-p","{prompt}"]' --parser raw\n  an HTTP endpoint nobody ships a profile for:\n  keysmith add http --as mygateway --base-url https://llm.internal/v1 --key '{env:MY_KEY}'`);
+    return out(`profiles:\n\n  cli     : ${Object.keys(CLI_PROFILES).join(', ')}\n  http    : ${Object.keys(HTTP_PROFILES).join(', ')}\n  decision: ${Object.keys(DECISION_PROFILES).join(', ')}\n\nusage: keysmith add <profile> [--as <id>] [--key <ref|literal>] [--base-url <url>]\n\n  a CLI nobody ships a profile for:\n  keysmith add custom --as myagent --bin myagent --args '["-p","{prompt}"]' --parser raw\n  an HTTP endpoint nobody ships a profile for:\n  keysmith add http --as mygateway --base-url https://llm.internal/v1 --key '{env:MY_KEY}'`);
   }
   const cfg = configExists() ? loadConfig() : structuredClone(DEFAULT_CONFIG());
   const id = flags.as || name;
@@ -559,6 +559,12 @@ function fillToolTemplates(id, next) {
  */
 function entryProfile(id, entry) {
   if (kindOf(entry) === 'cli') return profileFor(id, entry);
+  if (kindOf(entry) === 'decision') {
+    for (const [name, p] of Object.entries(DECISION_PROFILES)) {
+      if (p.baseUrl === entry.baseUrl || name === id) return [name, p];
+    }
+    return null;
+  }
   for (const [name, p] of Object.entries(HTTP_PROFILES)) {
     if (p.baseUrl === entry.baseUrl && (p.wire || 'openai') === (entry.wire || 'openai')) return [name, p];
   }
@@ -583,6 +589,7 @@ function showValue(field, v) {
 const SETTABLE = {
   cli: ['disabled', 'explicitOnly', 'priority', 'timeoutMs', 'maxConcurrent', 'maxPromptChars', 'maxTools', 'models', 'defaultModel', 'toolMode', 'media', 'vision', 'maxImages', 'maxImageBytes', 'maxFiles', 'maxFileBytes', 'stopAtToolCall', 'workspaceFilesCustom', 'allowUnverifiedVersion', 'stripSystemPrompt', 'systemFlag', 'promptVia', 'env'],
   http: ['disabled', 'explicitOnly', 'priority', 'timeoutMs', 'maxConcurrent', 'maxTools', 'models', 'defaultModel', 'healthPath', 'modelParams', 'modelMap', 'headers', 'stripModelPrefix', 'thoughtSignatures', 'streamUsage', 'promptCache', 'media', 'vision', 'maxImages', 'maxImageBytes', 'maxFiles', 'maxFileBytes', 'mediaHeaders'],
+  decision: ['disabled', 'priority', 'timeoutMs', 'models', 'headers', 'baseUrl'],
 };
 
 /**
@@ -891,6 +898,9 @@ function checkAliasLeg(cfg, leg, flags) {
     if (!flags.force) fail(`no adapter named "${id}" — keysmith add ${id} first (or --force to save the leg anyway)`);
     return;
   }
+  if (kindOf(entry) === 'decision') {
+    fail(`${leg}: adapter "${id}" is a decision adapter (${id} serves decisions, not chat completions; use /v1/decisions or /v1/systemone)`);
+  }
   // `--force` never lets these in: a tool-capable agent in a route the gateway picks legs from
   // on its own is exactly what the marks exist to prevent.
   const approving = autoApproveFlag(entry);
@@ -909,17 +919,19 @@ function cmdAdapters() {
   lines.push('attached:');
   if (!attached.length) lines.push('  (none — keysmith add <profile>)');
   for (const [id, a] of attached) {
-    const state = a.kind === 'cli' ? (which(a.bin || id) ? 'binary ok' : `MISSING ${a.bin || id}`) : `key ${maskRef(a.apiKey)}`;
+    const k = kindOf(a);
+    const state = k === 'cli' ? (which(a.bin || id) ? 'binary ok' : `MISSING ${a.bin || id}`) : k === 'decision' ? `${a.baseUrl || ''}` : `key ${maskRef(a.apiKey)}`;
     const marks = `${a.disabled ? ' · disabled' : ''}${a.unsafeTools ? ' · unsafeTools' : a.explicitOnly ? ' · explicit-only' : ''}${a.toolMode && a.toolMode !== 'off' ? ` · toolMode ${a.toolMode}` : ''}${a.maxTools != null ? ` · maxTools ${a.maxTools}` : ''}`;
-    lines.push(`  ${id.padEnd(14)} ${String(a.kind).padEnd(5)} ${a.wire || a.parser || ''}  ${state}${marks}`);
+    lines.push(`  ${id.padEnd(14)} ${String(a.kind).padEnd(8)} ${a.wire || a.parser || ''}  ${state}${marks}`);
     if (a.kind === 'http' && a.promptCache && a.promptCache.mode && a.promptCache.mode !== 'off' && (a.wire || 'openai') !== 'anthropic') {
       lines.push(`  ! ${id}: promptCache is on but its wire is ${a.wire || 'openai'}; only the anthropic wire carries cache_control, so nothing is cached`);
     }
   }
   lines.push('');
   lines.push('profiles:');
-  lines.push(`  cli : ${Object.keys(CLI_PROFILES).join(', ')}`);
-  lines.push(`  http: ${Object.keys(HTTP_PROFILES).join(', ')}`);
+  lines.push(`  cli     : ${Object.keys(CLI_PROFILES).join(', ')}`);
+  lines.push(`  http    : ${Object.keys(HTTP_PROFILES).join(', ')}`);
+  lines.push(`  decision: ${Object.keys(DECISION_PROFILES).join(', ')}`);
   out(lines.join('\n'));
 }
 
@@ -1516,6 +1528,9 @@ async function cmdDoctor(flags) {
       rows.push([id, models.length ? 'ok' : 'no models', `${bin} · ${models.length} models · parser ${adapter.parser}${tag}`]);
       if (wsCheck?.warning) rows.push([id, 'workspace warning', wsCheck.warning]);
       if (ver?.warning) rows.push([id, 'version warning', ver.warning]);
+    } else if (adapter.kind === 'decision') {
+      const count = adapter.declaredModels?.length ? ` · ${adapter.declaredModels.length} model(s)` : '';
+      rows.push([id, 'ok', `${adapter.baseUrl} · decision pass-through (/v1/systemone, /v1/decisions)${count}${tag}`]);
     } else {
       const rawTimeout = flags.timeout != null ? Number(flags.timeout) : process.env.KEYSMITH_TEST_TIMEOUT_MS ? Number(process.env.KEYSMITH_TEST_TIMEOUT_MS) : DEFAULT_HEALTH_TIMEOUT_MS;
       const doctorTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_HEALTH_TIMEOUT_MS;
