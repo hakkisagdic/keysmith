@@ -1405,29 +1405,69 @@ async function cmdRoute(flags) {
 
 /* -------------------------------------------------------------------------- chat */
 
+/**
+ * `keysmith chat` talks to the gateway object directly, not through the server that writes usage
+ * rows, so it records its own: a metered request made here counts toward the spend caps like any other.
+ */
+function recordChat(usage, gateway, model, started, { status = 'ok', usage: used = null, usageReason = null, error = null } = {}) {
+  try {
+    const leg = gateway.resolveLegMeta(model) || {};
+    usage.record({
+      model,
+      status,
+      ms: Date.now() - started,
+      usage: used,
+      ...(usageReason ? { usageReason } : {}),
+      stream: false,
+      client: 'keysmith-chat',
+      adapter: leg.adapter ?? null,
+      kind: leg.kind ?? null,
+      ...(leg.host ? { host: leg.host } : {}),
+      account: leg.account ?? null,
+      face: 'cli',
+      error: error ? redactSecrets(String(error)).slice(0, 300) : null,
+      _leg: { upstreamModel: leg.upstreamModel || leg.model || null, costBasis: leg.costBasis || null },
+    });
+  } catch { /* a usage row never fails the chat */ }
+}
+
 async function cmdChat(flags) {
   const [model, ...prompt] = flags._;
   if (!model || !prompt.length) fail('usage: keysmith chat <adapter/model> "prompt"  [--stream]');
   const cfg = loadOrFail();
-  const { gateway } = buildGateway(cfg);
+  const { gateway, usage } = buildGateway(cfg);
   const messages = [{ role: 'user', content: prompt.join(' ') }];
   const started = Date.now();
   if (!flags.stream) {
-    const { text } = await gateway.collect({ model, messages });
-    out(`${text.trim()}\n\n— ${model}, ${((Date.now() - started) / 1000).toFixed(1)}s`);
+    let res;
+    try {
+      res = await gateway.collect({ model, messages });
+    } catch (e) {
+      recordChat(usage, gateway, model, started, { status: 'error', usage: e?.usage ?? null, error: e?.message });
+      throw e;
+    }
+    recordChat(usage, gateway, model, started, { usage: res.usage, usageReason: res.usageReason });
+    out(`${res.text.trim()}\n\n— ${model}, ${((Date.now() - started) / 1000).toFixed(1)}s`);
     await gateway.settleClassifierCalls();
     return;
   }
   // A delta is a token or two, so a key is never inside one: each is redacted as part of
   // the text around it, with the tail that could still be a key held for the next delta.
   const redactor = streamRedactor();
+  let used = null;
+  let usageReason = null;
+  let failed = null;
   for await (const evt of gateway.complete({ model, messages })) {
     if (evt.type === 'delta') process.stdout.write(redactor.push(evt.text));
+    if (evt.type === 'usage' && evt.usage) used = { ...(used || {}), ...evt.usage };
+    if (evt.type === 'usage_unknown') usageReason ||= evt.reason || 'unknown';
     if (evt.type === 'error') {
+      failed = evt.message;
       process.stdout.write(redactor.end());
       warn(`\nerror: ${evt.message}`);
     }
   }
+  recordChat(usage, gateway, model, started, { status: failed ? 'error' : 'ok', usage: used, usageReason, error: failed });
   process.stdout.write(`${redactor.end()}\n\n— ${model}, ${((Date.now() - started) / 1000).toFixed(1)}s\n`);
   await gateway.settleClassifierCalls();
 }
