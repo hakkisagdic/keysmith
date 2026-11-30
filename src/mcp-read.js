@@ -28,6 +28,7 @@ import { isLoaded, labels, launchdPid } from './service.js';
 import { sourceNames } from './source.js';
 import { isPlainObject } from './tools/model.js';
 import { UsageLog, credentialAccount } from './usage.js';
+import { readRateLimits } from './ratelimits.js';
 
 const ANY_REF_RE = /^\{([a-z][a-z0-9_-]*):([\s\S]*)\}$/i;
 const KEY_REF_RE = /^\{(exec|json|file|dotenv|env):([\s\S]*)\}$/i;
@@ -779,6 +780,7 @@ async function handleUsage(args, ctx) {
     }
 
     const spendCaps = usage.spendSummary(cfg?.limits?.spend, { adapters: cfg?.adapters });
+    const rateLimits = readRateLimits(ctx?.rateLimitsFile);
     const configuredAdapters = isPlainObject(cfg?.adapters) ? cfg.adapters : {};
     const groupByAdapter = new Map();
     for (const g of stats.groups || []) {
@@ -792,8 +794,13 @@ async function handleUsage(args, ctx) {
     for (const c of spendCaps) {
       if (c.kind === 'adapter' && typeof c.target === 'string' && c.target) allIds.add(c.target);
     }
+    for (const id of Object.keys(rateLimits)) allIds.add(id);
 
     const sourceIds = filterSource ? (allIds.has(filterSource) ? [filterSource] : []) : [...allIds];
+    const limits = {};
+    for (const id of sourceIds) {
+      if (rateLimits[id]) limits[id] = rateLimits[id];
+    }
     const sources = sourceIds.map((id) => {
       const bucket = groupByAdapter.get(id) || null;
       const raw = configuredAdapters[id];
@@ -831,6 +838,7 @@ async function handleUsage(args, ctx) {
         listUsd: bucket ? bucket.listUsd : 0,
         remainingHeadroomUsd,
         spendCap,
+        limits: rateLimits[id] ?? null,
       };
     });
 
@@ -857,6 +865,7 @@ async function handleUsage(args, ctx) {
         listUsd: stats.listUsd,
       },
       sources,
+      limits,
       ...(readErrors.length ? { readErrors } : {}),
     });
   });
@@ -959,7 +968,7 @@ const READ_TOOLS = [
   },
   {
     name: 'keysmith_usage',
-    description: 'Report per-source requests, token counts, spend, and remaining headroom to configured limits.spend caps.',
+    description: 'Report per-source requests, token counts, spend, remaining headroom to limits.spend caps, and recorded upstream rate limits.',
     inputSchema: {
       type: 'object',
       properties: {

@@ -11,6 +11,7 @@ import { resolveCacheConfig } from './response-cache.js';
 import { resolveBreakerConfig } from './circuit-breaker.js';
 import { resolveStructuredConfig } from './structured-output.js';
 import { UsageLog, accountHmacKey, entryFilter, execAccountMigrationWarnings, formatUsageCsv, formatUsageTable, parseFilterNumber } from './usage.js';
+import { formatRateLimitLines, readRateLimits } from './ratelimits.js';
 import { CLI_PROFILES, DECISION_PROFILES, FORMER_PARSERS, HTTP_PROFILES, getProfile, profileNames } from './profiles.js';
 import { autoApproveFlag, which } from './cli-adapter.js';
 import { CreditGuard, readCreditState } from './credit-guard.js';
@@ -1300,6 +1301,7 @@ async function cmdStatus() {
       }
     }
   }
+  for (const l of formatRateLimitLines(readRateLimits())) lines.push(`limits  : ${l}`);
   out(lines.join('\n'));
 }
 
@@ -1943,6 +1945,7 @@ function cmdUsage(flags) {
   }
   const spend = usage.spendSummary(cfg?.limits?.spend, { adapters: cfg?.adapters });
   const daily = authEnabled(cfg) ? usage.dailySummary(parseKeys(cfg?.auth?.keys || []).entries) : [];
+  const limits = readRateLimits();
   const tailEntries = () => usage.tail(Number(flags.tail), entriesFilter);
   if (format === 'json') {
     const entries = flags.tail ? tailEntries() : null;
@@ -1950,6 +1953,7 @@ function cmdUsage(flags) {
       ...stats,
       ...(spend.length ? { spend } : {}),
       ...(daily.length ? { daily } : {}),
+      ...(Object.keys(limits).length ? { limits } : {}),
       ...(flags.tail ? {
         entries,
         ...(recent && Object.hasOwn(recent, 'minCostUsd') ? { entriesUnpriced: entriesFilter.unpriced } : {}),
@@ -1960,7 +1964,7 @@ function cmdUsage(flags) {
   if (format === 'csv') {
     return out(formatUsageCsv(stats));
   }
-  out(formatUsageTable(stats, { spend, daily }));
+  out(formatUsageTable(stats, { spend, daily, limits }));
   if (flags.tail) {
     out('\nrecent:');
     for (const e of tailEntries()) {

@@ -5,6 +5,7 @@
 ### Added
 
 - Add the `ollaya` `kind: "decision"` profile (`http://127.0.0.1:11435`, `apiKey: false`, `priority: 50`) and translation-free pass-through routes (`POST /v1/systemone`, `POST /v1/decisions`, and `GET /v1/keysmith/decision/models`) in `src/decision-route.js`, `src/gateway.js`, `src/profiles.js`, and `src/server.js`: keeps decision sources isolated from `/v1/models`, aliases, failover, and chat completions (`400`), enforces key scoping and `perDay`/`perMinute` metering (`METERED`), returns `502` naming `ollaya` when unreachable, skips chat probing in `keysmith doctor`, and logs measures only (`ts`, `model`, `ms`, `status`, `httpStatus`, `via`, `questions` count).
+- Record upstream `x-ratelimit-*` headers (and `retry-after` on `429`) from chat, messages, tool-relay, and `/v1/embeddings` responses atomically (`0600`) to `~/.polyctl/keysmith/ratelimits.json` (`$KEYSMITH_RATELIMITS_FILE`) without storing keys or bodies, and expose them read-only in MCP `keysmith_usage`, `keysmith usage`, and `keysmith status`.
 
 ## [0.1.2] - 2026-11-23
 
