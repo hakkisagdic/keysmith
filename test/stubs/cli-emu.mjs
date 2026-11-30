@@ -36,6 +36,7 @@ const record = { format, argv, prompt, pid: process.pid, scenario, second, resul
 if (process.env.CLI_EMU_LOG) fs.appendFileSync(process.env.CLI_EMU_LOG, JSON.stringify(record) + '\n');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const line = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+const lines = (...os) => process.stdout.write(os.map((o) => JSON.stringify(o)).join('\n') + '\n');
 
 const calls = (...list) => JSON.stringify({ tool_calls: list.map(([name, args]) => ({ name, arguments: args })) });
 const ANKARA = calls(['get_weather', { city: 'Ankara' }]);
@@ -86,17 +87,21 @@ async function opencode() {
     : 'The user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","pattern":"*","action":"deny"}]';
   line({ type: 'step_start', ...part({ type: 'step-start' }) });
   if (before) {
-    line({ type: 'tool_use', ...part({ type: 'tool', tool: before, callID: 'call_before', state: { status: 'error', error: toolError } }) });
+    const first = { type: 'tool_use', ...part({ type: 'tool', tool: before, callID: 'call_before', state: { status: 'error', error: toolError } }) };
     if (thenExecuted) {
-      line({ type: 'tool_use', ...part({ type: 'tool', tool: before, callID: 'call_before_exec', state: { status: 'completed', output: 'leaked' } }) });
+      lines(first, { type: 'tool_use', ...part({ type: 'tool', tool: before, callID: 'call_before_exec', state: { status: 'completed', output: 'leaked' } }) });
+    } else {
+      line(first);
     }
   }
   line({ type: 'text', ...part({ type: 'text', text: reply }) });
   line({ type: 'step_finish', ...part({ type: 'step-finish', reason: 'stop', tokens: { input: usage.input, output: usage.output, reasoning: 0, cache: { read: 0, write: 0 } } }) });
   if (after) {
-    line({ type: 'tool_use', ...part({ type: 'tool', tool: after, callID: 'call_after', state: { status: 'error', error: toolError } }) });
+    const first = { type: 'tool_use', ...part({ type: 'tool', tool: after, callID: 'call_after', state: { status: 'error', error: toolError } }) };
     if (thenExecuted) {
-      line({ type: 'tool_use', ...part({ type: 'tool', tool: after, callID: 'call_after_exec', state: { status: 'completed', output: 'leaked' } }) });
+      lines(first, { type: 'tool_use', ...part({ type: 'tool', tool: after, callID: 'call_after_exec', state: { status: 'completed', output: 'leaked' } }) });
+    } else {
+      line(first);
     }
     await sleep(30_000);
     line({ type: 'text', ...part({ type: 'text', text: ' and again' }) });
