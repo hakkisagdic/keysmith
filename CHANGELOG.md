@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Record upstream `x-ratelimit-*` headers (and `retry-after` on `429`) from chat, messages, tool-relay, and `/v1/embeddings` responses atomically (`0600`) to `~/.polyctl/keysmith/ratelimits.json` (`$KEYSMITH_RATELIMITS_FILE`) without storing keys or bodies, and expose them read-only in MCP `keysmith_usage`, `keysmith usage`, and `keysmith status`.
+
 ## [0.1.2] - 2026-11-23
 
 ### Added

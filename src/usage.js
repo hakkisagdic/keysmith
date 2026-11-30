@@ -7,6 +7,7 @@ import { CLAUDE_PRICING, PRICE_SOURCE } from './prices.js';
 import { FILE_MODE, ensurePrivateDir, openPrivateLog } from './logfiles.js';
 import { fingerprint, redactSecrets } from './redact.js';
 import { dayOf, nextMidnight, rowTokens, startOfDay } from './quota.js';
+import { formatRateLimitLines } from './ratelimits.js';
 
 /**
  * Append-only JSONL usage & audit log.
@@ -3850,7 +3851,7 @@ export function formatUsageCsv(report) {
   return lines.join('\n');
 }
 
-export function formatUsageTable(report, { spend = [], daily = [] } = {}) {
+export function formatUsageTable(report, { spend = [], daily = [], limits = null } = {}) {
   const dims = report.by || ['model'];
   const t = report.totals || report;
   const lines = [];
@@ -3925,6 +3926,12 @@ export function formatUsageTable(report, { spend = [], daily = [] } = {}) {
       ].filter(Boolean).join(' · ');
       lines.push(`  ${labelOf(d).padEnd(w)}  ${reqText}  ${status}${extra ? ` · ${extra}` : ''}`);
     }
+  }
+  const limitLines = formatRateLimitLines(limits);
+  if (limitLines.length) {
+    lines.push('');
+    lines.push('limits:');
+    for (const l of limitLines) lines.push(`  ${l}`);
   }
   return lines.join('\n');
 }

@@ -34,6 +34,7 @@ import { applyPiiGuard, hasPii, scanInjection } from './pii-guard.js';
 import { ResponseCache, keyFor, resolveCacheConfig, shapeFor } from './response-cache.js';
 import { MAX_INPUT_BYTES, buildVector, cosine, lastUserText } from './semantic-vector.js';
 import { extractResponseFormatSpec, resolveStructuredConfig } from './structured-output.js';
+import { noteRateLimits } from './ratelimits.js';
 
 export function isLoopbackHost(host) {
   if (!host) return true;
@@ -1920,6 +1921,7 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, holdSp
       body: JSON.stringify({ ...body, model: sent }),
       signal: AbortSignal.timeout(adapter.timeoutMs),
     });
+    noteRateLimits(adapterId, sent || upstreamModel || null, r.headers, { status: r.status });
     text = await r.text();
   } catch (e) {
     releaseSpend();

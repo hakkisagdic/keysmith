@@ -8,6 +8,7 @@ import { catalogueLimitError, discoveredPath, readDiscovered } from './catalogue
 import { dataDir } from './config.js';
 import { cachePlanScope, checkPromptCache, planCache } from './prompt-cache.js';
 import { resolveHttpHealthTarget } from './profiles.js';
+import { noteRateLimits } from './ratelimits.js';
 
 export const DEFAULT_HEALTH_TIMEOUT_MS = 15_000;
 
@@ -467,6 +468,7 @@ export class HttpAdapter {
       body: JSON.stringify({ ...withoutEffortIfSet(this.paramsFor(upstream), outgoing), ...outgoing, model: upstream }),
       signal: AbortSignal.timeout(this.timeoutMs),
     });
+    noteRateLimits(this.id, upstream, res.headers, { status: res.status });
     if (!this.thoughtSignatures || !res.ok || !res.body) return res;
     const seen = this.thoughtSignatures.observe(res.headers.get('content-type'), { caller, messages: outgoing.messages });
     const tapped = res.body.pipeThrough(
@@ -517,13 +519,15 @@ export class HttpAdapter {
     timer.unref?.();
     if (signal?.aborted) ctrl.abort(signal.reason);
     else signal?.addEventListener('abort', () => ctrl.abort(signal.reason), { once: true });
-    return fetch(this.route('/messages'), {
+    const res = await fetch(this.route('/messages'), {
       method: 'POST',
       headers,
       // The client's own fields win over `modelParams`, as on the chat relay.
       body: JSON.stringify(this._cached({ ...this.paramsFor(upstream), ...allowed, model: upstream }, upstream)),
       signal: ctrl.signal,
     });
+    noteRateLimits(this.id, upstream, res.headers, { status: res.status });
+    return res;
   }
 
   async *complete({
@@ -679,6 +683,7 @@ export class HttpAdapter {
       const timeout = timedOut || /abort|timeout/i.test(e.message ?? '');
       throw new LlmError(`${this.id}: ${e.message}`, { status: timeout ? 504 : 502, provider: this.id, retriable: true });
     }
+    noteRateLimits(this.id, effectiveModel, res.headers, { status: res.status });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
       clearTimeout(timer);

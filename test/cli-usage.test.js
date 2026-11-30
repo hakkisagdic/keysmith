@@ -368,6 +368,7 @@ describe('keysmith usage recent-row filters', () => {
       ...process.env,
       KEYSMITH_DATA: dir,
       KEYSMITH_CONFIG: path.join(dir, 'no-such-config.json'),
+      KEYSMITH_RATELIMITS_FILE: path.join(dir, 'ratelimits.json'),
     };
   });
 

@@ -14,7 +14,7 @@ keysmith mcp --setup         # print the manual mcpServers JSON snippet (writes 
 - Supported MCP protocol versions: `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25` (negotiates the client's requested version when supported, otherwise `2025-11-25`).
 - Server identity & capabilities: `serverInfo: { "name": "keysmith", "version": "0.1.0" }`, `capabilities: { "tools": { "listChanged": false } }`.
 - JSON-RPC methods handled: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`.
-- Reads config from `~/.config/keysmith/config.json` (`$KEYSMITH_CONFIG`) and runtime/usage state from `~/.local/share/keysmith/` (`$KEYSMITH_DATA`). Inspecting config never runs `{exec:…}` commands.
+- Reads config from `~/.config/keysmith/config.json` (`$KEYSMITH_CONFIG`), runtime/usage state from `~/.local/share/keysmith/` (`$KEYSMITH_DATA`), and recorded upstream rate-limit snapshots from `~/.polyctl/keysmith/ratelimits.json` (`$KEYSMITH_RATELIMITS_FILE`). Inspecting config never runs `{exec:…}` commands.
 
 ## Client registration (`--register` and `--setup`)
 
@@ -93,11 +93,12 @@ Runs a non-destructive health check on a single configured source without readin
 
 ### `keysmith_usage`
 
-Reports per-source requests, token counts, spend, and remaining headroom to configured `limits.spend` caps.
+Reports per-source requests, token counts, spend, remaining headroom to configured `limits.spend` caps, and recorded upstream `x-ratelimit-*` snapshots (read-only from `$KEYSMITH_RATELIMITS_FILE` / `~/.polyctl/keysmith/ratelimits.json`, never making upstream requests).
 
 - **Arguments:** `{ source?: string, since?: string, until?: string, hours?: number }`
-- **Returns:** `{ ok, since, until, totals: { requests, failures, refused, tokens, spendUsd, listUsd }, sources, readErrors? }`
-  - Each `sources[]` item: `{ id, requests, failures, refused, tokens: { input, output, cacheRead, cacheWrite, total } | null, spendUsd, listUsd, remainingHeadroomUsd, spendCap }`
+- **Returns:** `{ ok, since, until, totals: { requests, failures, refused, tokens, spendUsd, listUsd }, sources, limits, readErrors? }`
+  - Each `sources[]` item: `{ id, requests, failures, refused, tokens: { input, output, cacheRead, cacheWrite, total } | null, spendUsd, listUsd, remainingHeadroomUsd, spendCap, limits }`
+  - `limits`: map of `{ [sourceId]: { source, model?, captured_at, limit_requests, remaining_requests, reset_requests, limit_tokens, remaining_tokens, reset_tokens, raw_headers } }` (each `sources[].limits` is that source's entry or `null`).
   - Matches `limits.spend` caps by adapter id and credential `account`, selecting the tightest remaining headroom (`remainingHeadroomUsd`) and reporting `{ scope, capUsd, spentUsd, remainingUsd, exceeded, month?, resetAt?, window?, windowStatus?, error? }` in `spendCap`.
 
 ### `keysmith_approved`
