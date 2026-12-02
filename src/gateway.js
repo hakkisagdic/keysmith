@@ -11,6 +11,7 @@ import { addUsage } from './tools/emulate.js';
 import { McpBridge } from './bridge/index.js';
 import { CatalogueLimiter, catalogueSettings, loadCatalogue } from './catalogue.js';
 import { CreditGuard, creditGuardError } from './credit-guard.js';
+import { QuotaHint, sourceVerdict } from './quota-view.js';
 import { CircuitBreakerRegistry, countsAsFailure, resolveBreakerConfig, retryAfterMs } from './circuit-breaker.js';
 import { MAX_STRUCTURED_CHARS, enforceStructuredOutput, prependStructuredInstruction } from './structured-output.js';
 import { DRIVERS } from './bridge/drivers.js';
@@ -127,7 +128,7 @@ export class DecisionAdapter {
  * slash-free by construction.
  */
 export class Gateway {
-  constructor(cfg, { log = () => {}, usage = null, deferAdapterChecks = false, loadProbe = null, now = null, adapters = null, creditGuard = null } = {}) {
+  constructor(cfg, { log = () => {}, usage = null, deferAdapterChecks = false, loadProbe = null, now = null, adapters = null, creditGuard = null, quotaHint = null } = {}) {
     this.cfg = cfg;
     this.usage = usage;
     this.loadProbe = typeof loadProbe === 'function' ? loadProbe : defaultLoadProbe;
@@ -139,6 +140,9 @@ export class Gateway {
     // by while its plan is at or over its threshold. In memory unless the caller keeps the
     // readings in a file (the CLI does: dataDir()/credit-guard.json).
     this.creditGuard = creditGuard || new CreditGuard({ log: this.log });
+    // keyflip's provider panel (src/quota-view.js): asked only for the status page, and for routes
+    // while routing.respectQuota is true.
+    this.quotaHint = quotaHint || new QuotaHint({ getCfg: () => this.cfg, log: this.log });
     // Per-adapter circuit breaker (src/circuit-breaker.js): off unless config turns it on. A bad
     // value leaves it off; `keysmith doctor` prints the error.
     this.breakers = new CircuitBreakerRegistry({ config: resolveBreakerConfig(cfg?.circuitBreaker, cfg?.adapters), now: this.now, log: this.log });
@@ -1272,6 +1276,7 @@ export class Gateway {
     const isVirtual = this.isVirtualModel(model);
 
     let chain;
+    let quotaSkips = [];
     let virtualState = null;
     if (isVirtual) {
       const routed = await this.routeVirtual(model, {
@@ -1283,6 +1288,7 @@ export class Gateway {
         hasTools: !!tools && tools.spec !== null,
       });
       chain = routed.chain;
+      ({ chain, skips: quotaSkips } = await this._quotaPass(model, chain, true));
       const first = chain[0] || null;
       virtualState = {
         virtual: model,
@@ -1308,6 +1314,7 @@ export class Gateway {
       yield { type: 'virtual', virtual: snapshotVirtual(virtualState) };
     } else {
       chain = this.resolve(model, { exclude, scope });
+      ({ chain, skips: quotaSkips } = await this._quotaPass(model, chain, false));
     }
 
     const localHeld = [];
@@ -1328,6 +1335,7 @@ export class Gateway {
       skips: [],
       onSkip,
     };
+    for (const q of quotaSkips) this._skipLeg(run, q.leg, 'quota', q.reason);
     const args = { messages, maxTokens, maxCompletionTokens, maxOutputTokens, temperature, includeReasoning, signal, effort, harnessId, trace, structured: tools ? null : structured };
     try {
       if (tools) return yield* this._toolRoute(model, chain, args, run, tools);
@@ -1513,6 +1521,45 @@ export class Gateway {
     err.message = `${err.message} — not asked, as they cannot carry this request's tools: ${skips.map((x) => `${x.target} (${truncate(x.detail || x.reason, 120)})`).join('; ')}`;
     err.toolSkipsNamed = true;
     return err;
+  }
+
+  /**
+   * routing.respectQuota (default false): an alias's or a virtual model's legs whose source keyflip's
+   * provider panel says is out (src/quota-view.js sourceVerdict) are taken out of the chain, each
+   * recorded as a `quota` skip. A request naming one adapter is never touched, nor a one-leg route;
+   * a source with no reading stays; and when every leg is out the chain is kept whole, so the
+   * request still gets the providers' own answer. No panel (keyflipd down, or older than
+   * QUOTA_MAX_AGE_MS): nothing is passed by.
+   */
+  async _quotaPass(model, chain, isVirtual) {
+    const none = { chain, skips: [] };
+    const hint = this.quotaHint;
+    if (!hint?.enabled || !Array.isArray(chain) || chain.length < 2) return none;
+    if (!isVirtual && !own(this.cfg?.aliases, model)) return none;
+    let view = null;
+    try {
+      view = await hint.routingView();
+    } catch {
+      view = null;
+    }
+    if (!view) return none;
+    const keep = [];
+    const skips = [];
+    const nowMs = this.now();
+    for (const leg of chain) {
+      const id = leg.adapter?.id;
+      const raw = own(this.cfg?.adapters, id) ? this.cfg.adapters[id] : null;
+      const v = sourceVerdict(id, raw, view, { now: nowMs });
+      if (v.skip) skips.push({ leg, reason: v.reason });
+      else keep.push(leg);
+    }
+    if (!skips.length) return none;
+    if (!keep.length) {
+      this.log(`routing.respectQuota: every leg of "${model}" is out by keyflip's panel; asking them anyway`);
+      return none;
+    }
+    for (const k of Object.keys(chain)) if (!/^\d+$/.test(k)) keep[k] = chain[k];
+    return { chain: keep, skips };
   }
 
   /**
