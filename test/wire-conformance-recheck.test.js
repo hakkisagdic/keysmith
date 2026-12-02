@@ -435,7 +435,7 @@ describe('re-check · @anthropic-ai/sdk · Claude Code\'s known counts and the u
 
 for (const pkg of ['openai', 'openbot-openai']) {
   describe(`re-check · ${pkg} (official openai SDK) · Responses with no tools offered, streamed (server.js writes it, not the tool face)`, () => {
-    test('responses.stream() reads the answer of a CLI with no counts', { todo: 'server.js: the plain /v1/responses stream opens its message item (output_item.added, content_part.added) and never closes it (no content_part.done, no output_item.done), so the openai SDK\'s ResponseStream refuses to finish: "Cannot complete response with unfinished output items". On main, 1dcbd05 puts the output in response.completed and this passes: lift the todo after the merge' }, async () => {
+    test('responses.stream() reads the answer of a CLI with no counts', async () => {
       const c = new mods[pkg].default({ baseURL: `${base}/v1`, apiKey: KEY, maxRetries: 0 });
       const s = c.responses.stream({ model: 'plain/m', input: 'hi', store: false });
       s.on('error', () => {});
@@ -445,6 +445,22 @@ for (const pkg of ['openai', 'openbot-openai']) {
     });
   });
 }
+
+describe('re-check · the plain /v1/responses stream, raw wire', () => {
+  const readEvents = async (model) => {
+    const r = await fetch(`${base}/v1/responses`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify({ model, input: 'hi', stream: true, store: false }) });
+    const text = await r.text();
+    return text.split('\n\n').filter((b) => b.includes('data: ')).map((b) => JSON.parse(b.slice(b.indexOf('data: ') + 6)));
+  };
+
+  test('sequence_number rises by one on every event; created_at is on response.created; the four closing events come in order', async () => {
+    const events = await readEvents('plain/m');
+    assert.deepEqual(events.map((e) => e.sequence_number), events.map((_, i) => i));
+    assert.equal(Number.isInteger(events[0].response.created_at), true);
+    assert.deepEqual(events.slice(-4).map((e) => e.type), ['response.output_text.done', 'response.content_part.done', 'response.output_item.done', 'response.completed']);
+    assert.equal(events.at(-2).item.status, 'completed');
+  });
+});
 
 /* ---------------------------------------------------------------- the rule, documented */
 

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Close the plain (no tools) `/v1/responses` stream the way the official SDKs read it: `created_at` on `response.created`, a `sequence_number` on every event, `output_text.done`, `content_part.done` and `output_item.done` before `response.completed`, and `response.failed` ends the stream with no `response.completed` after it.
+
 ### Added
 
 - Add `keysmith quota [--json] [--hours N]`, the read-only MCP tool `keysmith_quota` and a "Kota" section on the status page (unscoped viewers) in `src/quota-view.js`: keyflip's provider usage panel, read from keyflipd's loopback `GET /v1/usage` and `/v1/pace` (`keyflip.url`, `$KEYSMITH_KEYFLIP_URL`, default `http://127.0.0.1:47821`), next to each source's requests, errors and tokens, its recorded `x-ratelimit-*` headers and Kiro credits. With keyflipd down it shows keysmith's own numbers and the reason. Add `routing.respectQuota` (default `false`): aliases and `auto/*` virtual models pass by a leg whose source the panel says is out (`skippedLegs` reason `quota`); a named adapter, a one-leg alias and an all-out route are never refused by it.

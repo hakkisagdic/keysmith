@@ -1751,7 +1751,10 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
   }
   const events = await held(gateway.complete({ model: requestedModel, messages, session, caller, signal: abortSignal(req, res), maxTokens: effectiveBody.max_tokens, maxOutputTokens: effectiveBody.max_output_tokens, scope, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
   startSse(res, 'text/event-stream');
-  for (const e of responsesStreamEventsHead({ id, model: requestedModel })) sseEvent(res, e.event, e.data);
+  // Every event of this stream carries a `sequence_number`, a counter from 0 (the official SDKs read it strictly).
+  let seq = 0;
+  const emit = (name, data) => sseEvent(res, name, { ...data, sequence_number: seq++ });
+  for (const e of responsesStreamEventsHead({ id, model: requestedModel, created })) emit(e.event, e.data);
   let full = '';
   let u = null;
   let uReason = null;
@@ -1776,7 +1779,7 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
     else if (evt.type === 'session') sid = evt.id;
     else if (evt.type === 'delta') {
       full += evt.text;
-      sseEvent(res, 'response.output_text.delta', { type: 'response.output_text.delta', item_id: `msg_${id}`, output_index: 0, content_index: 0, delta: evt.text });
+      emit('response.output_text.delta', { type: 'response.output_text.delta', item_id: `msg_${id}`, output_index: 0, content_index: 0, delta: evt.text });
     } else if (evt.type === 'tool_call') throw noResponsesToolCalls();
     else if (evt.type === 'usage') {
       u = mergeUsage(u, evt.usage);
@@ -1784,11 +1787,17 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
     } else if (evt.type === 'error') errMessage = redactSecrets(evt.message); // written to the client below
     else if (evt.type === 'done') break;
   }
-  if (errMessage) sseEvent(res, 'response.failed', { type: 'response.failed', response: { id: `resp_${id}`, object: 'response', model: requestedModel, status: 'failed', error: { message: errMessage } } });
-  else sseEvent(res, 'response.output_text.done', { type: 'response.output_text.done', item_id: `msg_${id}`, output_index: 0, content_index: 0, text: full });
   const completedPayload = responsesResult({ id, model: requestedModel, text: full, usage: faceUsage(u, uReason), created });
-  if (!errMessage) onStore(completedPayload, sid);
-  sseEvent(res, 'response.completed', { type: 'response.completed', response: { id: `resp_${id}`, object: 'response', model: requestedModel, status: errMessage ? 'failed' : 'completed', output: completedPayload.output, usage: responsesUsage(faceUsage(u, uReason)) } });
+  if (errMessage) {
+    // The stream ends at the failure: no `response.completed` after it.
+    emit('response.failed', { type: 'response.failed', response: { id: `resp_${id}`, object: 'response', created_at: created, model: requestedModel, status: 'failed', output: [], error: { message: errMessage } } });
+  } else {
+    emit('response.output_text.done', { type: 'response.output_text.done', item_id: `msg_${id}`, output_index: 0, content_index: 0, text: full });
+    emit('response.content_part.done', { type: 'response.content_part.done', item_id: `msg_${id}`, output_index: 0, content_index: 0, part: { type: 'output_text', text: full, annotations: [] } });
+    emit('response.output_item.done', { type: 'response.output_item.done', output_index: 0, item: completedPayload.output[0] });
+    onStore(completedPayload, sid);
+    emit('response.completed', { type: 'response.completed', response: { id: `resp_${id}`, object: 'response', created_at: created, model: requestedModel, status: 'completed', output: completedPayload.output, usage: responsesUsage(faceUsage(u, uReason)) } });
+  }
   res.end();
   meta.done = true;
   record(usage, {
@@ -2840,11 +2849,11 @@ function track(res, model, stream, t0, via = null) {
   return meta;
 }
 
-function responsesStreamEventsHead({ id, model }) {
+function responsesStreamEventsHead({ id, model, created }) {
   return [
-    { event: 'response.created', data: { type: 'response.created', response: { id: `resp_${id}`, object: 'response', model, status: 'in_progress', output: [] } } },
+    { event: 'response.created', data: { type: 'response.created', response: { id: `resp_${id}`, object: 'response', created_at: created, model, status: 'in_progress', output: [] } } },
     { event: 'response.output_item.added', data: { type: 'response.output_item.added', output_index: 0, item: { id: `msg_${id}`, type: 'message', role: 'assistant', status: 'in_progress', content: [] } } },
-    { event: 'response.content_part.added', data: { type: 'response.content_part.added', item_id: `msg_${id}`, output_index: 0, content_index: 0, part: { type: 'output_text', text: '' } } },
+    { event: 'response.content_part.added', data: { type: 'response.content_part.added', item_id: `msg_${id}`, output_index: 0, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } } },
   ];
 }
 
