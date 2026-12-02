@@ -11,7 +11,7 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "test": "KEYSMITH_KEYFLIP_URL=http://127.0.0.1:9 node --test",
+    "test": "node --test",
     "start": "node src/cli.js serve"
   },
   "keywords": [
