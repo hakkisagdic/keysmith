@@ -23,6 +23,7 @@ import { configEdit } from './config-edit.js';
 import { priceList, priceSet } from './price-cmd.js';
 import { sourceDisable, sourceEnable, sourceList, fillAccount } from './source.js';
 import { rel, truncate } from './util.js';
+import { formatQuota, quotaReport, readKeyflip } from './quota-view.js';
 import { BatchError, batchEnabled, cancel as batchCancel, describeJob, fetchResults, listJobs, loadJob, refresh as batchRefresh, submit as batchSubmit } from './batch.js';
 import { fmtUsd } from './usage.js';
 import { nextMidnight, rowTokens, startOfDay } from './quota.js';
@@ -78,6 +79,11 @@ const HELP = `keysmith ${PKG.version} — forge an API key out of any coding CLI
                                      gateway keeps its table until it restarts
   keysmith usage record --source S [--model M --tag T --requests N --credits C --input N --output N --ms N --accepted B --id ID | --from FILE.jsonl]
                                      log a run made outside keysmith (counted as face "external")
+  keysmith quota [--json] [--hours N] keyflip's provider usage panel (keyflipd's /v1/usage, read-only) next to
+                                     each source's requests, errors and tokens (last N h, default 24), its
+                                     recorded x-ratelimit headers and Kiro credits; keyflipd down: keysmith's own
+                                     numbers and the reason. routing.respectQuota true (default false) lets
+                                     aliases and auto/* pass by a source the panel says is out
   keysmith discover <adapterId>      list the free models an adapter offers (needs discovery.enabled)
   keysmith config get|set|unset <key> [value] [--dry-run]
                                      top-level settings (discovery.enabled, catalogue, tunnel.*, limits.*, port …);
@@ -216,6 +222,8 @@ export async function main(argv) {
       case 'usage':
         if (flags._[0] === 'record') return await cmdUsageRecord(flags);
         return await cmdUsage(flags);
+      case 'quota':
+        return await cmdQuota(flags);
       case 'batch':
         return await cmdBatch(flags);
       case 'key':
@@ -1909,6 +1917,30 @@ function recentSpecFromFlags(flags) {
     spec.minMs = n;
   }
   return Object.keys(spec).length ? spec : null;
+}
+
+/**
+ * `keysmith quota`: keyflip's provider panel (read from keyflipd, never written) and keysmith's own
+ * per-source numbers (src/quota-view.js). keyflipd not answering is not a failure: its reason is shown.
+ */
+async function cmdQuota(flags) {
+  const cfg = configExists() ? loadConfig({ mint: false }) : { adapters: {} };
+  const hours = flags.hours !== undefined ? Number(flags.hours) : 24;
+  if (!Number.isFinite(hours) || hours <= 0) fail('--hours takes a positive number');
+  const usage = new UsageLog(undefined, { pricing: cfg?.pricing });
+  let stats;
+  try {
+    stats = usage.query({ by: ['adapter'], hours });
+  } catch (e) {
+    fail(e.message);
+  }
+  const keyflip = await readKeyflip({ cfg });
+  const report = quotaReport({ cfg, keyflip, stats, hours, rateLimits: readRateLimits(), credits: readCreditState(creditStatePath()) });
+  const readErrors = usage.readErrors();
+  if (readErrors.length) report.usageErrors = readErrors.map((e) => redactSecrets(String(e)));
+  if (flags.json || flags.format === 'json') return out(JSON.stringify(report, null, 2));
+  out(formatQuota(report));
+  for (const e of report.usageErrors || []) out(`usage log unreadable: ${e}`);
 }
 
 function cmdUsage(flags) {

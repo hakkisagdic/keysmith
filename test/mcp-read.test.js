@@ -66,7 +66,7 @@ function makeFakeLauncher({ gwLoaded = true, gwPid = 42424, tunnelLoaded = false
   return { launchctl, calls };
 }
 
-test('loadBuiltInTools registers all 6 read-only tools and CLI exposes them in tools/list', async () => {
+test('loadBuiltInTools registers all 7 read-only tools and CLI exposes them in tools/list', async () => {
   const reg = createToolRegistry();
   await loadBuiltInTools(reg);
   const tools = reg.list();
@@ -79,15 +79,16 @@ test('loadBuiltInTools registers all 6 read-only tools and CLI exposes them in t
     'keysmith_test',
     'keysmith_usage',
     'keysmith_approved',
+    'keysmith_quota',
   ]) {
     const def = tools.find((t) => t.name === expected);
     assert.ok(def, `${expected} is registered`);
     assert.deepEqual(def.annotations, { readOnlyHint: true, destructiveHint: false });
     assert.equal(def.inputSchema.type, 'object');
   }
-  assert.equal(tools.filter((t) => t.annotations.readOnlyHint).length, 6);
+  assert.equal(tools.filter((t) => t.annotations.readOnlyHint).length, 7);
 
-  // Verify real CLI `keysmith mcp` stdio server exposes all 6 read tools within the exact 13-tool list and no keysmith_ping.
+  // Verify real CLI `keysmith mcp` stdio server exposes all 7 read tools within the exact 14-tool list and no keysmith_ping.
   const sb = makeSandbox();
   writeConfig(sb.configFile, { host: '127.0.0.1', port: 8787, auth: { enabled: true, keys: [] }, adapters: {}, aliases: {} });
   const env = { ...process.env, HOME: sb.root, KEYSMITH_CONFIG: sb.configFile, KEYSMITH_DATA: sb.dataDir };
@@ -105,7 +106,7 @@ test('loadBuiltInTools registers all 6 read-only tools and CLI exposes them in t
   const msgs = out.trim().split('\n').map((l) => JSON.parse(l));
   const listedNames = msgs[1].result.tools.map((t) => t.name);
   assert.equal(listedNames.includes('keysmith_ping'), false);
-  assert.equal(listedNames.length, 13);
+  assert.equal(listedNames.length, 14);
   for (const expected of names) {
     assert.ok(listedNames.includes(expected), `CLI tools/list includes ${expected}`);
   }

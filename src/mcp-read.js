@@ -6,6 +6,7 @@
  *   - keysmith_test
  *   - keysmith_usage
  *   - keysmith_approved
+ *   - keysmith_quota
  *
  * Wraps existing keysmith modules without modifying config, touching the real
  * Keychain in tests, or exposing secret values, reference interiors, account
@@ -29,6 +30,8 @@ import { sourceNames } from './source.js';
 import { isPlainObject } from './tools/model.js';
 import { UsageLog, credentialAccount } from './usage.js';
 import { readRateLimits } from './ratelimits.js';
+import { readCreditState } from './credit-guard.js';
+import { quotaReport, readKeyflip } from './quota-view.js';
 
 const ANY_REF_RE = /^\{([a-z][a-z0-9_-]*):([\s\S]*)\}$/i;
 const KEY_REF_RE = /^\{(exec|json|file|dotenv|env):([\s\S]*)\}$/i;
@@ -913,6 +916,49 @@ async function handleApproved(args, ctx) {
   });
 }
 
+/**
+ * keyflip's provider usage panel (keyflipd's GET /v1/usage and /v1/pace, read-only) next to each
+ * source's own numbers (src/quota-view.js). keyflipd not answering is an answer: `keyflip.ok` false
+ * and its reason, with keysmith's own numbers.
+ */
+async function handleQuota(args, ctx) {
+  return await withScopedEnv(ctx, async () => {
+    const cfgRes = readConfigSafe(ctx.configFile);
+    if (cfgRes.error) return toolError(cfgRes.error);
+    let cfg;
+    try {
+      cfg = cfgRes.exists ? loadConfig({ path: ctx.configFile, mint: false }) : structuredClone(DEFAULTS);
+    } catch (e) {
+      return toolError(scrubString(e?.message || String(e)));
+    }
+    let hours = 24;
+    if (args?.hours !== undefined && args?.hours !== null) {
+      hours = Number(args.hours);
+      if (!Number.isFinite(hours) || hours <= 0) return toolError('hours must be a positive number');
+    }
+    const now = typeof ctx?.now === 'function' ? ctx.now : Date.now;
+    const usage = new UsageLog(path.join(ctx.dataDir, 'usage.jsonl'), { pricing: cfg?.pricing, now: typeof ctx?.now === 'function' ? ctx.now : null });
+    const readErrors = usage.checkReadable();
+    let stats;
+    try {
+      stats = usage.query({ by: ['adapter'], hours });
+    } catch (e) {
+      return toolError(scrubString(e?.message || String(e)));
+    }
+    const keyflip = await readKeyflip({ cfg, fetchImpl: typeof ctx?.fetch === 'function' ? ctx.fetch : globalThis.fetch, now });
+    const report = quotaReport({
+      cfg,
+      keyflip,
+      stats,
+      hours,
+      rateLimits: readRateLimits(ctx?.rateLimitsFile),
+      credits: readCreditState(path.join(ctx.dataDir, 'credit-guard.json')),
+      now: now(),
+    });
+    return scrubOutput({ ok: true, ...report, ...(readErrors.length ? { readErrors } : {}) });
+  });
+}
+
 /* -------------------------------------------------------------- registration */
 
 const READ_TOOLS = [
@@ -990,6 +1036,18 @@ const READ_TOOLS = [
       },
     },
     handler: handleApproved,
+  },
+  {
+    name: 'keysmith_quota',
+    description:
+      "Read-only: keyflip's provider usage panel (keyflipd's /v1/usage rows per provider x account x pool, and /v1/pace) next to each keysmith source's requests, errors and tokens over the last hours, its recorded x-ratelimit headers and Kiro credits, and whether routing.respectQuota would pass it by. When keyflipd does not answer: keysmith's own numbers and the reason.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        hours: { type: 'number', description: 'Lookback window in hours for keysmith\'s own numbers (default 24).' },
+      },
+    },
+    handler: handleQuota,
   },
 ];
 
