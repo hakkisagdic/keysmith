@@ -1209,9 +1209,11 @@ export class Gateway {
       signal,
       hasTools,
     });
+    // routing.respectQuota passes the same legs by here as a real request would.
+    const { chain, skips: quotaSkips } = await this._quotaPass(requested, routed.chain, true);
     const latency = Math.max(0, Date.now() - t0);
-    const first = routed.chain[0] || null;
-    const fallbacks = routed.chain.slice(1).map((c) => c.target);
+    const first = chain[0] || null;
+    const fallbacks = chain.slice(1).map((c) => c.target);
     return {
       virtual: requested,
       prompt: routed.promptText,
@@ -1228,10 +1230,11 @@ export class Gateway {
       chosen: first?.target || null,
       adapter: first?.adapter?.id || null,
       model: first?.model || null,
-      candidates: routed.chain.map((c) => c.target),
+      candidates: chain.map((c) => c.target),
       fallbacks,
       fallbacksTried: [],
       skipped: routed.skipped,
+      ...(quotaSkips.length ? { quotaSkipped: quotaSkips.map((q) => ({ target: q.leg.target, reason: q.reason })) } : {}),
       latency,
       dryRun: true,
     };

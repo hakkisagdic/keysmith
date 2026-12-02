@@ -17,6 +17,8 @@
  * rest. A request that names an adapter is never refused by this, a source with no reading is never
  * passed by, and a route whose every leg is out keeps them all (the answer is then the provider's own).
  */
+import crypto from 'node:crypto';
+import os from 'node:os';
 import path from 'node:path';
 import { redactSecrets } from './redact.js';
 import { findSecrets } from './secret-guard.js';
@@ -27,6 +29,8 @@ export const KEYFLIP_TIMEOUT_MS = 1500;
 export const QUOTA_TTL_MS = 60_000;
 /** The oldest panel read the routing hint still acts on (keyflipd went quiet since). */
 export const QUOTA_MAX_AGE_MS = 5 * 60_000;
+/** A reading with no reset time older than this (seconds) says nothing about now. */
+export const STALE_ROW_S = 3600;
 const MAX_ROWS = 500;
 const MAX_TEXT = 400;
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1']);
@@ -69,6 +73,8 @@ const clip = (s) => {
   let t = redactSecrets(String(s));
   for (const hit of findSecrets(t).reverse()) t = `${t.slice(0, hit.start)}[redacted]${t.slice(hit.end)}`;
   t = t.replace(EMAIL_RE, '<email>');
+  const home = os.homedir();
+  if (home && home.length > 1) t = t.split(home).join('~');
   return t.length > MAX_TEXT ? `${t.slice(0, MAX_TEXT - 3)}...` : t;
 };
 
@@ -91,6 +97,17 @@ export function keyflipUrl(cfg = null, env = process.env) {
   return { url: u.origin };
 }
 
+/**
+ * A private grouping key for an account name, taken before the name is masked (two accounts that are
+ * both e-mail addresses print as `<email>` but stay apart). Not enumerable: it never reaches output.
+ */
+function withAccountKey(out, rawAccount) {
+  if (typeof rawAccount === 'string') {
+    Object.defineProperty(out, 'accountKey', { value: crypto.createHash('sha256').update(rawAccount).digest('hex').slice(0, 16), enumerable: false });
+  }
+  return out;
+}
+
 /** One keyflip row, field by field: only the panel's own fields, strings redacted and clipped. */
 export function cleanRow(r) {
   if (!r || typeof r !== 'object' || Array.isArray(r)) return null;
@@ -102,7 +119,7 @@ export function cleanRow(r) {
     else if (typeof v === 'number') out[f] = Number.isFinite(v) ? v : null;
     else if (typeof v === 'string') out[f] = clip(v);
   }
-  return typeof out.provider === 'string' && out.provider ? out : null;
+  return typeof out.provider === 'string' && out.provider ? withAccountKey(out, r.account) : null;
 }
 
 function cleanPace(p) {
@@ -110,14 +127,19 @@ function cleanPace(p) {
   const accounts = (Array.isArray(p.accounts) ? p.accounts : [])
     .filter((a) => a && typeof a === 'object' && typeof a.account === 'string')
     .slice(0, 50)
-    .map((a) => ({
-      account: clip(a.account),
-      recommendation: typeof a.recommendation === 'string' ? clip(a.recommendation) : 'unknown',
-      used: Number.isFinite(a.used) ? a.used : null,
-      left: Number.isFinite(a.left) ? a.left : null,
-      hoursToReset: Number.isFinite(a.hoursToReset) ? a.hoursToReset : null,
-      reason: typeof a.reason === 'string' ? clip(a.reason) : null,
-    }));
+    .map((a) =>
+      withAccountKey(
+        {
+          account: clip(a.account),
+          recommendation: typeof a.recommendation === 'string' ? clip(a.recommendation) : 'unknown',
+          used: Number.isFinite(a.used) ? a.used : null,
+          left: Number.isFinite(a.left) ? a.left : null,
+          hoursToReset: Number.isFinite(a.hoursToReset) ? a.hoursToReset : null,
+          reason: typeof a.reason === 'string' ? clip(a.reason) : null,
+        },
+        a.account,
+      ),
+    );
   const next = p.next && typeof p.next === 'object' && typeof p.next.account === 'string' ? { account: clip(p.next.account), reason: typeof p.next.reason === 'string' ? clip(p.next.reason) : null } : null;
   return { accounts, next };
 }
@@ -132,7 +154,7 @@ function whyFailed(e, url, timeoutMs) {
 }
 
 async function getJson(fetchImpl, url, timeoutMs) {
-  const res = await fetchImpl(url, { method: 'GET', headers: { accept: 'application/json' }, signal: AbortSignal.timeout(timeoutMs) });
+  const res = await fetchImpl(url, { method: 'GET', headers: { accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
   if (!res.ok) {
     const err = new Error(`HTTP ${res.status}`);
     err.status = res.status;
@@ -174,7 +196,7 @@ export function providerOf(id, raw) {
     return p === 'none' ? null : p;
   }
   if (!raw || typeof raw !== 'object') return null;
-  if (raw.kind === 'cli') {
+  if (raw.kind === 'cli' || (!raw.kind && raw.bin)) {
     const bin = path.basename(String(raw.bin || id || '')).toLowerCase();
     return own(BIN_PROVIDER, bin) ? BIN_PROVIDER[bin] : null;
   }
@@ -193,11 +215,16 @@ export function providerOf(id, raw) {
 const RANK = { unknown: 0, ok: 1, near: 2, rest: 3, out: 4 };
 const worse = (a, b) => ((RANK[b] ?? 0) > (RANK[a] ?? 0) ? b : a);
 
-/** A row with a reading whose window has not reset since it was read. */
+/**
+ * A row with a reading that still says something about now: its window has not reset since, and,
+ * when it has no reset time, it is no older than STALE_ROW_S (else a source passed by for being out
+ * would never be asked again, and its x-ratelimit record never refreshed).
+ */
 function liveRow(r, nowMs) {
   if (r.used === null || r.used === undefined) return false;
   const reset = r.resetsAt ? Date.parse(r.resetsAt) : NaN;
-  return !(Number.isFinite(reset) && reset <= nowMs);
+  if (Number.isFinite(reset)) return reset > nowMs;
+  return !(typeof r.ageSeconds === 'number' && r.ageSeconds > STALE_ROW_S);
 }
 
 /**
@@ -221,22 +248,24 @@ export function sourceVerdict(id, raw, view, { now = Date.now() } = {}) {
   if (!provider) return { provider: null, match: null, state: 'unknown', skip: false, reason: 'no keyflip provider matches this source (set quotaProvider on it)' };
   const mine = rows.filter((r) => r.provider === provider);
   if (!mine.length) return { provider, match: 'provider', state: 'unknown', skip: false, reason: `keyflip's panel has no ${provider} row` };
+  const keyOf = (x) => x.accountKey ?? x.account;
   const rest = new Set(
-    provider === 'claude' ? (view.pace?.accounts || []).filter((a) => a.recommendation === 'rest').map((a) => a.account) : [],
+    provider === 'claude' ? (view.pace?.accounts || []).filter((a) => a.recommendation === 'rest').map(keyOf) : [],
   );
   const accounts = new Map();
   for (const r of mine) {
-    const a = accounts.get(r.account) || { state: 'unknown', why: null };
+    const k = keyOf(r);
+    const a = accounts.get(k) || { name: r.account, state: 'unknown', why: null };
     if (liveRow(r, now)) {
       a.state = worse(a.state, r.state === 'out' ? 'out' : r.state);
       if (r.state === 'out' && !a.why) a.why = `${r.account} ${r.pool}: out${r.resetsAt ? ` until ${r.resetsAt}` : ''}`;
     }
-    accounts.set(r.account, a);
+    accounts.set(k, a);
   }
-  for (const [name, a] of accounts) {
-    if (rest.has(name) && a.state !== 'out') {
+  for (const [k, a] of accounts) {
+    if (rest.has(k) && a.state !== 'out') {
       a.state = 'rest';
-      a.why = `${name}: pace says rest`;
+      a.why = `${a.name}: pace says rest`;
     }
   }
   const all = [...accounts.values()];

@@ -148,6 +148,33 @@ test('sourceVerdict: a keysmith source row out skips; a provider skips only when
   assert.equal(sourceVerdict('groq', CFG_ADAPTERS.groq, { ok: false, reason: 'down' }, { now }).skip, false);
 });
 
+test('sourceVerdict: an out row with no reset time stops counting after STALE_ROW_S; e-mail accounts are not merged', () => {
+  const out = (f) => row({ provider: 'groq', account: 'groq', pool: 'requests', used: 100, left: 0, source: 'keysmith', state: 'out', ...f });
+  assert.equal(sourceVerdict('groq', CFG_ADAPTERS.groq, { ok: true, rows: [out({ ageSeconds: 60 })] }, { now: NOW }).skip, true);
+  assert.equal(sourceVerdict('groq', CFG_ADAPTERS.groq, { ok: true, rows: [out({ ageSeconds: 7200 })] }, { now: NOW }).skip, false);
+  // Two Claude accounts named by e-mail print alike (<email>) but are two accounts: one ok keeps the CLI in.
+  const rows = [
+    row({ provider: 'claude', account: 'first@example.com', pool: '5h', used: 100, left: 0, resetsAt: LATER, state: 'out' }),
+    row({ provider: 'claude', account: 'second@example.org', pool: '5h', used: 10, left: 90, resetsAt: LATER, state: 'ok' }),
+  ].map(cleanRow);
+  assert.deepEqual(rows.map((r) => r.account), ['<email>', '<email>']);
+  assert.equal(JSON.stringify(rows).includes('accountKey'), false, 'the grouping key never reaches output');
+  assert.equal(sourceVerdict('claude', CFG_ADAPTERS.claude, { ok: true, rows }, { now: NOW }).skip, false);
+});
+
+test('readKeyflip does not follow a redirect off loopback', async () => {
+  const target = await fakeKeyflipd();
+  const redirecting = http.createServer((req, res) => {
+    res.writeHead(302, { location: `${target.url}${req.url}` });
+    res.end();
+  });
+  await new Promise((r) => redirecting.listen(0, '127.0.0.1', r));
+  cleanups.push(() => new Promise((r) => { redirecting.closeAllConnections?.(); redirecting.close(r); }));
+  const r = await readKeyflip({ env: { KEYSMITH_KEYFLIP_URL: `http://127.0.0.1:${redirecting.address().port}` } });
+  assert.equal(r.ok, false);
+  assert.deepEqual(target.hits, [], 'the redirect target was never asked');
+});
+
 /* ------------------------------------------------------------------ reading */
 
 test('readKeyflip against a fake keyflipd: the rows as served, pace, and only GETs', async () => {
@@ -348,6 +375,16 @@ test('routing.respectQuota on: an auto/* virtual model passes the out source by 
   assert.equal(r.virtual.chosen, 'mistral/m');
 });
 
+test('routing.respectQuota on: route explain shows the leg a real request would pass by', async () => {
+  const { gw } = routingGateway({ respectQuota: true, view: VIEW });
+  const e = await gw.explainRoute('auto/x', 'hi');
+  assert.equal(e.chosen, 'mistral/m');
+  assert.deepEqual(e.quotaSkipped.map((q) => q.target), ['groq/m']);
+  const off = await routingGateway({ respectQuota: false, view: VIEW }).gw.explainRoute('auto/x', 'hi');
+  assert.equal(off.chosen, 'groq/m');
+  assert.equal(off.quotaSkipped, undefined);
+});
+
 test('routing.respectQuota off (the default) or no panel: nothing is passed by', async () => {
   for (const [respectQuota, view] of [[undefined, VIEW], [false, VIEW], [true, null], [true, { ok: false, reason: 'down' }]]) {
     const { gw, asked } = routingGateway({ respectQuota, view });
@@ -396,10 +433,11 @@ test('QuotaHint: the routing view waits for keyflipd once, then refreshes in the
 test('the status page shows a Kota section to an unscoped viewer, keyflipd up or down', async () => {
   const kf = await fakeKeyflipd();
   const KEY = 'ks_' + crypto.randomBytes(24).toString('base64url');
+  const SCOPED = 'ks_' + crypto.randomBytes(24).toString('base64url');
   const sb = sandbox();
   for (const [url, expect] of [[kf.url, /<h2>Kota<\/h2>.*codexbar not installed/s], [await closedPort(), /<h2>Kota<\/h2>.*keyflip panel not shown: keyflipd is not running/s]]) {
-    const cfg = { auth: { enabled: true, keys: [KEY] }, adapters: {}, aliases: {}, keyflip: { url } };
-    const gateway = new Gateway(cfg, { log: () => {}, deferAdapterChecks: true });
+    const cfg = { auth: { enabled: true, keys: [KEY, { key: SCOPED, label: 'agent', deny: ['groq'] }] }, adapters: {}, aliases: {}, keyflip: { url } };
+    const gateway = new Gateway(cfg, { log: () => {}, deferAdapterChecks: true, quotaHint: new QuotaHint({ getCfg: () => cfg, env: {} }) });
     const usage = new UsageLog(path.join(sb.dataDir, 'usage.jsonl'));
     const server = createServer(gateway, cfg, { usage, log: () => {} });
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -409,6 +447,11 @@ test('the status page shows a Kota section to an unscoped viewer, keyflipd up or
       assert.equal(res.status, 200);
       assert.match(html, expect);
       assert.match(html, /routing\.respectQuota is off/);
+      const scoped = await fetch(`http://127.0.0.1:${server.address().port}/`, { headers: { authorization: `Bearer ${SCOPED}` } });
+      const scopedHtml = await scoped.text();
+      assert.equal(scoped.status, 200);
+      assert.match(scopedHtml, /viewing as key/);
+      assert.doesNotMatch(scopedHtml, /<h2>Kota<\/h2>/, 'a scoped key does not see the machine-wide panel');
     } finally {
       await new Promise((r) => { server.closeAllConnections?.(); server.close(r); });
     }
