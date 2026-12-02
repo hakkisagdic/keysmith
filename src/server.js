@@ -35,7 +35,8 @@ import { applyPiiGuard, hasPii, scanInjection } from './pii-guard.js';
 import { ResponseCache, keyFor, resolveCacheConfig, shapeFor } from './response-cache.js';
 import { MAX_INPUT_BYTES, buildVector, cosine, lastUserText } from './semantic-vector.js';
 import { extractResponseFormatSpec, resolveStructuredConfig } from './structured-output.js';
-import { noteRateLimits } from './ratelimits.js';
+import { noteRateLimits, readRateLimits } from './ratelimits.js';
+import { quotaReport } from './quota-view.js';
 
 export function isLoopbackHost(host) {
   if (!host) return true;
@@ -378,6 +379,24 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
         const { models } = await safeList(gateway, scope);
         const uFilter = usageFilterFor(gateway, viewer.entry);
         const nowMs = now();
+        // keyflip's provider panel and every source's numbers: the machine's whole picture, for an
+        // unscoped viewer only (src/quota-view.js). keyflipd down shows its reason, never fails the page.
+        let quotaView = null;
+        if (!scope && gateway.quotaHint) {
+          try {
+            quotaView = quotaReport({
+              cfg,
+              keyflip: await gateway.quotaHint.read(),
+              stats: usage?.query?.({ by: ['adapter'], hours: 24, fromDays: true }) || null,
+              hours: 24,
+              rateLimits: readRateLimits(),
+              credits: gateway.creditGuard?.snapshot?.() || [],
+              now: nowMs,
+            });
+          } catch {
+            quotaView = null;
+          }
+        }
         return send(res, 200, PAGE_HEADERS, statusPage({
           cfg: scope ? { ...cfg, adapters: visibleEntries(cfg.adapters, (id) => gateway.adapterVisible(id, scope)) } : cfg,
           models,
@@ -420,6 +439,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
           keyIssues: scope ? [] : keyIssues,
           failover: scope ? null : failoverOverview(gateway, usage),
           responseCache: responseCache ? responseCache.stats() : null,
+          quota: quotaView,
         }));
       }
     }
