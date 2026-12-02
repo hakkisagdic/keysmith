@@ -40,6 +40,8 @@ export const SCHEMA = {
   'discovery.enabled': T.bool,
   'batch.enabled': T.bool,
   'structuredOutput.mode': T.oneOf(['off', 'heal']),
+  'routing.respectQuota': T.bool,
+  'keyflip.url': T.str,
 };
 const DISCOVERY_LEAF = /^discovery\.([A-Za-z0-9_-]+)\.(inputPricePath|outputPricePath|pricingUrl)$/;
 const HTTPS_STR = { type: 'string', https: true };

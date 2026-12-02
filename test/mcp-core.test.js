@@ -22,13 +22,14 @@ import {
   writeConfigWithBackup,
 } from '../src/mcp.js';
 
-const EXPECTED_13_TOOLS = [
+const EXPECTED_14_TOOLS = [
   'keysmith_status',
   'keysmith_sources',
   'keysmith_source_models',
   'keysmith_test',
   'keysmith_usage',
   'keysmith_approved',
+  'keysmith_quota',
   'keysmith_source_add',
   'keysmith_source_enable',
   'keysmith_source_disable',
@@ -222,12 +223,12 @@ test('JSON-RPC lifecycle: initialize, notifications/initialized, ping, tools/lis
   await server.handle({ jsonrpc: '2.0', id: 'p-1', method: 'ping' });
   assert.deepEqual(replies[2], { jsonrpc: '2.0', id: 'p-1', result: {} });
 
-  // tools/list returns the exact 13 built-in tools and no keysmith_ping.
+  // tools/list returns the exact 14 built-in tools and no keysmith_ping.
   await server.handle({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
   const listed = replies[3].result.tools;
   const listedNames = listed.map((t) => t.name);
-  assert.equal(listed.length, 13);
-  assert.deepEqual([...listedNames].sort(), [...EXPECTED_13_TOOLS].sort());
+  assert.equal(listed.length, 14);
+  assert.deepEqual([...listedNames].sort(), [...EXPECTED_14_TOOLS].sort());
   assert.equal(listedNames.includes('keysmith_ping'), false, 'keysmith_ping must not be listed');
   const statusTool = listed.find((t) => t.name === 'keysmith_status');
   assert.ok(statusTool, 'keysmith_status is listed');
@@ -519,8 +520,8 @@ test('CLI `keysmith mcp` stdio subprocess and `--help` work without leaking secr
   assert.equal(msgs.length, 3);
   assert.equal(msgs[0].result.serverInfo.name, 'keysmith');
   const cliToolNames = msgs[1].result.tools.map((t) => t.name);
-  assert.equal(cliToolNames.length, 13);
-  assert.deepEqual([...cliToolNames].sort(), [...EXPECTED_13_TOOLS].sort());
+  assert.equal(cliToolNames.length, 14);
+  assert.deepEqual([...cliToolNames].sort(), [...EXPECTED_14_TOOLS].sort());
   assert.equal(cliToolNames.includes('keysmith_ping'), false, 'CLI tools/list must not include keysmith_ping');
   assert.equal(msgs[2].result.structuredContent.ok, true);
   assert.equal(msgs[2].result.structuredContent.configLoaded, true);

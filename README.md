@@ -1214,6 +1214,28 @@ An adapter can override any of the three: `"adapters": { "groq": { "circuitBreak
 - A value that does not validate (`failureThreshold: 0`, say) leaves the breaker off and `keysmith doctor` names the field. The state is in memory; a restart closes every breaker.
 - The catalogue's own cooldown after an upstream 429 is separate and untouched: a leg the catalogue refuses locally is a skip, never a breaker failure.
 
+## Provider quota: keyflip's panel, from keysmith
+
+`keysmith quota` (and the read-only MCP tool `keysmith_quota`) shows keyflip's provider usage panel next to keysmith's own numbers. keysmith asks keyflip's daemon, read-only, on loopback: `GET /v1/usage` (one row per provider × account × pool: used, left, unit, reset time, source, age, state `ok | near | out | unknown`, or the reason there is no reading) and `GET /v1/pace`. Each keysmith source adds its requests, errors and tokens from the usage log (last 24 h, `--hours N`), the `x-ratelimit-*` headers it recorded and the Kiro credit reading.
+
+```sh
+keysmith quota          # tables
+keysmith quota --json   # { keyflip: { ok, url, reason? }, rows, providers, pace, sources, routing }
+```
+
+- **keyflipd down:** the command still succeeds; `keyflip.ok` is `false`, `keyflip.reason` says why (not running, an old keyflip without the panel, a timeout), and `sources` carries keysmith's own numbers.
+- **Where:** `http://127.0.0.1:47821` by default; `keysmith config set keyflip.url http://127.0.0.1:<port>` or `KEYSMITH_KEYFLIP_URL` changes it. Only a loopback `http` address is accepted.
+- **Status page:** an unscoped viewer sees the same tables in a "Kota" section (a scoped key does not).
+- **Which provider a source draws on:** keyflip's rows for the keysmith source id first (keyflip reads keysmith's `x-ratelimit` record), else the CLI it runs (`claude`, `codex`, `agy`, `kiro-cli`, `qoder`, `opencode`, `gemini`, `cursor`, `copilot`, `kilo`) or the host it calls (OpenRouter, Groq, Mistral, Cloudflare, TokenRouter, Kilo, Anthropic as `api`, GitHub Copilot). `"quotaProvider": "<keyflip provider id>"` on an adapter sets it; `"none"` opts it out.
+
+### Routing hint: `routing.respectQuota` (off by default)
+
+```sh
+keysmith config set routing.respectQuota true
+```
+
+With it on, an alias or an `auto/*` virtual model passes a leg by when the panel says its source is out: a keysmith source row in state `out`, or, for a provider with several accounts (the Claude CLI), every account `out` or, by pace, `rest`. The usage row's `skippedLegs` has `reason: "quota"`. A request that names an adapter is never refused by this, a one-leg alias is left alone, a source with no reading is never passed by, and when every leg of a route is out the route is asked as written. The panel is read at most once a minute; a read older than five minutes (keyflipd went quiet) is not acted on, nor is an `out` row with no reset time that is older than an hour. `keysmith route explain` lists the legs it would pass by as `quotaSkipped`. The quota pass runs before the credit guard, the circuit breaker and the tool-capability check: when those then rule out the legs that are left, the request fails as it would have with those legs alone, so turn it on for routes whose remaining legs can carry the traffic.
+
 ## Exact response cache
 
 Off unless the config says so. A repeated non-streaming `POST /v1/chat/completions` can be answered from memory, at no upstream cost, when the same caller sends the same request again.
