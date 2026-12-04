@@ -47,8 +47,14 @@ export const DEFAULT_CREDIT_THRESHOLD = 0.9;
  * plan every ten minutes, so the client is told to look again in five.
  */
 export const CREDIT_GUARD_MAX_RETRY_AFTER_S = 300;
-/** The argv of a reading, before the adapter's agent: headless, trusting no tool. */
-export const KIRO_USAGE_ARGS = ['chat', '--no-interactive', '--trust-tools=', '/usage'];
+/**
+ * The argv of a reading, before the adapter's agent: headless, trusting no tool, on the v2 engine.
+ * kiro-cli 2.x made the v3 agent (KAS) its default engine, which has no local `/usage` (it takes it for a
+ * prompt and hangs past the stall timeout: "no output after 10 s (login prompt?)"), so from 4 Dec 2026 no
+ * reading succeeded, every Kiro figure went stale and the factory's idle-fill dispatcher skipped the Kiro
+ * pool. `--v2` ("the pre-3.0 default") answers `/usage` locally, in about 7 s, with no model call.
+ */
+export const KIRO_USAGE_ARGS = ['chat', '--v2', '--no-interactive', '--trust-tools=', '/usage'];
 const FIRST_WAIT_MS = 10_000;
 export const STALL_TIMEOUT_MS = 10_000;
 const RUN_TIMEOUT_MS = 30_000;
@@ -141,8 +147,8 @@ export function kiroUsageArgs(adapter) {
     if (agent !== null) break;
   }
   const usable = typeof agent === 'string' && /^\w[\w.-]{0,63}$/.test(agent);
-  const [chat, headless, trust, usage] = KIRO_USAGE_ARGS;
-  return [chat, headless, trust, ...(usable ? ['--agent', agent] : []), usage];
+  const [chat, engine, headless, trust, usage] = KIRO_USAGE_ARGS;
+  return [chat, engine, headless, trust, ...(usable ? ['--agent', agent] : []), usage];
 }
 
 /**
