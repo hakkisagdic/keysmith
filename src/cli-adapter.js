@@ -130,6 +130,9 @@ export class CliAdapter {
     // every entry that runs kiro-cli.
     this.creditGuard = checkCreditGuard(id, cfg, this.bin);
     this.timeoutMs = cfg.timeoutMs ?? 300_000;
+    // The clock that ends a streamed run at timeoutMs (setTimeout). A test swaps it to end the run at a
+    // point it chooses, so a timeout case does not hang on how fast a loaded machine starts a stub.
+    this._runTimer = setTimeout;
     const defaultFirstEventMs = this._isOpencode ? CLI_PROFILES.opencode?.firstEventTimeoutMs ?? 45_000 : null;
     this.firstEventTimeoutMs = cfg.firstEventTimeoutMs === 0 || cfg.firstEventTimeoutMs === null ? null : (cfg.firstEventTimeoutMs ?? defaultFirstEventMs);
     this._firstEventTimeoutScopedToFreeTier = this._isOpencode && (cfg.firstEventTimeoutMs === undefined || cfg.firstEventTimeoutMs === defaultFirstEventMs);
@@ -884,7 +887,7 @@ export class CliAdapter {
         if (firstEventTimer) clearTimeout(firstEventTimer);
       }
     });
-    const timer = setTimeout(() => {
+    const timer = this._runTimer(() => {
       if (!killed) timedOut = `timeout after ${timeoutMs}ms`;
       stop(`timeout after ${timeoutMs}ms`);
     }, timeoutMs);

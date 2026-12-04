@@ -42,12 +42,16 @@ function sandbox() {
 
 const row = (f) => ({ account: 'default', pool: 'default', used: null, left: null, unit: 'pct', resetsAt: null, source: 'keyflip', ageSeconds: 0, state: 'unknown', ...f });
 
-/** keyflip's panel as keyflipd serves it: a Claude account each out, ok and resting, a keysmith source out. */
-function panel() {
+/**
+ * keyflip's panel as keyflipd serves it: a Claude account each out, ok and resting, a keysmith source out.
+ * `resetsAt` is the windows' reset time; the unit tests pass `now: NOW` and keep LATER, while a test that
+ * runs the CLI (real clock) passes a reset time after the real now so the out rows still count.
+ */
+function panel(resetsAt = LATER) {
   const rows = [
-    row({ provider: 'claude', account: 'one', pool: '5h', used: 100, left: 0, resetsAt: LATER, source: 'live', state: 'out' }),
-    row({ provider: 'claude', account: 'two', pool: '5h', used: 30, left: 70, resetsAt: LATER, source: 'live', state: 'ok' }),
-    row({ provider: 'groq', account: 'groq', pool: 'requests', used: 100, left: 0, resetsAt: LATER, source: 'keysmith', state: 'out' }),
+    row({ provider: 'claude', account: 'one', pool: '5h', used: 100, left: 0, resetsAt, source: 'live', state: 'out' }),
+    row({ provider: 'claude', account: 'two', pool: '5h', used: 30, left: 70, resetsAt, source: 'live', state: 'ok' }),
+    row({ provider: 'groq', account: 'groq', pool: 'requests', used: 100, left: 0, resetsAt, source: 'keysmith', state: 'out' }),
     row({ provider: 'mistral', account: 'mistral', pool: '-', source: 'keysmith', reason: 'the recorded x-ratelimit headers carry no limit' }),
     row({ provider: 'qoder', reason: 'codexbar not installed (brew install steipete/tap/codexbar)', source: 'codexbar' }),
   ];
@@ -242,13 +246,15 @@ test('keysmith quota --json: keyflip rows plus per-source numbers; with keyflipd
   const sb = sandbox();
   fs.writeFileSync(sb.configFile, JSON.stringify({ host: '127.0.0.1', port: 8787, auth: { enabled: false, keys: [] }, adapters: CFG_ADAPTERS, aliases: {} }), { mode: 0o600 });
   writeUsage(sb.dataDir);
-  const kf = await fakeKeyflipd();
+  // The CLI reads the real clock: the windows reset four hours after the real now, so groq is still out.
+  const resets = new Date(Date.now() + 4 * 3600_000).toISOString();
+  const kf = await fakeKeyflipd((u) => (u === '/v1/usage' ? [200, panel(resets)] : u === '/v1/pace' ? [200, PACE] : [404, 'not found']));
   const env = { PATH: process.env.PATH, HOME: sb.root, KEYSMITH_CONFIG: sb.configFile, KEYSMITH_DATA: sb.dataDir, KEYSMITH_RATELIMITS_FILE: path.join(sb.root, 'rl.json'), KEYSMITH_KEYFLIP_URL: kf.url };
   const up = await runCli(['quota', '--json'], env);
   assert.equal(up.code, 0, up.err);
   const a = JSON.parse(up.out);
   assert.equal(a.keyflip.ok, true);
-  assert.deepEqual(a.rows, panel().rows);
+  assert.deepEqual(a.rows, panel(resets).rows);
   const groq = a.sources.find((s) => s.source === 'groq');
   assert.deepEqual([groq.requests, groq.failures, groq.tokens.total], [2, 1, 15]);
   assert.equal(groq.quota.state, 'out');
