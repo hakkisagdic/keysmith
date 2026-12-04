@@ -187,19 +187,32 @@ for (const l of [{ type: 'thread.started', thread_id: 'th' }, { type: 'turn.star
       // codex exec --json on a run whose stream codex is still retrying when keysmith's timeout ends it.
       cxhang: {
         kind: 'cli',
-        bin: stubCli('cxhang', `for (const l of [{ type: 'thread.started', thread_id: 'th' }, { type: 'turn.started' }, { type: 'error', message: 'Reconnecting... 1/5 (stream disconnected before completion)' }]) process.stdout.write(JSON.stringify(l) + '\\n');
+        // It writes its lines synchronously, then the file ws-cxhang-printed: the test's clock ends the run there.
+        bin: stubCli('cxhang', `const fs = require('node:fs');
+for (const l of [{ type: 'thread.started', thread_id: 'th' }, { type: 'turn.started' }, { type: 'error', message: 'Reconnecting... 1/5 (stream disconnected before completion)' }]) fs.writeSync(1, JSON.stringify(l) + '\\n');
+fs.writeFileSync(${JSON.stringify(path.join(dir, 'ws-cxhang-printed'))}, '');
 setTimeout(() => {}, 20_000);`),
         args: ['exec', '--json', '--', '{prompt}'],
         parser: 'codex-json-final',
         models: ['m'],
         cwd: path.join(dir, 'ws-cxhang'),
-        // Long enough for the stub to print its lines on a loaded machine (the full suite runs
-        // files side by side): the case is a timeout while codex retries, not one before it starts.
+        // The case is a timeout while codex retries, not one before it starts: the run's clock is the
+        // test's (below), which ends it once the stub has printed, however long a loaded machine takes.
         timeoutMs: 3000,
       },
     },
   };
   gateway = new Gateway(cfg, { log: () => {} });
+  // cxhang's run timer fires when the stub has printed its lines (the file ws-cxhang-printed), not after 3000 ms
+  // of wall time: the timeout lands while codex retries on any machine load.
+  gateway.adapters.get('cxhang')._runTimer = (fire) => {
+    const poll = setInterval(() => {
+      if (!fs.existsSync(path.join(dir, 'ws-cxhang-printed'))) return;
+      clearInterval(poll);
+      fire();
+    }, 10);
+    return poll;
+  };
   usageLog = new UsageLog(path.join(dir, 'usage.jsonl'));
   server = createServer(gateway, cfg, { usage: usageLog, log: () => {} });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
