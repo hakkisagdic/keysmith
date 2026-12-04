@@ -1562,7 +1562,8 @@ tunnels for anything you paste into a client you will not reopen. Details:
 
 Keep `host: "127.0.0.1"`. With auth off, `serve` refuses a null, non-string, blank, or
 non-loopback host, and `tunnel run` refuses to start (the same rule as `serve --tunnel`):
-the tunnel is public even when the gateway binds loopback. There are no rate limits here,
+the tunnel is public even when the gateway binds loopback. Per-key limits (`perMinute`, `perDay`) apply
+only to gateway keys, so with auth off nothing limits the request rate,
 and a CLI adapter is a process spawner: an unauthenticated public gateway is a
 denial-of-wallet machine.
 
