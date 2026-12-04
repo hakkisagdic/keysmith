@@ -4,7 +4,7 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, saveConfig, configPath, dataDir, newApiKey, newUniqueApiKey, configExists, expand, resolveSecret } from './config.js';
-import { Gateway, aliasAllowsExplicitOnly, checkAdapter, formatRouteExplain, kindOf, own } from './gateway.js';
+import { Gateway, aliasAllowsExplicitOnly, aliasIsLocalOnly, checkAdapter, formatRouteExplain, isLocalLeg, kindOf, own } from './gateway.js';
 import { DEFAULT_HEALTH_TIMEOUT_MS, probeHttpHealth } from './http-adapter.js';
 import { createServer, hasTunnelConfigured, isLoopbackHost, LEGACY_MAX_CONCURRENT_WARNING } from './server.js';
 import { resolveCacheConfig } from './response-cache.js';
@@ -53,8 +53,8 @@ const HELP = `keysmith ${PKG.version} — forge an API key out of any coding CLI
   keysmith enable|disable <adapter>  serve it, or stop: set <adapter> disabled false|true
   keysmith vision <adapter> on|off   let an adapter see images: set <adapter> vision true|false
   keysmith tools <adapter> <mode>    how a CLI takes tool requests, off|emulate|mcp|auto: set <adapter> toolMode <mode>
-  keysmith alias [<name> <leg>…]     list aliases, or set one; --prepend/--append/--drop <leg>, --allow-explicit-only, --delete
-  keysmith route explain <vm> <p>    dry-run virtual model routing decision without calling the target
+  keysmith alias [<name> <leg>…]     list aliases, or set one; --prepend/--append/--drop <leg>, --allow-explicit-only, --local-only, --delete
+  keysmith route explain <vm|alias> <p> dry-run virtual model routing or alias chain without calling the target
   keysmith adapters                  list profiles and what is attached
   keysmith models [--refresh]        what this gateway exposes, and from where
   keysmith serve [--port N]          run the gateway  (http://127.0.0.1:<port>/v1)
@@ -829,7 +829,7 @@ function cmdAlias(flags) {
     if (!entries.length) return out('no aliases — keysmith alias <name> <adapter/model> [<adapter/model>…]');
     return out(
       entries
-        .map(([a, l]) => `${a.padEnd(12)} ${(Array.isArray(l) ? l : []).join('  →  ')}${aliasAllowsExplicitOnly(cfg, a) ? '  [explicit-only legs allowed]' : ''}`)
+        .map(([a, l]) => `${a.padEnd(12)} ${(Array.isArray(l) ? l : []).join('  →  ')}${aliasAllowsExplicitOnly(cfg, a) ? '  [explicit-only legs allowed]' : ''}${aliasIsLocalOnly(cfg, a) ? '  [local-only]' : ''}`)
         .join('\n'),
     );
   }
@@ -839,6 +839,9 @@ function cmdAlias(flags) {
   if (flags.allowExplicitOnly && flags.noAllowExplicitOnly) fail('choose one of --allow-explicit-only or --no-allow-explicit-only');
   if (flags.allowExplicitOnly !== undefined && flags.allowExplicitOnly !== true) fail('--allow-explicit-only takes no value');
   if (flags.noAllowExplicitOnly !== undefined && flags.noAllowExplicitOnly !== true) fail('--no-allow-explicit-only takes no value');
+  if (flags.localOnly && flags.noLocalOnly) fail('choose one of --local-only or --no-local-only');
+  if (flags.localOnly !== undefined && flags.localOnly !== true) fail('--local-only takes no value');
+  if (flags.noLocalOnly !== undefined && flags.noLocalOnly !== true) fail('--no-local-only takes no value');
   const exists = own(cfg.aliases, name);
   const current = exists && Array.isArray(cfg.aliases[name]) ? [...cfg.aliases[name]] : [];
 
@@ -855,6 +858,7 @@ function cmdAlias(flags) {
   }
 
   const effectiveAllowExplicit = flags.noAllowExplicitOnly ? false : flags.allowExplicitOnly ? true : aliasAllowsExplicitOnly(cfg, name);
+  const effectiveLocalOnly = flags.noLocalOnly ? false : flags.localOnly ? true : aliasIsLocalOnly(cfg, name);
   const legFlags = { ...flags, _allowExplicitOnly: effectiveAllowExplicit };
   const edits = ['prepend', 'append', 'drop'].filter((k) => flags[k] !== undefined);
   if (edits.length > 1 || (edits.length && legs.length)) fail('one change at a time: legs to set the chain, or one of --prepend / --append / --drop');
@@ -872,25 +876,44 @@ function cmdAlias(flags) {
     for (const leg of legs) checkAliasLeg(cfg, leg, legFlags);
     if (new Set(legs).size !== legs.length) fail('a leg is named twice: each one is tried once, in order');
     chain = legs;
-  } else if (flags.allowExplicitOnly || flags.noAllowExplicitOnly) {
+  } else if (flags.allowExplicitOnly || flags.noAllowExplicitOnly || flags.localOnly || flags.noLocalOnly) {
     if (!exists) fail(`no alias named "${name}" — keysmith alias ${name} <adapter/model> [<adapter/model>…] creates it`);
     for (const leg of current) checkAliasLeg(cfg, leg, legFlags);
     chain = current;
   } else {
     if (!exists) fail(`no alias named "${name}" — keysmith alias ${name} <adapter/model> [<adapter/model>…] creates it`);
-    return out(`${name.padEnd(12)} ${current.join('  →  ')}${aliasAllowsExplicitOnly(cfg, name) ? '  [explicit-only legs allowed]' : ''}`);
+    return out(`${name.padEnd(12)} ${current.join('  →  ')}${aliasAllowsExplicitOnly(cfg, name) ? '  [explicit-only legs allowed]' : ''}${aliasIsLocalOnly(cfg, name) ? '  [local-only]' : ''}`);
+  }
+  if (effectiveLocalOnly) {
+    const { gateway } = buildGateway(cfg);
+    for (const leg of chain) {
+      if (!isLocalLeg(cfg, leg, gateway)) {
+        fail(`${leg}: alias "${name}" is local-only but this leg is not local (CLI adapters, remote hosts, keyed adapters and priced models are not local)`);
+      }
+    }
   }
   cfg.aliases[name] = chain;
+  const policyEntry = { ...(own(cfg.aliasPolicy, name) ? cfg.aliasPolicy[name] : {}) };
   if (effectiveAllowExplicit) {
+    policyEntry.allowExplicitOnly = true;
+  } else {
+    delete policyEntry.allowExplicitOnly;
+  }
+  if (effectiveLocalOnly) {
+    policyEntry.localOnly = true;
+  } else {
+    delete policyEntry.localOnly;
+  }
+  if (Object.keys(policyEntry).length) {
     cfg.aliasPolicy = cfg.aliasPolicy || {};
-    cfg.aliasPolicy[name] = { ...(own(cfg.aliasPolicy, name) ? cfg.aliasPolicy[name] : {}), allowExplicitOnly: true };
+    cfg.aliasPolicy[name] = policyEntry;
   } else if (cfg.aliasPolicy && own(cfg.aliasPolicy, name)) {
-    delete cfg.aliasPolicy[name].allowExplicitOnly;
-    if (!Object.keys(cfg.aliasPolicy[name]).length) delete cfg.aliasPolicy[name];
+    delete cfg.aliasPolicy[name];
     if (!Object.keys(cfg.aliasPolicy).length) delete cfg.aliasPolicy;
   }
   saveConfig(cfg);
-  out(`alias "${name}": ${chain.join('  →  ')}${effectiveAllowExplicit ? '  [explicit-only legs allowed]' : ''}`);
+  const marks = [effectiveAllowExplicit ? 'explicit-only legs allowed' : '', effectiveLocalOnly ? 'local-only' : ''].filter(Boolean);
+  out(`alias "${name}": ${chain.join('  →  ')}${marks.length ? `  [${marks.join(', ')}]` : ''}`);
   // The same check doctor and the status page run, so a model the adapter does not list is
   // said now rather than discovered as a slow failover later.
   const { gateway } = buildGateway(cfg);
@@ -1410,7 +1433,7 @@ function noteLiveReload(what) {
 async function cmdRoute(flags) {
   const [sub, vmName, ...promptParts] = flags._;
   if (sub !== 'explain' || !vmName || !promptParts.length) {
-    fail('usage: keysmith route explain <virtual-model> "<prompt>" [--json]');
+    fail('usage: keysmith route explain <virtual-model|alias> "<prompt>" [--json]');
   }
   const prompt = promptParts.join(' ');
   const cfg = loadOrFail();
@@ -1420,6 +1443,22 @@ async function cmdRoute(flags) {
   await gateway.settleClassifierCalls();
   if (flags.json || flags.format === 'json') {
     out(JSON.stringify(explanation, null, 2));
+    return;
+  }
+  if (explanation.alias) {
+    const lines = [];
+    lines.push(`alias: ${explanation.alias}${explanation.localOnly ? '  [local-only]' : ''}`);
+    if (explanation.error) {
+      lines.push(`error: ${explanation.error}`);
+    } else {
+      lines.push(`chosen: ${explanation.chosen || '(none)'}`);
+      if (explanation.candidates?.length) lines.push(`candidates: ${explanation.candidates.join(', ')}`);
+      if (explanation.fallbacks?.length) lines.push(`fallbacks: ${explanation.fallbacks.join(', ')}`);
+      if (explanation.skipped?.length) lines.push(`skipped: ${explanation.skipped.join(', ')}`);
+      if (explanation.quotaSkipped?.length) lines.push(`quota-skipped: ${explanation.quotaSkipped.map((q) => `${q.target} (${q.reason})`).join(', ')}`);
+    }
+    lines.push(`latency: ${explanation.latency} ms (dry run)`);
+    out(lines.join('\n'));
     return;
   }
   out(formatRouteExplain(explanation));
@@ -2604,7 +2643,7 @@ function cmdScrubLogs(flags) {
 /** Every value a flag was given, in order, under `flags[ALL][name]`: `--allow a --allow b`. */
 const ALL = Symbol('every value of each flag');
 
-const BOOL_FLAGS = new Set(['allow-explicit-only', 'no-allow-explicit-only', 'probe-models', 'no-per-minute', 'no-expires', 'disable', 'enable', 'json']);
+const BOOL_FLAGS = new Set(['allow-explicit-only', 'no-allow-explicit-only', 'local-only', 'no-local-only', 'probe-models', 'no-per-minute', 'no-expires', 'disable', 'enable', 'json']);
 
 function parseFlags(args) {
   const out = { _: [] };

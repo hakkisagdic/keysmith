@@ -160,6 +160,21 @@ refused unless that alias opts in with `--allow-explicit-only` (`aliasPolicy.<na
 After a change the same checks `doctor` runs are printed, so a model the adapter does not
 list is said then, not discovered as a slow failover later.
 
+### Local-only aliases
+
+An alias marked `--local-only` guarantees that no request naming it ever leaves the machine.
+Every leg must be a local HTTP adapter (loopback `baseUrl`, no API key, zero price); CLI
+adapters, remote hosts, keyed adapters and priced models are refused at registration time
+(exit 3). At request time, if no local leg answers, the request fails with `local_only_no_leg`
+— keysmith never falls through to a paid or remote adapter. Every usage row from a local-only
+alias carries the `local-only` tag (filterable with `keysmith usage --tag local-only`) and
+its cost is recorded as 0.
+
+```bash
+keysmith alias local-triage ollama/<yerel-model> local-router/<yerel-model> --local-only
+keysmith route explain local-triage "classify this issue"   # shows localOnly and skipped legs
+```
+
 To expose a curated explicit-only failover chain without weakening other routes, pass
 `--allow-explicit-only` on that alias alone: `modelsOnly` still rejects unlisted models,
 `doctor` and `keysmith alias` flag any paid/priced leg on it, other aliases still skip

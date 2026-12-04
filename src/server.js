@@ -20,7 +20,7 @@ import { loginPage, statusPage } from './status-page.js';
 import { redactSecrets, registerSecrets } from './redact.js';
 import { pickChatRelayFields, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
 import { toolPath } from './tools/router.js';
-import { failureOf, legMetaOf, scopeError } from './gateway.js';
+import { aliasIsLocalOnly, failureOf, legMetaOf, scopeError } from './gateway.js';
 import { handleDecision, handleDecisionModels } from './decision-route.js';
 import { authEnabled, describeScope, hashKey, isKeyExpired, parseKeys, scopeWarnings, targetDecision } from './keys.js';
 import { DailyQuota, MinuteLimiter, overCapMessage, overMinuteMessage, overTokensMessage, rowTokens } from './quota.js';
@@ -2607,14 +2607,18 @@ function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
   const tag = rest.tag !== undefined ? rest.tag : parseTag(req?.headers?.['x-keysmith-tag']);
   const ownUsage = _ownUsage !== undefined ? _ownUsage : rest.usage;
   const costBasis = leg?.costBasis || null;
-  const cost = rest.cost || stampCost(rest, ownUsage, {
-    adapter,
-    upstreamModel,
-    kind,
-    costBasis,
-    pricing: cfg?.pricing,
-    gateway,
-  });
+  const isLocalOnlyAlias = aliasIsLocalOnly(cfg, rest.model);
+  const effectiveTag = isLocalOnlyAlias ? 'local-only' : tag;
+  const cost = isLocalOnlyAlias
+    ? { usd: 0, basis: 'local-only', reason: 'local-only alias' }
+    : (rest.cost || stampCost(rest, ownUsage, {
+        adapter,
+        upstreamModel,
+        kind,
+        costBasis,
+        pricing: cfg?.pricing,
+        gateway,
+      }));
 
   const virtualFields = v
     ? {
@@ -2648,7 +2652,7 @@ function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
     ...(face ? { face } : {}),
     bytesIn,
     bytesOut,
-    ...(tag ? { tag } : {}),
+    ...(effectiveTag ? { tag: effectiveTag } : {}),
     cost,
     ...(catInfo ? { source: catInfo.source, ...(catInfo.tier ? { sourceTier: catInfo.tier } : {}) } : {}),
   };
