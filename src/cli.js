@@ -33,6 +33,8 @@ function helpText() {
   keysmith models [--refresh]        what this gateway exposes, and from where
   keysmith serve [--port N]          run the gateway  (http://127.0.0.1:<port>/v1)
   keysmith start | stop | status     keep it running in the background
+  keysmith ui [--open] [--json]      print the running gateway's panel URL (http://127.0.0.1:<port>/ui);
+                                     --open launches it in a browser, --json prints {url, running}; exit 3 if stopped
   keysmith install-service           run gateway (+ named tunnel) at login via launchd; --dry-run prints the agents instead
   keysmith uninstall-service         remove those launchd agents
   keysmith chat <model> <prompt>     one-shot request against your own gateway
@@ -182,6 +184,8 @@ export async function main(argv) {
         return await cmdUninstallService(flags);
       case 'status':
         return await cmdStatus(flags);
+      case 'ui':
+        return await cmdUi(flags);
       case 'chat':
         return await cmdChat(flags);
       case 'doctor':
@@ -1412,6 +1416,76 @@ async function liveBreakers(cfg, port) {
   } catch {
     return null;
   }
+}
+
+async function cmdUi(flags) {
+  if (flags._.length > 0) fail('usage: keysmith ui [--open] [--json]');
+  let configuredPort = 8787;
+  if (configExists()) {
+    try {
+      const cfg = loadConfig({ mint: false });
+      if (Number.isInteger(cfg?.port) && cfg.port > 0 && cfg.port <= 65535) configuredPort = cfg.port;
+    } catch {}
+  }
+  const rec = readPid();
+  const pidAlive = Boolean(rec && Number.isInteger(rec.pid) && rec.pid > 0 && alive(rec.pid));
+  const port = pidAlive && Number.isInteger(rec.port) && rec.port > 0 && rec.port <= 65535 ? rec.port : configuredPort;
+  const url = `http://127.0.0.1:${port}/ui`;
+  const running = pidAlive ? await probeGatewayHealthz(port) : false;
+
+  if (!running) {
+    if (flags.json) {
+      out(JSON.stringify({ url, running: false }));
+      process.exit(3);
+    }
+    warn('keysmith: gateway is not running — start it with `keysmith start`');
+    process.exit(3);
+  }
+
+  if (flags.json) out(JSON.stringify({ url, running: true }));
+  else out(url);
+
+  if (flags.open) {
+    try {
+      await openBrowser(url);
+    } catch (e) {
+      warn(`keysmith: could not open browser (${e.message}) — open ${url} manually`);
+      process.exit(1);
+    }
+  }
+}
+
+async function probeGatewayHealthz(port) {
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/healthz`, {
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(2000),
+    });
+    if (!r.ok) return false;
+    const body = await r.json();
+    return body?.ok === true;
+  } catch {
+    return false;
+  }
+}
+
+function openBrowser(url) {
+  const override = process.env.KEYSMITH_OPEN_BIN;
+  const [cmd, args] = override
+    ? [override, [url]]
+    : process.platform === 'darwin'
+      ? ['open', [url]]
+      : process.platform === 'win32'
+        ? ['cmd', ['/c', 'start', '', url]]
+        : ['xdg-open', [url]];
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { detached: true, stdio: 'ignore' });
+    child.once('error', reject);
+    child.once('spawn', () => {
+      child.unref();
+      resolve();
+    });
+  });
 }
 
 /**
@@ -2748,7 +2822,7 @@ async function cmdScrubLogs(flags) {
 /** Every value a flag was given, in order, under `flags[ALL][name]`: `--allow a --allow b`. */
 const ALL = Symbol('every value of each flag');
 
-const BOOL_FLAGS = new Set(['local-only', 'no-local-only', 'allow-explicit-only', 'no-allow-explicit-only', 'probe-models', 'no-per-minute', 'no-parallel', 'no-usd-per-month', 'no-expires', 'disable', 'enable', 'admin', 'json']);
+const BOOL_FLAGS = new Set(['local-only', 'no-local-only', 'allow-explicit-only', 'no-allow-explicit-only', 'probe-models', 'no-per-minute', 'no-parallel', 'no-usd-per-month', 'no-expires', 'disable', 'enable', 'admin', 'json', 'open']);
 
 function parseFlags(args) {
   const out = { _: [] };
