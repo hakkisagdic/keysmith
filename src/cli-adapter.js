@@ -504,6 +504,10 @@ export class CliAdapter {
         // session, usage and error must not reach the client if a second run replaces it.
         // The first text delta proves there is an answer, so the held events go out in order.
         const held = [];
+        // Before any text has been emitted, hold the parser's `done` until after the post-loop
+        // checks (retry, blocked tool call, non-zero exit code). Otherwise a streamed face that
+        // stops reading on `done` closes the generator before the exit-code error can run.
+        let pendingDone = null;
         let carriedSent = false;
         let cut = null; // the tool call the answer was ended at
         let blocked = null; // a tool call before any text, stopped (`stopAtToolCall: 'always'`)
@@ -569,6 +573,10 @@ export class CliAdapter {
             carriedSent = true;
           }
           const isText = evt.type === 'delta' && !!evt.text;
+          if (evt.type === 'done' && !emitted) {
+            pendingDone = evt;
+            continue;
+          }
           if (retryable && !emitted && !isText) {
             held.push(evt);
             continue;
@@ -620,6 +628,7 @@ export class CliAdapter {
             { status: outcome.killed ? 504 : 502, provider: this.id, retriable: !!outcome.killed },
           );
         }
+        if (pendingDone) yield pendingDone;
         return;
       }
     } finally {
