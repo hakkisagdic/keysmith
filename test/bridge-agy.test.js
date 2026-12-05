@@ -22,6 +22,7 @@ import { McpBridge } from '../src/bridge/index.js';
 import { agyDriver } from '../src/bridge/agy.js';
 import { agyStreamJson } from '../src/parsers.js';
 import { holdTimer, waitFor } from './wait-for.js';
+import { HANG_GUARD_MS } from './run-cli.js';
 
 const STUB = fileURLToPath(new URL('./stubs/agy-bridge.mjs', import.meta.url));
 const KEY = 'ks_' + crypto.randomBytes(24).toString('base64url');
@@ -39,14 +40,16 @@ function agy(mode, limits = {}, extra = {}) {
     bin: STUB,
     args: p.args,
     emulateArgs: p.emulateArgs,
-    bridge: { ...p.bridge, mcpCacheDir: cache, readyTimeoutMs: 20_000, toolResultTimeoutMs: 60_000, ...limits },
+    // readyTimeoutMs and timeoutMs guard against a hang (test/run-cli.js); the tests of a clock set their
+    // own (agyt, agyr). At 20 s a loaded machine sent `auto` turns to EMULATE, with no session to continue.
+    bridge: { ...p.bridge, mcpCacheDir: cache, readyTimeoutMs: HANG_GUARD_MS, toolResultTimeoutMs: 60_000, ...limits },
     parser: p.parser,
     cwd: ws,
     workspaceFiles: p.workspaceFiles,
     stopAtToolCall: true,
     toolMode: mode,
     env: { AGY_BRIDGE_LOG: path.join(dir, 'bridge.jsonl'), AGY_EMU_LOG: path.join(dir, 'emu.jsonl'), STUB_MCP_CACHE: cache },
-    timeoutMs: 30_000,
+    timeoutMs: HANG_GUARD_MS,
     maxConcurrent: 4,
     ...extra,
   };
@@ -602,7 +605,7 @@ test('a waiting session holds no process slot: with maxConcurrent 1, agy still a
   const t = tag();
   const c = conversation('openai', { model: 'agys/m', user: `Weather? SCENARIO=one-call ${t}` });
   await c.ask();
-  const ctrl = AbortSignal.timeout(20_000);
+  const ctrl = AbortSignal.timeout(HANG_GUARD_MS);
   const r = await post('/v1/chat/completions', { model: 'agys/m', messages: [{ role: 'user', content: 'Hi. SCENARIO=plain' }] }, KEY, ctrl);
   assert.equal(json(r).choices[0].message.content, 'plain answer');
   c.result();
