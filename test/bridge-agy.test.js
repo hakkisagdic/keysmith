@@ -664,9 +664,11 @@ test('a foreign tool while a call waits for the client: agy is stopped then and 
 
 test('a foreign tool while the result waits for a process slot: the session is closed then, and the result is never written to it', async () => {
   // agys has one process slot. Another key's turn holds it, generating, while this conversation's
-  // result waits for it; agy shows a tool of its own in that wait.
+  // result waits for it; agy shows a tool of its own in that wait — once the test has seen the
+  // result attached (FOREIGN_ON), never on a clock the holder's start-up could outrun.
   const t = tag();
-  const c = conversation('openai', { model: 'agys/m', user: `Weather? SCENARIO=foreign-while-waiting FOREIGN_AFTER=4000 ${t}` });
+  const go = `go-${t.replace(/\W/g, '')}`;
+  const c = conversation('openai', { model: 'agys/m', user: `Weather? SCENARIO=foreign-while-waiting FOREIGN_ON=${go} ${t}` });
   const one = await c.ask();
   assert.equal(one.calls.length, 1, one.r.text);
   const [run] = runsOf(t);
@@ -676,6 +678,9 @@ test('a foreign tool while the result waits for a process slot: the session is c
   assert.ok(await waitFor(() => stub().some((e) => e.event === 'hang' && e.pid === runsOf(t2)[0]?.pid)), 'the slot is taken');
   c.result((x) => `CLIENT-RESULT for ${x.args.city}`);
   const asking = c.ask();
+  // Attached: the result is claimed (state generating) and waits for agys's one slot.
+  assert.ok(await waitFor(() => gateway.toolEngines.mcp.hub.sessions.get(`kb_${run.agent.slice(5)}`)?.state === 'generating'), 'the result waits for the slot');
+  fs.writeFileSync(path.join(dir, go), '');
   assert.ok(await waitFor(() => stub().some((e) => e.event === 'foreign-shown' && e.pid === run.pid)));
   assert.ok(await waitFor(() => log.some((l) => /SECURITY: agys reached for a tool of its own/.test(l) && l.includes(`ks${run.agent.slice(5, 11)}`))));
   holder.abort();
