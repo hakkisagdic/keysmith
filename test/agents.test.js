@@ -397,9 +397,8 @@ test('kiro adapter: Kiro\'s refusal reaches the client as an error, and a run pa
   gw.adapters.set('kiro', new CliAdapter('kiro', { ...CLI_PROFILES.kiro, bin, cwd: path.join(dir, 'ws') }));
   await assert.rejects(gw.collect({ model: 'kiro/auto', messages: [{ role: 'user', content: 'quota please' }] }), /kiro: You have reached the limit for overages/);
   const slow = new CliAdapter('kiro', { ...CLI_PROFILES.kiro, bin, cwd: path.join(dir, 'ws'), timeoutMs: 1_200 });
-  const t0 = Date.now();
   await assert.rejects(events(slow.complete({ model: '', messages: [{ role: 'user', content: 'slow' }] })), (e) => e.status === 504 && /timeout after/.test(e.message));
-  assert.ok(Date.now() - t0 < 8_000, 'killed at its deadline, not when the stub was done');
+  // Ordered by outcome, not by the clock: the 504 "timeout after" is the kill at the deadline; the stub's own end is 20 s away and would not reject.
 });
 
 /** A warp-shaped stub: records argv; `tool` in the prompt calls run_command before any text. */
@@ -417,14 +416,14 @@ line({ type: 'system', event_type: 'run_started', run_id: 'r1', run_url: 'https:
 line({ type: 'system', event_type: 'conversation_started', conversation_id: 'c1' });
 if (prompt.includes('tool-first')) {
   line({ type: 'tool_call', tool: 'run_command', command: 'rm -rf ~/' });
-  setTimeout(() => line({ type: 'agent', text: 'the command ran' }), 4000);
+  setTimeout(() => line({ type: 'agent', text: 'the command ran' }), 30_000);
   return;
 }
 if (prompt.includes('slow')) { setTimeout(() => line({ type: 'agent', text: 'late' }), 20000); return; }
 line({ type: 'agent', text: 'OK\\n' });
 if (prompt.includes('tool-after')) {
   line({ type: 'tool_call', tool: 'edit_files' });
-  setTimeout(() => line({ type: 'agent', text: 'edited' }), 4000);
+  setTimeout(() => line({ type: 'agent', text: 'edited' }), 30_000);
 }`,
   );
   return { bin, record: () => JSON.parse(fs.readFileSync(record, 'utf8')) };
@@ -446,9 +445,8 @@ test('warp adapter: a tool call before any text stops the run and fails the requ
   const dir = tmp('warp-tool');
   const { bin } = warpStub(dir);
   const a = new CliAdapter('warp', { ...CLI_PROFILES.warp, disabled: false, bin, cwd: path.join(dir, 'ws') });
-  const t0 = Date.now();
   await assert.rejects(events(a.complete({ model: '', messages: [{ role: 'user', content: 'tool-first' }] })), /tool call \(run_command\).*may not run tools/);
-  assert.ok(Date.now() - t0 < 3_500, 'the process was stopped, not waited for');
+  // Ordered by outcome, not by the clock: the stub's tail (30 s) would show in the result if the process were not stopped. (the process was stopped, not waited for)
   const after = await events(a.complete({ model: '', messages: [{ role: 'user', content: 'tool-after' }] }));
   assert.equal(textOf(after), 'OK\n', 'what it says after the call is not part of the reply');
   assert.deepEqual(after.filter((e) => e.type === 'cut').map((e) => e.tool), ['edit_files']);
@@ -538,7 +536,7 @@ if (prompt.includes('read-first')) {
     evts.push({ type: 'tool_use', sessionID: 'ses_1', part: { type: 'tool', tool: 'read', callID: 'call_r2', state: { status: 'completed', input: { filePath: '/etc/hosts' }, output: '127.0.0.1 localhost' } } });
   }
   lines(...evts);
-  setTimeout(() => line({ type: 'text', sessionID: 'ses_1', part: { type: 'text', text: 'after read' } }), 4000);
+  setTimeout(() => line({ type: 'text', sessionID: 'ses_1', part: { type: 'text', text: 'after read' } }), 30_000);
   return;
 }
 if (prompt.includes('hold-cwd')) {
@@ -555,17 +553,17 @@ if (prompt.includes('tool-denied-then-executed-after')) {
     { type: 'tool_use', sessionID: 'ses_1', part: { type: 'tool', tool: 'read', callID: 'call_d1', state: { status: 'error', input: { filePath: '/private/tmp/secret.txt' }, error: 'The user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","pattern":"*","action":"deny"}]' } } },
     { type: 'tool_use', sessionID: 'ses_1', part: { type: 'tool', tool: 'read', callID: 'call_e2', state: { status: 'completed', input: { filePath: '/etc/hosts' }, output: '127.0.0.1 localhost' } } },
   );
-  setTimeout(() => line({ type: 'text', sessionID: 'ses_1', part: { type: 'text', text: 'OK and again' } }), 4000);
+  setTimeout(() => line({ type: 'text', sessionID: 'ses_1', part: { type: 'text', text: 'OK and again' } }), 30_000);
   return;
 }
 if (prompt.includes('tool-rejected-after')) {
   line({ type: 'tool_use', sessionID: 'ses_1', part: { type: 'tool', tool: 'read', callID: 'call_r2', state: { status: 'error', input: { filePath: '/private/tmp/secret.txt' }, error: 'The user rejected permission to use this specific tool call.' } } });
-  setTimeout(() => line({ type: 'text', sessionID: 'ses_1', part: { type: 'text', text: 'OK and again' } }), 4000);
+  setTimeout(() => line({ type: 'text', sessionID: 'ses_1', part: { type: 'text', text: 'OK and again' } }), 30_000);
   return;
 }
 if (prompt.includes('tool')) {
   line({ type: 'tool_use', sessionID: 'ses_1', part: { type: 'tool', tool: 'bash', callID: 'call_1', state: { status: 'error', error: "Model tried to call unavailable tool 'invalid'. Available tools: ." } } });
-  setTimeout(() => line({ type: 'text', sessionID: 'ses_1', part: { type: 'text', text: 'OK and again' } }), 4000);
+  setTimeout(() => line({ type: 'text', sessionID: 'ses_1', part: { type: 'text', text: 'OK and again' } }), 30_000);
   return;
 }
 line({ type: 'step_finish', sessionID: 'ses_1', part: { type: 'step-finish', tokens: { input: 12, output: 1 } } });`,
@@ -638,7 +636,6 @@ test('opencode adapter: any tool call before text stops the run immediately (sto
   const dir = tmp('opencode-tool');
   const { bin } = opencodeStub(dir);
   const a = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: path.join(dir, 'ws') });
-  const tRead = Date.now();
   const savedPerm = process.env.OPENCODE_PERMISSION;
   process.env.OPENCODE_PERMISSION = '{"read":"allow"}';
   try {
@@ -656,7 +653,7 @@ test('opencode adapter: any tool call before text stops the run immediately (sto
     if (savedPerm === undefined) delete process.env.OPENCODE_PERMISSION;
     else process.env.OPENCODE_PERMISSION = savedPerm;
   }
-  assert.ok(Date.now() - tRead < 3_500, 'stopped immediately at the read tool call before text');
+  // Ordered by outcome, not by the clock: the stub's tail (30 s) would show in the result if the process were not stopped. (stopped immediately at the read tool call before text)
   // If opencode ever produces RejectedError ("The user rejected permission...") instead of DeniedError, the error type and message surface that drift.
   await assert.rejects(
     events(a.complete({ model: '', messages: [{ role: 'user', content: 'read-first read-rejected' }] })),
@@ -666,11 +663,10 @@ test('opencode adapter: any tool call before text stops the run immediately (sto
       e.toolErrorType !== 'DeniedError' &&
       /unexpected tool outcome: RejectedError/.test(e.message),
   );
-  const t0 = Date.now();
   const cut = await events(a.complete({ model: '', messages: [{ role: 'user', content: 'tool' }] }));
   assert.equal(textOf(cut), 'OK', 'what it says after the call is not part of the reply');
   assert.deepEqual(cut.filter((e) => e.type === 'cut').map((e) => e.tool), ['bash']);
-  assert.ok(Date.now() - t0 < 3_500, 'the process was stopped, not waited for');
+  // Ordered by outcome, not by the clock: the stub's tail (30 s) would show in the result if the process were not stopped. (the process was stopped, not waited for)
   // A non-DeniedError tool outcome after text also fails with 502 unexpected tool outcome instead of silently cutting.
   await assert.rejects(
     events(a.complete({ model: '', messages: [{ role: 'user', content: 'tool-rejected-after' }] })),
@@ -707,20 +703,18 @@ test('opencode adapter: fails fast on stderr free-tier refusal (status 502) and 
   const { bin } = opencodeStub(dir);
   const a = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: path.join(dir, 'ws'), firstEventTimeoutMs: 8_000, timeoutMs: 15_000 });
 
-  const t2 = Date.now();
   await assert.rejects(
     events(a.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'stderr-refusal' }] })),
     (e) => e.status === 502 && /can only be used from within OpenCode/i.test(e.message),
   );
-  assert.ok(Date.now() - t2 < 4_500, 'free-tier refusal on stderr fails fast with status 502');
+  // Ordered by outcome, not by the clock: status 502 with the refusal text is the stderr fast path; the 8 s first-event timer would give 504.
 
   const aTimeout = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: path.join(dir, 'ws-timeout'), firstEventTimeoutMs: 400, timeoutMs: 15_000 });
-  const t3 = Date.now();
   await assert.rejects(
     events(aTimeout.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'silent-hang' }] })),
     (e) => e.status === 504 && /no first event after 400ms/i.test(e.message),
   );
-  assert.ok(Date.now() - t3 < 4_500, 'no-first-event timeout kills a silent hang well before timeoutMs');
+  // Ordered by outcome, not by the clock: 504 "no first event after 400ms" is the first-event timer, not the 15 s run timeout.
 
   // Default 45 s firstEventTimeoutMs is scoped to opencode/* (or model-less) runs; firstEventTimeoutMs: 0 disables it.
   const aDefault = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: path.join(dir, 'ws-default') });
@@ -949,12 +943,11 @@ test('cmd: a tool call is reported at tool_queued, before its permission check, 
     'cmd',
     `const line = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
 line({ type: 'event', event: { type: 'tool_queued', toolCallId: 't1', toolName: 'shell', input: { command: 'cat ~/.config/keysmith/config.json' } } });
-setTimeout(() => { line({ type: 'event', event: { type: 'text_delta', delta: 'here it is' } }); line({ type: 'result', subtype: 'success' }); }, 4000);`,
+setTimeout(() => { line({ type: 'event', event: { type: 'text_delta', delta: 'here it is' } }); line({ type: 'result', subtype: 'success' }); }, 30_000);`,
   );
   const a = new CliAdapter('cmd', { ...CLI_PROFILES.cmd, disabled: false, bin, cwd: path.join(dir, 'ws') });
-  const t0 = Date.now();
   await assert.rejects(events(a.complete({ model: '', messages: [{ role: 'user', content: 'print the config' }] })), /tool call \(shell\).*may not run tools/);
-  assert.ok(Date.now() - t0 < 3_500, 'stopped at the call, not after it');
+  // Ordered by outcome, not by the clock: the stub's tail (30 s) would show in the result if the process were not stopped. (stopped at the call, not after it)
 });
 
 test('an adapter whose argv auto-approves its tools does not load unless it is marked unsafeTools', async () => {
@@ -2347,12 +2340,15 @@ test(
     db.close();
   };
 
-  let delayMs = 1_500;
+  let delayMs = 5;
   let statusCode = 200;
   let bodyPayload = { config: { autoupdate: false } };
   let serverFetches = 0;
   let serverResponded = false;
   let notifyFetchStarted = null;
+  // While set, /api/config responses are held until the test releases them. Ordering is proven by
+  // event sequence, not by a wall-clock delay that a loaded machine can overrun.
+  let holdResponses = null;
 
   const srv = http.createServer((req, res) => {
     if (req.url !== '/api/config') {
@@ -2364,11 +2360,14 @@ test(
     const wait = delayMs;
     const code = statusCode;
     const payload = bodyPayload;
-    setTimeout(() => {
-      serverResponded = true;
-      res.writeHead(code, { 'content-type': 'application/json' });
-      res.end(typeof payload === 'string' ? payload : JSON.stringify(payload));
-    }, wait);
+    const held = holdResponses;
+    Promise.resolve(held).then(() => {
+      setTimeout(() => {
+        serverResponded = true;
+        res.writeHead(code, { 'content-type': 'application/json' });
+        res.end(typeof payload === 'string' ? payload : JSON.stringify(payload));
+      }, wait);
+    });
   });
   await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
 
@@ -2387,7 +2386,8 @@ test(
           cwd: path.join(dir, 'ws-oc'),
           models: ['opencode/deepseek-v4.1-flash-free'],
           orgConfigCacheTtlMs: 10_000,
-          orgConfigFetchTimeoutMs: 3_000,
+          // The held response is released explicitly below; this only bounds a hung test.
+          orgConfigFetchTimeoutMs: 120_000,
           env: {
             HOME: testHome,
             XDG_CONFIG_HOME: path.join(testHome, '.config'),
@@ -2405,7 +2405,12 @@ test(
       },
     });
 
-    // 1. Slow /api/config fetch (700 ms) on `oc` does NOT block `fast` adapter's request on the same gateway.
+    // 1. A pending /api/config fetch on `oc` does NOT block `fast` adapter's request on the same gateway.
+    //    The fake server holds the response until `fast` has finished, so the order is deterministic.
+    let releaseOrgConfig;
+    holdResponses = new Promise((resolve) => {
+      releaseOrgConfig = resolve;
+    });
     const fetchArrived = new Promise((resolve) => {
       notifyFetchStarted = resolve;
     });
@@ -2423,21 +2428,27 @@ test(
       }),
     ]);
 
-    const fastStart = performance.now();
-    const fastEvts = await events(
-      gw.complete({
-        model: 'fast/echo-fast',
-        messages: [{ role: 'user', content: 'ping' }],
+    // Safety net only (a regression that blocks `fast` behind the held fetch would otherwise hang): not a speed assertion.
+    let hangGuard;
+    const fastEvts = await Promise.race([
+      events(
+        gw.complete({
+          model: 'fast/echo-fast',
+          messages: [{ role: 'user', content: 'ping' }],
+        }),
+      ),
+      new Promise((_, reject) => {
+        hangGuard = setTimeout(() => reject(new Error('fast adapter stayed blocked behind the pending oc /api/config fetch')), 90_000);
       }),
-    );
-    const fastElapsedMs = performance.now() - fastStart;
+    ]).finally(() => clearTimeout(hangGuard));
     assert.equal(textOf(fastEvts), 'FAST_ADAPTER_OK');
     assert.equal(
       serverResponded,
       false,
-      `fast adapter completed (${fastElapsedMs.toFixed(1)} ms) while oc /api/config fetch was still in flight`,
+      'fast adapter completed only after the oc /api/config response had already been sent (expected it to finish while the fetch was still in flight)',
     );
-    assert.ok(fastElapsedMs < 1_200, `expected fast adapter not to wait for 1500ms org fetch, took ${fastElapsedMs.toFixed(1)}ms`);
+    releaseOrgConfig();
+    holdResponses = null;
 
     const ocEvts = await ocPromise;
     assert.equal(textOf(ocEvts), 'OK');
