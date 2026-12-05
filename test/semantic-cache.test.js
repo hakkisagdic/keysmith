@@ -13,10 +13,9 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
+import { runCli as runKeysmith } from './run-cli.js';
 import { UsageLog } from '../src/usage.js';
 import {
   CACHE_DEFAULTS,
@@ -35,7 +34,6 @@ import {
   lastUserText,
 } from '../src/semantic-vector.js';
 
-const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const mint = () => 'k' + 's_' + crypto.randomBytes(24).toString('base64url');
 const fakeGhp = (ch = 'b') => 'gh' + 'p_' + ch.repeat(36);
 const at = (y, mo, d, h = 0, mi = 0, s = 0) => new Date(y, mo - 1, d, h, mi, s).getTime();
@@ -154,10 +152,11 @@ async function rig(t, { keys, cache, pricing = null, clock = null, guard, spend 
   return { hits: up.hits, dir, clock: clk, call, get, usage, logs };
 }
 
+/** The CLI, awaited: the gateway lives in this process (test/run-cli.js says why not spawnSync). */
 function runCli(dir, args) {
   const env = { ...process.env, HOME: dir, KEYSMITH_DATA: dir };
   for (const k of ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'KEYSMITH_CONFIG', 'KEYSMITH_VERBOSE']) delete env[k];
-  return spawnSync(process.execPath, [CLI, ...args], { env, encoding: 'utf8', timeout: 20_000 });
+  return runKeysmith(args, { env });
 }
 
 /* ---------------------------------------------------------- check 1: vector & config unit tests */
@@ -593,7 +592,7 @@ test('check 7: usage CLI & HTTP record cache "hit", numeric similarity, cost 0; 
   assert.equal(m2.cache, 'hit-semantic');
   assert.equal(gw.hits.up, 1);
 
-  const cli = runCli(gw.dir, ['usage', '--tail', '1', '--format', 'json']);
+  const cli = await runCli(gw.dir, ['usage', '--tail', '1', '--format', 'json']);
   assert.equal(cli.status, 0, cli.stderr || cli.stdout);
   const report = JSON.parse(cli.stdout);
   assert.equal(report.entries.length, 1);
@@ -663,7 +662,7 @@ test('check 9: invalid cache.semantic.threshold keeps whole cache off and doctor
     JSON.stringify({ auth: { enabled: true, keys: [key] }, cache: { enabled: true, semantic: { enabled: true, threshold: 1.5 } } }),
     { mode: 0o600 },
   );
-  const badDoc = runCli(docDir, ['doctor']);
+  const badDoc = await runCli(docDir, ['doctor']);
   assert.match(badDoc.stdout + badDoc.stderr, /cache\.semantic\.threshold.*response cache stays off/);
 
   fs.writeFileSync(
@@ -671,7 +670,7 @@ test('check 9: invalid cache.semantic.threshold keeps whole cache off and doctor
     JSON.stringify({ auth: { enabled: true, keys: [key] }, cache: { enabled: false, semantic: { enabled: true } } }),
     { mode: 0o600 },
   );
-  const inactiveDoc = runCli(docDir, ['doctor']);
+  const inactiveDoc = await runCli(docDir, ['doctor']);
   assert.match(inactiveDoc.stdout + inactiveDoc.stderr, /cache\.semantic\.enabled.*no effect/);
 });
 
