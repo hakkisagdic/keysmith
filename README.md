@@ -1686,6 +1686,29 @@ the parser contract: [docs/adapters.md](docs/adapters.md).
 Warp, Claude Code, opencode, Codex, Qoder, `openai` Python — copy-paste config in
 [docs/clients.md](docs/clients.md).
 
+## Management panel
+
+The local management panel lives at `http://127.0.0.1:<port>/ui`. Print or open its URL from the CLI:
+
+```bash
+keysmith ui          # print http://127.0.0.1:<port>/ui (exit 3 if gateway is stopped)
+keysmith ui --open   # print the URL and open it in the default browser
+keysmith ui --json   # {"url":"http://127.0.0.1:<port>/ui","running":true}
+```
+
+When the gateway is not running, `keysmith ui` exits with code `3` and suggests `keysmith start` (with `--json`, it prints `{"url":"http://127.0.0.1:<port>/ui","running":false}`).
+
+- **Loopback only (never over a tunnel):** `/ui` is served on direct loopback (`127.0.0.1` / `::1`) only and is never exposed through a Cloudflare tunnel (tunnel or proxied requests are refused).
+- **Admin key (`--admin`):** Mint a panel admin key with `--admin`:
+
+  ```bash
+  keysmith key add panel --admin --reveal                           # print once to an interactive terminal
+  keysmith key add panel --admin --out ~/.config/keysmith/panel.key # write to a 0600 file
+  ```
+
+  Combine with `--hash` to store only the SHA-256 hash in `config.json`. Signing in through the panel form sets an `HttpOnly; SameSite=Strict` session cookie (keys are never passed in the URL).
+- **Factory console (`archon-fabrika-konsolu`):** `archon-fabrika-konsolu` only links out to the panel URL (for example, discovered via `keysmith ui --json`) and never embeds it in an `<iframe>`, because the panel's session cookie is `SameSite=Strict`.
+
 ## MCP server
 
 keysmith ships a local **stdio JSON-RPC 2.0** MCP server for inspecting and managing
