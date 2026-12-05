@@ -334,11 +334,8 @@ for (const gen of GENERATIONS) {
         });
       }
 
-      // A Responses request with no tools is written by server.js (the plain stream), which
-      // @ai-sdk/openai 4.x cannot read at all (test/wire-conformance.test.js, plainResponsesStream).
-      const plainLatest = face === 'responses' && gen.id === 'latest' ? 'server.js: the plain /v1/responses stream\'s response.created has no created_at (test/wire-conformance.test.js)' : false;
 
-      test('a route whose first leg reported counts and failed before a word, then a leg with none: the client reads the answer', { todo: plainLatest }, async () => {
+      test('a route whose first leg reported counts and failed before a word, then a leg with none: the client reads the answer', async () => {
         const ai = mods[gen.ai];
         const run = await streamRun(ai, { model: make('mixed'), prompt: `Hi ${tag()}`, providerOptions: providerOptions(face) });
         noErrors(run.errors, label());
@@ -435,7 +432,7 @@ describe('re-check · @anthropic-ai/sdk · Claude Code\'s known counts and the u
 
 for (const pkg of ['openai', 'openbot-openai']) {
   describe(`re-check · ${pkg} (official openai SDK) · Responses with no tools offered, streamed (server.js writes it, not the tool face)`, () => {
-    test('responses.stream() reads the answer of a CLI with no counts', { todo: 'server.js: the plain /v1/responses stream opens its message item (output_item.added, content_part.added) and never closes it (no content_part.done, no output_item.done), so the openai SDK\'s ResponseStream refuses to finish: "Cannot complete response with unfinished output items". On main, 1dcbd05 puts the output in response.completed and this passes: lift the todo after the merge' }, async () => {
+    test('responses.stream() reads the answer of a CLI with no counts', async () => {
       const c = new mods[pkg].default({ baseURL: `${base}/v1`, apiKey: KEY, maxRetries: 0 });
       const s = c.responses.stream({ model: 'plain/m', input: 'hi', store: false });
       s.on('error', () => {});
