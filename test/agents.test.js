@@ -702,13 +702,16 @@ test('opencode adapter: any tool call before text stops the run immediately (sto
 test('opencode adapter: fails fast on stderr free-tier refusal (status 502) and on the no-first-event timeout instead of hanging', async () => {
   const dir = tmp('opencode-failfast');
   const { bin } = opencodeStub(dir);
-  const a = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: path.join(dir, 'ws'), firstEventTimeoutMs: 8_000, timeoutMs: 15_000 });
+  // The stderr fast path is told apart by its outcome (502, the refusal's text), not by a race with
+  // the first-event timer: that timer and the run's clock only guard against a hang here. At 8 s a
+  // loaded machine let the timer fire first.
+  const a = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: path.join(dir, 'ws'), firstEventTimeoutMs: HANG_GUARD_MS, timeoutMs: HANG_GUARD_MS });
 
   await assert.rejects(
     events(a.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'stderr-refusal' }] })),
     (e) => e.status === 502 && /can only be used from within OpenCode/i.test(e.message),
   );
-  // Ordered by outcome, not by the clock: status 502 with the refusal text is the stderr fast path; the 8 s first-event timer would give 504.
+  // Ordered by outcome, not by the clock: status 502 with the refusal text is the stderr fast path; the first-event timer would give 504.
 
   const aTimeout = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: path.join(dir, 'ws-timeout'), firstEventTimeoutMs: 400, timeoutMs: 15_000 });
   await assert.rejects(
