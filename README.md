@@ -1461,7 +1461,7 @@ caps fail closed; `keysmith usage` and the status page show each cap beside its 
 
 **The Kiro credit guard.** Kiro reports no token counts, so a spend cap never sees what a kiro
 leg spends. Every adapter that runs `kiro-cli` (`kiro`, `kiro-emu`, whatever its id) is guarded
-by the plan's own meter instead: keysmith runs `kiro-cli chat --no-interactive --trust-tools=
+by the plan's own meter instead: keysmith runs `kiro-cli chat --v2 --no-interactive --trust-tools=
 --agent <the adapter's agent> /usage` (no tool trusted, the adapter's tool-less agent), reads
 `Credits (X of Y covered in plan)`, and holds the adapter back while X/Y is at or over its
 `creditGuardThreshold` (a share of the plan, `0.9` by default; any number above 0 with no upper

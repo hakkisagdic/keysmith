@@ -1619,7 +1619,7 @@ async function cmdDoctor(flags) {
   }
   if (guarded.length) {
     out('');
-    out('  credits    the Kiro credit guard (kiro-cli chat --no-interactive --trust-tools= /usage, at most every 10 min):');
+    out('  credits    the Kiro credit guard (kiro-cli chat --v2 --no-interactive --trust-tools= /usage, at most every 10 min):');
     for (const l of creditGuardLines(creditGuardRows(gateway.creditGuard.snapshot(), { adapters: gateway.adapters }))) out(`             ${l.mark} ${l.text}`);
   }
   out('');
