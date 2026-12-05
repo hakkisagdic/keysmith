@@ -32,6 +32,7 @@ import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
 import { CLI_PROFILES } from '../src/profiles.js';
 import { waitFor } from './wait-for.js';
+import { HANG_GUARD_MS } from './run-cli.js';
 
 const STUB = fileURLToPath(new URL('./stubs/cli-bridge.mjs', import.meta.url));
 const KEY = 'ks_' + crypto.randomBytes(24).toString('base64url');
@@ -68,6 +69,7 @@ before(async () => {
     XDG_DATA_HOME: path.join(home, '.local', 'share'),
   };
   const codex = structuredClone(CLI_PROFILES.codex);
+  // Every clock here guards against a hang (test/run-cli.js): what is checked is the wire, not the time.
   const cfg = {
     auth: { enabled: true, keys: [KEY] },
     limits: { streamHoldMs: 300, streamKeepaliveMs: 60, bridge: { socket: path.join(dir, 'b.sock'), maxSessions: 8, maxSessionsPerKey: 8 } },
@@ -78,13 +80,13 @@ before(async () => {
         bin: STUB,
         cwd: path.join(dir, 'ws-codex'),
         toolMode: 'mcp',
-        bridge: { ...codex.bridge, readyTimeoutMs: 30_000, toolResultTimeoutMs: 60_000 },
+        bridge: { ...codex.bridge, readyTimeoutMs: HANG_GUARD_MS, toolResultTimeoutMs: HANG_GUARD_MS },
         env: { STUB_CLI: 'codex', CLI_BRIDGE_LOG: path.join(dir, 'bridge.jsonl'), ...homeEnv },
-        timeoutMs: 45_000,
+        timeoutMs: HANG_GUARD_MS,
         maxConcurrent: 8,
       },
       // Plain stdout: nothing in it says what the run spent.
-      plain: { kind: 'cli', bin: stubCli('plain', "printf '%s' 'plain answer'"), args: ['{prompt}'], parser: 'raw', models: ['m'], cwd: path.join(dir, 'ws-plain'), env: { ...homeEnv }, timeoutMs: 30_000, maxConcurrent: 8 },
+      plain: { kind: 'cli', bin: stubCli('plain', "printf '%s' 'plain answer'"), args: ['{prompt}'], parser: 'raw', models: ['m'], cwd: path.join(dir, 'ws-plain'), env: { ...homeEnv }, timeoutMs: HANG_GUARD_MS, maxConcurrent: 8 },
       // codex exec --json on a turn that fails after its first message went out (exit 1).
       cxfail: {
         kind: 'cli',
@@ -97,7 +99,7 @@ before(async () => {
         models: ['m'],
         cwd: path.join(dir, 'ws-cxfail'),
         env: { ...homeEnv },
-        timeoutMs: 30_000,
+        timeoutMs: HANG_GUARD_MS,
         maxConcurrent: 8,
       },
     },

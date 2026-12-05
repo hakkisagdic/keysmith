@@ -34,6 +34,7 @@ import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
 import { CLI_PROFILES } from '../src/profiles.js';
 import { anthropicDeltaUsage, anthropicUsage, openaiUsage, responsesUsage } from '../src/protocols.js';
+import { HANG_GUARD_MS } from './run-cli.js';
 
 const STUB = fileURLToPath(new URL('./stubs/cli-bridge.mjs', import.meta.url));
 const DOCS = fileURLToPath(new URL('../docs/clients.md', import.meta.url));
@@ -65,9 +66,10 @@ function around(name, cli) {
     bin: STUB,
     cwd: path.join(dir, `ws-${name}`),
     toolMode: 'mcp',
-    bridge: { ...p.bridge, readyTimeoutMs: 60_000, toolResultTimeoutMs: 60_000 },
+    // Clocks that guard against a hang (test/run-cli.js): what is checked is the wire, not the time.
+    bridge: { ...p.bridge, readyTimeoutMs: HANG_GUARD_MS, toolResultTimeoutMs: HANG_GUARD_MS },
     env: { STUB_CLI: cli, CLI_BRIDGE_LOG: path.join(dir, 'bridge.jsonl') },
-    timeoutMs: 20_000,
+    timeoutMs: HANG_GUARD_MS,
     maxConcurrent: 8,
     models: [{ id: 'm' }],
   };
