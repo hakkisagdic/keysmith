@@ -23,8 +23,11 @@ import { loadConfig, validateVirtualModels } from '../src/config.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
 import { parseKeys } from '../src/keys.js';
+import { HANG_GUARD_MS } from './run-cli.js';
 
 const CLI_PATH = fileURLToPath(new URL('../src/cli.js', import.meta.url));
+/** The environment without a keysmith config of the user's (KEYSMITH_CONFIG wins over XDG_CONFIG_HOME). */
+const withoutKeysmithEnv = (env) => Object.fromEntries(Object.entries(env).filter(([k]) => !['KEYSMITH_CONFIG', 'KEYSMITH_VERBOSE', 'KEYSMITH_DATA'].includes(k)));
 const mint = () => 'ks_' + crypto.randomBytes(24).toString('base64url');
 
 /**
@@ -990,9 +993,10 @@ test('observability & explain: records {virtual, label, chosen, fallbacks, reaso
         virtualModels: {
           'auto/text': {
             classifier: 'clf-local/qwen3.8:8b',
-            // The classifier runs in a spawned CLI subprocess; on a loaded machine the 2500 ms default can
-            // lapse and the route falls back to `medium`. Product default is unchanged; only this test widens it.
-            classifierTimeoutMs: 15_000,
+            // What is checked is the label the classifier gives and the route it picks, not how fast a
+            // spawned node stub answers: its clock is only a guard against a hang (test/run-cli.js). At
+            // 2500 ms (the default), and once at 15 s, a loaded machine let it lapse into `medium`.
+            classifierTimeoutMs: HANG_GUARD_MS,
             tiers: {
               simple: ['target-cli/haiku-4-5'],
               medium: ['target-cli/haiku-4-5'],
@@ -1009,12 +1013,12 @@ test('observability & explain: records {virtual, label, chosen, fallbacks, reaso
       [CLI_PATH, 'route', 'explain', 'auto/text', 'Architect a multi-region database'],
       {
         env: {
-          ...process.env,
+          ...withoutKeysmithEnv(process.env),
           XDG_CONFIG_HOME: path.join(tmpDir, 'config'),
           KEYSMITH_DATA: tmpDir,
         },
         encoding: 'utf8',
-        timeout: 60_000,
+        timeout: HANG_GUARD_MS,
       },
     );
     assert.equal(cliRun.status, 0, cliRun.stderr || cliRun.stdout);
