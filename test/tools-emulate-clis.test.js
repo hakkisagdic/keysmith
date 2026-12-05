@@ -17,6 +17,7 @@ import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
 import { CLI_PROFILES } from '../src/profiles.js';
 import { joinArgs } from '../src/util.js';
+import { HANG_GUARD_MS } from './run-cli.js';
 
 const STUB = fileURLToPath(new URL('./stubs/cli-emu.mjs', import.meta.url));
 const KEY = 'ks_' + crypto.randomBytes(24).toString('base64url');
@@ -36,7 +37,9 @@ function around(name, format, extra = {}) {
     bin: STUB,
     cwd: path.join(dir, `ws-${name}-${format}`),
     env: { STUB_FORMAT: format, CLI_EMU_LOG: path.join(dir, 'runs.jsonl') },
-    timeoutMs: 20_000,
+    // A guard against a hang, not a budget: at 20 s a loaded machine could spend more than 5 s on
+    // a first run and leave the retry under its 15 s floor (MIN_RETRY_BUDGET_MS).
+    timeoutMs: HANG_GUARD_MS,
     toolMode: 'emulate',
     ...extra,
   };
