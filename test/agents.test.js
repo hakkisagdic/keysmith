@@ -2828,6 +2828,48 @@ line({ type: 'step_finish', sessionID: 'ses_f', part: { type: 'step-finish', rea
   assert.equal(fs.existsSync(runRecord), false, 'the unverified version still never runs');
 });
 
+test('opencode version probe: versionProbeTimeoutMs is how long --version may take; past it the probe failed and the run is refused', async () => {
+  const { clearOpencodePreflightCache, clearOpencodeVersionCache } = await import('../src/cli-adapter.js');
+  const dir = tmp('opencode-version-probe-timeout');
+  const testHome = path.join(dir, 'test-home');
+  fs.mkdirSync(path.join(testHome, '.config', 'opencode'), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(testHome, '.local', 'share', 'opencode'), { recursive: true, mode: 0o700 });
+  const runRecord = path.join(dir, 'run.json');
+  const bin = nodeStub(
+    dir,
+    'opencode',
+    `const fs = require('node:fs');
+const argv = process.argv.slice(2);
+if (argv.length === 1 && argv[0] === '--version') {
+  setTimeout(() => { process.stdout.write('1.19.3\\n'); process.exit(0); }, 1500);
+  return;
+}
+fs.writeFileSync(${JSON.stringify(runRecord)}, JSON.stringify({ argv }));
+const line = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+line({ type: 'step_start', sessionID: 'ses_p', part: { type: 'step-start' } });
+line({ type: 'text', sessionID: 'ses_p', part: { id: 'prt_1', type: 'text', text: 'PROBED_OK' } });
+line({ type: 'step_finish', sessionID: 'ses_p', part: { type: 'step-finish', reason: 'stop', tokens: { total: 4, input: 2, output: 2, reasoning: 0, cache: { read: 0, write: 0 } } } });
+`,
+  );
+  const adapter = (versionProbeTimeoutMs) =>
+    new CliAdapter('oc', {
+      ...CLI_PROFILES.opencode,
+      bin,
+      cwd: path.join(dir, 'ws'),
+      versionProbeTimeoutMs,
+      env: { HOME: testHome, XDG_CONFIG_HOME: path.join(testHome, '.config'), XDG_DATA_HOME: path.join(testHome, '.local', 'share') },
+    });
+  const ask = (a) => events(a.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'hi' }] }));
+  clearOpencodeVersionCache();
+  clearOpencodePreflightCache();
+  await assert.rejects(ask(adapter(200)), (e) => e.status === 502 && /unprobed\/unknown !== verifiedVersion 1\.19\.3/.test(e.message));
+  assert.equal(fs.existsSync(runRecord), false, 'a version not read in time never runs');
+  clearOpencodeVersionCache();
+  clearOpencodePreflightCache();
+  assert.equal(textOf(await ask(adapter(HANG_GUARD_MS))), 'PROBED_OK', 'given the time, the same --version admits the run');
+  assert.equal(adapter(undefined).versionProbeTimeoutMs, 15_000, 'the default');
+});
+
 test('opencode negative --version cache: caches failed or unrecognised --version probes briefly so repeated requests do not respawn --version, while still refusing every run', async () => {
   const { clearOpencodePreflightCache, clearOpencodeVersionCache } = await import('../src/cli-adapter.js');
 

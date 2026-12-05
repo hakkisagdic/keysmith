@@ -155,6 +155,7 @@ export class CliAdapter {
     this.allowUnverifiedVersion = !!cfg.allowUnverifiedVersion;
     this.versionCacheTtlMs = cfg.versionCacheTtlMs ?? OPENCODE_VERSION_TTL_MS;
     this.negativeVersionCacheTtlMs = cfg.negativeVersionCacheTtlMs ?? OPENCODE_NEGATIVE_VERSION_TTL_MS;
+    this.versionProbeTimeoutMs = cfg.versionProbeTimeoutMs ?? OPENCODE_VERSION_PROBE_TIMEOUT_MS;
     this.orgConfigCacheTtlMs = cfg.orgConfigCacheTtlMs ?? OPENCODE_ORG_CONFIG_TTL_MS;
     this.orgConfigFetchTimeoutMs = cfg.orgConfigFetchTimeoutMs ?? OPENCODE_ORG_CONFIG_TIMEOUT_MS;
     this.managedConfigDir = cfg.managedConfigDir ? expand(cfg.managedConfigDir) : null;
@@ -319,7 +320,7 @@ export class CliAdapter {
       return _versionInFlight.get(flightKey);
     }
     const p = (async () => {
-      const out = await this._spawn({ args: ['--version'], timeoutMs: 15_000 });
+      const out = await this._spawn({ args: ['--version'], timeoutMs: Number(this.versionProbeTimeoutMs ?? OPENCODE_VERSION_PROBE_TIMEOUT_MS) });
       let installed = null;
       if (out.code === 0) {
         const text = `${out.stdout || ''}\n${out.stderr || ''}`.trim();
@@ -1340,6 +1341,8 @@ const _versionCache = new Map();
 const _versionInFlight = new Map();
 const OPENCODE_VERSION_TTL_MS = 60_000;
 const OPENCODE_NEGATIVE_VERSION_TTL_MS = 5_000;
+// How long `--version` may take before the probe counts as failed (the preflight then fails closed).
+const OPENCODE_VERSION_PROBE_TIMEOUT_MS = 15_000;
 const OPENCODE_ORG_CONFIG_TTL_MS = 15_000;
 const OPENCODE_ORG_CONFIG_TIMEOUT_MS = 3_000;
 const _opencodeOrgConfigCache = new Map();
