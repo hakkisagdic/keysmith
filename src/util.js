@@ -160,13 +160,14 @@ export function keepMediaParts(msg, content) {
 }
 
 export class LlmError extends Error {
-  constructor(message, { status = 502, type = 'upstream_error', provider = null, retriable = false } = {}) {
+  constructor(message, { status = 502, type = 'upstream_error', provider = null, retriable = false, code = null } = {}) {
     super(message);
     this.name = 'LlmError';
     this.status = status;
     this.type = type;
     this.provider = provider;
     this.retriable = retriable;
+    if (code !== null) this.code = code;
   }
 }
 
