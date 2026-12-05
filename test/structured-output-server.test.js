@@ -381,16 +381,22 @@ test('Check 7: 2 MB non-JSON fails 502 in under 1s and invalid_output does not t
   });
   r.up.answer.bad = 'x'.repeat(2 * 1024 * 1024);
 
-  const t0 = performance.now();
+  // Client, gateway and upstream all run in this process, so its CPU time over the request is
+  // the refusal's whole cost; unlike the wall clock it does not grow with whatever else the
+  // machine runs (a whole suite at load 100 made it read 3 s). A wait or a retry would not
+  // show here, but a retry shows in the upstream's hits below (exactly one for this request).
+  const c0 = process.cpuUsage();
   const big = await r.post('/v1/chat/completions', {
     model: 'bad/m',
     messages: [{ role: 'user', content: 'big' }],
     response_format: { type: 'json_object' },
   });
-  const elapsed = performance.now() - t0;
+  const c = process.cpuUsage(c0);
+  const elapsed = (c.user + c.system) / 1000;
   assert.equal(big.status, 502);
   assert.equal(big.json.error.type, 'invalid_output');
-  assert.ok(elapsed < 1000, `2 MB refusal took ${elapsed}ms`);
+  assert.ok(elapsed < 1000, `2 MB refusal took ${elapsed}ms of CPU`);
+  assert.equal(r.up.hits.bad, 1, 'the 2 MB answer was asked for once: no retry');
 
   r.up.answer.bad = 'still not json';
   for (let i = 0; i < 3; i++) {

@@ -1,4 +1,4 @@
-/** QA (black box) for 20261117-saglayicilari-ac: K1-K7 against the real CLI, a real temporary Keychain item, a child gateway on its own port. */
+/** QA (black box) for 20261117-saglayicilari-ac: K1-K7 against the real CLI, a temporary item in a stand-in Keychain (never the login Keychain), a child gateway on its own port. */
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -16,15 +16,44 @@ const SVC = `keysmith-qa-${process.pid}-${Date.now()}`;
 const sha = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
 const hasSec = fs.existsSync(SEC);
 
-before(() => { if (hasSec) spawnSync(SEC, ['add-generic-password', '-s', SVC, '-a', 'keysmith', '-w', 'qa-dummy-value-not-a-key']); });
-after(() => { if (hasSec) spawnSync(SEC, ['delete-generic-password', '-s', SVC, '-a', 'keysmith'], { stdio: 'ignore' }); });
+// The Keychain these checks use is a stand-in, never the login Keychain: a `security` that
+// answers find-generic-password (-s, -a, -w) from one directory, one file per item, and that
+// keysmith is pointed at with KEYSMITH_SECURITY_BIN.
+let kc = null;
+before(() => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-qa-kc-'));
+  const items = path.join(dir, 'items');
+  fs.mkdirSync(items, { mode: 0o700 });
+  const bin = path.join(dir, 'security');
+  fs.writeFileSync(
+    bin,
+    [
+      '#!/bin/sh',
+      '[ "$1" = "find-generic-password" ] || exit 2',
+      'shift; s=; a=; w=0',
+      'while [ $# -gt 0 ]; do',
+      '  case "$1" in -s) s="$2"; shift ;; -a) a="$2"; shift ;; -w) w=1 ;; esac',
+      '  shift',
+      'done',
+      `f="${items}/$s@$a"`,
+      '[ -f "$f" ] || { echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2; exit 44; }',
+      '[ "$w" = 1 ] && cat "$f"',
+      'exit 0',
+      '',
+    ].join('\n'),
+    { mode: 0o700 },
+  );
+  fs.writeFileSync(path.join(items, `${SVC}@keysmith`), 'qa-dummy-value-not-a-key\n', { mode: 0o600 });
+  kc = { dir, bin };
+});
+after(() => { if (kc) fs.rmSync(kc.dir, { recursive: true, force: true }); });
 
 function env0(t, base) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-qa-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const config = path.join(home, 'config.json');
   fs.writeFileSync(config, JSON.stringify(base || { port: 8787, auth: { enabled: false, keys: [] }, adapters: { keep: { kind: 'http', baseUrl: 'http://x/v1', apiKey: '{env:X}' } }, aliases: { fast: ['keep/m'] } }, null, 2) + '\n', { mode: 0o600 });
-  const env = { ...process.env, KEYSMITH_CONFIG: config, KEYSMITH_DATA: path.join(home, 'data') };
+  const env = { ...process.env, KEYSMITH_CONFIG: config, KEYSMITH_DATA: path.join(home, 'data'), KEYSMITH_SECURITY_BIN: kc.bin };
   const run = (...a) => spawnSync(process.execPath, [CLI, ...a], { env, encoding: 'utf8' });
   return { home, config, env, run, cfg: () => JSON.parse(fs.readFileSync(config, 'utf8')), baks: () => fs.readdirSync(home).filter((f) => f.includes('.bak-')) };
 }
@@ -73,7 +102,7 @@ test('K3: unknown key and type error refused, file unchanged, known keys listed'
   assert.equal(sha(config), b);
 });
 
-test('K4/K5/K6: enable with a real temporary Keychain item, refuse a missing one, disable restores', { skip: !hasSec }, (t) => {
+test('K4/K5/K6: enable with a temporary Keychain item, refuse a missing one, disable restores', { skip: !hasSec }, (t) => {
   const { run, config, cfg, home } = env0(t);
   const orig = fs.readFileSync(config, 'utf8');
   const b = sha(config);
@@ -94,9 +123,11 @@ test('K4/K5/K6: enable with a real temporary Keychain item, refuse a missing one
   const cat = JSON.parse(fs.readFileSync(c.catalogue.replace(/^~/, os.homedir()), 'utf8'));
   assert.ok(cat.sources.some((s) => s.reach.keysmith === 'tokenrouter' && s.limits));
   assert.ok(!r.stdout.includes('qa-dummy-value'));
-  // the stored reference really resolves through the system tool (value never printed)
+  // the stored reference names the system tool, and its arguments, as stored, resolve the item
+  // (value never printed) — through the stand-in, so the login Keychain is never read
   const exec = c.adapters.tokenrouter.apiKey.slice(6, -1).split(' ');
-  const got = spawnSync(exec[0], exec.slice(1), { encoding: 'utf8' });
+  assert.equal(exec[0], SEC);
+  const got = spawnSync(kc.bin, exec.slice(1), { encoding: 'utf8' });
   assert.equal(got.stdout.trim(), 'qa-dummy-value-not-a-key');
 
   const off = run('source', 'disable', 'tokenrouter');

@@ -12,6 +12,7 @@ import { expand, resolveSecret } from './config.js';
 import { getProfile, SOURCE_FACTS } from './profiles.js';
 import { checkAdapter } from './gateway.js';
 import { backupFile, getPath, readRaw, setPath, unsetPath, writeJsonAtomic } from './config-edit.js';
+import { registerSecrets } from './redact.js';
 
 const SAFE = /^[A-Za-z0-9._:@\/-]+$/; // goes into a shell command line: no quoting needed, none possible
 const ID = /^[A-Za-z][A-Za-z0-9_-]*$/;
@@ -96,11 +97,17 @@ async function providerModels(baseUrl, key, override) {
   } catch { return null; }
 }
 
-/** The key's value, read the way the adapter will read it, for this one request. Never printed. */
+/**
+ * The key's value, read the way the adapter will read it, for this one request. Never printed:
+ * it is registered for redaction here, where it is read, so no text that quotes it back (a
+ * provider's error, a model list) depends on some earlier read having succeeded too.
+ */
 function keychainValue(service, account) {
   const bin = process.env.KEYSMITH_SECURITY_BIN || '/usr/bin/security';
   const r = spawnSync(bin, ['find-generic-password', '-s', service, '-a', account, '-w'], { encoding: 'utf8', timeout: 10_000 });
-  return r.status === 0 ? String(r.stdout || '').trim() : '';
+  const value = r.status === 0 ? String(r.stdout || '').trim() : '';
+  if (value) registerSecrets([value]);
+  return value;
 }
 
 export function sourceList(cfgFile) {

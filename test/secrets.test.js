@@ -49,7 +49,7 @@ function sandbox({ keys = [KEY], extra = {}, rawConfig = null } = {}) {
   else if (keys) fs.writeFileSync(config, JSON.stringify({ host: '127.0.0.1', port: 0, auth: { enabled: true, keys }, adapters: {}, ...extra }), { mode: 0o600 });
   const env = { ...process.env, HOME: home, KEYSMITH_CONFIG: config, KEYSMITH_DATA: data };
   for (const k of ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'KEYSMITH_VERBOSE']) delete env[k];
-  const run = (...args) => spawnSync(process.execPath, [CLI, ...args], { env, encoding: 'utf8', timeout: 20_000 });
+  const run = (...args) => spawnSync(process.execPath, [CLI, ...args], { env, encoding: 'utf8', timeout: GUARD_MS });
   return { home, config, data, env, run };
 }
 
@@ -63,7 +63,7 @@ function runAsync(sb, args) {
     const child = spawn(process.execPath, [CLI, ...args], { env: sb.env, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
-    const timer = setTimeout(() => child.kill('SIGKILL'), 20_000);
+    const timer = setTimeout(() => child.kill('SIGKILL'), GUARD_MS);
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (d) => { stdout += d; });
@@ -97,7 +97,11 @@ async function freePort() {
   return port;
 }
 
-async function waitFor(fn, ms = 10_000) {
+// Every bound below is a guard against a hang, not a claim about speed: a CLI that starts a
+// server, on a machine running a whole test suite at once, can take tens of seconds to start.
+const GUARD_MS = 120_000;
+
+async function waitFor(fn, ms = GUARD_MS) {
   const t0 = Date.now();
   while (Date.now() - t0 < ms) {
     try {
@@ -357,7 +361,7 @@ const hasScript = spawnSync('script', process.platform === 'darwin' ? ['-q', '/d
 
 const inTerminal = (sb, ...args) =>
   // stdin from /dev/null: BSD script(1) refuses a socket for stdin, and gives the child a pty either way.
-  spawnSync('script', scriptArgv([process.execPath, CLI, ...args]), { env: sb.env, encoding: 'utf8', timeout: 20_000, stdio: ['ignore', 'pipe', 'pipe'] });
+  spawnSync('script', scriptArgv([process.execPath, CLI, ...args]), { env: sb.env, encoding: 'utf8', timeout: GUARD_MS, stdio: ['ignore', 'pipe', 'pipe'] });
 
 test('key list --reveal in an interactive terminal shows the full key — that is its job', { skip: !hasScript && 'no script(1) to give the child a terminal' }, () => {
   const sb = sandbox();
@@ -600,7 +604,7 @@ test('cloudflared output is logged a whole line at a time: a key split across tw
 setTimeout(() => { process.stderr.write(${JSON.stringify(KEY.slice(17))} + ' registered\\n'); setTimeout(() => process.exit(0), 100); }, 300);`,
   );
   const sb = sandbox();
-  const r = spawnSync(process.execPath, [CLI, 'tunnel', 'run'], { env: { ...sb.env, KEYSMITH_VERBOSE: '1', PATH: `${dir}:${process.env.PATH}` }, encoding: 'utf8', timeout: 20_000 });
+  const r = spawnSync(process.execPath, [CLI, 'tunnel', 'run'], { env: { ...sb.env, KEYSMITH_VERBOSE: '1', PATH: `${dir}:${process.env.PATH}` }, encoding: 'utf8', timeout: GUARD_MS });
   assert.match(r.stdout, /INF token .* registered/);
   assertNoKey(r.stdout + r.stderr, KEY, 'tunnel log');
 });
@@ -626,7 +630,7 @@ test('installCrashHandlers: an uncaught error or unhandled rejection is reported
     ['uncaught exception', `setTimeout(() => { throw new Error('boom: ' + process.env.K); });`],
   ]) {
     const code = `import(${JSON.stringify(pathToFileURL(CLI).href)}).then((m) => { m.installCrashHandlers(); ${raise} });`;
-    const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { env: { ...process.env, K: KEY }, encoding: 'utf8', timeout: 20_000 });
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], { env: { ...process.env, K: KEY }, encoding: 'utf8', timeout: GUARD_MS });
     assert.equal(r.status, 1);
     assert.match(r.stderr, new RegExp(`^keysmith: ${what}: Error: boom: ks_`));
     assertNoKey(r.stderr, KEY, what);

@@ -65,7 +65,7 @@ function around(name, cli) {
     bin: STUB,
     cwd: path.join(dir, `ws-${name}`),
     toolMode: 'mcp',
-    bridge: { ...p.bridge, readyTimeoutMs: 10_000, toolResultTimeoutMs: 60_000 },
+    bridge: { ...p.bridge, readyTimeoutMs: 60_000, toolResultTimeoutMs: 60_000 },
     env: { STUB_CLI: cli, CLI_BRIDGE_LOG: path.join(dir, 'bridge.jsonl') },
     timeoutMs: 20_000,
     maxConcurrent: 8,

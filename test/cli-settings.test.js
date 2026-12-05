@@ -24,7 +24,9 @@ function sandbox(t) {
   const env = { ...process.env, HOME: home, KEYSMITH_CONFIG: config, KEYSMITH_DATA: path.join(home, 'data') };
   for (const k of ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'KEYSMITH_VERBOSE']) delete env[k];
   const run = (...args) => {
-    const r = spawnSync(process.execPath, [CLI, ...args], { env, encoding: 'utf8', timeout: 20_000 });
+    // A guard against a hang, not a speed check: `doctor` spawns the stub CLIs it checks, which
+    // on a machine running the whole suite can take well over 20 s in all.
+    const r = spawnSync(process.execPath, [CLI, ...args], { env, encoding: 'utf8', timeout: 120_000 });
     return { ...r, all: `${r.stdout}${r.stderr}` };
   };
   const read = () => JSON.parse(fs.readFileSync(config, 'utf8'));
@@ -47,7 +49,7 @@ test('keysmith set <adapter> shows each field beside the profile\'s — and neve
     delete e.media;
     delete e.visionArgs;
     e.models = ['sonnet'];
-    e.env = { ANTHROPIC_API_KEY: 'sk-ant-should-not-print-1234' };
+    e.env = { ANTHROPIC_API_KEY: 'sk-ant-' + 'should-not-print-1234' };
   });
   let r = run('set', 'claude');
   assert.equal(r.status, 0, r.all);

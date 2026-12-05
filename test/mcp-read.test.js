@@ -1181,6 +1181,8 @@ test('keysmith_test classifies timeout, unreachable, unauthorized, no_such_endpo
     else process.env.TEST_HEALTH_GENERIC_KEY = prevEnv;
   });
 
+  // The slow source never answers inside the probe's timeout; the others answer at once. The
+  // timeout is 5 s, not a fraction of one, so that "at once" holds on a loaded machine too.
   const srv = await startHealthServer(t, (req, res) => {
     if (req.url === '/slow/v1/models') {
       const timer = setTimeout(() => {
@@ -1188,7 +1190,7 @@ test('keysmith_test classifies timeout, unreachable, unauthorized, no_such_endpo
           res.writeHead(200);
           res.end('{}');
         } catch {}
-      }, 600);
+      }, 60_000);
       timer.unref?.();
       req.on('close', () => clearTimeout(timer));
       return;
@@ -1223,7 +1225,7 @@ test('keysmith_test classifies timeout, unreachable, unauthorized, no_such_endpo
     registry: reg,
     configFile: sb.configFile,
     dataDir: sb.dataDir,
-    context: { testTimeoutMs: 120 },
+    context: { testTimeoutMs: 5_000 },
     send: (m) => replies.push(m),
   });
 
@@ -1236,7 +1238,7 @@ test('keysmith_test classifies timeout, unreachable, unauthorized, no_such_endpo
   assert.equal(bySource.slow.status, 'timeout');
   assert.equal(bySource.slow.ok, false);
   assert.equal(bySource.slow.httpStatus, null);
-  assert.equal(bySource.slow.error, 'no answer in 0.12 s');
+  assert.equal(bySource.slow.error, 'no answer in 5 s');
 
   assert.equal(bySource.closed.status, 'unreachable');
   assert.equal(bySource.closed.httpStatus, null);
@@ -1275,7 +1277,7 @@ test('keysmith doctor shares health probe, distinguishes timeout/unreachable/aut
         try {
           res.writeHead(200).end('{}');
         } catch {}
-      }, 1500);
+      }, 60_000);
       timer.unref?.();
       req.on('close', () => clearTimeout(timer));
       return;
@@ -1307,7 +1309,8 @@ test('keysmith doctor shares health probe, distinguishes timeout/unreachable/aut
     KEYSMITH_DIR: sb.root,
     KEYSMITH_CONFIG: sb.configFile,
     KEYSMITH_DATA: sb.dataDir,
-    KEYSMITH_TEST_TIMEOUT_MS: '250',
+    // 5 s, so the sources that answer at once do so inside it on a loaded machine too.
+    KEYSMITH_TEST_TIMEOUT_MS: '5000',
     DOCTOR_PROBE_KEY: doctorKey,
   };
   const r = await runCliAsync(['doctor'], env);
@@ -1316,7 +1319,7 @@ test('keysmith doctor shares health probe, distinguishes timeout/unreachable/aut
   assert.match(r.stdout, /tokens\/verify/);
   assert.match(r.stdout, /auth_bad\s+unauthorized/);
   assert.match(r.stdout, /bad_health\s+no_such_endpoint/);
-  assert.match(r.stdout, /slow_api\s+timeout\s+no answer in 0\.25 s/);
+  assert.match(r.stdout, /slow_api\s+timeout\s+no answer in 5 s/);
   assert.match(r.stdout, /down_api\s+unreachable\s+ECONNREFUSED/);
   assert.equal(srv.requests.some((x) => x.method === 'POST' || x.url.includes('/chat/completions')), false, 'doctor must never POST or call completions');
   assert.equal(r.all.includes(doctorKey), false, 'doctor output must never contain secret key');

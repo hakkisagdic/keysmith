@@ -37,9 +37,9 @@ before(async () => {
       // EMULATE: opencode's own argv around a stub that answers from the fenced results.
       emu: { ...p('opencode'), bin: EMU, cwd: path.join(dir, 'ws-emu'), toolMode: 'emulate', env: { STUB_FORMAT: 'opencode', CLI_EMU_LOG: path.join(dir, 'emu.jsonl') }, timeoutMs: 20_000 },
       // The bridge on agy: one call per answer, the result into the same process.
-      agy: { ...p('agy'), bin: AGY, cwd: path.join(dir, 'ws-agy'), toolMode: 'mcp', bridge: { ...p('agy').bridge, mcpCacheDir: path.join(dir, 'mcp-cache'), readyTimeoutMs: 10_000 }, env: { AGY_BRIDGE_LOG: path.join(dir, 'agy.jsonl'), STUB_MCP_CACHE: path.join(dir, 'mcp-cache') }, timeoutMs: 20_000, maxConcurrent: 4 },
+      agy: { ...p('agy'), bin: AGY, cwd: path.join(dir, 'ws-agy'), toolMode: 'mcp', bridge: { ...p('agy').bridge, mcpCacheDir: path.join(dir, 'mcp-cache'), readyTimeoutMs: 60_000 }, env: { AGY_BRIDGE_LOG: path.join(dir, 'agy.jsonl'), STUB_MCP_CACHE: path.join(dir, 'mcp-cache') }, timeoutMs: 20_000, maxConcurrent: 4 },
       // The bridge on opencode: a step's calls in one answer.
-      oc: { ...p('opencode'), bin: OC, cwd: path.join(dir, 'ws-oc'), toolMode: 'mcp', bridge: { ...p('opencode').bridge, readyTimeoutMs: 10_000 }, env: { STUB_CLI: 'opencode', CLI_BRIDGE_LOG: path.join(dir, 'oc.jsonl') }, timeoutMs: 20_000, maxConcurrent: 4 },
+      oc: { ...p('opencode'), bin: OC, cwd: path.join(dir, 'ws-oc'), toolMode: 'mcp', bridge: { ...p('opencode').bridge, readyTimeoutMs: 60_000 }, env: { STUB_CLI: 'opencode', CLI_BRIDGE_LOG: path.join(dir, 'oc.jsonl') }, timeoutMs: 20_000, maxConcurrent: 4 },
     },
   };
   gateway = new Gateway(cfg, { log: (m) => log.push(m) });

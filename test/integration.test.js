@@ -77,7 +77,9 @@ before(async () => {
     adapters: {
       stub: { kind: 'cli', bin, args: ['-p', '{noSession}', ['--model', '{model}'], '{prompt}'], resumeArgs: ['-p', '--resume', '{session}', '{prompt}'], persistSessions: true, parser: 'cmd-ndjson', models: ['good', 'bad'], timeoutMs: 15_000 },
       other: { kind: 'cli', bin, args: ['-p', ['--model', '{model}'], '{prompt}'], parser: 'cmd-ndjson', models: ['good'], timeoutMs: 15_000 },
-      agyish: { kind: 'cli', bin: agyBin, args: ['-p', '{prompt}'], parser: 'agy-stream-json', models: ['m'], toolDenialRetry: 'RETRY: text only.', stopAtToolCall: true, timeoutMs: 20_000 },
+      // A retry needs MIN_RETRY_BUDGET_MS (15 s) of this budget left after the refused run: on a
+      // loaded machine that run alone can take seconds, so the budget is not what is tested here.
+      agyish: { kind: 'cli', bin: agyBin, args: ['-p', '{prompt}'], parser: 'agy-stream-json', models: ['m'], toolDenialRetry: 'RETRY: text only.', stopAtToolCall: true, timeoutMs: 120_000 },
       // Configured, but its credential is not in this environment: it must fail loudly.
       broken: { kind: 'http', wire: 'openai', baseUrl: 'http://127.0.0.1:1/v1', apiKey: '{env:KEYSMITH_TEST_ABSENT_KEY}' },
     },

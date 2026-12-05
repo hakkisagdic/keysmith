@@ -11,6 +11,9 @@
 
 ### Fixed
 
+- Register a Keychain key's value for redaction where `src/source.js` reads it (`keysmith_source_add`, `keysmith source add`), so a provider answer that quotes the key back stays redacted even when the earlier redaction read in `src/mcp-write.js` failed or timed out.
+- Let the opencode permission preflight in `src/cli-adapter.js` use the `--version` it has just probed when that probe's cache entry has already expired (`versionCacheTtlMs: 0`, or a TTL shorter than a loaded machine's probe-to-preflight gap), instead of refusing a verified opencode as "unprobed".
+- Make the test suite hold under heavy machine load: event-ordered stubs, hang guards that are not speed claims, CPU time for the two linear-time checks, and a stand-in Keychain for the black-box source checks (they no longer write to the login Keychain).
 - Hold a CLI parser's `done` event in `CliAdapter.complete` until after post-stream checks (`toolDenialRetry`, `stopAtToolCall`, and non-zero exit code) whenever no text has been emitted yet, so a CLI that exits non-zero before answering fails streamed requests (and records an `error` usage row) instead of ending as an empty successful stream.
 
 ## [0.1.2] - 2026-11-23

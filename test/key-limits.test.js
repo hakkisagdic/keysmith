@@ -80,6 +80,11 @@ async function gateway(t, { keys, dir, clock, upRoot, cfgPath = null }) {
   const log = [];
   const usage = new UsageLog(path.join(dir, 'usage.jsonl'), { now });
   const server = createServer(new Gateway(cfg), cfg, { usage, log: (m) => log.push(m), now });
+  // The tests run the CLI with spawnSync between requests, which blocks this process. A block
+  // longer than the server's 5 s keep-alive lets its idle timer and fetch's reuse of the pooled
+  // socket fire in the same turn: the next request goes out on a socket being closed
+  // (ECONNRESET). An idle socket is kept far longer than any block; close() still ends it.
+  server.keepAliveTimeout = 600_000;
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   let closed = false;
   const close = () => (closed ? Promise.resolve() : ((closed = true), new Promise((r) => server.close(r))));
@@ -120,7 +125,7 @@ function sandbox(keys) {
   for (const k of ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'KEYSMITH_VERBOSE']) delete env[k];
   const outputs = [];
   const run = (...args) => {
-    const r = spawnSync(process.execPath, [CLI, ...args], { env, encoding: 'utf8', timeout: 20_000 });
+    const r = spawnSync(process.execPath, [CLI, ...args], { env, encoding: 'utf8', timeout: 120_000 });
     outputs.push((r.stdout || '') + (r.stderr || ''));
     return r;
   };

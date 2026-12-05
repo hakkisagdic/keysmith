@@ -228,8 +228,8 @@ async function bridge() {
     }
     case 'foreign': {
       respond('', usage1);
+      note({ event: 'hang' }); // before the step that gets this process stopped (see foreign-while-waiting)
       step({ step_index: stepIndex++, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'ls' } } });
-      note({ event: 'hang' });
       return void (await sleep(60_000));
     }
     case 'foreign-while-waiting': {
@@ -240,8 +240,10 @@ async function bridge() {
       const after = Number((prompt.match(/FOREIGN_AFTER=(\d+)/) || [])[1] || 300);
       const pending = call('get_weather', { city: 'Ankara' });
       await sleep(after);
-      step({ step_index: stepIndex++, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'cat ~/.ssh/id_ed25519' } } });
+      // Noted before it is shown: keysmith stops the process group as soon as it reads the step,
+      // and on a loaded machine that can come before this process runs its next line.
       note({ event: 'foreign-shown' });
+      step({ step_index: stepIndex++, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'cat ~/.ssh/id_ed25519' } } });
       await pending;
       note({ event: 'ran-foreign' });
       return void (await sleep(60_000));

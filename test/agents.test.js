@@ -2779,6 +2779,54 @@ if (argv.length === 1 && argv[0] === '--version') {
   assert.equal(countLines(vanishProbes), 2, 'missing stat during probe was not cached');
 });
 
+test('opencode version probe: a version read by this preflight is used even when its cache entry is already gone (versionCacheTtlMs 0, or a TTL shorter than a loaded machine\'s probe-to-preflight gap)', async () => {
+  const { clearOpencodePreflightCache, clearOpencodeVersionCache } = await import('../src/cli-adapter.js');
+  clearOpencodeVersionCache();
+  clearOpencodePreflightCache();
+  const dir = tmp('opencode-version-fresh-probe');
+  const testHome = path.join(dir, 'test-home');
+  fs.mkdirSync(path.join(testHome, '.config', 'opencode'), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(testHome, '.local', 'share', 'opencode'), { recursive: true, mode: 0o700 });
+  const sidecar = path.join(dir, 'platform-version.txt');
+  const probes = path.join(dir, 'probes.log');
+  const runRecord = path.join(dir, 'run.json');
+  fs.writeFileSync(sidecar, '1.19.3\n');
+  const bin = nodeStub(
+    dir,
+    'opencode',
+    `const fs = require('node:fs');
+const argv = process.argv.slice(2);
+if (argv.length === 1 && argv[0] === '--version') {
+  fs.appendFileSync(${JSON.stringify(probes)}, '1\\n');
+  process.stdout.write(fs.readFileSync(${JSON.stringify(sidecar)}, 'utf8'));
+  process.exit(0);
+}
+fs.writeFileSync(${JSON.stringify(runRecord)}, JSON.stringify({ argv }));
+const line = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+line({ type: 'step_start', sessionID: 'ses_f', part: { type: 'step-start' } });
+line({ type: 'text', sessionID: 'ses_f', part: { id: 'prt_1', type: 'text', text: 'FRESH_OK' } });
+line({ type: 'step_finish', sessionID: 'ses_f', part: { type: 'step-finish', reason: 'stop', tokens: { total: 4, input: 2, output: 2, reasoning: 0, cache: { read: 0, write: 0 } } } });
+`,
+  );
+  const countLines = (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).length : 0);
+  const a = new CliAdapter('oc', {
+    ...CLI_PROFILES.opencode,
+    bin,
+    cwd: path.join(dir, 'ws'),
+    versionCacheTtlMs: 0,
+    env: { HOME: testHome, XDG_CONFIG_HOME: path.join(testHome, '.config'), XDG_DATA_HOME: path.join(testHome, '.local', 'share') },
+  });
+  const ask = (content) => events(a.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content }] }));
+  assert.equal(textOf(await ask('first')), 'FRESH_OK', 'the verified version, read by this request, admits the run');
+  assert.equal(textOf(await ask('second')), 'FRESH_OK');
+  assert.ok(countLines(probes) >= 2, 'nothing cached: every request read --version again');
+
+  fs.writeFileSync(sidecar, '1.19.4\n');
+  fs.rmSync(runRecord, { force: true });
+  await assert.rejects(ask('after upgrade'), (e) => e.status === 502 && /1\.19\.4 !== verifiedVersion 1\.19\.3/.test(e.message));
+  assert.equal(fs.existsSync(runRecord), false, 'the unverified version still never runs');
+});
+
 test('opencode negative --version cache: caches failed or unrecognised --version probes briefly so repeated requests do not respawn --version, while still refusing every run', async () => {
   const { clearOpencodePreflightCache, clearOpencodeVersionCache } = await import('../src/cli-adapter.js');
 

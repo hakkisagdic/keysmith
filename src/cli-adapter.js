@@ -329,6 +329,10 @@ export class CliAdapter {
       const postStatKey = getBinStatKey(binPath);
       // Missing stat or mid-probe binary replacement means "not cached".
       if (postStatKey && (!preStatKey || postStatKey === preStatKey)) {
+        // What this probe saw, for the preflight that asked for it: a TTL shorter than the time
+        // between the probe and the preflight reading it (a loaded machine) must not turn a
+        // version just read into "unprobed".
+        this._freshVersionProbe = { installed, statKey: postStatKey };
         const ttlMs = installed
           ? Number(this.versionCacheTtlMs ?? OPENCODE_VERSION_TTL_MS)
           : Number(this.negativeVersionCacheTtlMs ?? OPENCODE_NEGATIVE_VERSION_TTL_MS);
@@ -1926,11 +1930,14 @@ function evaluateOpencodePermission(permission, pattern, ruleset) {
   return { action: 'ask', permission, pattern: '*', source: 'opencode default (unmatched -> ask)', keyPath: `${permission}["*"]` };
 }
 
-function getOpencodeVersionInfo(adapter) {
+function getOpencodeVersionInfo(adapter, { fresh = null } = {}) {
   const binPath = which(adapter?.bin) || adapter?.bin || 'opencode';
   const cachedVer = readVersionCache(binPath);
   const binStat = cachedVer ? cachedVer.statKey : getBinStatKey(binPath);
-  const installed = cachedVer ? cachedVer.installed : null;
+  // A probe made by this very preflight counts even when its cache entry has already expired,
+  // as long as the binary on disk is still the one it probed.
+  const freshHit = !cachedVer && fresh && fresh.statKey && fresh.statKey === binStat ? fresh : null;
+  const installed = cachedVer ? cachedVer.installed : freshHit ? freshHit.installed : null;
   const expected =
     typeof adapter?.verifiedVersion === 'string' && adapter.verifiedVersion.trim()
       ? adapter.verifiedVersion.trim()
@@ -2450,7 +2457,7 @@ function inspectManagedSourceViolations(
  */
 export function resolveOpencodeEffectiveConfig(
   adapter,
-  { runCwd, childEnv = {}, mode = 'text', argv = null, preloadedOrgDb = null } = {},
+  { runCwd, childEnv = {}, mode = 'text', argv = null, preloadedOrgDb = null, freshVersion = null } = {},
 ) {
   const cwd = runCwd || adapter?.cwd || process.cwd();
   const home = childEnv.OPENCODE_TEST_HOME || childEnv.HOME || os.homedir();
@@ -2664,7 +2671,7 @@ export function resolveOpencodeEffectiveConfig(
     relevantEnv._allowUnverifiedVersion = true;
   }
 
-  const versionInfo = getOpencodeVersionInfo(adapter);
+  const versionInfo = getOpencodeVersionInfo(adapter, { fresh: freshVersion });
   const versionKey = versionInfo.versionKey;
 
   return {
@@ -3280,11 +3287,14 @@ export async function preflightOpencodePermissions(
     throw new LlmError(`adapter "${adapterId}": client disconnected`, { status: 499, provider: adapterId });
   }
   let probedVersionThisCall = false;
+  let freshVersion = null;
   if (probeVersion && typeof adapter?._probeInstalledVersion === 'function') {
     const binPath = which(adapter.bin);
     if (binPath && !readVersionCache(binPath)) {
       probedVersionThisCall = true;
+      adapter._freshVersionProbe = null;
       await raceWithAbortSignal(adapter._probeInstalledVersion(), signal, adapterId);
+      freshVersion = adapter._freshVersionProbe;
     }
   }
 
@@ -3308,7 +3318,7 @@ export async function preflightOpencodePermissions(
       )
       .digest('hex');
 
-  let ctx = resolveOpencodeEffectiveConfig(adapter, { runCwd, childEnv, mode, argv, preloadedOrgDb });
+  let ctx = resolveOpencodeEffectiveConfig(adapter, { runCwd, childEnv, mode, argv, preloadedOrgDb, freshVersion });
   let preCacheKey = computePreflightKey(ctx);
 
   if (_opencodePreflightCache.has(preCacheKey)) {
@@ -3347,14 +3357,16 @@ export async function preflightOpencodePermissions(
     if (binPath && (!cachedVer || cachedVer.installed !== null)) {
       const prevInstalled = ctx.versionInfo?.installed ?? null;
       const prevStat = ctx.versionInfo?.binStat ?? null;
+      adapter._freshVersionProbe = null;
       const freshInstalled = await raceWithAbortSignal(
         adapter._probeInstalledVersion({ force: true }),
         signal,
         adapterId,
       );
+      freshVersion = adapter._freshVersionProbe;
       const freshStat = getBinStatKey(binPath);
       if (freshInstalled !== prevInstalled || freshStat !== prevStat) {
-        ctx = resolveOpencodeEffectiveConfig(adapter, { runCwd, childEnv, mode, argv, preloadedOrgDb });
+        ctx = resolveOpencodeEffectiveConfig(adapter, { runCwd, childEnv, mode, argv, preloadedOrgDb, freshVersion });
         preCacheKey = computePreflightKey(ctx);
       }
     }

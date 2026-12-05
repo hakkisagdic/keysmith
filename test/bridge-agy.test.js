@@ -74,7 +74,10 @@ before(async () => {
       agy: agy('auto'),
       agym: agy('mcp', { maxSessions: 1 }),
       agy1: agy('auto', { maxSessions: 1 }),
-      agyt: agy('auto', { toolResultTimeoutMs: 400, readyTimeoutMs: 1_000 }),
+      // The two short clocks on separate adapters: a 1 s readyTimeoutMs on agyt would send its
+      // turn to EMULATE whenever a loaded machine takes longer than that to start agy's shim.
+      agyt: agy('auto', { toolResultTimeoutMs: 400 }),
+      agyr: agy('auto', { readyTimeoutMs: 1_000 }),
       agy2: agy('auto', { maxTurns: 2 }),
       agys: agy('auto', {}, { maxConcurrent: 1 }),
       // An env value spawn() refuses at once (a NUL): a CLI that cannot be started.
@@ -574,7 +577,7 @@ test('agy that cannot find the agent (rc=1), and one that never lists the tools:
 
   before = emuRuns().length;
   t = tag();
-  r = await post('/v1/chat/completions', { model: 'agyt/m', stream: true, tools: TOOLS, messages: [{ role: 'user', content: `Weather? SCENARIO=never-ready ${t}` }] });
+  r = await post('/v1/chat/completions', { model: 'agyr/m', stream: true, tools: TOOLS, messages: [{ role: 'user', content: `Weather? SCENARIO=never-ready ${t}` }] });
   assert.equal(r.status, 200, r.text);
   assert.ok(!r.text.includes('never-ready'));
   assert.deepEqual([lastRow().toolMode, lastRow().fallback], ['emulate', 'ready_timeout']);
