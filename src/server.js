@@ -20,6 +20,7 @@ import { loginPage, statusPage } from './status-page.js';
 import { redactSecrets, registerSecrets } from './redact.js';
 import { pickChatRelayFields, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
 import { toolPath } from './tools/router.js';
+import { isLocalOnlyAlias } from './config.js';
 import { failureOf, legMetaOf, scopeError } from './gateway.js';
 import { handleDecision, handleDecisionModels } from './decision-route.js';
 import { authEnabled, describeScope, hashKey, isKeyExpired, parseKeys, scopeWarnings, targetDecision } from './keys.js';
@@ -685,7 +686,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       } else {
         // A provider's "retry after N s" is for the client's backoff: pass it on.
         if (e?.retryAfter) res.setHeader('retry-after', String(e.retryAfter));
-        pendingErrBody = JSON.stringify(errorBody(message, e instanceof LlmError ? e.type : 'internal_error', status, errProvider, faceName));
+        const errCode = e instanceof LlmError ? (e.code ?? null) : null;
+        pendingErrBody = JSON.stringify(errorBody(message, e instanceof LlmError ? e.type : 'internal_error', status, errProvider, faceName, errCode));
       }
       if (meta && !meta.done) {
         // A tool engine that failed still spent its runs: the error says what, and which engine.
@@ -2604,17 +2606,20 @@ function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
   const face = rest.face !== undefined ? rest.face : faceFromRoute(route, rest.via);
   const bytesIn = rest.bytesIn !== undefined ? rest.bytesIn : (req?._bytesIn ?? 0);
   const bytesOut = rest.bytesOut !== undefined ? rest.bytesOut : (res?._bytesOut ?? 0);
-  const tag = rest.tag !== undefined ? rest.tag : parseTag(req?.headers?.['x-keysmith-tag']);
+  const isLocalOnly = Boolean(rest.model && isLocalOnlyAlias(cfg || gateway?.cfg, rest.model));
+  const tag = isLocalOnly ? 'local-only' : (rest.tag !== undefined ? rest.tag : parseTag(req?.headers?.['x-keysmith-tag']));
   const ownUsage = _ownUsage !== undefined ? _ownUsage : rest.usage;
   const costBasis = leg?.costBasis || null;
-  const cost = rest.cost || stampCost(rest, ownUsage, {
-    adapter,
-    upstreamModel,
-    kind,
-    costBasis,
-    pricing: cfg?.pricing,
-    gateway,
-  });
+  const cost = isLocalOnly
+    ? { usd: 0, basis: 'local' }
+    : (rest.cost || stampCost(rest, ownUsage, {
+      adapter,
+      upstreamModel,
+      kind,
+      costBasis,
+      pricing: cfg?.pricing,
+      gateway,
+    }));
 
   const virtualFields = v
     ? {

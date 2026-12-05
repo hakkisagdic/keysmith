@@ -245,3 +245,51 @@ export function saveConfig(cfg) {
   }
   return p;
 }
+
+const ownCfg = (obj, k) => !!obj && typeof obj === 'object' && typeof k === 'string' && Object.hasOwn(obj, k);
+
+/**
+ * The ordered leg targets configured for alias `name` (array or `{ legs, localOnly }`).
+ */
+export function aliasLegs(cfg, name) {
+  if (!ownCfg(cfg?.aliases, name)) return [];
+  const entry = cfg.aliases[name];
+  if (Array.isArray(entry)) return [...entry];
+  if (entry && typeof entry === 'object') {
+    if (Array.isArray(entry.legs)) return [...entry.legs];
+    if (Array.isArray(entry.targets)) return [...entry.targets];
+  }
+  return [];
+}
+
+/**
+ * Whether alias `name` is marked `localOnly: true` (in `cfg.aliasPolicy` or object alias entry).
+ */
+export function isLocalOnlyAlias(cfg, name) {
+  if (ownCfg(cfg?.aliasPolicy, name) && cfg.aliasPolicy[name]?.localOnly === true) return true;
+  if (ownCfg(cfg?.aliases, name)) {
+    const entry = cfg.aliases[name];
+    if (entry && typeof entry === 'object' && !Array.isArray(entry) && entry.localOnly === true) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether an alias is explicitly opted in to naming explicit-only (non-unsafeTools) legs via cfg.aliasPolicy.
+ */
+export function aliasAllowsExplicitOnly(cfg, name) {
+  if (ownCfg(cfg?.aliasPolicy, name) && cfg.aliasPolicy[name]?.allowExplicitOnly === true) return true;
+  if (ownCfg(cfg?.aliases, name)) {
+    const entry = cfg.aliases[name];
+    if (entry && typeof entry === 'object' && !Array.isArray(entry) && entry.allowExplicitOnly === true) return true;
+  }
+  return false;
+}
+
+/** Policy flags for alias `name`: `{ localOnly, allowExplicitOnly }`. */
+export function aliasPolicyOf(cfg, name) {
+  return {
+    localOnly: isLocalOnlyAlias(cfg, name),
+    allowExplicitOnly: aliasAllowsExplicitOnly(cfg, name),
+  };
+}

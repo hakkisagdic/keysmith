@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { HttpAdapter } from './http-adapter.js';
 import { CliAdapter, which } from './cli-adapter.js';
 import { LlmError, routeError, truncate } from './util.js';
-import { resolveSecret } from './config.js';
+import { aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, isLocalOnlyAlias, resolveSecret } from './config.js';
 import { headerSecrets, redactSecrets, registerSecrets } from './redact.js';
 import { ThoughtSignatures, limitsFrom } from './thought-signatures.js';
 import { adapterReach, aliasDecision, globCanStartWith, requestDecision, scopeText, virtualDecision } from './keys.js';
@@ -25,7 +25,7 @@ import {
   defaultLoadProbe,
   evaluateLoadGate,
   extractClassifierPrompt,
-  formatRouteExplain,
+  formatRouteExplain as formatVirtualRouteExplain,
   isFallthroughError,
   isLocalAdapter,
   matchVirtualRule,
@@ -36,9 +36,12 @@ import {
 
 export {
   LlmError,
+  aliasAllowsExplicitOnly,
+  aliasLegs,
+  aliasPolicyOf,
+  isLocalOnlyAlias,
   checkVirtualModel,
   validateVirtualModels,
-  formatRouteExplain,
   evaluateLoadGate,
   isLocalAdapter,
   parseClassifierLabel,
@@ -464,8 +467,9 @@ export class Gateway {
     }
     const aliases = this.cfg?.aliases || {};
     let target = requested;
-    if (own(aliases, requested) && Array.isArray(aliases[requested]) && aliases[requested].length) {
-      target = String(aliases[requested][0] || '');
+    if (own(aliases, requested)) {
+      const legs = aliasLegs(this.cfg, requested);
+      if (legs.length) target = String(legs[0] || '');
     }
     const slash = target.indexOf('/');
     const adapterId = slash < 0 ? target : target.slice(0, slash);
@@ -525,9 +529,11 @@ export class Gateway {
    */
   aliasIssuesFor(scope = null) {
     const out = {};
-    for (const [alias, targets] of Object.entries(this.cfg.aliases || {})) {
+    for (const alias of Object.keys(this.cfg.aliases || {})) {
       if (scope && !aliasDecision(scope, alias).ok) continue;
+      const targets = aliasLegs(this.cfg, alias);
       const allowExplicit = aliasAllowsExplicitOnly(this.cfg, alias);
+      const localOnly = isLocalOnlyAlias(this.cfg, alias);
       const problems = [];
       if (!Array.isArray(targets) || targets.length === 0) {
         problems.push('has no targets, so requesting it can only fail');
@@ -562,6 +568,13 @@ export class Gateway {
           if (adapter.unsafeTools || (adapter.explicitOnly && !allowExplicit)) {
             problems.push(`${leg}: ${keptOutOfAliases(adapterId, adapter)} — keysmith skips this leg`);
             continue;
+          }
+          if (localOnly) {
+            const chk = checkLocalOnlyLeg(this.cfg, leg, { adapters: this.adapters });
+            if (!chk.ok) {
+              problems.push(`${leg}: ${chk.reason} — local-only alias skips this leg`);
+              continue;
+            }
           }
           if (adapter.modelsOnly) {
             const declared = adapter._declared ?? adapter.declaredModels ?? null;
@@ -656,8 +669,8 @@ export class Gateway {
     }
     if (own(this.cfg.aliases, requested)) {
       // An alias it may name, with a leg it may run: what /v1/models lists for it.
-      const legs = this.cfg.aliases[requested];
-      return aliasDecision(scope, requested).ok && Array.isArray(legs) && legs.some((leg) => typeof leg === 'string' && leg && this.checkTarget(adapterOf(leg), modelOf(leg), scope).ok);
+      const legs = aliasLegs(this.cfg, requested);
+      return aliasDecision(scope, requested).ok && legs.some((leg) => typeof leg === 'string' && leg && this.checkTarget(adapterOf(leg), modelOf(leg), scope).ok);
     }
     return this.checkTarget(adapterOf(requested), modelOf(requested), scope).ok;
   }
@@ -673,11 +686,15 @@ export class Gateway {
    */
   aliasesFor(scope = null) {
     const aliases = this.cfg.aliases || {};
-    if (!scope) return aliases;
     const out = {};
-    for (const [alias, legs] of Object.entries(aliases)) {
-      if (!aliasDecision(scope, alias).ok) continue;
-      const usable = (Array.isArray(legs) ? legs : []).filter((leg) => typeof leg === 'string' && leg && this.checkTarget(adapterOf(leg), modelOf(leg), scope).ok);
+    for (const alias of Object.keys(aliases)) {
+      if (scope && !aliasDecision(scope, alias).ok) continue;
+      const legs = aliasLegs(this.cfg, alias);
+      if (!scope) {
+        out[alias] = legs;
+        continue;
+      }
+      const usable = legs.filter((leg) => typeof leg === 'string' && leg && this.checkTarget(adapterOf(leg), modelOf(leg), scope).ok);
       if (usable.length) out[alias] = usable;
     }
     return out;
@@ -844,7 +861,14 @@ export class Gateway {
         id: alias,
         object: 'model',
         owned_by: 'keysmith:alias',
-        keysmith: { adapter: 'alias', kind: 'alias', routes: targets, priority: -1, ...(issues[alias] ? { warnings: issues[alias] } : {}) },
+        keysmith: {
+          adapter: 'alias',
+          kind: 'alias',
+          routes: targets,
+          priority: -1,
+          ...(isLocalOnlyAlias(this.cfg, alias) ? { localOnly: true } : {}),
+          ...(issues[alias] ? { warnings: issues[alias] } : {}),
+        },
       });
     }
     // After the fetches above: `knownModels` can only check a dynamic catalogue once the
@@ -983,16 +1007,23 @@ export class Gateway {
       const d = aliasDecision(scope, requested);
       if (!d.ok) throw scopeError(d.reason, null);
     }
-    const chain = isAlias ? (Array.isArray(aliases[requested]) ? [...aliases[requested]] : []) : [requested];
-    if (isAlias && !chain.length) throw new LlmError(`alias "${requested}" has no legs`, { status: 503 });
+    const isLocalOnly = isAlias && isLocalOnlyAlias(this.cfg, requested);
+    const chain = isAlias ? aliasLegs(this.cfg, requested) : [requested];
+    if (isAlias && !chain.length) {
+      if (isLocalOnly) throw localOnlyNoLegError(requested, 'alias has no legs');
+      throw new LlmError(`alias "${requested}" has no legs`, { status: 503 });
+    }
     const out = [];
     const skipped = [];
+    const localOnlySkipped = [];
     let excluded = 0;
     let firstError = null;
     for (const entry of chain) {
       if (typeof entry !== 'string' || !entry) {
         // A hand-edited leg that is not `adapter/model` at all; aliasIssues names it.
-        firstError ??= new LlmError(`alias "${requested}" has an empty leg (${JSON.stringify(entry)})`, { status: 503 });
+        const emptyErr = new LlmError(`alias "${requested}" has an empty leg (${JSON.stringify(entry)})`, { status: 503 });
+        firstError ??= emptyErr;
+        if (isLocalOnly) localOnlySkipped.push({ target: String(entry ?? ''), reason: emptyErr.message });
         continue;
       }
       const slash = entry.indexOf('/');
@@ -1006,6 +1037,14 @@ export class Gateway {
           if (!isAlias) throw scopeError(d.reason, adapterId);
           skipped.push(entry);
           this.log(`alias "${requested}" skipped ${entry}: outside the requesting key's scope`);
+          continue;
+        }
+      }
+      if (isLocalOnly) {
+        const chk = checkLocalOnlyLeg(this.cfg, entry, { adapters: this.adapters });
+        if (!chk.ok) {
+          localOnlySkipped.push({ target: entry, reason: chk.reason });
+          this.log(`alias "${requested}" (localOnly) skipped ${entry}: ${chk.reason}`);
           continue;
         }
       }
@@ -1040,6 +1079,11 @@ export class Gateway {
       }
       if (err) {
         firstError ??= err;
+        if (isLocalOnly) {
+          localOnlySkipped.push({ target: entry, reason: err.message });
+          this.log(`alias "${requested}" (localOnly) skipped a dead leg: ${err.message}`);
+          continue;
+        }
         if (isAlias && chain.length > 1) {
           this.log(`alias "${requested}" skipped a dead leg: ${err.message}`);
           continue;
@@ -1056,11 +1100,19 @@ export class Gateway {
       if (skipped.length && !excluded) {
         throw scopeError(`alias "${requested}" has no leg this key may use: ${skipped.join(', ')} ${skipped.length > 1 ? 'are' : 'is'} outside its scope`, adapterOf(skipped[0]));
       }
+      if (isLocalOnly) {
+        const detail = localOnlySkipped.map((s) => `${s.target}: ${s.reason}`).join('; ') || firstError?.message || 'no local leg available';
+        throw localOnlyNoLegError(requested, detail);
+      }
       throw firstError || new LlmError(`every leg of "${requested}" has already refused this request`, { status: 502 });
     }
     // Declared order wins in an alias: you wrote the chain, you know which leg should
     // be tried first. `priority` only orders the flat model listing.
     out.skipped = skipped;
+    if (isLocalOnly) {
+      out.localOnly = true;
+      out.localOnlySkipped = localOnlySkipped;
+    }
     return out;
   }
 
@@ -1195,12 +1247,90 @@ export class Gateway {
   }
 
   /**
-   * Dry-run a virtual model routing decision (`keysmith route explain <virtualModel> "<prompt>"`)
+   * Dry-run a virtual model or alias routing decision (`keysmith route explain <vm|alias> "<prompt>"`)
    * without calling the target adapter/model.
    */
   async explainRoute(requested, prompt = '', { messages = null, scope = null, session = null, signal = null, hasTools = false } = {}) {
     const t0 = Date.now();
     const msgs = Array.isArray(messages) && messages.length ? messages : [{ role: 'user', content: String(prompt || '') }];
+    if (!this.isVirtualModel(requested) && own(this.cfg?.aliases, requested)) {
+      if (scope) {
+        const d = aliasDecision(scope, requested);
+        if (!d.ok) throw scopeError(d.reason, null);
+      }
+      const localOnly = isLocalOnlyAlias(this.cfg, requested);
+      const allowExplicit = aliasAllowsExplicitOnly(this.cfg, requested);
+      const targets = aliasLegs(this.cfg, requested);
+      const rawChain = [];
+      const skippedLegs = [];
+      const scopeSkipped = [];
+      for (const entry of targets) {
+        if (typeof entry !== 'string' || !entry) {
+          skippedLegs.push({ target: String(entry ?? ''), reason: 'empty leg' });
+          continue;
+        }
+        const slash = entry.indexOf('/');
+        const adapterId = slash < 0 ? entry : entry.slice(0, slash);
+        const modelName = slash < 0 ? '' : entry.slice(slash + 1);
+        if (scope) {
+          const d = this.checkTarget(adapterId, modelName, scope);
+          if (!d.ok) {
+            scopeSkipped.push(entry);
+            skippedLegs.push({ target: entry, reason: 'outside key scope' });
+            continue;
+          }
+        }
+        if (localOnly) {
+          const chk = checkLocalOnlyLeg(this.cfg, entry, { adapters: this.adapters });
+          if (!chk.ok) {
+            skippedLegs.push({ target: entry, reason: `non-local: ${chk.reason}` });
+            continue;
+          }
+        }
+        const adapter = this.adapters.get(adapterId);
+        if (!adapter) {
+          const why = this.loadError(adapterId);
+          skippedLegs.push({ target: entry, reason: why ? `load error: ${why}` : `no adapter named "${adapterId}"` });
+          continue;
+        }
+        if (adapter.disabled) {
+          skippedLegs.push({ target: entry, reason: `adapter "${adapterId}" is disabled` });
+          continue;
+        }
+        if (adapter.kind === 'decision') {
+          skippedLegs.push({ target: entry, reason: decisionChatReason(adapterId) });
+          continue;
+        }
+        if (adapter.unsafeTools || (adapter.explicitOnly && !allowExplicit)) {
+          skippedLegs.push({ target: entry, reason: keptOutOfAliases(adapterId, adapter) });
+          continue;
+        }
+        rawChain.push({ adapter, model: modelName || adapter.defaultModel || '', target: entry });
+      }
+      const { chain, skips: quotaSkips } = await this._quotaPass(requested, rawChain, false);
+      const latency = Math.max(0, Date.now() - t0);
+      const first = chain[0] || null;
+      const fallbacks = chain.slice(1).map((c) => c.target);
+      const promptText = extractClassifierPrompt(msgs, typeof prompt === 'string' ? prompt : '');
+      return {
+        kind: 'alias',
+        alias: requested,
+        localOnly,
+        prompt: promptText,
+        chosen: first?.target || null,
+        adapter: first?.adapter?.id || null,
+        model: first?.model || null,
+        candidates: chain.map((c) => c.target),
+        fallbacks,
+        skipped: skippedLegs.map((s) => `${s.target} (${s.reason})`),
+        skippedLegs,
+        ...(scopeSkipped.length ? { scopeSkipped } : {}),
+        ...(quotaSkips.length ? { quotaSkipped: quotaSkips.map((q) => ({ target: q.leg.target, reason: q.reason })) } : {}),
+        ...(localOnly && !chain.length ? { error: 'local_only_no_leg' } : {}),
+        latency,
+        dryRun: true,
+      };
+    }
     const routed = await this.routeVirtual(requested, {
       messages: msgs,
       prompt: typeof prompt === 'string' ? prompt : '',
@@ -1333,11 +1463,18 @@ export class Gateway {
       holdSpend: hold,
       virtualState,
       onVirtual,
+      localOnly: Boolean(chain.localOnly),
+      requestedModel: model,
       // The legs passed by without being asked (`{ target, reason, detail }`: one that cannot
       // carry the request's tools, one the credit guard holds back), for the usage row.
       skips: [],
       onSkip,
     };
+    if (Array.isArray(chain.localOnlySkipped)) {
+      for (const s of chain.localOnlySkipped) {
+        this._skipLeg(run, { target: s.target }, 'non_local', s.reason);
+      }
+    }
     for (const q of quotaSkips) this._skipLeg(run, q.leg, 'quota', q.reason);
     const args = { messages, maxTokens, maxCompletionTokens, maxOutputTokens, temperature, includeReasoning, signal, effort, harnessId, trace, structured: tools ? null : structured };
     try {
@@ -1479,6 +1616,13 @@ export class Gateway {
         }
         if (chain.length === 1) {
           const finalErr = lastError ? routeError(lastError, err) : err;
+          if (run.localOnly && !args.signal?.aborted && !finalErr?.scopeDenied) {
+            throw withLocalOnlyCause(
+              localOnlyNoLegError(run.requestedModel, finalErr?.message || 'local leg failed', { cause: finalErr }),
+              finalErr,
+              failed,
+            );
+          }
           throw failed?.length ? withFailedLegs(finalErr, failed) : finalErr;
         }
         lastError = routeError(lastError, err);
@@ -1491,6 +1635,13 @@ export class Gateway {
       run.onVirtual?.(snapshotVirtual(run.virtualState));
     }
     const finalErr = lastError || heldBack || new LlmError('no candidate in this route succeeded', { status: 502 });
+    if (run.localOnly && !args.signal?.aborted && !finalErr?.scopeDenied) {
+      throw withLocalOnlyCause(
+        localOnlyNoLegError(run.requestedModel, finalErr?.message || 'all local legs failed', { cause: finalErr }),
+        finalErr,
+        failed,
+      );
+    }
     throw failed?.length ? withFailedLegs(finalErr, failed) : finalErr;
   }
 
@@ -2077,7 +2228,16 @@ export class Gateway {
     // Every leg could take the tools, and each one refused. Running the route again as a plain
     // completion would ask the same upstream a second time, drop the tools without a word and turn
     // a 429 into a 502: answer with what the leg said instead.
-    if (!rest.length) throw lastError || heldBack || new LlmError(`every leg of "${requested}" has already refused this request`, { status: 502 });
+    if (!rest.length) {
+      const finalErr = lastError || heldBack || new LlmError(`every leg of "${requested}" has already refused this request`, { status: 502 });
+      if (run.localOnly && !args.signal?.aborted && !finalErr?.scopeDenied) {
+        throw withLocalOnlyCause(
+          localOnlyNoLegError(requested, finalErr?.message || 'all local legs failed', { cause: finalErr }),
+          finalErr,
+        );
+      }
+      throw finalErr;
+    }
     if (!textAllowed) {
       // tool_choice auto, and no leg that carries tools answered: the rest cannot carry them. A
       // plain completion from them would drop the tools without a word, and a client that offered
@@ -2412,9 +2572,150 @@ export function keptOutOfAliases(id, adapter) {
     : `adapter "${id}" is explicit-only: it answers a request that names it, never an alias leg`;
 }
 
-/** Whether an alias is explicitly opted in to naming explicit-only (non-unsafeTools) legs via cfg.aliasPolicy. */
-export function aliasAllowsExplicitOnly(cfg, alias) {
-  return !!(own(cfg?.aliasPolicy, alias) && cfg.aliasPolicy[alias]?.allowExplicitOnly === true);
+/** Whether `rawUrl` points to a loopback HTTP(S) host (`127.0.0.1`, `localhost`, or `::1`). */
+export function isLoopbackUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+  let u;
+  try {
+    u = new URL(rawUrl.trim());
+  } catch {
+    return false;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
+
+function hasNonZeroPriceRate(rate) {
+  if (!rate || typeof rate !== 'object') return false;
+  for (const field of ['input', 'output', 'cacheRead', 'cacheWrite', 'cacheWrite1h']) {
+    const n = Number(rate[field]);
+    if (Number.isFinite(n) && n > 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Validate whether `leg` (`<adapter>/<model>` or `<adapter>`) is strictly eligible for a
+ * `localOnly` alias:
+ *  - HTTP adapter only (CLI and decision adapters are rejected)
+ *  - `baseUrl` is a loopback address (`127.0.0.1`, `localhost`, `::1`)
+ *  - no API key configured (`apiKey` / `key`, `apiKeyEnv`, or secret header)
+ *  - zero cost in the pricing table (and no non-zero per-model pricing / paid costBasis)
+ * Returns `{ ok: true }` or `{ ok: false, reason }`.
+ */
+export function checkLocalOnlyLeg(cfg, leg, { adapters = null } = {}) {
+  if (typeof leg !== 'string' || !leg.trim() || /\s/.test(leg)) {
+    return { ok: false, reason: 'invalid leg target' };
+  }
+  const slash = leg.indexOf('/');
+  const adapterId = slash < 0 ? leg : leg.slice(0, slash);
+  const model = slash < 0 ? '' : leg.slice(slash + 1);
+  const raw = own(cfg?.adapters, adapterId) ? cfg.adapters[adapterId] : null;
+  const loaded = adapters?.get?.(adapterId) || null;
+  if (!raw && !loaded) {
+    return { ok: false, reason: `adapter "${adapterId}" is not configured (cannot verify local-only guarantee)` };
+  }
+  const kind = loaded?.kind || (raw ? kindOf(raw) : null);
+  if (kind === 'cli') {
+    return { ok: false, reason: `adapter "${adapterId}" is a CLI adapter (CLI adapters are not allowed in local-only aliases)` };
+  }
+  if (kind !== 'http') {
+    return { ok: false, reason: `adapter "${adapterId}" is a ${kind || 'non-http'} adapter (local-only legs must be HTTP adapters)` };
+  }
+  const baseUrl = loaded?.baseUrl || raw?.baseUrl || raw?.url || '';
+  if (!isLoopbackUrl(baseUrl)) {
+    return { ok: false, reason: `baseUrl "${baseUrl || '(missing)'}" is not a loopback address (expected 127.0.0.1, localhost, or ::1)` };
+  }
+  const rawKey = raw?._rawKeyRef ?? raw?.apiKey ?? raw?.key;
+  const hasRawKey = rawKey != null && rawKey !== false && rawKey !== '';
+  const hasLoadedKey = loaded?._apiKey != null && loaded._apiKey !== false && loaded._apiKey !== '';
+  const hasKeyEnv = Boolean((raw?.apiKeyEnv && String(raw.apiKeyEnv).trim()) || (loaded?.apiKeyEnv && String(loaded.apiKeyEnv).trim()));
+  const hasAuthHeader = headerSecrets(raw?.headers).length > 0 || headerSecrets(loaded?.headers).length > 0;
+  if (hasRawKey || hasLoadedKey || hasKeyEnv || hasAuthHeader) {
+    return { ok: false, reason: `adapter "${adapterId}" has an API key configured (local-only legs must not use an API key)` };
+  }
+  if (raw?.reportsCost === true || loaded?.reportsCost === true || raw?.costBasis === 'paid' || loaded?.costBasis === 'paid') {
+    return { ok: false, reason: `adapter "${adapterId}" reports paid usage (local-only legs must have 0 cost)` };
+  }
+  const effectiveModel = model || loaded?.defaultModel || raw?.defaultModel || '';
+  const mappedModel =
+    typeof loaded?.upstreamModel === 'function'
+      ? loaded.upstreamModel(effectiveModel)
+      : raw?.modelMap && effectiveModel && own(raw.modelMap, effectiveModel)
+        ? raw.modelMap[effectiveModel]
+        : effectiveModel;
+  const rawModelObj = Array.isArray(raw?.models)
+    ? raw.models.find((m) => m && typeof m === 'object' && m.id === effectiveModel)
+    : raw?.models && typeof raw.models === 'object' && effectiveModel && own(raw.models, effectiveModel)
+      ? raw.models[effectiveModel]
+      : null;
+  if (
+    rawModelObj?.free === false ||
+    hasNonZeroPriceRate(rawModelObj?.pricing) ||
+    Number(rawModelObj?.input) > 0 ||
+    Number(rawModelObj?.output) > 0
+  ) {
+    return { ok: false, reason: 'has non-zero price in pricing table (local-only legs must have 0 cost)' };
+  }
+  const rate = effectiveModel
+    ? matchPrice(cfg?.pricing, adapterId, effectiveModel, { upstreamModel: mappedModel || null, anyAdapter: false })
+    : null;
+  if (hasNonZeroPriceRate(rate)) {
+    return { ok: false, reason: 'has non-zero price in pricing table (local-only legs must have 0 cost)' };
+  }
+  return { ok: true };
+}
+
+/** Terminal 503 error when a `localOnly` alias has no working local leg. */
+export function localOnlyNoLegError(alias, detail = '', { cause = null } = {}) {
+  const suffix = detail ? ` (${truncate(detail, 240)})` : '';
+  const err = new LlmError(`local_only_no_leg: alias "${alias}" has no available local leg${suffix}`, {
+    status: 503,
+    type: 'local_only_no_leg',
+    code: 'local_only_no_leg',
+    provider: null,
+  });
+  if (cause) err.cause = cause;
+  return err;
+}
+
+function withLocalOnlyCause(localErr, cause, failed = null) {
+  if (cause && typeof cause === 'object') {
+    if (cause.usage && !localErr.usage) localErr.usage = cause.usage;
+    if (cause.leg && !localErr.leg) localErr.leg = cause.leg;
+    if (cause.upstreamId && !localErr.upstreamId) localErr.upstreamId = cause.upstreamId;
+    if (Array.isArray(cause.failedLegs) && !localErr.failedLegs) localErr.failedLegs = cause.failedLegs;
+  }
+  return failed?.length ? withFailedLegs(localErr, failed) : localErr;
+}
+
+/** Format the human-readable output of `keysmith route explain <virtualModel|alias> "<prompt>"`. */
+export function formatRouteExplain(explanation) {
+  if (explanation?.kind === 'alias' || explanation?.alias) {
+    const lines = [];
+    lines.push(`alias:         ${explanation.alias}`);
+    lines.push(`localOnly:     ${explanation.localOnly ? 'true' : 'false'}`);
+    lines.push(`prompt:        ${JSON.stringify(explanation.prompt ?? '')}`);
+    lines.push(`chosen:        ${explanation.chosen || '(none)'}`);
+    lines.push(`fallbacks:     ${explanation.fallbacks?.length ? explanation.fallbacks.join(' -> ') : '(none)'}`);
+    if (explanation.skippedLegs?.length) {
+      lines.push(`skipped:       ${explanation.skippedLegs.map((s) => `${s.target} (${s.reason})`).join('; ')}`);
+    } else if (explanation.skipped?.length) {
+      lines.push(`skipped:       ${explanation.skipped.join(', ')}`);
+    } else {
+      lines.push('skipped:       (none)');
+    }
+    if (explanation.quotaSkipped?.length) {
+      lines.push(`quotaSkipped:  ${explanation.quotaSkipped.map((q) => `${q.target} (${q.reason})`).join('; ')}`);
+    }
+    if (explanation.error) {
+      lines.push(`error:         ${explanation.error}`);
+    }
+    lines.push(`latency:       ${explanation.latency}ms (dry-run; target not called)`);
+    return lines.join('\n');
+  }
+  return formatVirtualRouteExplain(explanation);
 }
 
 /** `name` is an entry of `obj` itself, not something every object inherits (`constructor`, `toString`). */
