@@ -13,6 +13,7 @@ import path from 'node:path';
 import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
+import { HANG_GUARD_MS } from './run-cli.js';
 
 const KEY = 'ks_test_000000000000000000000000';
 
@@ -72,11 +73,12 @@ before(async () => {
     port: 0,
     auth: { enabled: true, keys: [KEY] },
     log: { usage: true, body: false },
-    limits: { maxConcurrent: 2, timeoutMs: 20_000 },
+    // Every timeoutMs here guards against a hang (test/run-cli.js); no test of this file times a run.
+    limits: { maxConcurrent: 2, timeoutMs: HANG_GUARD_MS },
     tunnel: { provider: 'cloudflared' },
     adapters: {
-      stub: { kind: 'cli', bin, args: ['-p', '{noSession}', ['--model', '{model}'], '{prompt}'], resumeArgs: ['-p', '--resume', '{session}', '{prompt}'], persistSessions: true, parser: 'cmd-ndjson', models: ['good', 'bad'], timeoutMs: 15_000 },
-      other: { kind: 'cli', bin, args: ['-p', ['--model', '{model}'], '{prompt}'], parser: 'cmd-ndjson', models: ['good'], timeoutMs: 15_000 },
+      stub: { kind: 'cli', bin, args: ['-p', '{noSession}', ['--model', '{model}'], '{prompt}'], resumeArgs: ['-p', '--resume', '{session}', '{prompt}'], persistSessions: true, parser: 'cmd-ndjson', models: ['good', 'bad'], timeoutMs: HANG_GUARD_MS },
+      other: { kind: 'cli', bin, args: ['-p', ['--model', '{model}'], '{prompt}'], parser: 'cmd-ndjson', models: ['good'], timeoutMs: HANG_GUARD_MS },
       // A retry needs MIN_RETRY_BUDGET_MS (15 s) of this budget left after the refused run: on a
       // loaded machine that run alone can take seconds, so the budget is not what is tested here.
       agyish: { kind: 'cli', bin: agyBin, args: ['-p', '{prompt}'], parser: 'agy-stream-json', models: ['m'], toolDenialRetry: 'RETRY: text only.', stopAtToolCall: true, timeoutMs: 120_000 },
