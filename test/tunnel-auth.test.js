@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { HANG_GUARD_MS } from './run-cli.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const KEY = 'ks_tunnelauthcase000111222333444555666';
@@ -60,7 +61,7 @@ function run(home, config, args, extraEnv = {}) {
   return spawnSync(process.execPath, [CLI, ...args], {
     env: baseEnv(home, config, extraEnv),
     encoding: 'utf8',
-    timeout: 20_000,
+    timeout: HANG_GUARD_MS,
   });
 }
 
@@ -185,7 +186,7 @@ async function waitUntil(fn, ms) {
   throw new Error(`timed out after ${ms}ms`);
 }
 
-test('serve with auth off, loopback host and no tunnel answers GET /v1/models', { timeout: 20_000 }, async (t) => {
+test('serve with auth off, loopback host and no tunnel answers GET /v1/models', { timeout: HANG_GUARD_MS }, async (t) => {
   const home = tempHome(t);
   const port = await freePort();
   const config = writeConfig(home, {
@@ -230,7 +231,8 @@ test('serve with auth off, loopback host and no tunnel answers GET /v1/models', 
         throw new Error(`serve exited ${child.exitCode ?? child.signalCode}\n${log}`);
       }
       return log.includes('listening on');
-    }, 10_000);
+      // How long serve takes to start is not checked here: a guard against a hang, under the test's own.
+    }, HANG_GUARD_MS / 2);
     const log = read();
     assert.match(log, new RegExp(`http://127\\.0\\.0\\.1:${port}/v1`));
     assert.equal(log.includes('refusing to start'), false);

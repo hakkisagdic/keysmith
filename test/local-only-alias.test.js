@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
+import { HANG_GUARD_MS } from './run-cli.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 
@@ -82,7 +83,7 @@ function makeCliSandbox(t, extra = {}) {
   const env = { ...process.env, HOME: root, KEYSMITH_CONFIG: config, KEYSMITH_DATA: data };
   for (const k of ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'KEYSMITH_VERBOSE']) delete env[k];
   const run = (...args) => {
-    const r = spawnSync(process.execPath, [CLI, ...args], { env, encoding: 'utf8', timeout: 20_000 });
+    const r = spawnSync(process.execPath, [CLI, ...args], { env, encoding: 'utf8', timeout: HANG_GUARD_MS });
     return { ...r, all: `${r.stdout}${r.stderr}` };
   };
   const read = () => JSON.parse(fs.readFileSync(config, 'utf8'));
@@ -376,7 +377,7 @@ test('K3: local-only alias requests write tag "local-only" and cost 0, readable 
   const cli = spawnSync(process.execPath, [CLI, 'usage', '--tail', '20', '--tag', 'local-only', '--format', 'json'], {
     env,
     encoding: 'utf8',
-    timeout: 20_000,
+    timeout: HANG_GUARD_MS,
   });
   assert.equal(cli.status, 0, cli.stderr);
   const report = JSON.parse(cli.stdout);

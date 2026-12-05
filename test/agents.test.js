@@ -25,6 +25,7 @@ import { CLI_PROFILES } from '../src/profiles.js';
 import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
+import { HANG_GUARD_MS } from './run-cli.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const KEY = 'ks_agents_00000000000000000000000';
@@ -1154,7 +1155,7 @@ function sandbox() {
   const env = { ...process.env, HOME: home, KEYSMITH_CONFIG: config, KEYSMITH_DATA: path.join(home, 'data'), KS_TEST_GOOGLE: 'AIza' + 'x'.repeat(35) };
   for (const k of ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'KEYSMITH_VERBOSE']) delete env[k];
   const run = (...args) => {
-    const r = spawnSync(process.execPath, [CLI, ...args], { env, encoding: 'utf8', timeout: 20_000 });
+    const r = spawnSync(process.execPath, [CLI, ...args], { env, encoding: 'utf8', timeout: HANG_GUARD_MS });
     return { ...r, all: `${r.stdout}${r.stderr}` };
   };
   const read = () => JSON.parse(fs.readFileSync(config, 'utf8'));
@@ -2071,7 +2072,7 @@ test('opencode lazy node:sqlite import: src/cli-adapter.js loads and non-opencod
     cwd: dir,
     stdio: ['ignore', 'pipe', 'pipe'],
     encoding: 'utf8',
-    timeout: 30_000,
+    timeout: HANG_GUARD_MS,
   });
   assert.equal(res.status, 0, `stdout=${res.stdout}\nstderr=${res.stderr}`);
   assert.match(res.stdout, /SIMULATION_PASSED/);
