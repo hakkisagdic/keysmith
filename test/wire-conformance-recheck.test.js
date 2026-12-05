@@ -381,7 +381,7 @@ for (const gen of GENERATIONS) {
         assert.equal(usageLog.tail(500).length, beforeRows, `${label()}: 401 must write no usage row`);
       });
 
-      test('streamed, a CLI that dies before a word: the client is told it failed', { todo: 'cli-adapter.js/server.js: a streamed face stops reading at the parser\'s `done`, so the exit-code check after the parse loop (CliAdapter.complete: "exited 1") never runs — the client gets an empty answer that ends normally (stop / end_turn / completed) with unknown usage, and the row is `ok`' }, async () => {
+      test('streamed, a CLI that dies before a word: the client is told it failed', async () => {
         const ai = mods[gen.ai];
         const run = await streamRun(ai, { model: make('dead/m'), prompt: `Hi ${tag()}`, providerOptions: providerOptions(face) });
         assert.ok(run.errors.length > 0, `${label()}: finish ${run.finish?.finishReason}, text ${JSON.stringify(run.text)}`);
