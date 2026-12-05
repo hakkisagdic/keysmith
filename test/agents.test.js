@@ -999,16 +999,18 @@ test('the gateway: a model named like something every object has is no alias and
 });
 
 test('JSON model listings: Kiro, oz and Codex shapes, hidden models left out', async () => {
+  // The shapes are checked, not how fast a node stub lists them: the listing's clock (30 s by default,
+  // which a stress run outlasted) only guards against a hang.
   const dir = tmp('jsonmodels');
   const kiro = nodeStub(dir, 'kirolist', `console.log(JSON.stringify({ models: [{ model_name: 'auto', description: 'Models chosen by task', model_id: 'auto', context_window_tokens: 1000000 }, { model_name: 'glm-5', description: 'GLM-5 model', model_id: 'glm-5', context_window_tokens: 200000 }] }));`);
   const oz = nodeStub(dir, 'ozlist', `console.log(JSON.stringify([{ id: 'auto' }, { id: 'gemini-4-argon' }]));`);
   const codex = nodeStub(dir, 'codexlist', `console.log(JSON.stringify({ models: [{ slug: 'gpt-6-sol', display_name: 'GPT-6-Sol', visibility: 'list' }, { slug: 'codex-auto-review', display_name: 'Codex Auto Review', visibility: 'hide' }] }));`);
-  assert.deepEqual(await new CliAdapter('k', { bin: kiro, modelsFrom: { args: [] } }).models(), [
+  assert.deepEqual(await new CliAdapter('k', { bin: kiro, modelsFrom: { args: [], timeoutMs: HANG_GUARD_MS } }).models(), [
     { id: 'auto', name: 'Models chosen by task', contextWindow: 1000000 },
     { id: 'glm-5', name: 'GLM-5 model', contextWindow: 200000 },
   ]);
-  assert.deepEqual(await new CliAdapter('o', { bin: oz, modelsFrom: { args: [], drop: ['auto'] } }).models(), [{ id: 'gemini-4-argon' }]);
-  assert.deepEqual(await new CliAdapter('c', { bin: codex, modelsFrom: { args: [] } }).models(), [{ id: 'gpt-6-sol', name: 'GPT-6-Sol' }]);
+  assert.deepEqual(await new CliAdapter('o', { bin: oz, modelsFrom: { args: [], drop: ['auto'], timeoutMs: HANG_GUARD_MS } }).models(), [{ id: 'gemini-4-argon' }]);
+  assert.deepEqual(await new CliAdapter('c', { bin: codex, modelsFrom: { args: [], timeoutMs: HANG_GUARD_MS } }).models(), [{ id: 'gpt-6-sol', name: 'GPT-6-Sol' }]);
 });
 
 /* --- explicit-only and tool-capable adapters never answer through an alias ---------------- */
