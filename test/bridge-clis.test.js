@@ -23,6 +23,7 @@ import { CLAUDE_BRIDGE_ARGS, CLAUDE_RESULT_CEILING, claudeDriver, codexDriver, o
 import { DRIVERS } from '../src/bridge/drivers.js';
 import { claudeStreamJson, codexJson } from '../src/parsers.js';
 import { holdTimer, waitFor } from './wait-for.js';
+import { HANG_GUARD_MS } from './run-cli.js';
 
 const STUB = fileURLToPath(new URL('./stubs/cli-bridge.mjs', import.meta.url));
 const GOLDEN = fileURLToPath(new URL('./fixtures/bridge-plans.json', import.meta.url));
@@ -40,7 +41,9 @@ function around(name, cli, { bridge = {}, ...extra } = {}) {
     bin: STUB,
     cwd: path.join(dir, `ws-${name}`),
     toolMode: 'mcp',
-    bridge: { ...p.bridge, readyTimeoutMs: 20_000, toolResultTimeoutMs: 60_000, ...bridge },
+    // readyTimeoutMs and timeoutMs guard against a hang (test/run-cli.js); the tests of a clock set
+    // their own (oct, cct), and toolResultTimeoutMs stays 60 s: Claude Code's own clock is read off it.
+    bridge: { ...p.bridge, readyTimeoutMs: HANG_GUARD_MS, toolResultTimeoutMs: 60_000, ...bridge },
     env: {
       STUB_CLI: cli,
       CLI_BRIDGE_LOG: path.join(dir, 'bridge.jsonl'),
@@ -48,7 +51,8 @@ function around(name, cli, { bridge = {}, ...extra } = {}) {
       XDG_CONFIG_HOME: path.join(home, '.config'),
       XDG_DATA_HOME: path.join(home, '.local', 'share'),
     },
-    timeoutMs: 30_000,
+    timeoutMs: HANG_GUARD_MS,
+    versionProbeTimeoutMs: HANG_GUARD_MS,
     maxConcurrent: 4,
     ...extra,
   };
