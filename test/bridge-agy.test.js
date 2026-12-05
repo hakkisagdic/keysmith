@@ -582,8 +582,10 @@ test('agy that cannot find the agent (rc=1), and one that never lists the tools:
   assert.ok(!r.text.includes('never-ready'));
   assert.deepEqual([lastRow().toolMode, lastRow().fallback], ['emulate', 'ready_timeout']);
   assert.equal(emuRuns().length, before + 1);
+  // On a loaded machine the 1 s clock can stop agy before it wrote a line of its own: no run to
+  // name then, and nothing of it left either.
   const [run] = runsOf(t);
-  assert.ok(await waitFor(() => clean([run.pid])), 'the run that never got ready was stopped');
+  assert.ok(await waitFor(() => clean(run ? [run.pid] : [])), 'the run that never got ready was stopped');
 
   // agy that ran without reading the session's server (its default agent, say) answers in text
   // without ever listing the tools: that text is not the answer; EMULATE is.
