@@ -45,6 +45,13 @@ after(() => {
   }
 });
 
+/**
+ * The opencode profile, its --version probe given a hang guard (test/run-cli.js) for a limit: on a
+ * loaded machine the 15 s default ran out, the preflight failed closed as "unprobed", and a test of
+ * something else saw that. The test of the limit itself sets its own.
+ */
+const OPENCODE = { ...CLI_PROFILES.opencode, versionProbeTimeoutMs: HANG_GUARD_MS };
+
 function tmp(prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `keysmith-${prefix}-`));
   cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -576,7 +583,7 @@ test('opencode adapter: the tool-less agent and opencode.json are in its workspa
   const dir = tmp('opencode');
   const { bin, record } = opencodeStub(dir);
   const ws = path.join(dir, 'workspaces', 'opencode');
-  const a = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: ws });
+  const a = new CliAdapter('oc', { ...OPENCODE, bin, cwd: ws });
   const savedPerm = process.env.OPENCODE_PERMISSION;
   const savedRogue = process.env.OPENCODE_ROGUE_VAR;
   process.env.OPENCODE_PERMISSION = '{"read":"allow"}';
@@ -636,7 +643,7 @@ test('opencode adapter: the tool-less agent and opencode.json are in its workspa
 test('opencode adapter: any tool call before text stops the run immediately (stopAtToolCall: always), verifies DeniedError vs RejectedError, and a tool call after text ends the answer; the free tier\'s refusal returns 502', async () => {
   const dir = tmp('opencode-tool');
   const { bin } = opencodeStub(dir);
-  const a = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: path.join(dir, 'ws') });
+  const a = new CliAdapter('oc', { ...OPENCODE, bin, cwd: path.join(dir, 'ws') });
   const savedPerm = process.env.OPENCODE_PERMISSION;
   process.env.OPENCODE_PERMISSION = '{"read":"allow"}';
   try {
@@ -705,7 +712,7 @@ test('opencode adapter: fails fast on stderr free-tier refusal (status 502) and 
   // The stderr fast path is told apart by its outcome (502, the refusal's text), not by a race with
   // the first-event timer: that timer and the run's clock only guard against a hang here. At 8 s a
   // loaded machine let the timer fire first.
-  const a = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: path.join(dir, 'ws'), firstEventTimeoutMs: HANG_GUARD_MS, timeoutMs: HANG_GUARD_MS });
+  const a = new CliAdapter('oc', { ...OPENCODE, bin, cwd: path.join(dir, 'ws'), firstEventTimeoutMs: HANG_GUARD_MS, timeoutMs: HANG_GUARD_MS });
 
   await assert.rejects(
     events(a.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'stderr-refusal' }] })),
@@ -713,7 +720,7 @@ test('opencode adapter: fails fast on stderr free-tier refusal (status 502) and 
   );
   // Ordered by outcome, not by the clock: status 502 with the refusal text is the stderr fast path; the first-event timer would give 504.
 
-  const aTimeout = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: path.join(dir, 'ws-timeout'), firstEventTimeoutMs: 400, timeoutMs: 15_000 });
+  const aTimeout = new CliAdapter('oc', { ...OPENCODE, bin, cwd: path.join(dir, 'ws-timeout'), firstEventTimeoutMs: 400, timeoutMs: 15_000 });
   await assert.rejects(
     events(aTimeout.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'silent-hang' }] })),
     (e) => e.status === 504 && /no first event after 400ms/i.test(e.message),
@@ -721,7 +728,7 @@ test('opencode adapter: fails fast on stderr free-tier refusal (status 502) and 
   // Ordered by outcome, not by the clock: 504 "no first event after 400ms" is the first-event timer, not the 15 s run timeout.
 
   // Default 45 s firstEventTimeoutMs is scoped to opencode/* (or model-less) runs; firstEventTimeoutMs: 0 disables it.
-  const aDefault = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: path.join(dir, 'ws-default') });
+  const aDefault = new CliAdapter('oc', { ...OPENCODE, bin, cwd: path.join(dir, 'ws-default') });
   assert.equal(aDefault.firstEventTimeoutMs, 45_000);
   assert.equal(aDefault._firstEventTimeoutScopedToFreeTier, true);
   aDefault.firstEventTimeoutMs = 100; // keep _firstEventTimeoutScopedToFreeTier = true with a 100ms window
@@ -732,7 +739,7 @@ test('opencode adapter: fails fast on stderr free-tier refusal (status 502) and 
     (e) => e.status === 504 && /no first event after 100ms/i.test(e.message),
     'opencode/* model is guarded by the default firstEventTimeoutMs',
   );
-  const aDisabled = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: path.join(dir, 'ws-disabled'), firstEventTimeoutMs: 0 });
+  const aDisabled = new CliAdapter('oc', { ...OPENCODE, bin, cwd: path.join(dir, 'ws-disabled'), firstEventTimeoutMs: 0 });
   assert.equal(aDisabled.firstEventTimeoutMs, null);
 });
 
@@ -775,7 +782,7 @@ test('opencode scope: scratch directory and forced stopAtToolCall "always" apply
   // 3. User adapter with `unsafeTools: true`: runs in its cwd, stopAtToolCall is not forced to "always".
   const unsafeWs = path.join(dir, 'unsafe-ws');
   const unsafeOc = new CliAdapter('oc-unsafe', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin,
     cwd: unsafeWs,
     unsafeTools: true,
@@ -795,7 +802,7 @@ test('opencode session resume: uses a stable per-session scratch directory deriv
   const ws = path.join(dir, 'ws');
   const gw = new Gateway({
     adapters: {
-      oc: { ...CLI_PROFILES.opencode, bin, cwd: ws },
+      oc: { ...OPENCODE, bin, cwd: ws },
     },
   });
 
@@ -878,7 +885,7 @@ test('opencode scratch security and concurrency: refuses pre-existing symlink, n
 
   // 5. Two concurrent requests on the same session share the per-session scratch directory without the first deleting it while the second runs.
   const ws = path.join(dir, 'conc-parent', 'ws');
-  const a = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: ws, maxConcurrent: 2 });
+  const a = new CliAdapter('oc', { ...OPENCODE, bin, cwd: ws, maxConcurrent: 2 });
   const [evtsSlow, evtsFast] = await Promise.all([
     events(a.complete({ model: 'm', sessionKey: 'shared-sess', messages: [{ role: 'user', content: 'hold-cwd' }] })),
     events(a.complete({ model: 'm', sessionKey: 'shared-sess', messages: [{ role: 'user', content: 'fast' }] })),
@@ -1424,7 +1431,7 @@ process.stdout.write('opencode/deepseek-v4.1-flash-free\\n');`,
 
   // verifiedVersion takes precedence over any version numbers in free-text provenance.
   const customProv = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: binMatch,
     cwd: path.join(dir, 'ws-custom-prov'),
     provenance: 'tested after foo 0.1.0 and bar 2.0.0 on opencode',
@@ -1432,7 +1439,7 @@ process.stdout.write('opencode/deepseek-v4.1-flash-free\\n');`,
   assert.equal(customProv.verifiedVersion, '1.19.3');
   assert.deepEqual(await customProv.checkVersion(), { installed: '1.19.3', expected: '1.19.3', warning: null });
 
-  const oldAdapter = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin: binMismatch, cwd: path.join(dir, 'ws-old') });
+  const oldAdapter = new CliAdapter('oc', { ...OPENCODE, bin: binMismatch, cwd: path.join(dir, 'ws-old') });
   const ver = await oldAdapter.checkVersion();
   assert.equal(ver.installed, '1.18.27');
   assert.equal(ver.expected, '1.19.3');
@@ -1446,8 +1453,8 @@ process.stdout.write('opencode/deepseek-v4.1-flash-free\\n');`,
   const gw = new Gateway(
     {
       adapters: {
-        oc: { ...CLI_PROFILES.opencode, bin: binMismatch, cwd: path.join(dir, 'ws-gw-old') },
-        oc2: { ...CLI_PROFILES.opencode, bin: binMatch, cwd: path.join(dir, 'ws-gw-ok') },
+        oc: { ...OPENCODE, bin: binMismatch, cwd: path.join(dir, 'ws-gw-old') },
+        oc2: { ...OPENCODE, bin: binMatch, cwd: path.join(dir, 'ws-gw-ok') },
       },
     },
     { log: (m) => logs.push(m) },
@@ -1466,8 +1473,8 @@ process.stdout.write('opencode/deepseek-v4.1-flash-free\\n');`,
 
   const sb = sandbox();
   const cfg = sb.read();
-  cfg.adapters.oc = { ...CLI_PROFILES.opencode, bin: binMismatch, cwd: path.join(dir, 'ws-doc-old'), models: ['opencode/deepseek-v4.1-flash-free'] };
-  cfg.adapters.oc2 = { ...CLI_PROFILES.opencode, bin: binMatch, cwd: path.join(dir, 'ws-doc-ok'), models: ['opencode/deepseek-v4.1-flash-free'] };
+  cfg.adapters.oc = { ...OPENCODE, bin: binMismatch, cwd: path.join(dir, 'ws-doc-old'), models: ['opencode/deepseek-v4.1-flash-free'] };
+  cfg.adapters.oc2 = { ...OPENCODE, bin: binMatch, cwd: path.join(dir, 'ws-doc-ok'), models: ['opencode/deepseek-v4.1-flash-free'] };
   sb.write(cfg);
   const doc = sb.run('doctor');
   assert.equal(doc.status, 0, doc.all);
@@ -1486,7 +1493,7 @@ test('opencode preflight: refuses inherited pattern-map allow and managed-config
   const { bin } = opencodeStub(dir);
   const ws = path.join(dir, 'workspaces', 'opencode');
   const a = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin,
     cwd: ws,
     managedConfigDir: managedDir,
@@ -1622,7 +1629,7 @@ test(
 
   const makeAdapter = () =>
     new CliAdapter('oc', {
-      ...CLI_PROFILES.opencode,
+      ...OPENCODE,
       bin,
       cwd: ws,
       env: {
@@ -1917,7 +1924,7 @@ test('opencode preflight managed-config redirect guard: adapter.managedConfigDir
   const { bin } = opencodeStub(dir);
   const ws = path.join(dir, 'workspaces', 'opencode');
   const a = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin,
     cwd: ws,
     managedConfigDir: cleanOverrideDir,
@@ -2091,7 +2098,7 @@ test('opencode preflight agent markdown frontmatter: refuses agent .md files wit
   const { bin } = opencodeStub(dir);
   const ws = path.join(dir, 'workspaces', 'opencode');
   const a = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin,
     cwd: ws,
     env: {
@@ -2174,7 +2181,7 @@ line({ type: 'step_finish', sessionID: 'ses_v', part: { type: 'step-finish', rea
   clearOpencodePreflightCache();
   const stub1193 = makeVersionedStub('oc-1193', '1.19.3\n');
   const ws1193 = path.join(dir, 'ws-1193');
-  const a1193 = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin: stub1193.binPath, cwd: ws1193, env: { ...baseEnv } });
+  const a1193 = new CliAdapter('oc', { ...OPENCODE, bin: stub1193.binPath, cwd: ws1193, env: { ...baseEnv } });
   a1193._ensureCwd();
   await assert.rejects(
     preflightOpencodePermissions(a1193, {
@@ -2193,7 +2200,7 @@ line({ type: 'step_finish', sessionID: 'ses_v', part: { type: 'step-finish', rea
   // 1b. Unknown/unparseable `--version` output on the real request path -> refused before spawning `opencode run`.
   const stubUnknown = makeVersionedStub('oc-unknown', 'opencode custom-dev-build\n');
   const aUnknown = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: stubUnknown.binPath,
     cwd: path.join(dir, 'ws-unknown'),
     env: { ...baseEnv },
@@ -2210,7 +2217,7 @@ line({ type: 'step_finish', sessionID: 'ses_v', part: { type: 'step-finish', rea
   // 2. Mismatched version 1.19.4 -> refused before spawning `opencode run` (both text and EMULATE).
   const stub1194 = makeVersionedStub('oc-1194', '1.19.4\n');
   const a1194 = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: stub1194.binPath,
     cwd: path.join(dir, 'ws-1194'),
     env: { ...baseEnv },
@@ -2232,7 +2239,7 @@ line({ type: 'step_finish', sessionID: 'ses_v', part: { type: 'step-finish', rea
   const gwRefuse = new Gateway({
     adapters: {
       oc: {
-        ...CLI_PROFILES.opencode,
+        ...OPENCODE,
         bin: stub1194.binPath,
         cwd: path.join(dir, 'ws-1194-gw'),
         env: { ...baseEnv },
@@ -2271,7 +2278,7 @@ line({ type: 'step_finish', sessionID: 'ses_v', part: { type: 'step-finish', rea
   const sb = sandbox();
   const sbCfg = sb.read();
   sbCfg.adapters.oc = {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: stub1194.binPath,
     cwd: path.join(dir, 'ws-override'),
     env: { ...baseEnv },
@@ -2385,7 +2392,7 @@ test(
     const gw = new Gateway({
       adapters: {
         oc: {
-          ...CLI_PROFILES.opencode,
+          ...OPENCODE,
           bin: ocBin,
           cwd: path.join(dir, 'ws-oc'),
           models: ['opencode/deepseek-v4.1-flash-free'],
@@ -2501,7 +2508,7 @@ test(
 
     // Brief TTL expiry re-fetches /api/config and catches a newly hostile org config.
     const shortTtlAdapter = new CliAdapter('oc', {
-      ...CLI_PROFILES.opencode,
+      ...OPENCODE,
       bin: ocBin,
       cwd: path.join(dir, 'ws-short-ttl'),
       orgConfigCacheTtlMs: 40,
@@ -2607,7 +2614,7 @@ line({ type: 'step_finish', sessionID: 'ses_up', part: { type: 'step-finish', re
   const stBefore = fs.statSync(fs.realpathSync(inplaceBin), { bigint: true });
 
   const aInplace = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: inplaceBin,
     cwd: path.join(dir, 'ws-inplace'),
     env: { ...baseEnv },
@@ -2655,7 +2662,7 @@ line({ type: 'step_finish', sessionID: 'ses_up', part: { type: 'step-finish', re
   fs.symlinkSync(target1193, symLink);
 
   const aSym = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: symLink,
     cwd: path.join(dir, 'ws-sym'),
     env: { ...baseEnv },
@@ -2704,7 +2711,7 @@ line({ type: 'step_finish', sessionID: 'ses_l', part: { type: 'step-finish', rea
 
   // 3a. Preflight cache miss triggers re-probe even before TTL expires.
   const aLauncherMiss = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: launcherBin,
     cwd: path.join(dir, 'ws-launcher-miss'),
     versionCacheTtlMs: 60_000,
@@ -2731,7 +2738,7 @@ line({ type: 'step_finish', sessionID: 'ses_l', part: { type: 'step-finish', rea
   clearOpencodePreflightCache();
   fs.writeFileSync(versionSidecar, '1.19.3\n');
   const aLauncherTtl = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: launcherBin,
     cwd: path.join(dir, 'ws-launcher-ttl'),
     versionCacheTtlMs: 45,
@@ -2770,7 +2777,7 @@ if (argv.length === 1 && argv[0] === '--version') {
   );
   fs.symlinkSync(vanishTarget, vanishLink);
   const aVanish = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: vanishLink,
     cwd: path.join(dir, 'ws-vanish'),
     env: { ...baseEnv },
@@ -2814,7 +2821,7 @@ line({ type: 'step_finish', sessionID: 'ses_f', part: { type: 'step-finish', rea
   );
   const countLines = (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).length : 0);
   const a = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin,
     cwd: path.join(dir, 'ws'),
     versionCacheTtlMs: 0,
@@ -2856,7 +2863,7 @@ line({ type: 'step_finish', sessionID: 'ses_p', part: { type: 'step-finish', rea
   );
   const adapter = (versionProbeTimeoutMs) =>
     new CliAdapter('oc', {
-      ...CLI_PROFILES.opencode,
+      ...OPENCODE,
       bin,
       cwd: path.join(dir, 'ws'),
       versionProbeTimeoutMs,
@@ -2909,7 +2916,7 @@ fs.writeFileSync(${JSON.stringify(unrecRunRecord)}, JSON.stringify({ argv }));
   );
 
   const aUnrec = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: unrecBin,
     cwd: path.join(dir, 'ws-unrec'),
     negativeVersionCacheTtlMs: 80,
@@ -2960,7 +2967,7 @@ fs.writeFileSync(${JSON.stringify(failRunRecord)}, JSON.stringify({ argv }));
   );
 
   const aFail = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: failBin,
     cwd: path.join(dir, 'ws-fail'),
     negativeVersionCacheTtlMs: 5_000,
