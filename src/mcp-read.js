@@ -224,6 +224,13 @@ function rawExecRef(raw) {
   return ref;
 }
 
+const DEFAULT_KEYCHAIN_TIMEOUT_MS = 10_000;
+
+function keychainTimeoutMs(ctx) {
+  const v = ctx?.keychainTimeoutMs;
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : DEFAULT_KEYCHAIN_TIMEOUT_MS;
+}
+
 async function checkKeychainExists(raw, ctx) {
   const parsed = parseKeychainExec(rawExecRef(raw));
   if (!parsed) return 'no';
@@ -233,8 +240,8 @@ async function checkKeychainExists(raw, ctx) {
   const bin = process.env.KEYSMITH_SECURITY_BIN || '/usr/bin/security';
   const args = ['find-generic-password', '-s', parsed.service, ...(parsed.account ? ['-a', parsed.account] : [])];
   try {
-    const r = spawnSync(bin, args, { stdio: 'ignore', timeout: 10_000 });
-    return r.status === 0 ? 'yes' : 'no';
+    const r = spawnSync(bin, args, { stdio: 'ignore', timeout: keychainTimeoutMs(ctx) });
+    return !r.error && r.status === 0 ? 'yes' : 'no';
   } catch {
     return 'no';
   }
@@ -560,7 +567,7 @@ async function handleSourceModels(args, ctx) {
   });
 }
 
-async function resolveHttpProbeKey(raw, ctx) {
+export async function resolveHttpProbeKey(raw, ctx) {
   const keyRefType = classifyKeyRef(raw);
   const kc = parseKeychainExec(rawExecRef(raw));
 
@@ -570,8 +577,10 @@ async function resolveHttpProbeKey(raw, ctx) {
       return { ok: false, status: 'missing_credentials', key: null };
     }
     if (typeof ctx?.keychainRead === 'function') {
-      const val = await ctx.keychainRead(kc.service, kc.account);
-      return val ? { ok: true, key: String(val).trim() } : { ok: false, status: 'missing_credentials', key: null };
+      const rawVal = await ctx.keychainRead(kc.service, kc.account);
+      const val = rawVal == null ? '' : String(rawVal).trim();
+      if (val) registerSecrets([val]);
+      return val ? { ok: true, key: val } : { ok: false, status: 'missing_credentials', key: null };
     }
     if (typeof ctx?.keychainHas === 'function') {
       // Tests injecting keychainHas without keychainRead must never invoke /usr/bin/security.
@@ -579,8 +588,10 @@ async function resolveHttpProbeKey(raw, ctx) {
     }
     const bin = process.env.KEYSMITH_SECURITY_BIN || '/usr/bin/security';
     const args = ['find-generic-password', '-s', kc.service, ...(kc.account ? ['-a', kc.account] : []), '-w'];
-    const r = spawnSync(bin, args, { encoding: 'utf8', timeout: 10_000 });
-    const val = r.status === 0 ? String(r.stdout || '').trim() : '';
+    const r = spawnSync(bin, args, { encoding: 'utf8', timeout: keychainTimeoutMs(ctx) });
+    const out = String(r.stdout || '').trim();
+    if (out) registerSecrets([out]);
+    const val = !r.error && r.status === 0 ? out : '';
     return val ? { ok: true, key: val } : { ok: false, status: 'missing_credentials', key: null };
   }
 
