@@ -476,6 +476,7 @@ test('K5: --local-only rejects known forwarding profile (harnessrouter), keeps l
   const hrRes = sb.run('alias', 'x', 'harnessrouter/m', '--local-only');
   assert.equal(hrRes.status, 3, hrRes.all);
   assert.match(hrRes.stderr, /forwarding profile/i);
+  assert.match(hrRes.stderr, /drop --local-only|local inference server/i, 'refusal names the next step');
   assert.match(hrRes.stderr, /first hop/i);
   assert.equal(sb.read().aliases.x, undefined);
 

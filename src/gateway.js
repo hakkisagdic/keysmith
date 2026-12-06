@@ -2634,7 +2634,7 @@ export function checkLocalOnlyLeg(cfg, leg, { adapters = null } = {}) {
       (profile && Object.entries(HTTP_PROFILES).find(([, p]) => p === profile)?.[0]) || adapterId;
     return {
       ok: false,
-      reason: `adapter "${adapterId}" is a known forwarding profile (${profileName}): a loopback address can relay to a remote paid provider (local-only checks the first hop only)`,
+      reason: `adapter "${adapterId}" is a known forwarding profile (${profileName}): a loopback address can relay to a remote paid provider (local-only checks the first hop only); point this leg at the local inference server itself (for example ollama or vllm on 127.0.0.1), or drop --local-only for this alias`,
     };
   }
   const rawKey = raw?._rawKeyRef ?? raw?.apiKey ?? raw?.key;
