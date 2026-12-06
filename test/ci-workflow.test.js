@@ -71,10 +71,10 @@ test('K1: ci.yml runs npm ci and then npm test', () => {
   assert.ok(ci < npmTest, 'npm ci before npm test');
 });
 
-test('K2: matrix is ubuntu-latest and macos-latest with Node 20 and 22', () => {
+test('K2: matrix is ubuntu-latest and macos-latest with Node 22 and 24', () => {
   const src = readWorkflow();
   assert.deepEqual([...flowList(src, 'os')].sort(), ['macos-latest', 'ubuntu-latest']);
-  assert.deepEqual([...flowList(src, 'node')].sort(), ['20', '22']);
+  assert.deepEqual([...flowList(src, 'node')].sort(), ['22', '24']);
   const lines = codeLines(src).join('\n');
   assert.match(lines, /runs-on:\s*\$\{\{\s*matrix\.os\s*\}\}/);
   assert.match(lines, /node-version:\s*\$\{\{\s*matrix\.node\s*\}\}/);
@@ -104,10 +104,10 @@ test('K4: the workflow matrix is the four OS and Node jobs, and macOS-only tests
   assert.equal(lines.includes('exclude:'), false);
   const jobs = flowList(src, 'os').flatMap((osName) => flowList(src, 'node').map((node) => `${osName} / ${node}`));
   assert.deepEqual([...jobs].sort(), [
-    'macos-latest / 20',
     'macos-latest / 22',
-    'ubuntu-latest / 20',
+    'macos-latest / 24',
     'ubuntu-latest / 22',
+    'ubuntu-latest / 24',
   ]);
 
   const qa = fs.readFileSync(path.join(root, 'test', 'cli-help-config.test.js'), 'utf8');

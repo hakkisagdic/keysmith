@@ -13,7 +13,7 @@ POST /v1/chat/completions   { "model": "evren/gpt-4.1", ... }            →  di
 POST /v1/chat/completions   { "model": "cheap", ... }                    →  alias chain, in order
 ```
 
-One config file, one port, one key. Zero dependencies — Node 20+ and nothing else.
+One config file, one port, one key. Zero dependencies — Node 22+ and nothing else.
 
 ```bash
 git clone https://github.com/hakkisagdic/keysmith.git && cd keysmith
@@ -1824,7 +1824,7 @@ npm test          # the suite: parsers, routing, key scopes, tool routing and EM
 node src/cli.js doctor --probe-models   # the truth about which models answer (spends quota)
 ```
 
-Every push runs `npm ci` then `npm test` on Ubuntu and macOS with Node 20 and 22 (`.github/workflows/ci.yml`).
+Every push runs `npm ci` then `npm test` on Ubuntu and macOS with Node 22 and 24 (`.github/workflows/ci.yml`).
 
 The integration suite spawns a stub script that prints Command-Code-shaped NDJSON, so
 spawning, parsing, SSE framing, session mapping and failover are covered without

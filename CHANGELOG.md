@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** drop Node 20 (end of life since April 2026): `engines.node` is now `>=22` in `package.json` and its `package-lock.json` root mirror, CI runs Node 22 and 24, and the README names Node 22+.
+
 ### Added
 
 - Add Gemini Live WebSocket relay (`GET /v1/live/gemini?model=<id>`) in `src/ws-relay.js`, `src/server.js`, `src/profiles.js` (`HTTP_PROFILES.google.live`), and `src/http-adapter.js` (`live`, `liveUrl` with loopback-only plain `ws://`): enforces direct loopback, Bearer/`x-api-key` auth (never query keys), key scopes and `perMinute`/`tokensPerDay`/`perDay` metering before upgrade, validates `setup.model` against `?model=` before opening the upstream socket, injects `x-goog-api-key` server-side with zero runtime dependencies and no WebSocket extensions, relays frames byte-for-byte, and records one usage row per session (`ok`, `client_gone`, `upstream_error`, `refused`) with `bytesIn`, `bytesOut`, and per-turn `usageMetadata` token counts.
