@@ -67,6 +67,12 @@ function makeCliSandbox(t, extra = {}) {
         baseUrl: 'http://127.0.0.1:19998/v1',
         apiKey: false,
       },
+      harnessrouter: {
+        kind: 'http',
+        wire: 'uhp',
+        baseUrl: 'http://127.0.0.1:8000/api/harness/v1',
+        apiKey: false,
+      },
       claude: {
         kind: 'cli',
         bin: 'claude',
@@ -452,4 +458,85 @@ test('K4: keysmith route explain shows localOnly and skipped legs without callin
   assert.deepEqual(parsed.fallbacks, ['local-router/m2']);
   assert.equal(parsed.skippedLegs.length, 2);
   assert.equal(hits, 0);
+});
+
+test('K5: --local-only rejects known forwarding profile (harnessrouter), keeps local-router & local inference profiles, and documents first-hop limit', async (t) => {
+  const sb = makeCliSandbox(t, {
+    adapters: {
+      ollama: { kind: 'http', wire: 'openai', baseUrl: 'http://127.0.0.1:11434/v1', apiKey: false },
+      lmstudio: { kind: 'http', wire: 'openai', baseUrl: 'http://127.0.0.1:1234/v1', apiKey: false },
+      llamacpp: { kind: 'http', wire: 'openai', baseUrl: 'http://127.0.0.1:8080/v1', apiKey: false },
+      vllm: { kind: 'http', wire: 'openai', baseUrl: 'http://127.0.0.1:8000/v1', apiKey: false },
+      'local-router': { kind: 'http', wire: 'openai', baseUrl: 'http://localhost:8080/v1', apiKey: false },
+      harnessrouter: { kind: 'http', wire: 'uhp', baseUrl: 'http://127.0.0.1:8000/api/harness/v1', apiKey: false },
+    },
+  });
+
+  // 1) Known forwarding profile (harnessrouter) -> exit 3, stderr names forwarding profile & first hop, config untouched
+  const hrRes = sb.run('alias', 'x', 'harnessrouter/m', '--local-only');
+  assert.equal(hrRes.status, 3, hrRes.all);
+  assert.match(hrRes.stderr, /forwarding profile/i);
+  assert.match(hrRes.stderr, /first hop/i);
+  assert.equal(sb.read().aliases.x, undefined);
+
+  // 2) Custom-named loopback router remains allowed -> exit 0
+  const lrRes = sb.run('alias', 'x', 'local-router/m', '--local-only');
+  assert.equal(lrRes.status, 0, lrRes.all);
+  assert.deepEqual(sb.read().aliases.x, ['local-router/m']);
+
+  // 3) Built-in local inference profiles remain allowed -> exit 0
+  const localRes = sb.run(
+    'alias',
+    'local-infer',
+    'ollama/m1',
+    'lmstudio/m2',
+    'llamacpp/m3',
+    'vllm/m4',
+    '--local-only',
+  );
+  assert.equal(localRes.status, 0, localRes.all);
+  assert.deepEqual(sb.read().aliases['local-infer'], ['ollama/m1', 'lmstudio/m2', 'llamacpp/m3', 'vllm/m4']);
+
+  // 4) Gateway runtime rejects hand-edited localOnly alias pointing to harnessrouter without hitting upstream
+  let hits = 0;
+  const fakeHr = await startFakeUpstream(t, (req, res) => {
+    hits++;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+  const gwCfg = {
+    host: '127.0.0.1',
+    port: 0,
+    auth: { enabled: false, keys: [] },
+    adapters: {
+      harnessrouter: { kind: 'http', wire: 'uhp', baseUrl: fakeHr.url, apiKey: false },
+    },
+    aliases: {
+      'hr-local': ['harnessrouter/m'],
+    },
+    aliasPolicy: {
+      'hr-local': { localOnly: true },
+    },
+  };
+  const gw = new Gateway(gwCfg, { log: () => {} });
+  assert.ok(
+    (gw.aliasIssues['hr-local'] || []).some((issue) => /forwarding profile/i.test(issue)),
+    `expected aliasIssues to flag forwarding profile, got ${JSON.stringify(gw.aliasIssues)}`,
+  );
+  const explained = await gw.explainRoute('hr-local', 'hello');
+  assert.equal(explained.chosen, null);
+  assert.equal(explained.error, 'local_only_no_leg');
+  assert.equal(explained.skippedLegs.length, 1);
+  assert.match(explained.skippedLegs[0].reason, /forwarding profile/i);
+  await assert.rejects(
+    () => gw.collect({ model: 'hr-local', messages: [{ role: 'user', content: 'hi' }] }),
+    (e) => e.status === 503 && e.code === 'local_only_no_leg',
+  );
+  assert.equal(hits, 0, 'gateway must never call a forwarding profile under localOnly');
+
+  // 5) README documents the first-hop boundary under "Local-only aliases"
+  const readme = fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  const sectionMatch = readme.match(/### Local-only aliases[^\n]*\n([\s\S]*?)(?:\n### |\n## |$)/);
+  assert.ok(sectionMatch, 'README.md must have a "Local-only aliases" section');
+  assert.match(sectionMatch[1], /first hop/);
 });

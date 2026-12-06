@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { HttpAdapter } from './http-adapter.js';
 import { CliAdapter, which } from './cli-adapter.js';
+import { HTTP_PROFILES, httpProfileFor } from './profiles.js';
 import { LlmError, routeError, truncate } from './util.js';
 import { aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, isLocalOnlyAlias, resolveSecret } from './config.js';
 import { headerSecrets, redactSecrets, registerSecrets } from './redact.js';
@@ -2596,9 +2597,10 @@ function hasNonZeroPriceRate(rate) {
 
 /**
  * Validate whether `leg` (`<adapter>/<model>` or `<adapter>`) is strictly eligible for a
- * `localOnly` alias:
+ * `localOnly` alias (first hop only):
  *  - HTTP adapter only (CLI and decision adapters are rejected)
  *  - `baseUrl` is a loopback address (`127.0.0.1`, `localhost`, `::1`)
+ *  - not a known forwarding profile (`relays: true`, e.g. `harnessrouter`)
  *  - no API key configured (`apiKey` / `key`, `apiKeyEnv`, or secret header)
  *  - zero cost in the pricing table (and no non-zero per-model pricing / paid costBasis)
  * Returns `{ ok: true }` or `{ ok: false, reason }`.
@@ -2625,6 +2627,15 @@ export function checkLocalOnlyLeg(cfg, leg, { adapters = null } = {}) {
   const baseUrl = loaded?.baseUrl || raw?.baseUrl || raw?.url || '';
   if (!isLoopbackUrl(baseUrl)) {
     return { ok: false, reason: `baseUrl "${baseUrl || '(missing)'}" is not a loopback address (expected 127.0.0.1, localhost, or ::1)` };
+  }
+  const profile = httpProfileFor(adapterId, raw || { baseUrl });
+  if (profile?.relays === true || raw?.relays === true) {
+    const profileName =
+      (profile && Object.entries(HTTP_PROFILES).find(([, p]) => p === profile)?.[0]) || adapterId;
+    return {
+      ok: false,
+      reason: `adapter "${adapterId}" is a known forwarding profile (${profileName}): a loopback address can relay to a remote paid provider (local-only checks the first hop only)`,
+    };
   }
   const rawKey = raw?._rawKeyRef ?? raw?.apiKey ?? raw?.key;
   const hasRawKey = rawKey != null && rawKey !== false && rawKey !== '';
