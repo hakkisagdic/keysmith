@@ -161,11 +161,16 @@ test('runKiroUsage: the adapter\'s binary, workspace and agent; a run past its t
     assert.ok(Date.now() - t0 >= 190, 'SIGKILL only after killAfterMs');
     // One that outlives SIGKILL too (a grandchild holding its pipes): settled anyway, never pinned.
     f = fake({ diesOn: null });
+    const tPin = Date.now();
     await assert.rejects(runKiroUsage({ id: 'kiro', bin: 'kiro-cli', cwd: ws }, { timeoutMs: 50, killAfterMs: 50, settleAfterMs: 50, spawnImpl: f.spawnImpl }), /^Error: timed out after 50 ms, and kiro-cli did not exit when stopped$/);
     assert.deepEqual(f.signals, ['SIGTERM', 'SIGKILL']);
+    // settled, never pinned: a pinned run never returns, so any finite bound catches it; 10 s leaves room for a loaded machine
+    assert.ok(Date.now() - tPin < 10_000);
     // A child that exits on SIGTERM gets no SIGKILL.
     f = fake({ diesOn: 'SIGTERM' });
     await assert.rejects(runKiroUsage({ id: 'kiro', bin: 'kiro-cli', cwd: ws }, { timeoutMs: 30, killAfterMs: 200, spawnImpl: f.spawnImpl }), /timed out after 30 ms/);
+    // wait past killAfterMs: the close on SIGTERM must have cleared the SIGKILL timer, not just run before it
+    await sleep(250);
     assert.deepEqual(f.signals, ['SIGTERM']);
     await assert.rejects(runKiroUsage({ id: 'kiro', bin: path.join(dir, 'missing') }), /not found/);
   } finally {
