@@ -1154,12 +1154,23 @@ test('in-memory spend checks do not read disk on the request path, stream lines 
   assert.equal(usage.spendFor({ adapter: 'claude-api' }), 2);
   assert.equal(usage.spendFor({ account: 'acct-main' }), 2);
 
-  // After seeding, checkSpendCap reads from memory only — no fs.openSync / fs.readFileSync on the request path
+  // After seeding, checkSpendCap reads from memory only — no fs.openSync / fs.readFileSync / fs.readSync on the request path
   let openCalls = 0;
+  let readCalls = 0;
   const origOpen = fs.openSync;
+  const origReadFile = fs.readFileSync;
+  const origRead = fs.readSync;
   fs.openSync = function (...args) {
     openCalls++;
     return origOpen.apply(this, args);
+  };
+  fs.readFileSync = function (...args) {
+    readCalls++;
+    return origReadFile.apply(this, args);
+  };
+  fs.readSync = function (...args) {
+    readCalls++;
+    return origRead.apply(this, args);
   };
   try {
     const t0 = performance.now();
@@ -1171,10 +1182,15 @@ test('in-memory spend checks do not read disk on the request path, stream lines 
       assert.equal(d, null);
     }
     const elapsed = performance.now() - t0;
-    assert.equal(openCalls, 0, 'checkSpendCap must not open or read files on the request path');
-    assert.ok(elapsed < 100, `500 spend cap checks took ${elapsed.toFixed(1)}ms`);
+    assert.equal(openCalls, 0, 'checkSpendCap must not open files on the request path');
+    assert.equal(readCalls, 0, 'checkSpendCap must not read files on the request path');
+    // The zero open/read counts are the property check; the wall-clock bound is a hang guard
+    // only, catching a hang or a per-check rescan of the 2000 seeded rows.
+    assert.ok(elapsed < 20000, `500 spend cap checks took ${elapsed.toFixed(1)}ms`);
   } finally {
     fs.openSync = origOpen;
+    fs.readFileSync = origReadFile;
+    fs.readSync = origRead;
   }
 
   // Recording a new metered row updates the in-memory spend immediately without re-reading the file

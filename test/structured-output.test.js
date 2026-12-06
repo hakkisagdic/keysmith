@@ -224,13 +224,28 @@ test('enforceStructuredOutput: validates json_object and json_schema via jsonsch
     },
   };
 
-  // Valid + ReDoS-safe pattern check finishes quickly
-  const t0 = performance.now();
-  const ok = enforceStructuredOutput(
-    JSON.stringify({ a: 2, role: 'SECRET_ROLE_ALPHA', tag: 'SECRET_CONST_VALUE', re: 'a'.repeat(40) + '!' }),
-    schemaSpec,
-  );
-  assert.ok(performance.now() - t0 < 50);
+  // Valid input with a ReDoS schema `pattern`: jsonschema.js must never run the pattern regex
+  let patternRuns = 0;
+  const origExec = RegExp.prototype.exec;
+  RegExp.prototype.exec = function (...args) {
+    if (this.source === '^(a+)+$') patternRuns++;
+    return origExec.apply(this, args);
+  };
+  let ok;
+  try {
+    // Control: prove the spy intercepts execution of the target pattern
+    assert.equal(new RegExp('^(a+)+$').test('a'), true);
+    assert.equal(patternRuns, 1);
+    patternRuns = 0;
+
+    ok = enforceStructuredOutput(
+      JSON.stringify({ a: 2, role: 'SECRET_ROLE_ALPHA', tag: 'SECRET_CONST_VALUE', re: 'a'.repeat(40) + '!' }),
+      schemaSpec,
+    );
+  } finally {
+    RegExp.prototype.exec = origExec;
+  }
+  assert.equal(patternRuns, 0, 'schema pattern regex must never be executed against model text');
   assert.equal(ok.ok, true);
   assert.equal(ok.healed, false);
 
