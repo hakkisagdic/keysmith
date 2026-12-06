@@ -9,8 +9,6 @@ import { GOOGLE_KEY_SHAPE, KEY_SHAPE } from './redact.js';
  * prompts. Secret values are never copied into errors or logs — callers receive `kind` names only.
  */
 
-export const SECRET_MODES = ['off', 'block', 'mask'];
-
 const SHAPES = [
   ['pem-private-key', /-----BEGIN (?:[A-Z0-9_-]{1,32} ){0,4}PRIVATE KEY-----/g],
   ['aws-access-key', /(?<![A-Za-z0-9])AKIA[A-Z0-9]{16}(?![A-Za-z0-9])/g],
@@ -53,7 +51,6 @@ export function findSecrets(text) {
 }
 
 export const PII_MODES = ['off', 'mask', 'block'];
-export const INJECTION_MODES = ['off', 'log', 'block'];
 export const PII_TYPES = ['national-id', 'iban', 'card', 'email', 'phone'];
 /** What `guard.pii` looks for when `types` is not given: phone numbers are opt-in. */
 export const PII_DEFAULT_TYPES = ['national-id', 'iban', 'card', 'email'];
