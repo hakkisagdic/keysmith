@@ -169,6 +169,16 @@ use each profile's cheap `GET` health path — such as Cloudflare's `/client/v4/
 with `healthPath` overriding the profile and `/models` as fallback — under a 15 s timeout,
 never reading response bodies or issuing paid chat calls.
 
+### Local-only aliases (`--local-only`)
+
+When an alias must never fall through to a paid or remote upstream, pass `--local-only` (`aliasPolicy.<name>.localOnly: true`):
+
+```bash
+keysmith alias local-triage ollama/<yerel-model> local-router/<yerel-model> --local-only
+```
+
+Every leg must be an HTTP adapter whose `baseUrl` is loopback (`127.0.0.1`, `localhost`, or `::1`), with no API key configured and zero cost in the price table (CLI adapters are rejected). Adding a non-local leg exits with code `3` and names the leg and reason; at request time, if no local leg answers, keysmith returns `503` with `local_only_no_leg` instead of falling through elsewhere. Every request on a `--local-only` alias is recorded with tag `local-only` and cost `0` (`keysmith usage --tail 20 --tag local-only`), and `keysmith route explain local-triage "<prompt>"` shows `localOnly` and any skipped legs without calling an upstream.
+
 A running gateway checks `config.json` on every request (`mtime`, `size`, `inode`) and picks up
 changes to `auth.keys` (added keys, revocations, scopes, `perDay`/`tokensPerDay`/`perMinute` caps,
 `expires`, and `disabled`), `promptCache` on running HTTP adapters, `creditGuardThreshold` on

@@ -228,8 +228,8 @@ async function bridge() {
     }
     case 'foreign': {
       respond('', usage1);
+      note({ event: 'hang' }); // before the step that gets this process stopped (see foreign-while-waiting)
       step({ step_index: stepIndex++, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'ls' } } });
-      note({ event: 'hang' });
       return void (await sleep(60_000));
     }
     case 'foreign-while-waiting': {
@@ -237,11 +237,17 @@ async function bridge() {
       // own — shows in the stream (FOREIGN_AFTER=<ms> in the prompt, 300 by default). Whatever
       // comes back for the first call is recorded (`result`), and so is "running" the second.
       respond('', usage1);
+      // FOREIGN_ON=<name> instead: it shows once the test creates <name> next to $AGY_BRIDGE_LOG,
+      // an order the test sets, not a race against the clock on a loaded machine.
       const after = Number((prompt.match(/FOREIGN_AFTER=(\d+)/) || [])[1] || 300);
+      const on = (prompt.match(/FOREIGN_ON=([A-Za-z0-9_-]+)/) || [])[1];
       const pending = call('get_weather', { city: 'Ankara' });
-      await sleep(after);
-      step({ step_index: stepIndex++, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'cat ~/.ssh/id_ed25519' } } });
+      if (on) while (!fs.existsSync(path.join(path.dirname(LOG), on))) await sleep(20);
+      else await sleep(after);
+      // Noted before it is shown: keysmith stops the process group as soon as it reads the step,
+      // and on a loaded machine that can come before this process runs its next line.
       note({ event: 'foreign-shown' });
+      step({ step_index: stepIndex++, state: 'ACTIVE', step_type: 'tool', tool_name: 'run_command', tool_info: { name: 'run_command', parameters: { CommandLine: 'cat ~/.ssh/id_ed25519' } } });
       await pending;
       note({ event: 'ran-foreign' });
       return void (await sleep(60_000));

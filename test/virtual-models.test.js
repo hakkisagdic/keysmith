@@ -23,8 +23,11 @@ import { loadConfig, validateVirtualModels } from '../src/config.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
 import { parseKeys } from '../src/keys.js';
+import { HANG_GUARD_MS } from './run-cli.js';
 
 const CLI_PATH = fileURLToPath(new URL('../src/cli.js', import.meta.url));
+/** The environment without a keysmith config of the user's (KEYSMITH_CONFIG wins over XDG_CONFIG_HOME). */
+const withoutKeysmithEnv = (env) => Object.fromEntries(Object.entries(env).filter(([k]) => !['KEYSMITH_CONFIG', 'KEYSMITH_VERBOSE', 'KEYSMITH_DATA'].includes(k)));
 const mint = () => 'ks_' + crypto.randomBytes(24).toString('base64url');
 
 /**
@@ -990,6 +993,10 @@ test('observability & explain: records {virtual, label, chosen, fallbacks, reaso
         virtualModels: {
           'auto/text': {
             classifier: 'clf-local/qwen3.8:8b',
+            // What is checked is the label the classifier gives and the route it picks, not how fast a
+            // spawned node stub answers: its clock is only a guard against a hang (test/run-cli.js). At
+            // 2500 ms (the default), and once at 15 s, a loaded machine let it lapse into `medium`.
+            classifierTimeoutMs: HANG_GUARD_MS,
             tiers: {
               simple: ['target-cli/haiku-4-5'],
               medium: ['target-cli/haiku-4-5'],
@@ -1006,12 +1013,12 @@ test('observability & explain: records {virtual, label, chosen, fallbacks, reaso
       [CLI_PATH, 'route', 'explain', 'auto/text', 'Architect a multi-region database'],
       {
         env: {
-          ...process.env,
+          ...withoutKeysmithEnv(process.env),
           XDG_CONFIG_HOME: path.join(tmpDir, 'config'),
           KEYSMITH_DATA: tmpDir,
         },
         encoding: 'utf8',
-        timeout: 15_000,
+        timeout: HANG_GUARD_MS,
       },
     );
     assert.equal(cliRun.status, 0, cliRun.stderr || cliRun.stdout);
@@ -1247,8 +1254,11 @@ test('classifier metering: the label returns at once, the reply is read on for i
   try {
     const usage = new UsageLog(path.join(tmpDir, 'usage.jsonl'));
     let mode = 'slow-tail';
-    // A classifier whose reply the test shapes: the label at once and its token counts 150 ms
-    // later (as a stream ends), a reply that never comes, or a refusal.
+    // A classifier whose reply the test shapes: the label at once and its token counts after the
+    // test releases `tailGate` (as a stream ends), a reply that never comes, or a refusal.
+    // The tail is released by an event, not a timer, so a loaded machine cannot reorder it.
+    let releaseTail;
+    const tailGate = new Promise((r) => { releaseTail = r; });
     const clf = {
       ...makeStubAdapter('clf', { models: ['tiny'] }),
       async *complete(opts) {
@@ -1256,7 +1266,7 @@ test('classifier metering: the label returns at once, the reply is read on for i
         if (mode === 'error') throw new Error('connection refused');
         if (mode === 'slow-tail') {
           yield { type: 'delta', text: 'simple' };
-          await new Promise((r) => setTimeout(r, 150));
+          await tailGate;
           yield { type: 'usage', usage: { input: 30, output: 1, cacheRead: 0, cacheWrite: 0 } };
           yield { type: 'done', finishReason: 'stop' };
           return;
@@ -1273,24 +1283,28 @@ test('classifier metering: the label returns at once, the reply is read on for i
       {
         adapters: { clf, copilot },
         virtualModels: {
-          'auto/text': { classifier: 'clf/tiny', classifierTimeoutMs: 300, tiers: { simple: ['copilot/s'], medium: ['copilot/m'], complex: ['copilot/c'] } },
+          // Long deadline: the label and the tail are ordered by `tailGate`, never by the clock.
+          'auto/text': { classifier: 'clf/tiny', classifierTimeoutMs: 15_000, tiers: { simple: ['copilot/s'], medium: ['copilot/m'], complex: ['copilot/c'] } },
+          // The one case that exercises the deadline itself.
+          'auto/hang': { classifier: 'clf/tiny', classifierTimeoutMs: 300, tiers: { simple: ['copilot/s'], medium: ['copilot/m'], complex: ['copilot/c'] } },
         },
       },
       { usage, loadProbe: () => ({ loadPerCore: 0.1, cores: 8, memoryPressure: 'normal' }) },
     );
     const rows = () => fs.readFileSync(path.join(tmpDir, 'usage.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
 
-    const t0 = Date.now();
+    // The tail is held back until the label has been returned: if `explainRoute` waited for the rest
+    // of the reply it would not resolve before the deadline and the label would not be `simple`.
     const fast = await gw.explainRoute('auto/text', 'What is a mebibyte?');
-    assert.equal(fast.label, 'simple');
-    assert.ok(Date.now() - t0 < 140, 'the label did not wait for the rest of the reply');
+    assert.equal(fast.label, 'simple', 'the label did not wait for the rest of the reply');
     assert.equal(fs.existsSync(path.join(tmpDir, 'usage.jsonl')) ? rows().length : 0, 0, 'the row waits for the token counts');
+    releaseTail();
     await gw.settleClassifierCalls();
     assert.equal(rows().length, 1);
     assert.deepEqual(rows()[0].usage, { input: 30, output: 1, cacheRead: 0, cacheWrite: 0 });
 
     mode = 'hang';
-    const slow = await gw.explainRoute('auto/text', 'A prompt the classifier never answers');
+    const slow = await gw.explainRoute('auto/hang', 'A prompt the classifier never answers');
     assert.match(slow.reason, /^classifier_timeout/);
     await gw.settleClassifierCalls();
     assert.equal(rows().length, 2);

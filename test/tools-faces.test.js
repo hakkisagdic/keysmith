@@ -23,6 +23,8 @@ const KEY = 'ks_' + crypto.randomBytes(24).toString('base64url');
 const ARG_SENTINEL = 'ARG-SENTINEL-' + crypto.randomBytes(6).toString('hex');
 const RESULT_SENTINEL = 'RESULT-SENTINEL-' + crypto.randomBytes(6).toString('hex');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** When a test sets it, fake/slow-call stays quiet until `quiet.promise` settles, instead of 400 ms. */
+let quiet = null;
 
 /* ---------------------------------------------------------------- the fake engine */
 
@@ -86,7 +88,7 @@ const SCRIPTS = {
     yield { type: 'error', message: 'agy exited 1 mid-answer' };
   },
   'slow-call': async function* () {
-    await sleep(400);
+    await (quiet ? quiet.promise : sleep(400));
     yield call('get_weather', { city: 'Ankara' });
     yield done('tool_calls');
   },
@@ -172,6 +174,32 @@ async function post(route, body) {
   return { status: res.status, headers: res.headers, text: await res.text() };
 }
 const chat = (model, extra = {}) => post('/v1/chat/completions', { model, messages: ASK, tools: TOOLS, ...extra });
+
+/**
+ * POST `body` to fake/slow-call's `route` and read the stream as it comes: the engine stays quiet
+ * until `frames(text so far)` reaches `n`. Ordered by what the client saw, not by the clock: on a
+ * loaded machine a 400 ms sleep and a 60 ms interval can come due in the same tick, and the
+ * interval then writes once. The 30 s timer is only a guard against a hang (frames that never
+ * come fail the count after it).
+ */
+async function quietUntil(route, body, frames, n = 2) {
+  let release;
+  quiet = { promise: new Promise((r) => (release = r)) };
+  const guard = setTimeout(() => release(), 30_000);
+  try {
+    const res = await fetch(base + route, { method: 'POST', headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const dec = new TextDecoder();
+    let text = '';
+    for await (const chunk of res.body) {
+      text += dec.decode(chunk, { stream: true });
+      if (frames(text) >= n) release();
+    }
+    return { status: res.status, text };
+  } finally {
+    clearTimeout(guard);
+    quiet = null;
+  }
+}
 const messages = (model, extra = {}) => post('/v1/messages', { model, max_tokens: 256, messages: ASK, tools: A_TOOLS, ...extra });
 
 /* ------------------------------------------------------------------- reading SSE */
@@ -491,17 +519,21 @@ test('tool limits: requests over keysmith\'s 4096 hard ceiling are refused count
   const ran = calls.length;
 
   // Hard count-only ceiling (4096): huge requests fail fast before tool specs are parsed or any leg runs.
+  // Each also names a tool it does not offer: read, its specs would be refused for that instead, so
+  // the count's message says the count came first (a clock said it before, and a loaded machine
+  // made the 40 000-tool upload alone take longer than its second).
+  const notOffered = { type: 'function', function: { name: 'not-offered' } };
+  const read = await ask({ tools: tools(3), tool_choice: notOffered });
+  assert.equal(read.status, 400, read.text);
+  assert.match(JSON.parse(read.text).error.message, /tool_choice "not-offered"/, 'under the ceiling the specs are read, and refused for the name');
   for (const [what, extra, n] of [
-    ['functions', { functions: fns(40_000) }, 40_000],
-    ['tools', { tools: tools(30_000) }, 30_000],
-    ['tools 4097', { tools: tools(4097) }, 4097],
-    ['tools+functions 4097', { tools: tools(4000), functions: fns(97, 4000) }, 4097],
+    ['functions', { functions: fns(40_000), function_call: { name: 'not-offered' } }, 40_000],
+    ['tools', { tools: tools(30_000), tool_choice: notOffered }, 30_000],
+    ['tools 4097', { tools: tools(4097), tool_choice: notOffered }, 4097],
+    ['tools+functions 4097', { tools: tools(4000), functions: fns(97, 4000), tool_choice: notOffered }, 4097],
   ]) {
-    const t0 = performance.now();
     const r = await ask(extra);
-    const ms = performance.now() - t0;
     assert.equal(r.status, 400, `${what}: ${r.text.slice(0, 200)}`);
-    assert.ok(ms < 1000, `${what}: ${n} tools answered in ${ms.toFixed(0)} ms`);
     const err = JSON.parse(r.text).error;
     assert.equal(err.type, 'invalid_request_error');
     const said = `this request offers ${n} tools; keysmith accepts at most 4096 tools per request`;
@@ -875,10 +907,10 @@ test('OpenaiChatStream.finish with an error: the error chunk and [DONE] in place
 });
 
 test('keepalive on the wire: while an engine is quiet the stream gets SSE comments (OpenAI) and ping events (Anthropic)', async () => {
-  const o = await chat('fake/slow-call', { stream: true });
+  const o = await quietUntil('/v1/chat/completions', { model: 'fake/slow-call', messages: ASK, tools: TOOLS, stream: true }, (text) => (text.match(/^: keepalive$/gm) || []).length);
   assert.ok((o.text.match(/^: keepalive$/gm) || []).length >= 2, o.text);
   assert.equal(openaiAccumulate(sse(o.text)).message.tool_calls.length, 1, 'and the answer is whole');
-  const a = await messages('fake/slow-call', { stream: true });
+  const a = await quietUntil('/v1/messages', { model: 'fake/slow-call', max_tokens: 256, messages: ASK, tools: A_TOOLS, stream: true }, (text) => (text.match(/^event: ping$/gm) || []).length);
   const events = sse(a.text);
   const firstBlock = events.findIndex((e) => e.event === 'content_block_start');
   assert.ok(events.slice(0, firstBlock).filter((e) => e.event === 'ping').length >= 2, a.text);

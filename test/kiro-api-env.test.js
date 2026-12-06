@@ -9,7 +9,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Gateway } from '../src/gateway.js';
 import { CliAdapter } from '../src/cli-adapter.js';
@@ -18,12 +17,12 @@ import { UsageLog } from '../src/usage.js';
 import { runKiroUsage, parseKiroUsage } from '../src/credit-guard.js';
 import { redactSecrets } from '../src/redact.js';
 import { CLI_PROFILES } from '../src/profiles.js';
+import { HANG_GUARD_MS } from './run-cli.js';
 
 const STUB = fileURLToPath(new URL('./stubs/kiro-env-stub.mjs', import.meta.url));
 const GW_KEY = 'ks_' + crypto.randomBytes(24).toString('base64url');
 const SECRET = 'kiro-test-' + crypto.randomBytes(12).toString('hex');
 const SERVICE = 'keysmith-test-' + crypto.randomBytes(6).toString('hex');
-const keychain = process.platform === 'darwin';
 
 let dir, expectFile, logFile, server, base, gateway, usageLog, cfg;
 const logs = [];
@@ -53,15 +52,19 @@ before(async () => {
   fs.writeFileSync(expectFile, SECRET);
   const keyFile = path.join(dir, 'key.txt');
   fs.writeFileSync(keyFile, SECRET + '\n');
-  if (keychain) {
-    const r = spawnSync('security', ['add-generic-password', '-a', 'keysmith-test', '-s', SERVICE, '-w', SECRET]);
-    assert.equal(r.status, 0, 'a throwaway Keychain item is made');
-  }
+  // The {exec:…} reference a Keychain user writes, run against a stand-in for security(1): the
+  // test reads the reference at spawn time, and never touches the login Keychain.
+  const security = path.join(dir, 'security');
+  fs.writeFileSync(
+    security,
+    `#!/bin/sh\nif [ "$1" = find-generic-password ] && [ "$2" = -s ] && [ "$3" = "${SERVICE}" ] && [ "$4" = -w ]; then cat "${keyFile}"; exit 0; fi\necho "security: The specified item could not be found in the keychain." >&2\nexit 44\n`,
+    { mode: 0o700 },
+  );
   REFS.file.KIRO_API_KEY = `{file:${keyFile}}`;
   cfg = {
     auth: { enabled: true, keys: [GW_KEY] },
     adapters: {
-      'kiro-ref': kiroApi('kiro-ref', { KIRO_API_KEY: keychain ? `{exec:security find-generic-password -s ${SERVICE} -w}` : REFS.file.KIRO_API_KEY }),
+      'kiro-ref': kiroApi('kiro-ref', { KIRO_API_KEY: `{exec:${security} find-generic-password -s ${SERVICE} -w}` }),
       'kiro-file': kiroApi('kiro-file', REFS.file),
       'kiro-literal': kiroApi('kiro-literal', { KIRO_API_KEY: SECRET }),
       'kiro-missing': kiroApi('kiro-missing', { KIRO_API_KEY: '{exec:echo SENTINEL_OUTPUT_7Q; exit 3}' }),
@@ -79,7 +82,6 @@ before(async () => {
 after(async () => {
   await gateway.close();
   await new Promise((r) => server.close(r));
-  if (keychain) spawnSync('security', ['delete-generic-password', '-s', SERVICE]);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -130,12 +132,16 @@ test('an unresolved reference fails the run naming the variable, never a value o
 test('the credit guard\'s /usage run gets the same env', async () => {
   const before = stubRuns().length;
   const adapter = gateway.adapters.get('kiro-ref');
-  const out = await runKiroUsage(adapter);
+  // What the run is given, not how fast the stub answers: no stall clock, and the run's own
+  // timeout only as a guard against a hang (test/run-cli.js) — a loaded machine can keep a node
+  // stub quiet past the 10 s stall timeout, which is credit-guard.test.js's to check.
+  const clocks = { timeoutMs: HANG_GUARD_MS, stallMs: 0 };
+  const out = await runKiroUsage(adapter, clocks);
   assert.equal(parseKiroUsage(out)?.used, 100, 'the stub read the right key (a wrong one reports 9999)');
   const runs = stubRuns().slice(before);
   assert.deepEqual(runs.map((x) => [x.usage, x.verdict]), [[true, 'ENV_OK']]);
-  await assert.rejects(runKiroUsage(gateway.adapters.get('kiro-missing')), /env KIRO_API_KEY/);
-  const err = await runKiroUsage(gateway.adapters.get('kiro-missing')).catch((e) => e.message);
+  await assert.rejects(runKiroUsage(gateway.adapters.get('kiro-missing'), clocks), /env KIRO_API_KEY/);
+  const err = await runKiroUsage(gateway.adapters.get('kiro-missing'), clocks).catch((e) => e.message);
   assert.ok(!err.includes('SENTINEL_OUTPUT_7Q'));
 });
 

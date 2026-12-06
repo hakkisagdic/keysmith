@@ -109,13 +109,18 @@ test('checkCreditGuard: every kiro-cli entry is guarded at 0.9 unless it says ot
   assert.equal(new HttpAdapter('okhttp', { kind: 'http', baseUrl: 'http://127.0.0.1:9/v1' }).creditGuard, null);
 });
 
+test('kiroUsageArgs: the v2 engine, because the v3 default has no local /usage and every reading stalled (4 Dec 2026)', () => {
+  assert.equal(kiroUsageArgs({ args: [] })[1], '--v2');
+  assert.ok(kiroUsageArgs({ args: [] }).indexOf('--v2') < kiroUsageArgs({ args: [] }).indexOf('/usage'));
+});
+
 test('kiroUsageArgs: headless, trusting no tool, with the agent the adapter\'s own runs use', () => {
-  const live = ['chat', '--no-interactive', '--trust-tools=', '--agent', 'keysmith-text', '--output-format', 'stream-json', ['--model', '{model}'], '--', '{prompt}'];
-  assert.deepEqual(kiroUsageArgs({ args: live }), ['chat', '--no-interactive', '--trust-tools=', '--agent', 'keysmith-text', '/usage']);
-  assert.deepEqual(kiroUsageArgs({ args: ['chat', '--agent=mine', '{prompt}'] }), ['chat', '--no-interactive', '--trust-tools=', '--agent', 'mine', '/usage']);
-  assert.deepEqual(kiroUsageArgs({ args: ['{prompt}'], emulateArgs: ['chat', '--agent', 'keysmith-text'] }), ['chat', '--no-interactive', '--trust-tools=', '--agent', 'keysmith-text', '/usage']);
+  const live = ['chat', '--v2', '--no-interactive', '--trust-tools=', '--agent', 'keysmith-text', '--output-format', 'stream-json', ['--model', '{model}'], '--', '{prompt}'];
+  assert.deepEqual(kiroUsageArgs({ args: live }), ['chat', '--v2', '--no-interactive', '--trust-tools=', '--agent', 'keysmith-text', '/usage']);
+  assert.deepEqual(kiroUsageArgs({ args: ['chat', '--agent=mine', '{prompt}'] }), ['chat', '--v2', '--no-interactive', '--trust-tools=', '--agent', 'mine', '/usage']);
+  assert.deepEqual(kiroUsageArgs({ args: ['{prompt}'], emulateArgs: ['chat', '--agent', 'keysmith-text'] }), ['chat', '--v2', '--no-interactive', '--trust-tools=', '--agent', 'keysmith-text', '/usage']);
   for (const args of [['{prompt}'], ['--agent', '{model}'], ['--agent', '--trust-all-tools'], ['--agent']]) {
-    assert.deepEqual(kiroUsageArgs({ args }), ['chat', '--no-interactive', '--trust-tools=', '/usage'], JSON.stringify(args));
+    assert.deepEqual(kiroUsageArgs({ args }), ['chat', '--v2', '--no-interactive', '--trust-tools=', '/usage'], JSON.stringify(args));
   }
 });
 
@@ -130,7 +135,7 @@ test('runKiroUsage: the adapter\'s binary, workspace and agent; a run past its t
     const out = await runKiroUsage({ id: 'kiro', bin: ok, cwd: ws, args: ['chat', '--agent', 'keysmith-text', '{prompt}'] });
     assert.equal(parseKiroUsage(out).used, 1524.71);
     const seen = JSON.parse(fs.readFileSync(argvLog, 'utf8'));
-    assert.deepEqual(seen.argv, ['chat', '--no-interactive', '--trust-tools=', '--agent', 'keysmith-text', '/usage']);
+    assert.deepEqual(seen.argv, ['chat', '--v2', '--no-interactive', '--trust-tools=', '--agent', 'keysmith-text', '/usage']);
     assert.equal(fs.realpathSync(seen.cwd), fs.realpathSync(ws));
     // A kiro-cli that ignores SIGTERM (a stand-in child: a real one's start-up time on a loaded
     // machine would decide whether it got to ignore it). SIGKILL ends it; the reading is a timeout.

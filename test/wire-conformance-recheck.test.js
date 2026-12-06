@@ -34,6 +34,7 @@ import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
 import { CLI_PROFILES } from '../src/profiles.js';
 import { anthropicDeltaUsage, anthropicUsage, openaiUsage, responsesUsage } from '../src/protocols.js';
+import { HANG_GUARD_MS } from './run-cli.js';
 
 const STUB = fileURLToPath(new URL('./stubs/cli-bridge.mjs', import.meta.url));
 const DOCS = fileURLToPath(new URL('../docs/clients.md', import.meta.url));
@@ -65,9 +66,10 @@ function around(name, cli) {
     bin: STUB,
     cwd: path.join(dir, `ws-${name}`),
     toolMode: 'mcp',
-    bridge: { ...p.bridge, readyTimeoutMs: 10_000, toolResultTimeoutMs: 60_000 },
+    // Clocks that guard against a hang (test/run-cli.js): what is checked is the wire, not the time.
+    bridge: { ...p.bridge, readyTimeoutMs: HANG_GUARD_MS, toolResultTimeoutMs: HANG_GUARD_MS },
     env: { STUB_CLI: cli, CLI_BRIDGE_LOG: path.join(dir, 'bridge.jsonl') },
-    timeoutMs: 20_000,
+    timeoutMs: HANG_GUARD_MS,
     maxConcurrent: 8,
     models: [{ id: 'm' }],
   };
@@ -334,11 +336,8 @@ for (const gen of GENERATIONS) {
         });
       }
 
-      // A Responses request with no tools is written by server.js (the plain stream), which
-      // @ai-sdk/openai 4.x cannot read at all (test/wire-conformance.test.js, plainResponsesStream).
-      const plainLatest = face === 'responses' && gen.id === 'latest' ? 'server.js: the plain /v1/responses stream\'s response.created has no created_at (test/wire-conformance.test.js)' : false;
 
-      test('a route whose first leg reported counts and failed before a word, then a leg with none: the client reads the answer', { todo: plainLatest }, async () => {
+      test('a route whose first leg reported counts and failed before a word, then a leg with none: the client reads the answer', async () => {
         const ai = mods[gen.ai];
         const run = await streamRun(ai, { model: make('mixed'), prompt: `Hi ${tag()}`, providerOptions: providerOptions(face) });
         noErrors(run.errors, label());
@@ -381,7 +380,7 @@ for (const gen of GENERATIONS) {
         assert.equal(usageLog.tail(500).length, beforeRows, `${label()}: 401 must write no usage row`);
       });
 
-      test('streamed, a CLI that dies before a word: the client is told it failed', { todo: 'cli-adapter.js/server.js: a streamed face stops reading at the parser\'s `done`, so the exit-code check after the parse loop (CliAdapter.complete: "exited 1") never runs — the client gets an empty answer that ends normally (stop / end_turn / completed) with unknown usage, and the row is `ok`' }, async () => {
+      test('streamed, a CLI that dies before a word: the client is told it failed', async () => {
         const ai = mods[gen.ai];
         const run = await streamRun(ai, { model: make('dead/m'), prompt: `Hi ${tag()}`, providerOptions: providerOptions(face) });
         assert.ok(run.errors.length > 0, `${label()}: finish ${run.finish?.finishReason}, text ${JSON.stringify(run.text)}`);

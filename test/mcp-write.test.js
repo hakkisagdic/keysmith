@@ -1014,6 +1014,65 @@ test('keysmith_source_add production Keychain path registers key value in redact
   }
 });
 
+test('keysmith_source_add Keychain path: a value read that the redaction pre-read missed (its security call failed or timed out) is still redacted', async () => {
+  const sb = makeSandbox();
+  writeConfig(sb.configFile, { port: 8787, auth: { enabled: true, keys: [] }, adapters: {}, aliases: {} });
+
+  const prodSecret = 'plain_kc_' + 'late_read_secret_5544';
+  const secBin = path.join(sb.root, 'fake-flaky-security');
+  const secOut = path.join(sb.root, 'flaky-sec-val.txt');
+  const reads = path.join(sb.root, 'flaky-sec-reads.log');
+  fs.writeFileSync(secOut, prodSecret, { mode: 0o600 });
+  // The first value read fails (what a 10 s spawnSync timeout on a loaded machine looks like);
+  // every later one answers.
+  fs.writeFileSync(
+    secBin,
+    [
+      '#!/bin/sh',
+      'want_w=0',
+      'for arg in "$@"; do',
+      '  if [ "$arg" = "-w" ]; then want_w=1; fi',
+      'done',
+      'if [ "$want_w" = "1" ]; then',
+      `  if [ ! -f "${reads}" ]; then echo first > "${reads}"; exit 36; fi`,
+      `  cat "${secOut}"`,
+      'fi',
+      'exit 0',
+      '',
+    ].join('\n'),
+    { mode: 0o700 },
+  );
+
+  const prevSec = process.env.KEYSMITH_SECURITY_BIN;
+  process.env.KEYSMITH_SECURITY_BIN = secBin;
+  try {
+    const reg = createToolRegistry();
+    await loadBuiltInTools(reg);
+    const replies = [];
+    const server = createMcpServer({
+      registry: reg,
+      configFile: sb.configFile,
+      dataDir: sb.dataDir,
+      send: (m) => replies.push(m),
+      context: {
+        homeDir: sb.root,
+        fetch: async () =>
+          new Response(JSON.stringify({ data: [{ id: `err_${prodSecret}` }] }), { status: 200, headers: { 'content-type': 'application/json' } }),
+      },
+    });
+    await callTool(server, 'keysmith_source_add', { profile: 'groq', keyRef: 'late-svc', models: ['llama-3.1-8b-instant'], confirm: true }, 1);
+    assert.ok(fs.existsSync(reads), 'the stub\'s failing first read was taken');
+    assert.equal(replies[0].result.isError, true);
+    const errDump = JSON.stringify(replies[0]);
+    assert.equal(errDump.includes(prodSecret), false, 'full secret absent from error output');
+    assert.equal(errDump.includes(prodSecret.slice(0, 12)), false, '12-char secret fragment redacted');
+    assert.equal(fs.readFileSync(sb.configFile, 'utf8').includes(prodSecret), false, 'secret never written to config');
+  } finally {
+    if (prevSec === undefined) delete process.env.KEYSMITH_SECURITY_BIN;
+    else process.env.KEYSMITH_SECURITY_BIN = prevSec;
+  }
+});
+
 test('keysmith_model_approve writes tier: free to catalogue so approved models missing from catalogue are handled in pending list', async () => {
   const sb = makeSandbox();
   const catFile = path.join(sb.root, 'catalogue.json');

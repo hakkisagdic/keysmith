@@ -13,15 +13,13 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
+import { runCli as runKeysmith } from './run-cli.js';
 import { UsageLog } from '../src/usage.js';
 import { fingerprint } from '../src/redact.js';
 import { ResponseCache, keyFor, resolveCacheConfig, MAX_CACHED_BYTES, CACHE_DEFAULTS } from '../src/response-cache.js';
 
-const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const mint = () => 'k' + 's_' + crypto.randomBytes(24).toString('base64url');
 const fakeGhp = (ch = 'a') => 'gh' + 'p_' + ch.repeat(36);
 const at = (y, mo, d, h = 0, mi = 0, s = 0) => new Date(y, mo - 1, d, h, mi, s).getTime();
@@ -171,10 +169,11 @@ async function assertUncached(gw, key, body, { headers = {}, route = '/v1/chat/c
   return [a, b];
 }
 
+/** The CLI, awaited: the gateway lives in this process (test/run-cli.js says why not spawnSync). */
 function usageCli(dir, args) {
   const env = { ...process.env, HOME: dir, KEYSMITH_DATA: dir };
   for (const k of ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'KEYSMITH_CONFIG', 'KEYSMITH_VERBOSE']) delete env[k];
-  return spawnSync(process.execPath, [CLI, ...args], { env, encoding: 'utf8', timeout: 20_000 });
+  return runKeysmith(args, { env });
 }
 
 /* ----------------------------------------------------------------------- units */
@@ -441,7 +440,7 @@ test('check 7: a hit writes cache "hit" and cost 0, and keysmith usage does not 
   assert.equal(hit.cache, 'hit');
   assert.equal(gw.hits.up, 1);
 
-  const run = usageCli(gw.dir, ['usage', '--tail', '3', '--format', 'json']);
+  const run = await usageCli(gw.dir, ['usage', '--tail', '3', '--format', 'json']);
   assert.equal(run.status, 0, run.stderr || run.stdout);
   const report = JSON.parse(run.stdout);
   const entries = report.entries;
@@ -644,7 +643,7 @@ test('usage filters (--min-cost, --status, --tag, --key, --model) and CLI table/
   assert.equal(httpOne.json.totals.meteredUsd, MISS_USD);
 
   // CLI --min-cost 0 and --min-cost 1 JSON, plus default table and CSV formats.
-  const cliZero = usageCli(gw.dir, ['usage', '--tail', '5', '--status', 'ok', '--tag', 'eval', '--key', fp, '--model', 'up/m', '--min-cost', '0', '--format', 'json']);
+  const cliZero = await usageCli(gw.dir, ['usage', '--tail', '5', '--status', 'ok', '--tag', 'eval', '--key', fp, '--model', 'up/m', '--min-cost', '0', '--format', 'json']);
   assert.equal(cliZero.status, 0, cliZero.stderr || cliZero.stdout);
   const parsedZero = JSON.parse(cliZero.stdout);
   assert.equal(parsedZero.entries.length, 2);
@@ -652,20 +651,20 @@ test('usage filters (--min-cost, --status, --tag, --key, --model) and CLI table/
   assert.equal(parsedZero.entriesUnpriced, 0);
   assert.equal(parsedZero.totals.meteredUsd, MISS_USD);
 
-  const cliOne = usageCli(gw.dir, ['usage', '--tail', '5', '--min-cost', '1', '--format', 'json']);
+  const cliOne = await usageCli(gw.dir, ['usage', '--tail', '5', '--min-cost', '1', '--format', 'json']);
   assert.equal(cliOne.status, 0, cliOne.stderr || cliOne.stdout);
   const parsedOne = JSON.parse(cliOne.stdout);
   assert.equal(parsedOne.entries.length, 1);
   assert.equal(parsedOne.entries[0].cost.usd, MISS_USD);
   assert.equal(parsedOne.entriesUnpriced, 0);
 
-  const cliTable = usageCli(gw.dir, ['usage', '--tail', '5', '--min-cost', '0']);
+  const cliTable = await usageCli(gw.dir, ['usage', '--tail', '5', '--min-cost', '0']);
   assert.equal(cliTable.status, 0, cliTable.stderr || cliTable.stdout);
   assert.match(cliTable.stdout, /requests: 2 /);
   assert.match(cliTable.stdout, /metered: \$4\.00/);
   assert.match(cliTable.stdout, /unpriced: 0 left out/);
 
-  const cliCsv = usageCli(gw.dir, ['usage', '--format', 'csv']);
+  const cliCsv = await usageCli(gw.dir, ['usage', '--format', 'csv']);
   assert.equal(cliCsv.status, 0, cliCsv.stderr || cliCsv.stdout);
   assert.match(cliCsv.stdout, /^total,2,0,4,4,0,0,4,/m);
 });
@@ -707,11 +706,11 @@ test('keysmith doctor reports invalid cache settings, and x-harness-id resolves 
   fs.mkdirSync(path.dirname(cfgPath), { recursive: true, mode: 0o700 });
 
   fs.writeFileSync(cfgPath, JSON.stringify({ auth: { enabled: true, keys: [key] }, cache: { enabled: 'yes', ttlSeconds: 0 } }), { mode: 0o600 });
-  const badDoc = usageCli(dir, ['doctor']);
+  const badDoc = await usageCli(dir, ['doctor']);
   assert.match(badDoc.stdout + badDoc.stderr, /cache.*response cache stays off/);
 
   fs.writeFileSync(cfgPath, JSON.stringify({ auth: { enabled: true, keys: [key] }, cache: { enabled: true, ttlSeconds: 60, maxEntries: 10 } }), { mode: 0o600 });
-  const okDoc = usageCli(dir, ['doctor']);
+  const okDoc = await usageCli(dir, ['doctor']);
   assert.doesNotMatch(okDoc.stdout + okDoc.stderr, /response cache stays off/);
 
   // Two adapters serving bare model `m`: x-harness-id selects different resolved models, so they must not collide.

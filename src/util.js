@@ -72,8 +72,6 @@ export function flattenMessages(messages, { systemSeparator = '\n\n', roleSepara
   return { system: sys.join(systemSeparator), prompt, history: prompt };
 }
 
-export const IMAGE_OMITTED = '[image omitted by keysmith]';
-
 /** How a message names each kind of media: `[PDF omitted by keysmith]`. `file` is one whose kind its part does not say. */
 const KIND_NAMES = { image: 'image', pdf: 'PDF', audio: 'audio', video: 'video', file: 'file' };
 
@@ -160,13 +158,14 @@ export function keepMediaParts(msg, content) {
 }
 
 export class LlmError extends Error {
-  constructor(message, { status = 502, type = 'upstream_error', provider = null, retriable = false } = {}) {
+  constructor(message, { status = 502, type = 'upstream_error', provider = null, retriable = false, code = null } = {}) {
     super(message);
     this.name = 'LlmError';
     this.status = status;
     this.type = type;
     this.provider = provider;
     this.retriable = retriable;
+    if (code !== null) this.code = code;
   }
 }
 

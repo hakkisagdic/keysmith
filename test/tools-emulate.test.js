@@ -18,6 +18,7 @@ import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
 import { MIN_RETRY_BUDGET_MS, correction, emulate, parseReply, renderPrompt } from '../src/tools/emulate.js';
 import { anthropicToolMessages, openaiToolMessages, openaiToolSpec } from '../src/tools/model.js';
+import { HANG_GUARD_MS } from './run-cli.js';
 
 const STUB = fileURLToPath(new URL('./stubs/agy-emu.mjs', import.meta.url));
 const KEY = 'ks_' + crypto.randomBytes(24).toString('base64url');
@@ -45,7 +46,9 @@ function emu(dir, extra = {}) {
     stopAtToolCall: true,
     toolMode: 'emulate',
     env: { AGY_EMU_LOG: path.join(dir, 'runs.jsonl') },
-    timeoutMs: 30_000,
+    // A guard against a hang, not a budget: what each test checks of timeoutMs, it sets itself. At
+    // 30 s a loaded machine could spend 15 s on the first run and leave the retry no floor.
+    timeoutMs: HANG_GUARD_MS,
     ...extra,
   });
 }
@@ -220,15 +223,25 @@ test('the retry spends what is left of timeoutMs: none when too little is left, 
   assert.equal(r.error?.type, 'tool_emulation_error');
   assert.match(r.error.message, /too little of timeoutMs was left to ask again: the reply is not one JSON object/);
   assert.equal(runs(dir).length, 1);
-  // A second run that hangs is stopped at the first run's deadline, not a fresh timeoutMs later:
-  // 1.5 s into a 4 s budget, it gets the 2.5 s that are left.
+  // A second run gets what is left of the first run's deadline, not a fresh timeoutMs: each run's
+  // timeoutMs, added to the moment it was asked for, is the same deadline. (The adapter stops a run
+  // at the timeoutMs it is given: agents.test.js. Timing a hang here made the case depend on how
+  // fast a loaded machine starts the stub — 1.5 s of a 4 s budget, which it once spent whole.)
   dir = tmp();
-  const t0 = Date.now();
-  r = await drive(emu(dir, { timeoutMs: 4_000 }), { spec: spec(), messages: ask('slow-prose-then-hang'), minRetryBudgetMs: 1_000 });
-  const took = Date.now() - t0;
-  assert.equal(r.error?.status, 504, String(r.error?.message));
-  assert.ok(took >= 3_500 && took < 4_800, `the request took ${took} ms of its 4000`);
-  assert.deepEqual(runs(dir).map((r) => r.second), [false, true], 'the second run started, and was killed at the deadline');
+  const a = emu(dir, { timeoutMs: 120_000 });
+  const asked = [];
+  const run = a.emulateRun.bind(a);
+  a.emulateRun = (o) => {
+    asked.push({ at: Date.now(), timeoutMs: o.timeoutMs });
+    return run(o);
+  };
+  r = await drive(a, { spec: spec(), messages: ask('slow-prose'), minRetryBudgetMs: 1_000 });
+  assert.equal(r.error, null, String(r.error?.message));
+  assert.deepEqual(runs(dir).map((x) => x.second), [false, true], 'the second run started');
+  assert.equal(asked.length, 2);
+  const [first, second] = asked.map((x) => x.at + x.timeoutMs);
+  assert.ok(Math.abs(second - first) <= 5, `the same deadline: ${first} and ${second}`);
+  assert.ok(asked[1].timeoutMs <= asked[0].timeoutMs - 1_500, `the second run was given what was left (${asked[1].timeoutMs} of ${asked[0].timeoutMs} ms), not a fresh timeoutMs`);
   assert.equal(MIN_RETRY_BUDGET_MS, 15_000, "the gateway's floor, as toolDenialRetry's");
 });
 

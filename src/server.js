@@ -7,10 +7,8 @@ import {
   openaiMessages,
   openaiResult,
   anthropicMessages,
-  anthropicStreamEvents,
   responsesMessages,
   responsesResult,
-  responsesUsage,
   errorBody,
 } from './protocols.js';
 import { AnthropicStream, KEEPALIVE_MS, OpenaiChatStream, ResponsesStream, anthropicMessage, faceCall, openaiCompletion, responsesBody } from './tools/faces.js';
@@ -20,6 +18,7 @@ import { loginPage, statusPage } from './status-page.js';
 import { redactSecrets, registerSecrets } from './redact.js';
 import { pickChatRelayFields, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
 import { toolPath } from './tools/router.js';
+import { isLocalOnlyAlias } from './config.js';
 import { failureOf, legMetaOf, scopeError } from './gateway.js';
 import { handleDecision, handleDecisionModels } from './decision-route.js';
 import { authEnabled, describeScope, hashKey, isKeyExpired, parseKeys, scopeWarnings, targetDecision } from './keys.js';
@@ -27,7 +26,7 @@ import { DailyQuota, MinuteLimiter, overCapMessage, overMinuteMessage, overToken
 import { requestEffort } from './effort.js';
 import { checkCreditGuard } from './credit-guard.js';
 import { creditGuardLines, creditGuardRows, recentSkips, skipLines } from './failover-report.js';
-import { TAIL_RING_MAX, RECENT_STATUSES, computeCost, credentialAccount, entryFilter, parseFilterNumber, parseTag, roundUsd } from './usage.js';
+import { TAIL_RING_MAX, RECENT_STATUSES, computeCost, credentialAccount, entryFilter, parseFilterNumber, parseTag } from './usage.js';
 import { formatPrometheus, PROMETHEUS_CONTENT_TYPE } from './metrics.js';
 import { cachePlanScope, checkPromptCache } from './prompt-cache.js';
 import { applySecretGuard, findSecrets, guardConfig } from './secret-guard.js';
@@ -685,7 +684,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       } else {
         // A provider's "retry after N s" is for the client's backoff: pass it on.
         if (e?.retryAfter) res.setHeader('retry-after', String(e.retryAfter));
-        pendingErrBody = JSON.stringify(errorBody(message, e instanceof LlmError ? e.type : 'internal_error', status, errProvider, faceName));
+        const errCode = e instanceof LlmError ? (e.code ?? null) : null;
+        pendingErrBody = JSON.stringify(errorBody(message, e instanceof LlmError ? e.type : 'internal_error', status, errProvider, faceName, errCode));
       }
       if (meta && !meta.done) {
         // A tool engine that failed still spent its runs: the error says what, and which engine.
@@ -1751,10 +1751,12 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
   }
   const events = await held(gateway.complete({ model: requestedModel, messages, session, caller, signal: abortSignal(req, res), maxTokens: effectiveBody.max_tokens, maxOutputTokens: effectiveBody.max_output_tokens, scope, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
   startSse(res, 'text/event-stream');
-  // Every event of this stream carries a `sequence_number`, a counter from 0 (the official SDKs read it strictly).
-  let seq = 0;
-  const emit = (name, data) => sseEvent(res, name, { ...data, sequence_number: seq++ });
-  for (const e of responsesStreamEventsHead({ id, model: requestedModel, created })) emit(e.event, e.data);
+  // The same writer as the tool faces: created_at on every response object, a sequence_number on
+  // every event, the message item closed before response.completed, and a failure that is an
+  // `error` event and response.failed — never a response.completed after it.
+  const face = new ResponsesStream(res, { id, model: requestedModel, created, request: effectiveBody, keepaliveMs });
+  meta.face = face;
+  face.open();
   let full = '';
   let u = null;
   let uReason = null;
@@ -1779,7 +1781,7 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
     else if (evt.type === 'session') sid = evt.id;
     else if (evt.type === 'delta') {
       full += evt.text;
-      emit('response.output_text.delta', { type: 'response.output_text.delta', item_id: `msg_${id}`, output_index: 0, content_index: 0, delta: evt.text });
+      face.text(evt.text);
     } else if (evt.type === 'tool_call') throw noResponsesToolCalls();
     else if (evt.type === 'usage') {
       u = mergeUsage(u, evt.usage);
@@ -1787,18 +1789,8 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
     } else if (evt.type === 'error') errMessage = redactSecrets(evt.message); // written to the client below
     else if (evt.type === 'done') break;
   }
-  const completedPayload = responsesResult({ id, model: requestedModel, text: full, usage: faceUsage(u, uReason), created });
-  if (errMessage) {
-    // The stream ends at the failure: no `response.completed` after it.
-    emit('response.failed', { type: 'response.failed', response: { id: `resp_${id}`, object: 'response', created_at: created, model: requestedModel, status: 'failed', output: [], error: { message: errMessage } } });
-  } else {
-    emit('response.output_text.done', { type: 'response.output_text.done', item_id: `msg_${id}`, output_index: 0, content_index: 0, text: full });
-    emit('response.content_part.done', { type: 'response.content_part.done', item_id: `msg_${id}`, output_index: 0, content_index: 0, part: { type: 'output_text', text: full, annotations: [] } });
-    emit('response.output_item.done', { type: 'response.output_item.done', output_index: 0, item: completedPayload.output[0] });
-    onStore(completedPayload, sid);
-    emit('response.completed', { type: 'response.completed', response: { id: `resp_${id}`, object: 'response', created_at: created, model: requestedModel, status: 'completed', output: completedPayload.output, usage: responsesUsage(faceUsage(u, uReason)) } });
-  }
-  res.end();
+  if (!errMessage) onStore(responsesResult({ id, model: requestedModel, text: full, usage: faceUsage(u, uReason), created }), sid);
+  face.finish({ usage: faceUsage(u, uReason), error: errMessage });
   meta.done = true;
   record(usage, {
     model: requestedModel,
@@ -2613,17 +2605,20 @@ function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
   const face = rest.face !== undefined ? rest.face : faceFromRoute(route, rest.via);
   const bytesIn = rest.bytesIn !== undefined ? rest.bytesIn : (req?._bytesIn ?? 0);
   const bytesOut = rest.bytesOut !== undefined ? rest.bytesOut : (res?._bytesOut ?? 0);
-  const tag = rest.tag !== undefined ? rest.tag : parseTag(req?.headers?.['x-keysmith-tag']);
+  const isLocalOnly = Boolean(rest.model && isLocalOnlyAlias(cfg || gateway?.cfg, rest.model));
+  const tag = isLocalOnly ? 'local-only' : (rest.tag !== undefined ? rest.tag : parseTag(req?.headers?.['x-keysmith-tag']));
   const ownUsage = _ownUsage !== undefined ? _ownUsage : rest.usage;
   const costBasis = leg?.costBasis || null;
-  const cost = rest.cost || stampCost(rest, ownUsage, {
-    adapter,
-    upstreamModel,
-    kind,
-    costBasis,
-    pricing: cfg?.pricing,
-    gateway,
-  });
+  const cost = isLocalOnly
+    ? { usd: 0, basis: 'local' }
+    : (rest.cost || stampCost(rest, ownUsage, {
+      adapter,
+      upstreamModel,
+      kind,
+      costBasis,
+      pricing: cfg?.pricing,
+      gateway,
+    }));
 
   const virtualFields = v
     ? {
@@ -2847,18 +2842,6 @@ function track(res, model, stream, t0, via = null) {
   Object.defineProperty(meta, 'onSkip', { value: (x) => (meta.legSkips ||= []).push(x), enumerable: false });
   res._keysmith = meta;
   return meta;
-}
-
-function responsesStreamEventsHead({ id, model, created }) {
-  return [
-    { event: 'response.created', data: { type: 'response.created', response: { id: `resp_${id}`, object: 'response', created_at: created, model, status: 'in_progress', output: [] } } },
-    { event: 'response.output_item.added', data: { type: 'response.output_item.added', output_index: 0, item: { id: `msg_${id}`, type: 'message', role: 'assistant', status: 'in_progress', content: [] } } },
-    { event: 'response.content_part.added', data: { type: 'response.content_part.added', item_id: `msg_${id}`, output_index: 0, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } } },
-  ];
-}
-
-function sseEvent(res, name, data) {
-  res.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
 }
 
 /**

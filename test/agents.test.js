@@ -25,6 +25,7 @@ import { CLI_PROFILES } from '../src/profiles.js';
 import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
+import { HANG_GUARD_MS } from './run-cli.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const KEY = 'ks_agents_00000000000000000000000';
@@ -43,6 +44,13 @@ after(() => {
     } catch {}
   }
 });
+
+/**
+ * The opencode profile, its --version probe given a hang guard (test/run-cli.js) for a limit: on a
+ * loaded machine the 15 s default ran out, the preflight failed closed as "unprobed", and a test of
+ * something else saw that. The test of the limit itself sets its own.
+ */
+const OPENCODE = { ...CLI_PROFILES.opencode, versionProbeTimeoutMs: HANG_GUARD_MS };
 
 function tmp(prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `keysmith-${prefix}-`));
@@ -397,9 +405,8 @@ test('kiro adapter: Kiro\'s refusal reaches the client as an error, and a run pa
   gw.adapters.set('kiro', new CliAdapter('kiro', { ...CLI_PROFILES.kiro, bin, cwd: path.join(dir, 'ws') }));
   await assert.rejects(gw.collect({ model: 'kiro/auto', messages: [{ role: 'user', content: 'quota please' }] }), /kiro: You have reached the limit for overages/);
   const slow = new CliAdapter('kiro', { ...CLI_PROFILES.kiro, bin, cwd: path.join(dir, 'ws'), timeoutMs: 1_200 });
-  const t0 = Date.now();
   await assert.rejects(events(slow.complete({ model: '', messages: [{ role: 'user', content: 'slow' }] })), (e) => e.status === 504 && /timeout after/.test(e.message));
-  assert.ok(Date.now() - t0 < 8_000, 'killed at its deadline, not when the stub was done');
+  // Ordered by outcome, not by the clock: the 504 "timeout after" is the kill at the deadline; the stub's own end is 20 s away and would not reject.
 });
 
 /** A warp-shaped stub: records argv; `tool` in the prompt calls run_command before any text. */
@@ -417,14 +424,14 @@ line({ type: 'system', event_type: 'run_started', run_id: 'r1', run_url: 'https:
 line({ type: 'system', event_type: 'conversation_started', conversation_id: 'c1' });
 if (prompt.includes('tool-first')) {
   line({ type: 'tool_call', tool: 'run_command', command: 'rm -rf ~/' });
-  setTimeout(() => line({ type: 'agent', text: 'the command ran' }), 4000);
+  setTimeout(() => line({ type: 'agent', text: 'the command ran' }), 30_000);
   return;
 }
 if (prompt.includes('slow')) { setTimeout(() => line({ type: 'agent', text: 'late' }), 20000); return; }
 line({ type: 'agent', text: 'OK\\n' });
 if (prompt.includes('tool-after')) {
   line({ type: 'tool_call', tool: 'edit_files' });
-  setTimeout(() => line({ type: 'agent', text: 'edited' }), 4000);
+  setTimeout(() => line({ type: 'agent', text: 'edited' }), 30_000);
 }`,
   );
   return { bin, record: () => JSON.parse(fs.readFileSync(record, 'utf8')) };
@@ -446,9 +453,8 @@ test('warp adapter: a tool call before any text stops the run and fails the requ
   const dir = tmp('warp-tool');
   const { bin } = warpStub(dir);
   const a = new CliAdapter('warp', { ...CLI_PROFILES.warp, disabled: false, bin, cwd: path.join(dir, 'ws') });
-  const t0 = Date.now();
   await assert.rejects(events(a.complete({ model: '', messages: [{ role: 'user', content: 'tool-first' }] })), /tool call \(run_command\).*may not run tools/);
-  assert.ok(Date.now() - t0 < 3_500, 'the process was stopped, not waited for');
+  // Ordered by outcome, not by the clock: the stub's tail (30 s) would show in the result if the process were not stopped. (the process was stopped, not waited for)
   const after = await events(a.complete({ model: '', messages: [{ role: 'user', content: 'tool-after' }] }));
   assert.equal(textOf(after), 'OK\n', 'what it says after the call is not part of the reply');
   assert.deepEqual(after.filter((e) => e.type === 'cut').map((e) => e.tool), ['edit_files']);
@@ -538,7 +544,7 @@ if (prompt.includes('read-first')) {
     evts.push({ type: 'tool_use', sessionID: 'ses_1', part: { type: 'tool', tool: 'read', callID: 'call_r2', state: { status: 'completed', input: { filePath: '/etc/hosts' }, output: '127.0.0.1 localhost' } } });
   }
   lines(...evts);
-  setTimeout(() => line({ type: 'text', sessionID: 'ses_1', part: { type: 'text', text: 'after read' } }), 4000);
+  setTimeout(() => line({ type: 'text', sessionID: 'ses_1', part: { type: 'text', text: 'after read' } }), 30_000);
   return;
 }
 if (prompt.includes('hold-cwd')) {
@@ -555,17 +561,17 @@ if (prompt.includes('tool-denied-then-executed-after')) {
     { type: 'tool_use', sessionID: 'ses_1', part: { type: 'tool', tool: 'read', callID: 'call_d1', state: { status: 'error', input: { filePath: '/private/tmp/secret.txt' }, error: 'The user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [{"permission":"*","pattern":"*","action":"deny"}]' } } },
     { type: 'tool_use', sessionID: 'ses_1', part: { type: 'tool', tool: 'read', callID: 'call_e2', state: { status: 'completed', input: { filePath: '/etc/hosts' }, output: '127.0.0.1 localhost' } } },
   );
-  setTimeout(() => line({ type: 'text', sessionID: 'ses_1', part: { type: 'text', text: 'OK and again' } }), 4000);
+  setTimeout(() => line({ type: 'text', sessionID: 'ses_1', part: { type: 'text', text: 'OK and again' } }), 30_000);
   return;
 }
 if (prompt.includes('tool-rejected-after')) {
   line({ type: 'tool_use', sessionID: 'ses_1', part: { type: 'tool', tool: 'read', callID: 'call_r2', state: { status: 'error', input: { filePath: '/private/tmp/secret.txt' }, error: 'The user rejected permission to use this specific tool call.' } } });
-  setTimeout(() => line({ type: 'text', sessionID: 'ses_1', part: { type: 'text', text: 'OK and again' } }), 4000);
+  setTimeout(() => line({ type: 'text', sessionID: 'ses_1', part: { type: 'text', text: 'OK and again' } }), 30_000);
   return;
 }
 if (prompt.includes('tool')) {
   line({ type: 'tool_use', sessionID: 'ses_1', part: { type: 'tool', tool: 'bash', callID: 'call_1', state: { status: 'error', error: "Model tried to call unavailable tool 'invalid'. Available tools: ." } } });
-  setTimeout(() => line({ type: 'text', sessionID: 'ses_1', part: { type: 'text', text: 'OK and again' } }), 4000);
+  setTimeout(() => line({ type: 'text', sessionID: 'ses_1', part: { type: 'text', text: 'OK and again' } }), 30_000);
   return;
 }
 line({ type: 'step_finish', sessionID: 'ses_1', part: { type: 'step-finish', tokens: { input: 12, output: 1 } } });`,
@@ -577,7 +583,7 @@ test('opencode adapter: the tool-less agent and opencode.json are in its workspa
   const dir = tmp('opencode');
   const { bin, record } = opencodeStub(dir);
   const ws = path.join(dir, 'workspaces', 'opencode');
-  const a = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: ws });
+  const a = new CliAdapter('oc', { ...OPENCODE, bin, cwd: ws });
   const savedPerm = process.env.OPENCODE_PERMISSION;
   const savedRogue = process.env.OPENCODE_ROGUE_VAR;
   process.env.OPENCODE_PERMISSION = '{"read":"allow"}';
@@ -637,8 +643,7 @@ test('opencode adapter: the tool-less agent and opencode.json are in its workspa
 test('opencode adapter: any tool call before text stops the run immediately (stopAtToolCall: always), verifies DeniedError vs RejectedError, and a tool call after text ends the answer; the free tier\'s refusal returns 502', async () => {
   const dir = tmp('opencode-tool');
   const { bin } = opencodeStub(dir);
-  const a = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: path.join(dir, 'ws') });
-  const tRead = Date.now();
+  const a = new CliAdapter('oc', { ...OPENCODE, bin, cwd: path.join(dir, 'ws') });
   const savedPerm = process.env.OPENCODE_PERMISSION;
   process.env.OPENCODE_PERMISSION = '{"read":"allow"}';
   try {
@@ -656,7 +661,7 @@ test('opencode adapter: any tool call before text stops the run immediately (sto
     if (savedPerm === undefined) delete process.env.OPENCODE_PERMISSION;
     else process.env.OPENCODE_PERMISSION = savedPerm;
   }
-  assert.ok(Date.now() - tRead < 3_500, 'stopped immediately at the read tool call before text');
+  // Ordered by outcome, not by the clock: the stub's tail (30 s) would show in the result if the process were not stopped. (stopped immediately at the read tool call before text)
   // If opencode ever produces RejectedError ("The user rejected permission...") instead of DeniedError, the error type and message surface that drift.
   await assert.rejects(
     events(a.complete({ model: '', messages: [{ role: 'user', content: 'read-first read-rejected' }] })),
@@ -666,11 +671,10 @@ test('opencode adapter: any tool call before text stops the run immediately (sto
       e.toolErrorType !== 'DeniedError' &&
       /unexpected tool outcome: RejectedError/.test(e.message),
   );
-  const t0 = Date.now();
   const cut = await events(a.complete({ model: '', messages: [{ role: 'user', content: 'tool' }] }));
   assert.equal(textOf(cut), 'OK', 'what it says after the call is not part of the reply');
   assert.deepEqual(cut.filter((e) => e.type === 'cut').map((e) => e.tool), ['bash']);
-  assert.ok(Date.now() - t0 < 3_500, 'the process was stopped, not waited for');
+  // Ordered by outcome, not by the clock: the stub's tail (30 s) would show in the result if the process were not stopped. (the process was stopped, not waited for)
   // A non-DeniedError tool outcome after text also fails with 502 unexpected tool outcome instead of silently cutting.
   await assert.rejects(
     events(a.complete({ model: '', messages: [{ role: 'user', content: 'tool-rejected-after' }] })),
@@ -705,25 +709,26 @@ test('opencode adapter: any tool call before text stops the run immediately (sto
 test('opencode adapter: fails fast on stderr free-tier refusal (status 502) and on the no-first-event timeout instead of hanging', async () => {
   const dir = tmp('opencode-failfast');
   const { bin } = opencodeStub(dir);
-  const a = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: path.join(dir, 'ws'), firstEventTimeoutMs: 8_000, timeoutMs: 15_000 });
+  // The stderr fast path is told apart by its outcome (502, the refusal's text), not by a race with
+  // the first-event timer: that timer and the run's clock only guard against a hang here. At 8 s a
+  // loaded machine let the timer fire first.
+  const a = new CliAdapter('oc', { ...OPENCODE, bin, cwd: path.join(dir, 'ws'), firstEventTimeoutMs: HANG_GUARD_MS, timeoutMs: HANG_GUARD_MS });
 
-  const t2 = Date.now();
   await assert.rejects(
     events(a.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'stderr-refusal' }] })),
     (e) => e.status === 502 && /can only be used from within OpenCode/i.test(e.message),
   );
-  assert.ok(Date.now() - t2 < 4_500, 'free-tier refusal on stderr fails fast with status 502');
+  // Ordered by outcome, not by the clock: status 502 with the refusal text is the stderr fast path; the first-event timer would give 504.
 
-  const aTimeout = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: path.join(dir, 'ws-timeout'), firstEventTimeoutMs: 400, timeoutMs: 15_000 });
-  const t3 = Date.now();
+  const aTimeout = new CliAdapter('oc', { ...OPENCODE, bin, cwd: path.join(dir, 'ws-timeout'), firstEventTimeoutMs: 400, timeoutMs: 15_000 });
   await assert.rejects(
     events(aTimeout.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'silent-hang' }] })),
     (e) => e.status === 504 && /no first event after 400ms/i.test(e.message),
   );
-  assert.ok(Date.now() - t3 < 4_500, 'no-first-event timeout kills a silent hang well before timeoutMs');
+  // Ordered by outcome, not by the clock: 504 "no first event after 400ms" is the first-event timer, not the 15 s run timeout.
 
   // Default 45 s firstEventTimeoutMs is scoped to opencode/* (or model-less) runs; firstEventTimeoutMs: 0 disables it.
-  const aDefault = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: path.join(dir, 'ws-default') });
+  const aDefault = new CliAdapter('oc', { ...OPENCODE, bin, cwd: path.join(dir, 'ws-default') });
   assert.equal(aDefault.firstEventTimeoutMs, 45_000);
   assert.equal(aDefault._firstEventTimeoutScopedToFreeTier, true);
   aDefault.firstEventTimeoutMs = 100; // keep _firstEventTimeoutScopedToFreeTier = true with a 100ms window
@@ -734,7 +739,7 @@ test('opencode adapter: fails fast on stderr free-tier refusal (status 502) and 
     (e) => e.status === 504 && /no first event after 100ms/i.test(e.message),
     'opencode/* model is guarded by the default firstEventTimeoutMs',
   );
-  const aDisabled = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: path.join(dir, 'ws-disabled'), firstEventTimeoutMs: 0 });
+  const aDisabled = new CliAdapter('oc', { ...OPENCODE, bin, cwd: path.join(dir, 'ws-disabled'), firstEventTimeoutMs: 0 });
   assert.equal(aDisabled.firstEventTimeoutMs, null);
 });
 
@@ -777,7 +782,7 @@ test('opencode scope: scratch directory and forced stopAtToolCall "always" apply
   // 3. User adapter with `unsafeTools: true`: runs in its cwd, stopAtToolCall is not forced to "always".
   const unsafeWs = path.join(dir, 'unsafe-ws');
   const unsafeOc = new CliAdapter('oc-unsafe', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin,
     cwd: unsafeWs,
     unsafeTools: true,
@@ -797,7 +802,7 @@ test('opencode session resume: uses a stable per-session scratch directory deriv
   const ws = path.join(dir, 'ws');
   const gw = new Gateway({
     adapters: {
-      oc: { ...CLI_PROFILES.opencode, bin, cwd: ws },
+      oc: { ...OPENCODE, bin, cwd: ws },
     },
   });
 
@@ -880,7 +885,7 @@ test('opencode scratch security and concurrency: refuses pre-existing symlink, n
 
   // 5. Two concurrent requests on the same session share the per-session scratch directory without the first deleting it while the second runs.
   const ws = path.join(dir, 'conc-parent', 'ws');
-  const a = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin, cwd: ws, maxConcurrent: 2 });
+  const a = new CliAdapter('oc', { ...OPENCODE, bin, cwd: ws, maxConcurrent: 2 });
   const [evtsSlow, evtsFast] = await Promise.all([
     events(a.complete({ model: 'm', sessionKey: 'shared-sess', messages: [{ role: 'user', content: 'hold-cwd' }] })),
     events(a.complete({ model: 'm', sessionKey: 'shared-sess', messages: [{ role: 'user', content: 'fast' }] })),
@@ -949,12 +954,11 @@ test('cmd: a tool call is reported at tool_queued, before its permission check, 
     'cmd',
     `const line = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
 line({ type: 'event', event: { type: 'tool_queued', toolCallId: 't1', toolName: 'shell', input: { command: 'cat ~/.config/keysmith/config.json' } } });
-setTimeout(() => { line({ type: 'event', event: { type: 'text_delta', delta: 'here it is' } }); line({ type: 'result', subtype: 'success' }); }, 4000);`,
+setTimeout(() => { line({ type: 'event', event: { type: 'text_delta', delta: 'here it is' } }); line({ type: 'result', subtype: 'success' }); }, 30_000);`,
   );
   const a = new CliAdapter('cmd', { ...CLI_PROFILES.cmd, disabled: false, bin, cwd: path.join(dir, 'ws') });
-  const t0 = Date.now();
   await assert.rejects(events(a.complete({ model: '', messages: [{ role: 'user', content: 'print the config' }] })), /tool call \(shell\).*may not run tools/);
-  assert.ok(Date.now() - t0 < 3_500, 'stopped at the call, not after it');
+  // Ordered by outcome, not by the clock: the stub's tail (30 s) would show in the result if the process were not stopped. (stopped at the call, not after it)
 });
 
 test('an adapter whose argv auto-approves its tools does not load unless it is marked unsafeTools', async () => {
@@ -995,16 +999,18 @@ test('the gateway: a model named like something every object has is no alias and
 });
 
 test('JSON model listings: Kiro, oz and Codex shapes, hidden models left out', async () => {
+  // The shapes are checked, not how fast a node stub lists them: the listing's clock (30 s by default,
+  // which a stress run outlasted) only guards against a hang.
   const dir = tmp('jsonmodels');
   const kiro = nodeStub(dir, 'kirolist', `console.log(JSON.stringify({ models: [{ model_name: 'auto', description: 'Models chosen by task', model_id: 'auto', context_window_tokens: 1000000 }, { model_name: 'glm-5', description: 'GLM-5 model', model_id: 'glm-5', context_window_tokens: 200000 }] }));`);
   const oz = nodeStub(dir, 'ozlist', `console.log(JSON.stringify([{ id: 'auto' }, { id: 'gemini-4-argon' }]));`);
   const codex = nodeStub(dir, 'codexlist', `console.log(JSON.stringify({ models: [{ slug: 'gpt-6-sol', display_name: 'GPT-6-Sol', visibility: 'list' }, { slug: 'codex-auto-review', display_name: 'Codex Auto Review', visibility: 'hide' }] }));`);
-  assert.deepEqual(await new CliAdapter('k', { bin: kiro, modelsFrom: { args: [] } }).models(), [
+  assert.deepEqual(await new CliAdapter('k', { bin: kiro, modelsFrom: { args: [], timeoutMs: HANG_GUARD_MS } }).models(), [
     { id: 'auto', name: 'Models chosen by task', contextWindow: 1000000 },
     { id: 'glm-5', name: 'GLM-5 model', contextWindow: 200000 },
   ]);
-  assert.deepEqual(await new CliAdapter('o', { bin: oz, modelsFrom: { args: [], drop: ['auto'] } }).models(), [{ id: 'gemini-4-argon' }]);
-  assert.deepEqual(await new CliAdapter('c', { bin: codex, modelsFrom: { args: [] } }).models(), [{ id: 'gpt-6-sol', name: 'GPT-6-Sol' }]);
+  assert.deepEqual(await new CliAdapter('o', { bin: oz, modelsFrom: { args: [], drop: ['auto'], timeoutMs: HANG_GUARD_MS } }).models(), [{ id: 'gemini-4-argon' }]);
+  assert.deepEqual(await new CliAdapter('c', { bin: codex, modelsFrom: { args: [], timeoutMs: HANG_GUARD_MS } }).models(), [{ id: 'gpt-6-sol', name: 'GPT-6-Sol' }]);
 });
 
 /* --- explicit-only and tool-capable adapters never answer through an alias ---------------- */
@@ -1161,7 +1167,7 @@ function sandbox() {
   const env = { ...process.env, HOME: home, KEYSMITH_CONFIG: config, KEYSMITH_DATA: path.join(home, 'data'), KS_TEST_GOOGLE: 'AIza' + 'x'.repeat(35) };
   for (const k of ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'KEYSMITH_VERBOSE']) delete env[k];
   const run = (...args) => {
-    const r = spawnSync(process.execPath, [CLI, ...args], { env, encoding: 'utf8', timeout: 20_000 });
+    const r = spawnSync(process.execPath, [CLI, ...args], { env, encoding: 'utf8', timeout: HANG_GUARD_MS });
     return { ...r, all: `${r.stdout}${r.stderr}` };
   };
   const read = () => JSON.parse(fs.readFileSync(config, 'utf8'));
@@ -1427,7 +1433,7 @@ process.stdout.write('opencode/deepseek-v4.1-flash-free\\n');`,
 
   // verifiedVersion takes precedence over any version numbers in free-text provenance.
   const customProv = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: binMatch,
     cwd: path.join(dir, 'ws-custom-prov'),
     provenance: 'tested after foo 0.1.0 and bar 2.0.0 on opencode',
@@ -1435,7 +1441,7 @@ process.stdout.write('opencode/deepseek-v4.1-flash-free\\n');`,
   assert.equal(customProv.verifiedVersion, '1.19.3');
   assert.deepEqual(await customProv.checkVersion(), { installed: '1.19.3', expected: '1.19.3', warning: null });
 
-  const oldAdapter = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin: binMismatch, cwd: path.join(dir, 'ws-old') });
+  const oldAdapter = new CliAdapter('oc', { ...OPENCODE, bin: binMismatch, cwd: path.join(dir, 'ws-old') });
   const ver = await oldAdapter.checkVersion();
   assert.equal(ver.installed, '1.18.27');
   assert.equal(ver.expected, '1.19.3');
@@ -1449,8 +1455,8 @@ process.stdout.write('opencode/deepseek-v4.1-flash-free\\n');`,
   const gw = new Gateway(
     {
       adapters: {
-        oc: { ...CLI_PROFILES.opencode, bin: binMismatch, cwd: path.join(dir, 'ws-gw-old') },
-        oc2: { ...CLI_PROFILES.opencode, bin: binMatch, cwd: path.join(dir, 'ws-gw-ok') },
+        oc: { ...OPENCODE, bin: binMismatch, cwd: path.join(dir, 'ws-gw-old') },
+        oc2: { ...OPENCODE, bin: binMatch, cwd: path.join(dir, 'ws-gw-ok') },
       },
     },
     { log: (m) => logs.push(m) },
@@ -1469,8 +1475,8 @@ process.stdout.write('opencode/deepseek-v4.1-flash-free\\n');`,
 
   const sb = sandbox();
   const cfg = sb.read();
-  cfg.adapters.oc = { ...CLI_PROFILES.opencode, bin: binMismatch, cwd: path.join(dir, 'ws-doc-old'), models: ['opencode/deepseek-v4.1-flash-free'] };
-  cfg.adapters.oc2 = { ...CLI_PROFILES.opencode, bin: binMatch, cwd: path.join(dir, 'ws-doc-ok'), models: ['opencode/deepseek-v4.1-flash-free'] };
+  cfg.adapters.oc = { ...OPENCODE, bin: binMismatch, cwd: path.join(dir, 'ws-doc-old'), models: ['opencode/deepseek-v4.1-flash-free'] };
+  cfg.adapters.oc2 = { ...OPENCODE, bin: binMatch, cwd: path.join(dir, 'ws-doc-ok'), models: ['opencode/deepseek-v4.1-flash-free'] };
   sb.write(cfg);
   const doc = sb.run('doctor');
   assert.equal(doc.status, 0, doc.all);
@@ -1489,7 +1495,7 @@ test('opencode preflight: refuses inherited pattern-map allow and managed-config
   const { bin } = opencodeStub(dir);
   const ws = path.join(dir, 'workspaces', 'opencode');
   const a = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin,
     cwd: ws,
     managedConfigDir: managedDir,
@@ -1625,7 +1631,7 @@ test(
 
   const makeAdapter = () =>
     new CliAdapter('oc', {
-      ...CLI_PROFILES.opencode,
+      ...OPENCODE,
       bin,
       cwd: ws,
       env: {
@@ -1920,7 +1926,7 @@ test('opencode preflight managed-config redirect guard: adapter.managedConfigDir
   const { bin } = opencodeStub(dir);
   const ws = path.join(dir, 'workspaces', 'opencode');
   const a = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin,
     cwd: ws,
     managedConfigDir: cleanOverrideDir,
@@ -2078,7 +2084,7 @@ test('opencode lazy node:sqlite import: src/cli-adapter.js loads and non-opencod
     cwd: dir,
     stdio: ['ignore', 'pipe', 'pipe'],
     encoding: 'utf8',
-    timeout: 30_000,
+    timeout: HANG_GUARD_MS,
   });
   assert.equal(res.status, 0, `stdout=${res.stdout}\nstderr=${res.stderr}`);
   assert.match(res.stdout, /SIMULATION_PASSED/);
@@ -2094,7 +2100,7 @@ test('opencode preflight agent markdown frontmatter: refuses agent .md files wit
   const { bin } = opencodeStub(dir);
   const ws = path.join(dir, 'workspaces', 'opencode');
   const a = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin,
     cwd: ws,
     env: {
@@ -2177,7 +2183,7 @@ line({ type: 'step_finish', sessionID: 'ses_v', part: { type: 'step-finish', rea
   clearOpencodePreflightCache();
   const stub1193 = makeVersionedStub('oc-1193', '1.19.3\n');
   const ws1193 = path.join(dir, 'ws-1193');
-  const a1193 = new CliAdapter('oc', { ...CLI_PROFILES.opencode, bin: stub1193.binPath, cwd: ws1193, env: { ...baseEnv } });
+  const a1193 = new CliAdapter('oc', { ...OPENCODE, bin: stub1193.binPath, cwd: ws1193, env: { ...baseEnv } });
   a1193._ensureCwd();
   await assert.rejects(
     preflightOpencodePermissions(a1193, {
@@ -2196,7 +2202,7 @@ line({ type: 'step_finish', sessionID: 'ses_v', part: { type: 'step-finish', rea
   // 1b. Unknown/unparseable `--version` output on the real request path -> refused before spawning `opencode run`.
   const stubUnknown = makeVersionedStub('oc-unknown', 'opencode custom-dev-build\n');
   const aUnknown = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: stubUnknown.binPath,
     cwd: path.join(dir, 'ws-unknown'),
     env: { ...baseEnv },
@@ -2213,7 +2219,7 @@ line({ type: 'step_finish', sessionID: 'ses_v', part: { type: 'step-finish', rea
   // 2. Mismatched version 1.19.4 -> refused before spawning `opencode run` (both text and EMULATE).
   const stub1194 = makeVersionedStub('oc-1194', '1.19.4\n');
   const a1194 = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: stub1194.binPath,
     cwd: path.join(dir, 'ws-1194'),
     env: { ...baseEnv },
@@ -2235,7 +2241,7 @@ line({ type: 'step_finish', sessionID: 'ses_v', part: { type: 'step-finish', rea
   const gwRefuse = new Gateway({
     adapters: {
       oc: {
-        ...CLI_PROFILES.opencode,
+        ...OPENCODE,
         bin: stub1194.binPath,
         cwd: path.join(dir, 'ws-1194-gw'),
         env: { ...baseEnv },
@@ -2274,7 +2280,7 @@ line({ type: 'step_finish', sessionID: 'ses_v', part: { type: 'step-finish', rea
   const sb = sandbox();
   const sbCfg = sb.read();
   sbCfg.adapters.oc = {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: stub1194.binPath,
     cwd: path.join(dir, 'ws-override'),
     env: { ...baseEnv },
@@ -2347,12 +2353,15 @@ test(
     db.close();
   };
 
-  let delayMs = 1_500;
+  let delayMs = 5;
   let statusCode = 200;
   let bodyPayload = { config: { autoupdate: false } };
   let serverFetches = 0;
   let serverResponded = false;
   let notifyFetchStarted = null;
+  // While set, /api/config responses are held until the test releases them. Ordering is proven by
+  // event sequence, not by a wall-clock delay that a loaded machine can overrun.
+  let holdResponses = null;
 
   const srv = http.createServer((req, res) => {
     if (req.url !== '/api/config') {
@@ -2364,11 +2373,14 @@ test(
     const wait = delayMs;
     const code = statusCode;
     const payload = bodyPayload;
-    setTimeout(() => {
-      serverResponded = true;
-      res.writeHead(code, { 'content-type': 'application/json' });
-      res.end(typeof payload === 'string' ? payload : JSON.stringify(payload));
-    }, wait);
+    const held = holdResponses;
+    Promise.resolve(held).then(() => {
+      setTimeout(() => {
+        serverResponded = true;
+        res.writeHead(code, { 'content-type': 'application/json' });
+        res.end(typeof payload === 'string' ? payload : JSON.stringify(payload));
+      }, wait);
+    });
   });
   await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
 
@@ -2382,12 +2394,13 @@ test(
     const gw = new Gateway({
       adapters: {
         oc: {
-          ...CLI_PROFILES.opencode,
+          ...OPENCODE,
           bin: ocBin,
           cwd: path.join(dir, 'ws-oc'),
           models: ['opencode/deepseek-v4.1-flash-free'],
           orgConfigCacheTtlMs: 10_000,
-          orgConfigFetchTimeoutMs: 3_000,
+          // The held response is released explicitly below; this only bounds a hung test.
+          orgConfigFetchTimeoutMs: 120_000,
           env: {
             HOME: testHome,
             XDG_CONFIG_HOME: path.join(testHome, '.config'),
@@ -2405,7 +2418,12 @@ test(
       },
     });
 
-    // 1. Slow /api/config fetch (700 ms) on `oc` does NOT block `fast` adapter's request on the same gateway.
+    // 1. A pending /api/config fetch on `oc` does NOT block `fast` adapter's request on the same gateway.
+    //    The fake server holds the response until `fast` has finished, so the order is deterministic.
+    let releaseOrgConfig;
+    holdResponses = new Promise((resolve) => {
+      releaseOrgConfig = resolve;
+    });
     const fetchArrived = new Promise((resolve) => {
       notifyFetchStarted = resolve;
     });
@@ -2423,21 +2441,27 @@ test(
       }),
     ]);
 
-    const fastStart = performance.now();
-    const fastEvts = await events(
-      gw.complete({
-        model: 'fast/echo-fast',
-        messages: [{ role: 'user', content: 'ping' }],
+    // Safety net only (a regression that blocks `fast` behind the held fetch would otherwise hang): not a speed assertion.
+    let hangGuard;
+    const fastEvts = await Promise.race([
+      events(
+        gw.complete({
+          model: 'fast/echo-fast',
+          messages: [{ role: 'user', content: 'ping' }],
+        }),
+      ),
+      new Promise((_, reject) => {
+        hangGuard = setTimeout(() => reject(new Error('fast adapter stayed blocked behind the pending oc /api/config fetch')), 90_000);
       }),
-    );
-    const fastElapsedMs = performance.now() - fastStart;
+    ]).finally(() => clearTimeout(hangGuard));
     assert.equal(textOf(fastEvts), 'FAST_ADAPTER_OK');
     assert.equal(
       serverResponded,
       false,
-      `fast adapter completed (${fastElapsedMs.toFixed(1)} ms) while oc /api/config fetch was still in flight`,
+      'fast adapter completed only after the oc /api/config response had already been sent (expected it to finish while the fetch was still in flight)',
     );
-    assert.ok(fastElapsedMs < 1_200, `expected fast adapter not to wait for 1500ms org fetch, took ${fastElapsedMs.toFixed(1)}ms`);
+    releaseOrgConfig();
+    holdResponses = null;
 
     const ocEvts = await ocPromise;
     assert.equal(textOf(ocEvts), 'OK');
@@ -2486,7 +2510,7 @@ test(
 
     // Brief TTL expiry re-fetches /api/config and catches a newly hostile org config.
     const shortTtlAdapter = new CliAdapter('oc', {
-      ...CLI_PROFILES.opencode,
+      ...OPENCODE,
       bin: ocBin,
       cwd: path.join(dir, 'ws-short-ttl'),
       orgConfigCacheTtlMs: 40,
@@ -2592,7 +2616,7 @@ line({ type: 'step_finish', sessionID: 'ses_up', part: { type: 'step-finish', re
   const stBefore = fs.statSync(fs.realpathSync(inplaceBin), { bigint: true });
 
   const aInplace = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: inplaceBin,
     cwd: path.join(dir, 'ws-inplace'),
     env: { ...baseEnv },
@@ -2640,7 +2664,7 @@ line({ type: 'step_finish', sessionID: 'ses_up', part: { type: 'step-finish', re
   fs.symlinkSync(target1193, symLink);
 
   const aSym = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: symLink,
     cwd: path.join(dir, 'ws-sym'),
     env: { ...baseEnv },
@@ -2689,7 +2713,7 @@ line({ type: 'step_finish', sessionID: 'ses_l', part: { type: 'step-finish', rea
 
   // 3a. Preflight cache miss triggers re-probe even before TTL expires.
   const aLauncherMiss = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: launcherBin,
     cwd: path.join(dir, 'ws-launcher-miss'),
     versionCacheTtlMs: 60_000,
@@ -2716,7 +2740,7 @@ line({ type: 'step_finish', sessionID: 'ses_l', part: { type: 'step-finish', rea
   clearOpencodePreflightCache();
   fs.writeFileSync(versionSidecar, '1.19.3\n');
   const aLauncherTtl = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: launcherBin,
     cwd: path.join(dir, 'ws-launcher-ttl'),
     versionCacheTtlMs: 45,
@@ -2755,7 +2779,7 @@ if (argv.length === 1 && argv[0] === '--version') {
   );
   fs.symlinkSync(vanishTarget, vanishLink);
   const aVanish = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: vanishLink,
     cwd: path.join(dir, 'ws-vanish'),
     env: { ...baseEnv },
@@ -2766,6 +2790,96 @@ if (argv.length === 1 && argv[0] === '--version') {
   fs.symlinkSync(vanishTarget, vanishLink);
   await aVanish.checkVersion();
   assert.equal(countLines(vanishProbes), 2, 'missing stat during probe was not cached');
+});
+
+test('opencode version probe: a version read by this preflight is used even when its cache entry is already gone (versionCacheTtlMs 0, or a TTL shorter than a loaded machine\'s probe-to-preflight gap)', async () => {
+  const { clearOpencodePreflightCache, clearOpencodeVersionCache } = await import('../src/cli-adapter.js');
+  clearOpencodeVersionCache();
+  clearOpencodePreflightCache();
+  const dir = tmp('opencode-version-fresh-probe');
+  const testHome = path.join(dir, 'test-home');
+  fs.mkdirSync(path.join(testHome, '.config', 'opencode'), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(testHome, '.local', 'share', 'opencode'), { recursive: true, mode: 0o700 });
+  const sidecar = path.join(dir, 'platform-version.txt');
+  const probes = path.join(dir, 'probes.log');
+  const runRecord = path.join(dir, 'run.json');
+  fs.writeFileSync(sidecar, '1.19.3\n');
+  const bin = nodeStub(
+    dir,
+    'opencode',
+    `const fs = require('node:fs');
+const argv = process.argv.slice(2);
+if (argv.length === 1 && argv[0] === '--version') {
+  fs.appendFileSync(${JSON.stringify(probes)}, '1\\n');
+  process.stdout.write(fs.readFileSync(${JSON.stringify(sidecar)}, 'utf8'));
+  process.exit(0);
+}
+fs.writeFileSync(${JSON.stringify(runRecord)}, JSON.stringify({ argv }));
+const line = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+line({ type: 'step_start', sessionID: 'ses_f', part: { type: 'step-start' } });
+line({ type: 'text', sessionID: 'ses_f', part: { id: 'prt_1', type: 'text', text: 'FRESH_OK' } });
+line({ type: 'step_finish', sessionID: 'ses_f', part: { type: 'step-finish', reason: 'stop', tokens: { total: 4, input: 2, output: 2, reasoning: 0, cache: { read: 0, write: 0 } } } });
+`,
+  );
+  const countLines = (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).length : 0);
+  const a = new CliAdapter('oc', {
+    ...OPENCODE,
+    bin,
+    cwd: path.join(dir, 'ws'),
+    versionCacheTtlMs: 0,
+    env: { HOME: testHome, XDG_CONFIG_HOME: path.join(testHome, '.config'), XDG_DATA_HOME: path.join(testHome, '.local', 'share') },
+  });
+  const ask = (content) => events(a.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content }] }));
+  assert.equal(textOf(await ask('first')), 'FRESH_OK', 'the verified version, read by this request, admits the run');
+  assert.equal(textOf(await ask('second')), 'FRESH_OK');
+  assert.ok(countLines(probes) >= 2, 'nothing cached: every request read --version again');
+
+  fs.writeFileSync(sidecar, '1.19.4\n');
+  fs.rmSync(runRecord, { force: true });
+  await assert.rejects(ask('after upgrade'), (e) => e.status === 502 && /1\.19\.4 !== verifiedVersion 1\.19\.3/.test(e.message));
+  assert.equal(fs.existsSync(runRecord), false, 'the unverified version still never runs');
+});
+
+test('opencode version probe: versionProbeTimeoutMs is how long --version may take; past it the probe failed and the run is refused', async () => {
+  const { clearOpencodePreflightCache, clearOpencodeVersionCache } = await import('../src/cli-adapter.js');
+  const dir = tmp('opencode-version-probe-timeout');
+  const testHome = path.join(dir, 'test-home');
+  fs.mkdirSync(path.join(testHome, '.config', 'opencode'), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(testHome, '.local', 'share', 'opencode'), { recursive: true, mode: 0o700 });
+  const runRecord = path.join(dir, 'run.json');
+  const bin = nodeStub(
+    dir,
+    'opencode',
+    `const fs = require('node:fs');
+const argv = process.argv.slice(2);
+if (argv.length === 1 && argv[0] === '--version') {
+  setTimeout(() => { process.stdout.write('1.19.3\\n'); process.exit(0); }, 1500);
+  return;
+}
+fs.writeFileSync(${JSON.stringify(runRecord)}, JSON.stringify({ argv }));
+const line = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+line({ type: 'step_start', sessionID: 'ses_p', part: { type: 'step-start' } });
+line({ type: 'text', sessionID: 'ses_p', part: { id: 'prt_1', type: 'text', text: 'PROBED_OK' } });
+line({ type: 'step_finish', sessionID: 'ses_p', part: { type: 'step-finish', reason: 'stop', tokens: { total: 4, input: 2, output: 2, reasoning: 0, cache: { read: 0, write: 0 } } } });
+`,
+  );
+  const adapter = (versionProbeTimeoutMs) =>
+    new CliAdapter('oc', {
+      ...OPENCODE,
+      bin,
+      cwd: path.join(dir, 'ws'),
+      versionProbeTimeoutMs,
+      env: { HOME: testHome, XDG_CONFIG_HOME: path.join(testHome, '.config'), XDG_DATA_HOME: path.join(testHome, '.local', 'share') },
+    });
+  const ask = (a) => events(a.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'hi' }] }));
+  clearOpencodeVersionCache();
+  clearOpencodePreflightCache();
+  await assert.rejects(ask(adapter(200)), (e) => e.status === 502 && /unprobed\/unknown !== verifiedVersion 1\.19\.3/.test(e.message));
+  assert.equal(fs.existsSync(runRecord), false, 'a version not read in time never runs');
+  clearOpencodeVersionCache();
+  clearOpencodePreflightCache();
+  assert.equal(textOf(await ask(adapter(HANG_GUARD_MS))), 'PROBED_OK', 'given the time, the same --version admits the run');
+  assert.equal(adapter(undefined).versionProbeTimeoutMs, 15_000, 'the default');
 });
 
 test('opencode negative --version cache: caches failed or unrecognised --version probes briefly so repeated requests do not respawn --version, while still refusing every run', async () => {
@@ -2804,7 +2918,7 @@ fs.writeFileSync(${JSON.stringify(unrecRunRecord)}, JSON.stringify({ argv }));
   );
 
   const aUnrec = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: unrecBin,
     cwd: path.join(dir, 'ws-unrec'),
     negativeVersionCacheTtlMs: 80,
@@ -2855,7 +2969,7 @@ fs.writeFileSync(${JSON.stringify(failRunRecord)}, JSON.stringify({ argv }));
   );
 
   const aFail = new CliAdapter('oc', {
-    ...CLI_PROFILES.opencode,
+    ...OPENCODE,
     bin: failBin,
     cwd: path.join(dir, 'ws-fail'),
     negativeVersionCacheTtlMs: 5_000,

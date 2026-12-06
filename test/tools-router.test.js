@@ -65,6 +65,9 @@ function answer(body, res) {
 /* ------------------------------------------------------------------------ gateway */
 
 let dir, upstream, server, base, gateway, usageLog, holding, holdBase;
+// The held server's streamHoldMs: long enough that two EMULATE runs (two CLI processes) end
+// inside it even on a machine running the whole suite, so a refusal is always "inside the hold".
+const HELD_MS = 60_000;
 const log = [];
 
 /** The agy profile around the stub, with a toolMode (or none). */
@@ -131,7 +134,7 @@ before(async () => {
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${server.address().port}`;
   // The same gateway behind the default hold (10 s): every stub run here ends well inside it.
-  holding = createServer(gateway, { ...cfg, limits: { ...cfg.limits, streamHoldMs: 10_000 } }, { usage: usageLog, log: (m) => log.push(m) });
+  holding = createServer(gateway, { ...cfg, limits: { ...cfg.limits, streamHoldMs: HELD_MS } }, { usage: usageLog, log: (m) => log.push(m) });
   await new Promise((r) => holding.listen(0, '127.0.0.1', r));
   holdBase = `http://127.0.0.1:${holding.address().port}`;
 });
@@ -315,7 +318,7 @@ test('streamed, a refusal inside limits.streamHoldMs keeps its status: EMULATE a
   let r = await postHeld('/v1/chat/completions', body);
   assert.equal(r.status, 502, r.text);
   assert.equal(json(r).error.type, 'tool_emulation_error', 'an HTTP 502, as the same request non-streamed: an SDK retries it like any 5xx');
-  assert.ok(Date.now() - t0 < 8_000, 'answered when the leg gave up, not when the hold ran out');
+  assert.ok(Date.now() - t0 < HELD_MS * 0.8, 'answered when the leg gave up, not when the hold ran out');
   r = await postHeld('/v1/messages', { model: 'emu/m', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'SCENARIO=prose-always' }], tools: A_TOOLS });
   assert.equal(r.status, 502, r.text);
   assert.equal(json(r).error.type, 'tool_emulation_error');

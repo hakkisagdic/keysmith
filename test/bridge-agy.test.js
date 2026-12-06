@@ -22,6 +22,7 @@ import { McpBridge } from '../src/bridge/index.js';
 import { agyDriver } from '../src/bridge/agy.js';
 import { agyStreamJson } from '../src/parsers.js';
 import { holdTimer, waitFor } from './wait-for.js';
+import { HANG_GUARD_MS } from './run-cli.js';
 
 const STUB = fileURLToPath(new URL('./stubs/agy-bridge.mjs', import.meta.url));
 const KEY = 'ks_' + crypto.randomBytes(24).toString('base64url');
@@ -39,14 +40,16 @@ function agy(mode, limits = {}, extra = {}) {
     bin: STUB,
     args: p.args,
     emulateArgs: p.emulateArgs,
-    bridge: { ...p.bridge, mcpCacheDir: cache, readyTimeoutMs: 20_000, toolResultTimeoutMs: 60_000, ...limits },
+    // readyTimeoutMs and timeoutMs guard against a hang (test/run-cli.js); the tests of a clock set their
+    // own (agyt, agyr). At 20 s a loaded machine sent `auto` turns to EMULATE, with no session to continue.
+    bridge: { ...p.bridge, mcpCacheDir: cache, readyTimeoutMs: HANG_GUARD_MS, toolResultTimeoutMs: 60_000, ...limits },
     parser: p.parser,
     cwd: ws,
     workspaceFiles: p.workspaceFiles,
     stopAtToolCall: true,
     toolMode: mode,
     env: { AGY_BRIDGE_LOG: path.join(dir, 'bridge.jsonl'), AGY_EMU_LOG: path.join(dir, 'emu.jsonl'), STUB_MCP_CACHE: cache },
-    timeoutMs: 30_000,
+    timeoutMs: HANG_GUARD_MS,
     maxConcurrent: 4,
     ...extra,
   };
@@ -74,7 +77,10 @@ before(async () => {
       agy: agy('auto'),
       agym: agy('mcp', { maxSessions: 1 }),
       agy1: agy('auto', { maxSessions: 1 }),
-      agyt: agy('auto', { toolResultTimeoutMs: 400, readyTimeoutMs: 1_000 }),
+      // The two short clocks on separate adapters: a 1 s readyTimeoutMs on agyt would send its
+      // turn to EMULATE whenever a loaded machine takes longer than that to start agy's shim.
+      agyt: agy('auto', { toolResultTimeoutMs: 400 }),
+      agyr: agy('auto', { readyTimeoutMs: 1_000 }),
       agy2: agy('auto', { maxTurns: 2 }),
       agys: agy('auto', {}, { maxConcurrent: 1 }),
       // An env value spawn() refuses at once (a NUL): a CLI that cannot be started.
@@ -574,13 +580,15 @@ test('agy that cannot find the agent (rc=1), and one that never lists the tools:
 
   before = emuRuns().length;
   t = tag();
-  r = await post('/v1/chat/completions', { model: 'agyt/m', stream: true, tools: TOOLS, messages: [{ role: 'user', content: `Weather? SCENARIO=never-ready ${t}` }] });
+  r = await post('/v1/chat/completions', { model: 'agyr/m', stream: true, tools: TOOLS, messages: [{ role: 'user', content: `Weather? SCENARIO=never-ready ${t}` }] });
   assert.equal(r.status, 200, r.text);
   assert.ok(!r.text.includes('never-ready'));
   assert.deepEqual([lastRow().toolMode, lastRow().fallback], ['emulate', 'ready_timeout']);
   assert.equal(emuRuns().length, before + 1);
+  // On a loaded machine the 1 s clock can stop agy before it wrote a line of its own: no run to
+  // name then, and nothing of it left either.
   const [run] = runsOf(t);
-  assert.ok(await waitFor(() => clean([run.pid])), 'the run that never got ready was stopped');
+  assert.ok(await waitFor(() => clean(run ? [run.pid] : [])), 'the run that never got ready was stopped');
 
   // agy that ran without reading the session's server (its default agent, say) answers in text
   // without ever listing the tools: that text is not the answer; EMULATE is.
@@ -597,7 +605,7 @@ test('a waiting session holds no process slot: with maxConcurrent 1, agy still a
   const t = tag();
   const c = conversation('openai', { model: 'agys/m', user: `Weather? SCENARIO=one-call ${t}` });
   await c.ask();
-  const ctrl = AbortSignal.timeout(20_000);
+  const ctrl = AbortSignal.timeout(HANG_GUARD_MS);
   const r = await post('/v1/chat/completions', { model: 'agys/m', messages: [{ role: 'user', content: 'Hi. SCENARIO=plain' }] }, KEY, ctrl);
   assert.equal(json(r).choices[0].message.content, 'plain answer');
   c.result();
@@ -661,9 +669,11 @@ test('a foreign tool while a call waits for the client: agy is stopped then and 
 
 test('a foreign tool while the result waits for a process slot: the session is closed then, and the result is never written to it', async () => {
   // agys has one process slot. Another key's turn holds it, generating, while this conversation's
-  // result waits for it; agy shows a tool of its own in that wait.
+  // result waits for it; agy shows a tool of its own in that wait — once the test has seen the
+  // result attached (FOREIGN_ON), never on a clock the holder's start-up could outrun.
   const t = tag();
-  const c = conversation('openai', { model: 'agys/m', user: `Weather? SCENARIO=foreign-while-waiting FOREIGN_AFTER=4000 ${t}` });
+  const go = `go-${t.replace(/\W/g, '')}`;
+  const c = conversation('openai', { model: 'agys/m', user: `Weather? SCENARIO=foreign-while-waiting FOREIGN_ON=${go} ${t}` });
   const one = await c.ask();
   assert.equal(one.calls.length, 1, one.r.text);
   const [run] = runsOf(t);
@@ -673,6 +683,9 @@ test('a foreign tool while the result waits for a process slot: the session is c
   assert.ok(await waitFor(() => stub().some((e) => e.event === 'hang' && e.pid === runsOf(t2)[0]?.pid)), 'the slot is taken');
   c.result((x) => `CLIENT-RESULT for ${x.args.city}`);
   const asking = c.ask();
+  // Attached: the result is claimed (state generating) and waits for agys's one slot.
+  assert.ok(await waitFor(() => gateway.toolEngines.mcp.hub.sessions.get(`kb_${run.agent.slice(5)}`)?.state === 'generating'), 'the result waits for the slot');
+  fs.writeFileSync(path.join(dir, go), '');
   assert.ok(await waitFor(() => stub().some((e) => e.event === 'foreign-shown' && e.pid === run.pid)));
   assert.ok(await waitFor(() => log.some((l) => /SECURITY: agys reached for a tool of its own/.test(l) && l.includes(`ks${run.agent.slice(5, 11)}`))));
   holder.abort();

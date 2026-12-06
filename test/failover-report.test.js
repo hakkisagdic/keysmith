@@ -215,7 +215,7 @@ test('keysmith doctor and status: the tool carriage, the credit guard and the le
     // A stand-in named kiro-cli: `/usage` prints a fixture, and every run is counted.
     fs.writeFileSync(
       kiroBin,
-      `#!${process.execPath}\nrequire('fs').appendFileSync(${JSON.stringify(calls)}, process.argv.slice(2).join(' ') + '\\n');\nif (process.argv.slice(2).join(' ') === 'chat --no-interactive --trust-tools= /usage') process.stdout.write('\\u001b[1mEstimated Usage\\u001b[0m | resets on 2026-12-01 | KIRO POWER\\nCredits (9,500 of 10,000 covered in plan), 95.0%\\n');\n`,
+      `#!${process.execPath}\nrequire('fs').appendFileSync(${JSON.stringify(calls)}, process.argv.slice(2).join(' ') + '\\n');\nif (process.argv.slice(2).join(' ') === 'chat --v2 --no-interactive --trust-tools= /usage') process.stdout.write('\\u001b[1mEstimated Usage\\u001b[0m | resets on 2026-12-01 | KIRO POWER\\nCredits (9,500 of 10,000 covered in plan), 95.0%\\n');\n`,
       { mode: 0o755 },
     );
     const data = path.join(dir, 'data');
@@ -236,7 +236,7 @@ test('keysmith doctor and status: the tool carriage, the credit guard and the le
     const env = { ...process.env, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', KEYSMITH_DATA: data, KEYSMITH_CONFIG: cfgPath };
     delete env.KEYSMITH_VERBOSE;
     const run = (cmd) => spawnSync(process.execPath, [CLI, cmd], { env, encoding: 'utf8', timeout: 60_000 });
-    const usageRuns = () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').split('\n').filter((l) => l === 'chat --no-interactive --trust-tools= /usage').length : 0);
+    const usageRuns = () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').split('\n').filter((l) => l === 'chat --v2 --no-interactive --trust-tools= /usage').length : 0);
 
     const doc = run('doctor');
     assert.equal(doc.status, 0, doc.stderr);

@@ -268,11 +268,15 @@ test('a long tool list is read in linear time: tens of thousands of names, disti
   // 40,000 distinct names take seconds (n²/2 comparisons); a linear read takes milliseconds.
   const N = 40_000;
   const names = Array.from({ length: N }, (_, i) => 'f' + i);
+  // The read's own CPU time, not the wall clock: the read is synchronous, so its CPU time is
+  // exactly the event loop it takes from other clients, and it does not grow when the machine
+  // runs other work at the same time (a whole test suite, at load 100, made 40 ms read as 3 s).
   const timed = (what, read) => {
-    const t0 = performance.now();
+    const c0 = process.cpuUsage();
     const spec = read();
-    const ms = performance.now() - t0;
-    assert.ok(ms < 1000, `${what}: ${N} tools read in ${ms.toFixed(0)} ms`);
+    const c = process.cpuUsage(c0);
+    const ms = (c.user + c.system) / 1000;
+    assert.ok(ms < 1000, `${what}: ${N} tools read in ${ms.toFixed(0)} ms of CPU`);
     return spec;
   };
   const legacy = timed('functions', () => openaiToolSpec({ functions: names.map((name) => ({ name })), function_call: { name: names.at(-1) } }));

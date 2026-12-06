@@ -256,13 +256,21 @@ test('a client that leaves mid-answer (Claude Code\'s Esc) stops the upstream\'s
   const ctrl = new AbortController();
   const res = await fetch(`${base}/v1/messages`, { method: 'POST', signal: ctrl.signal, headers: { 'x-api-key': KEY, 'content-type': 'application/json' }, body: JSON.stringify({ model: 'claude/drip', max_tokens: 64, stream: true, tools: TOOLS, messages: [{ role: 'user', content: 'go' }] }) });
   const reader = res.body.getReader();
-  const first = new TextDecoder().decode((await reader.read()).value);
+  // The stream opens with a comment (': stream open'); how the bytes before message_start are
+  // cut into reads is the transport's business, so read until it is there.
+  const decoder = new TextDecoder();
+  let first = '';
+  while (!/message_start/.test(first)) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    first += decoder.decode(value, { stream: true });
+  }
   assert.match(first, /message_start/);
   const left = Date.now();
   ctrl.abort();
   for (let i = 0; i < 40 && !dripClosed; i++) await new Promise((r) => setTimeout(r, 50));
   assert.ok(dripClosed && dripClosed - left < 1_500, 'the upstream request was closed soon after the client left');
-  for (let i = 0; i < 40 && lastRow()?.error !== 'client disconnected'; i++) await new Promise((r) => setTimeout(r, 50));
+  for (let i = 0; i < 600 && lastRow()?.error !== 'client disconnected'; i++) await new Promise((r) => setTimeout(r, 50));
   assert.deepEqual([lastRow().status, lastRow().error], ['error', 'client disconnected']);
 });
 

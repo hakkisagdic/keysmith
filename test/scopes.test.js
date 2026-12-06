@@ -20,6 +20,7 @@ import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
 import { fingerprint, redactKey } from '../src/redact.js';
 import { adapterReach, aliasDecision, globCanStartWith, keyStrings, parseKeys, parsePattern, targetDecision } from '../src/keys.js';
+import { HANG_GUARD_MS } from './run-cli.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const mint = () => 'ks_' + crypto.randomBytes(24).toString('base64url');
@@ -543,7 +544,7 @@ function sandbox(keys) {
   for (const k of ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'KEYSMITH_VERBOSE']) delete env[k];
   const outputs = [];
   const run = (...args) => {
-    const r = spawnSync(process.execPath, [CLI, ...args], { env, encoding: 'utf8', timeout: 20_000 });
+    const r = spawnSync(process.execPath, [CLI, ...args], { env, encoding: 'utf8', timeout: HANG_GUARD_MS });
     outputs.push(r.stdout + r.stderr);
     return r;
   };
@@ -748,7 +749,7 @@ const hasScript = spawnSync('script', process.platform === 'darwin' ? ['-q', '/d
 test('key list --reveal, in a terminal, keeps the fingerprint next to each full key', { skip: !hasScript && 'no script(1) to give the child a terminal' }, (t) => {
   const sb = sandbox([MAIN, { key: ADA, label: 'ada', deny: ['claude-api'] }]);
   t.after(sb.cleanup);
-  const r = spawnSync('script', scriptArgv([process.execPath, CLI, 'key', 'list', '--reveal']), { env: sb.env, encoding: 'utf8', timeout: 20_000, stdio: ['ignore', 'pipe', 'pipe'] });
+  const r = spawnSync('script', scriptArgv([process.execPath, CLI, 'key', 'list', '--reveal']), { env: sb.env, encoding: 'utf8', timeout: HANG_GUARD_MS, stdio: ['ignore', 'pipe', 'pipe'] });
   // script(1) can put a ^D (its stdin's end) in front of the first line.
   const lines = r.stdout.split(/\r?\n/).filter((l) => l.includes('ks_')).map((l) => l.slice(l.indexOf('ks_')));
   assert.equal(lines.length, 2, r.stdout);
