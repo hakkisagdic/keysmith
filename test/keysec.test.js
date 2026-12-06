@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -17,6 +17,10 @@ import { UsageLog } from '../src/usage.js';
 import { pickChatRelayFields } from '../src/http-adapter.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
+const TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-keysec-home-'));
+after(() => {
+  fs.rmSync(TEST_HOME, { recursive: true, force: true });
+});
 
 class StubAdapter {
   constructor(id = 'stub', modelList = [{ id: 'm1', efforts: ['low', 'high'] }, { id: 'secret', efforts: ['low', 'high'] }], opts = {}) {
@@ -81,13 +85,17 @@ function req(port, method, urlPath, headers = {}, body = null) {
 }
 
 function runCli(args, env = {}) {
+  const childEnv = {
+    ...process.env,
+    HOME: TEST_HOME,
+    NO_COLOR: '1',
+    ...(env.KEYSMITH_DIR ? { KEYSMITH_DATA: env.KEYSMITH_DIR } : {}),
+  };
+  delete childEnv.XDG_CONFIG_HOME;
+  delete childEnv.XDG_DATA_HOME;
+  Object.assign(childEnv, env);
   const res = spawnSync(process.execPath, [CLI, ...args], {
-    env: {
-      ...process.env,
-      NO_COLOR: '1',
-      ...(env.KEYSMITH_DIR ? { KEYSMITH_DATA: env.KEYSMITH_DIR } : {}),
-      ...env,
-    },
+    env: childEnv,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   });
