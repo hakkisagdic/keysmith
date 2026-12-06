@@ -7,7 +7,6 @@ import {
   openaiMessages,
   openaiResult,
   anthropicMessages,
-  anthropicStreamEvents,
   responsesMessages,
   responsesResult,
   errorBody,
@@ -27,7 +26,7 @@ import { DailyQuota, MinuteLimiter, overCapMessage, overMinuteMessage, overToken
 import { requestEffort } from './effort.js';
 import { checkCreditGuard } from './credit-guard.js';
 import { creditGuardLines, creditGuardRows, recentSkips, skipLines } from './failover-report.js';
-import { TAIL_RING_MAX, RECENT_STATUSES, computeCost, credentialAccount, entryFilter, parseFilterNumber, parseTag, roundUsd } from './usage.js';
+import { TAIL_RING_MAX, RECENT_STATUSES, computeCost, credentialAccount, entryFilter, parseFilterNumber, parseTag } from './usage.js';
 import { formatPrometheus, PROMETHEUS_CONTENT_TYPE } from './metrics.js';
 import { cachePlanScope, checkPromptCache } from './prompt-cache.js';
 import { applySecretGuard, findSecrets, guardConfig } from './secret-guard.js';

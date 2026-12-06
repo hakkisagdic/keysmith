@@ -18,7 +18,6 @@ import { DRIVERS } from './bridge/drivers.js';
 import { resolveEffort, suffixedIds } from './effort.js';
 import { credentialAccount, execAccountMigrationWarnings, fmtUsd, hostOf, isExecCredentialAdapter, matchPrice } from './usage.js';
 import {
-  TIER_ORDER,
   buildVirtualCandidateList,
   checkVirtualModel,
   classifyPrompt,

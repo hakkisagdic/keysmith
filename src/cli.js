@@ -30,7 +30,7 @@ import { nextMidnight, rowTokens, startOfDay } from './quota.js';
 import { fingerprint, knownSecrets, redactKey, redactSecrets, registerSecrets, streamRedactor } from './redact.js';
 import { ensurePrivateDir, logFiles, openPrivateLog, rotatedLogFiles, scrubLogFile, secureLogFiles, FILE_MODE } from './logfiles.js';
 import { guardConfig } from './secret-guard.js';
-import { adapterReach, aliasDecision, authEnabled, compileScope, describePerDay, describePerMinute, describeTokensPerDay, describeScope, entryFp, expiresOf, hashKey, isKeyExpired, keyHashOf, keyOf, keyStrings, parseKeys, parsePattern, requestDecision, scopeWarnings, unnamedPatterns } from './keys.js';
+import { adapterReach, aliasDecision, authEnabled, compileScope, describePerDay, describePerMinute, describeTokensPerDay, describeScope, entryFp, expiresOf, hashKey, isKeyExpired, keyOf, parseKeys, parsePattern, requestDecision, scopeWarnings, unnamedPatterns } from './keys.js';
 import { runMcpCli } from './mcp.js';
 
 const PKG = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
