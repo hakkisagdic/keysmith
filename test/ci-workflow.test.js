@@ -128,3 +128,10 @@ test('K5: CI does not set KEYSMITH_PRIVATE_PATTERNS, and that test still skips w
   const skips = batch.split('\n').filter((line) => /skip:\s*!process\.env\.KEYSMITH_PRIVATE_PATTERNS\b/.test(line));
   assert.equal(skips.length, 1);
 });
+
+test('K6: npm cache, a superseded run is cancelled, and every job has a timeout', () => {
+  const code = codeLines(readWorkflow()).join('\n');
+  assert.match(code, /^ {8}with:\n {10}node-version: \$\{\{ matrix\.node \}\}\n {10}cache: npm$/m);
+  assert.match(code, /^concurrency:\n {2}group: ci-\$\{\{ github\.workflow \}\}-\$\{\{ github\.ref \}\}\n {2}cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m);
+  assert.match(code, /^ {4}timeout-minutes: \d+$/m);
+});
