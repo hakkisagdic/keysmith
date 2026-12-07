@@ -12,7 +12,7 @@ const base = (() => {
 })();
 
 test('K8: added diff lines carry no personal path or email', { skip: !base }, () => {
-  const diff = execSync(`git diff ${base}... -- README.md CHANGELOG.md docs/adapters.md src test ':(exclude)test/slice4-k8-k1.test.js'`, { cwd: root, encoding: 'utf8', maxBuffer: 1 << 26 });
+  const diff = execSync(`git diff ${base}... -- README.md CHANGELOG.md docs/adapters.md src test ':(exclude)test/docs-catalogue-usage.test.js'`, { cwd: root, encoding: 'utf8', maxBuffer: 1 << 26 });
   const added = diff.split('\n').filter((l) => l.startsWith('+') && !l.startsWith('+++'));
   const bad = added.filter((l) => /\/Users\/|@[A-Za-z0-9.-]+\.(com|net|org|tr)\b/.test(l)
     && !/noreply@|@example\.|user@host|git@github/.test(l));

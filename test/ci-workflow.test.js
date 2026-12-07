@@ -110,7 +110,7 @@ test('K4: the workflow matrix is the four OS and Node jobs, and macOS-only tests
     'ubuntu-latest / 22',
   ]);
 
-  const qa = fs.readFileSync(path.join(root, 'test', 'qa-saglayicilari.test.js'), 'utf8');
+  const qa = fs.readFileSync(path.join(root, 'test', 'cli-help-config.test.js'), 'utf8');
   assert.match(qa, /const SEC = '\/usr\/bin\/security'/);
   assert.match(qa, /const hasSec = fs\.existsSync\(SEC\)/);
   assert.match(qa, /skip:\s*!hasSec\b/);
@@ -124,7 +124,7 @@ test('K5: CI does not set KEYSMITH_PRIVATE_PATTERNS, and that test still skips w
   const raw = readWorkflow();
   assert.equal(raw.includes('KEYSMITH_PRIVATE_PATTERNS'), false);
   assert.equal(codeLines(raw).some((line) => /^\s*env:/.test(line)), false);
-  const batch = fs.readFileSync(path.join(root, 'test', 'batch-tester.test.js'), 'utf8');
+  const batch = fs.readFileSync(path.join(root, 'test', 'batch-submit-cap.test.js'), 'utf8');
   const skips = batch.split('\n').filter((line) => /skip:\s*!process\.env\.KEYSMITH_PRIVATE_PATTERNS\b/.test(line));
   assert.equal(skips.length, 1);
 });

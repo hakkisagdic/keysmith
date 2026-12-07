@@ -193,7 +193,7 @@ test('K6: real SIGHUP on a separate-port gateway toggles promptCache, nothing el
 test('K11: the public tree carries no private path, address or key', () => {
   const git = (...a) => execFileSync('git', a, { cwd: ROOT, encoding: 'utf8' }).split('\n').filter(Boolean);
   const changed = git('diff', 'main', '--name-only');
-  const files = [...new Set([...git('ls-files', 'src', 'test/acilis-eksikleri-tester.test.js', 'examples', 'docs', 'README.md', 'CHANGELOG.md'), ...changed])];
+  const files = [...new Set([...git('ls-files', 'src', 'test/batch-free-list.test.js', 'examples', 'docs', 'README.md', 'CHANGELOG.md'), ...changed])];
   // Generic patterns only. Private values (server address, owner names) are read from outside the repo:
   // KEYSMITH_PRIVATE_PATTERNS (newline separated regex sources) or the untracked file named by
   // KEYSMITH_PRIVATE_PATTERNS_FILE. Absent both, only the generic patterns run.
