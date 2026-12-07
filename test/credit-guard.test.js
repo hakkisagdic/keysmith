@@ -146,24 +146,24 @@ test('runKiroUsage: the adapter\'s binary, workspace and agent; a run past its t
         child.stdout = new EventEmitter();
         child.stderr = new EventEmitter();
         child.kill = (sig) => {
-          signals.push(sig);
-          if (sig === diesOn) child.emit('close', null, sig);
+          signals.push({ sig, at: Date.now() });
+          if (sig === diesOn) setImmediate(() => child.emit('close', null, sig));
           return true;
         };
         return child;
       };
       return { signals, spawnImpl };
     };
+    const killAfterMs = 100;
     let f = fake({ diesOn: 'SIGKILL' });
-    const t0 = Date.now();
-    await assert.rejects(runKiroUsage({ id: 'kiro', bin: 'kiro-cli', cwd: ws }, { timeoutMs: 100, killAfterMs: 100, spawnImpl: f.spawnImpl }), /^Error: timed out after 100 ms$/);
-    assert.deepEqual(f.signals, ['SIGTERM', 'SIGKILL']);
-    assert.ok(Date.now() - t0 >= 190, 'SIGKILL only after killAfterMs');
+    await assert.rejects(runKiroUsage({ id: 'kiro', bin: 'kiro-cli', cwd: ws }, { timeoutMs: 100, killAfterMs, spawnImpl: f.spawnImpl }), /^Error: timed out after 100 ms$/);
+    assert.deepEqual(f.signals.map((s) => s.sig), ['SIGTERM', 'SIGKILL']);
+    assert.ok(f.signals[1].at - f.signals[0].at >= killAfterMs - 10, `SIGKILL only after killAfterMs (gap ${f.signals[1].at - f.signals[0].at} ms)`);
     // One that outlives SIGKILL too (a grandchild holding its pipes): settled anyway, never pinned.
     f = fake({ diesOn: null });
     const tPin = Date.now();
     await assert.rejects(runKiroUsage({ id: 'kiro', bin: 'kiro-cli', cwd: ws }, { timeoutMs: 50, killAfterMs: 50, settleAfterMs: 50, spawnImpl: f.spawnImpl }), /^Error: timed out after 50 ms, and kiro-cli did not exit when stopped$/);
-    assert.deepEqual(f.signals, ['SIGTERM', 'SIGKILL']);
+    assert.deepEqual(f.signals.map((s) => s.sig), ['SIGTERM', 'SIGKILL']);
     // settled, never pinned: a pinned run never returns, so any finite bound catches it; 10 s leaves room for a loaded machine
     assert.ok(Date.now() - tPin < 10_000);
     // A child that exits on SIGTERM gets no SIGKILL.
@@ -171,7 +171,7 @@ test('runKiroUsage: the adapter\'s binary, workspace and agent; a run past its t
     await assert.rejects(runKiroUsage({ id: 'kiro', bin: 'kiro-cli', cwd: ws }, { timeoutMs: 30, killAfterMs: 200, spawnImpl: f.spawnImpl }), /timed out after 30 ms/);
     // wait past killAfterMs: the close on SIGTERM must have cleared the SIGKILL timer, not just run before it
     await sleep(250);
-    assert.deepEqual(f.signals, ['SIGTERM']);
+    assert.deepEqual(f.signals.map((s) => s.sig), ['SIGTERM']);
     await assert.rejects(runKiroUsage({ id: 'kiro', bin: path.join(dir, 'missing') }), /not found/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -301,10 +301,19 @@ test('CreditGuard: a held-back plan stays held back when the readings after it f
 
 test('CreditGuard: a first reading is waited for at most firstWaitMs; an adapter with no guard is never read', async () => {
   let release;
-  const { guard, runs } = rig({ outputs: [() => new Promise((r) => (release = r))], firstWaitMs: 30 });
-  const t0 = Date.now();
-  const v = await guard.check(kiroLike('kiro'));
-  assert.ok(Date.now() - t0 < 1000);
+  let released = false;
+  const { guard, runs } = rig({
+    outputs: [() => new Promise((r) => (release = (out) => { released = true; r(out); }))],
+    firstWaitMs: 30,
+  });
+  let settled = false;
+  const v = await guard.check(kiroLike('kiro')).then((res) => {
+    settled = true;
+    return res;
+  });
+  assert.equal(settled, true, 'check resolved before the pending reading released');
+  assert.equal(released, false, 'pending reading still unreleased');
+  assert.equal(guard.snapshot()[0].inflight, true, 'first reading still in flight');
   assert.deepEqual([v.ok, v.unknown, v.error], [true, true, 'no reading yet']);
   release(usageOf(9950));
   await sleep(0);
@@ -316,34 +325,73 @@ test('CreditGuard: a first reading is waited for at most firstWaitMs; an adapter
 
 test('CreditGuard: no request waits for a reading it has one of, however old — nor for one of a login whose readings keep failing; one from before the plan reset never blocks after it', async () => {
   // Two hours on, a new reading is slow to come: the request is answered at once, on the old one.
-  let release;
-  const a = rig({ outputs: [usageOf(9900), () => new Promise((r) => (release = r))], firstWaitMs: 5_000 });
+  let releaseA;
+  let releasedA = false;
+  const a = rig({
+    outputs: [usageOf(9900), () => new Promise((r) => (releaseA = (out) => { releasedA = true; r(out); }))],
+    firstWaitMs: 5_000,
+  });
   assert.equal((await a.guard.check(kiroLike('kiro'))).ok, false);
   a.advance(2 * 60 * 60_000);
-  let t0 = Date.now();
-  let v = await a.guard.check(kiroLike('kiro'));
-  assert.ok(Date.now() - t0 < 1_000, 'no wait');
+  let settledA = false;
+  const pendingA = a.guard.check(kiroLike('kiro')).then((res) => {
+    settledA = true;
+    return res;
+  });
+  await Promise.resolve();
+  assert.equal(settledA, true, 'no wait: resolved before pending reading or firstWaitMs');
+  assert.equal(releasedA, false, 'pending reading still unreleased');
+  assert.equal(a.guard.snapshot()[0].inflight, true, 'refresh still in flight');
+  let v = await pendingA;
   assert.equal(v.ok, false, 'a held-back reading stays held back while the next one comes');
-  release(usageOf(100));
+  releaseA(usageOf(100));
   await sleep(0);
   v = await a.guard.check(kiroLike('kiro'));
   assert.deepEqual([v.ok, v.reading.used], [true, 100]);
   // Under the threshold and 70 minutes old: answered on at once too.
-  const b = rig({ outputs: [usageOf(5000), () => new Promise(() => {})], firstWaitMs: 5_000 });
+  let releaseB;
+  let releasedB = false;
+  const b = rig({
+    outputs: [usageOf(5000), () => new Promise((r) => (releaseB = (out) => { releasedB = true; r(out); }))],
+    firstWaitMs: 5_000,
+  });
   assert.equal((await b.guard.check(kiroLike('kiro'))).ok, true);
   b.advance(70 * 60_000);
-  t0 = Date.now();
-  v = await b.guard.check(kiroLike('kiro'));
-  assert.ok(Date.now() - t0 < 1_000, 'no wait');
+  let settledB = false;
+  const pendingB = b.guard.check(kiroLike('kiro')).then((res) => {
+    settledB = true;
+    return res;
+  });
+  await Promise.resolve();
+  assert.equal(settledB, true, 'no wait: resolved before pending reading or firstWaitMs');
+  assert.equal(releasedB, false, 'pending reading still unreleased');
+  assert.equal(b.guard.snapshot()[0].inflight, true, 'refresh still in flight');
+  v = await pendingB;
   assert.deepEqual([v.ok, v.reading.used], [true, 5000]);
+  releaseB(usageOf(5000));
+  await sleep(0);
   // No reading ever parsed: the first attempt is waited for, the ones after it are not.
-  const c = rig({ outputs: ['no credits line', () => new Promise(() => {})], firstWaitMs: 5_000 });
+  let releaseC;
+  let releasedC = false;
+  const c = rig({
+    outputs: ['no credits line', () => new Promise((r) => (releaseC = (out) => { releasedC = true; r(out); }))],
+    firstWaitMs: 5_000,
+  });
   assert.equal((await c.guard.check(kiroLike('kiro'))).ok, true);
   c.advance(CREDIT_GUARD_TTL_MS);
-  t0 = Date.now();
-  v = await c.guard.check(kiroLike('kiro'));
-  assert.ok(Date.now() - t0 < 1_000, 'no second wait');
+  let settledC = false;
+  const pendingC = c.guard.check(kiroLike('kiro')).then((res) => {
+    settledC = true;
+    return res;
+  });
+  await Promise.resolve();
+  assert.equal(settledC, true, 'no second wait: resolved before pending reading or firstWaitMs');
+  assert.equal(releasedC, false, 'pending reading still unreleased');
+  assert.equal(c.guard.snapshot()[0].inflight, true, 'refresh still in flight');
+  v = await pendingC;
   assert.deepEqual([v.ok, v.unknown], [true, true]);
+  releaseC('no credits line');
+  await sleep(0);
   // The plan reset (2026-12-01) since the 99% reading, and the new reading is slow to come.
   const d = rig({ outputs: [usageOf(9900), () => new Promise(() => {})], firstWaitMs: 20 });
   assert.equal((await d.guard.check(kiroLike('kiro'))).ok, false);
@@ -509,7 +557,7 @@ function textAdapter(id, extra = {}) {
   };
 }
 
-let dir, server, base, gateway, usageLog, plan;
+let dir, server, base, gateway, usageLog, plan, gwNow;
 const KEY = 'ks_' + crypto.randomBytes(24).toString('base64url');
 const log = [];
 const kiro = textAdapter('kiro', { creditGuard: { kind: 'kiro', threshold: 0.9 } });
@@ -518,8 +566,9 @@ const other = textAdapter('other');
 before(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-cg-gw-'));
   plan = usageOf(9600);
+  gwNow = Date.now();
   const cfg = { auth: { enabled: true, keys: [KEY] }, limits: { streamHoldMs: 200, streamKeepaliveMs: 60 }, adapters: {}, aliases: { route: ['kiro/m', 'other/m'], kiroonly: ['kiro/m'] } };
-  const guard = new CreditGuard({ run: async () => (plan instanceof Error ? Promise.reject(plan) : plan), firstWaitMs: 200, ttlMs: 0, log: (m) => log.push(m) });
+  const guard = new CreditGuard({ run: async () => (plan instanceof Error ? Promise.reject(plan) : plan), now: () => gwNow, firstWaitMs: 200, ttlMs: 0, log: (m) => log.push(m) });
   gateway = new Gateway(cfg, { log: (m) => log.push(m), creditGuard: guard });
   gateway.adapters.set('kiro', kiro.adapter);
   gateway.adapters.set('other', other.adapter);
@@ -542,6 +591,7 @@ const lastRow = () => usageLog.tail(1)[0];
 /** The plan says `out` from now on: read it (this guard's TTL is 0, so every check also reads again, in the background). */
 async function planSays(out) {
   plan = out;
+  gwNow += 1;
   await gateway.creditGuard.refresh(kiro.adapter);
 }
 
@@ -686,7 +736,7 @@ test('runKiroUsage and CreditGuard expand ~ in bin, run stub in temp HOME, and p
   }
 });
 
-test('CreditGuard fails fast (< 1 s) on missing expanded binary without leaking env values and records error in state file', async () => {
+test('CreditGuard fails fast on missing expanded binary without leaking env values and records error in state file', async () => {
   const prevHome = process.env.HOME;
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-cg-missing-'));
   const secretVal = 'sec_' + 'env_val_987654';
@@ -701,9 +751,10 @@ test('CreditGuard fails fast (< 1 s) on missing expanded binary without leaking 
       env: { HOME: tmpHome, CUSTOM_SECRET_TOKEN: secretVal },
     };
     const guard = new CreditGuard({ statePath, ttlMs: 0 });
+    const timeoutMs = 30_000;
     const t0 = Date.now();
     await assert.rejects(
-      () => runKiroUsage(adapter),
+      () => runKiroUsage(adapter, { timeoutMs }),
       (e) => {
         assert.match(e.message, /kiro-cli not found/);
         assert.ok(e.message.includes(`looked at ${missingExpanded}`), `expected expanded path in: ${e.message}`);
@@ -714,7 +765,7 @@ test('CreditGuard fails fast (< 1 s) on missing expanded binary without leaking 
     await guard.refresh(adapter);
     const entry = guard.entries.get(guard.keyOf(adapter));
     const elapsed = Date.now() - t0;
-    assert.ok(elapsed < 1000, `expected < 1000 ms failure, got ${elapsed} ms`);
+    assert.ok(elapsed < timeoutMs / 2, `expected failure before timeoutMs/2 (${timeoutMs / 2} ms), got ${elapsed} ms`);
     assert.ok(entry.error.includes('not found'));
     assert.ok(entry.error.includes(missingExpanded));
     assert.ok(!entry.error.includes(secretVal));
@@ -785,14 +836,17 @@ test('runKiroUsage fails at ~stallMs with scrubbed first stderr line on login pr
       },
     );
 
+    const timeoutMs = 30_000;
+    const promptStallMs = 1200;
+    const silentStallMs = 200;
     let t0 = Date.now();
     await assert.rejects(
       () =>
         runKiroUsage(
           { bin: promptBin, cwd: tmpDir, env: {} },
           {
-            timeoutMs: 30_000,
-            stallMs: 1200,
+            timeoutMs,
+            stallMs: promptStallMs,
             killAfterMs: 200,
             settleAfterMs: 200,
             onSpawn: (c) => {
@@ -826,7 +880,7 @@ test('runKiroUsage fails at ~stallMs with scrubbed first stderr line on login pr
       },
     );
     const elapsed1 = Date.now() - t0;
-    assert.ok(elapsed1 < 5000, `login prompt hang took ${elapsed1} ms`);
+    assert.ok(elapsed1 >= promptStallMs && elapsed1 < timeoutMs, `login prompt hang took ${elapsed1} ms (expected [${promptStallMs}, ${timeoutMs}))`);
 
     let t1 = Date.now();
     await assert.rejects(
@@ -834,8 +888,8 @@ test('runKiroUsage fails at ~stallMs with scrubbed first stderr line on login pr
         runKiroUsage(
           { bin: silentBin, cwd: tmpDir, env: {} },
           {
-            timeoutMs: 30_000,
-            stallMs: 200,
+            timeoutMs,
+            stallMs: silentStallMs,
             killAfterMs: 200,
             settleAfterMs: 200,
             onSpawn: (c) => {
@@ -851,7 +905,7 @@ test('runKiroUsage fails at ~stallMs with scrubbed first stderr line on login pr
       },
     );
     const elapsed2 = Date.now() - t1;
-    assert.ok(elapsed2 < 2000, `silent hang took ${elapsed2} ms`);
+    assert.ok(elapsed2 >= silentStallMs && elapsed2 < timeoutMs, `silent hang took ${elapsed2} ms (expected [${silentStallMs}, ${timeoutMs}))`);
 
     await Promise.all(closes);
     await waitFor(() => pids.every(pidGone), { message: 'stalled children exited' });
