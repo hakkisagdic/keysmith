@@ -154,6 +154,30 @@ test('/v1/messages with tools on an anthropic-wire leg: the body goes up verbati
   assert.ok(!JSON.stringify(row).includes(UPSTREAM_KEY));
 });
 
+test('/v1/messages passes Anthropic-only fields verbatim: cache_control marks, thinking and output_config.effort, streamed or not', async () => {
+  const system = [{ type: 'text', text: 'be brief', cache_control: { type: 'ephemeral' } }];
+  const messages = [{ role: 'user', content: [{ type: 'text', text: 'read /x', cache_control: { type: 'ephemeral', ttl: '1h' } }] }];
+  const tools = TOOLS.map((t, i) => (i === TOOLS.length - 1 ? { ...t, cache_control: { type: 'ephemeral' } } : t));
+  const thinking = { type: 'enabled', budget_tokens: 1024 };
+  const output_config = { effort: 'high' };
+  for (const stream of [false, true]) {
+    seen.length = 0;
+    const r = await post({ model: 'claude/sonnet', max_tokens: 256, stream, system, messages, tools, thinking, output_config });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(seen.length, 1);
+    const [up] = seen;
+    assert.deepEqual(up.body.system, system);
+    assert.deepEqual(up.body.messages, messages);
+    assert.deepEqual(up.body.tools, tools);
+    assert.deepEqual(up.body.thinking, thinking);
+    assert.deepEqual(up.body.output_config, output_config);
+    assert.equal((JSON.stringify(up.body).match(/"cache_control"\s*:/g) || []).length, 3);
+    const row = lastRow();
+    assert.equal(row.status, 'ok');
+    assert.ok(row.usage.cacheRead > 0, `stream=${stream}`);
+  }
+});
+
 test('/v1/messages streamed with tools: the upstream\'s SSE verbatim, its usage in the row', async () => {
   const r = await post({ model: 'claude/sonnet', max_tokens: 256, stream: true, tools: TOOLS, messages: [{ role: 'user', content: 'read /x' }] });
   assert.equal(r.status, 200, r.text);
