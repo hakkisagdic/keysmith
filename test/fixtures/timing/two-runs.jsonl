@@ -1,0 +1,2 @@
+{"at":"2026-12-07T00:00:00.000Z","commit":"5ec7c0e","node":"v22.0.0","files":{"test/flaky-example.test.js":{"ms":120.5,"pass":1,"fail":1},"test/steady-example.test.js":{"ms":40,"pass":2,"fail":0}}}
+{"at":"2026-12-07T00:05:00.000Z","commit":"5ec7c0e","node":"v22.0.0","files":{"test/flaky-example.test.js":{"ms":100.5,"pass":2,"fail":0},"test/steady-example.test.js":{"ms":50,"pass":2,"fail":0}}}
