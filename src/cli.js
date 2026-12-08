@@ -30,6 +30,7 @@ import { nextMidnight, rowTokens, startOfDay } from './quota.js';
 import { fingerprint, knownSecrets, redactKey, redactSecrets, registerSecrets, streamRedactor } from './redact.js';
 import { ensurePrivateDir, logFiles, openPrivateLog, rotatedLogFiles, scrubLogFile, secureLogFiles, FILE_MODE } from './logfiles.js';
 import { guardConfig } from './secret-guard.js';
+import { addKey, describeKey, findKey, KeyAdminError, revokeKey, scopeKey } from './key-admin.js';
 import { adapterReach, aliasDecision, authEnabled, compileScope, describePerDay, describePerMinute, describeTokensPerDay, describeScope, entryFp, expiresOf, hashKey, isKeyExpired, keyOf, parseKeys, parsePattern, requestDecision, scopeWarnings, unnamedPatterns } from './keys.js';
 import { runMcpCli } from './mcp.js';
 
@@ -2062,14 +2063,12 @@ function cmdKey(flags) {
     const m = String(flags._[1] ?? '').match(/^(?:fp:)?([0-9a-fA-F]{8})$/);
     if (!m) fail('usage: keysmith key revoke fp:<8 hex>\n  the fingerprint `keysmith key list` prints next to each key; the key itself is never taken on the command line');
     const fp = m[1].toLowerCase();
-    const before = cfg.auth.keys.length;
-    const revoked = cfg.auth.keys.filter((x) => entryFp(x) === fp);
-    cfg.auth.keys = cfg.auth.keys.filter((x) => !revoked.includes(x));
+    const { doc: next, result: { removed: revoked } } = revokeKey(cfg, fp);
     if (!revoked.length) return out(`no key matched fp:${fp} — this would have removed nothing`);
-    saveConfig(cfg);
+    saveConfig(next);
     const signalled = signalRunningGateway();
     const dispRevoked = (x) => (keyOf(x) ? redactKey(keyOf(x)) : `fp:${entryFp(x)} [hashed]`);
-    out(`revoked ${before - cfg.auth.keys.length} key(s): ${revoked.map((x) => `${dispRevoked(x)}${x?.label ? ` (${x.label})` : ''}`).join(', ')}; ${cfg.auth.keys.length} left`);
+    out(`revoked ${revoked.length} key(s): ${revoked.map((x) => `${dispRevoked(x)}${x?.label ? ` (${x.label})` : ''}`).join(', ')}; ${next.auth.keys.length} left`);
     if (!signalled) return noteLiveReload('the revocation');
     return;
   }
@@ -2085,12 +2084,6 @@ function keyList(cfg, flags) {
   for (const issue of issues) warn(`! ${issue}`);
   for (const w of scopeWarnings(cfg, entries)) warn(`! ${w.message}`);
   if (!authEnabled(cfg)) warn(AUTH_OFF);
-}
-
-/** A key entry's scope, caps, expiry and disabled state: `deny: claude-api · 300 requests/day · 30 requests/minute`. */
-function describeKey(e) {
-  const exp = e.expires ? ` · ${isKeyExpired(e.expires) ? `expired (${e.expires})` : `expires ${e.expires}`}` : '';
-  return `${describeScope(e.scope)}${e.perDay != null ? ` · ${describePerDay(e.perDay)}` : ''}${e.tokensPerDay != null ? ` · ${describeTokensPerDay(e.tokensPerDay)}` : ''}${e.perMinute != null ? ` · ${describePerMinute(e.perMinute)}` : ''}${exp}${e.disabled ? ' · disabled' : ''}${e.hashed ? ' · hashed (sha256)' : ''}`;
 }
 
 /** Said wherever a key or a scope is written or listed while auth is off: none of it applies. */
@@ -2118,39 +2111,26 @@ function keyAdd(cfg, flags) {
   const expires = expiresFlag(flags);
   checkKeyLimitFlags(flags, { perMinute, expires });
   const disabled = flags.disable ? true : undefined;
-  if (label !== undefined) checkLabel(cfg, label, null);
-  if (allow) checkScopePatterns(cfg, allow, 'allow', flags);
-  if (deny) checkScopePatterns(cfg, deny, 'deny', flags);
-  if (flags.out === true || flags.out === '') fail('--out takes a file path, e.g. --out ~/.config/<agent>/keysmith.key');
-  const key = newUniqueApiKey(cfg.auth.keys.map(entryFp).filter(Boolean));
   const useHash = !!flags.hash;
-  const extraFields = {
-    ...(label !== undefined ? { label } : {}),
-    ...(allow ? { allow } : {}),
-    ...(deny ? { deny } : {}),
-    ...(perDay !== undefined ? { perDay } : {}),
-    ...(tokensPerDay !== undefined ? { tokensPerDay } : {}),
-    ...(perMinute !== undefined ? { perMinute } : {}),
-    ...(expires !== undefined ? { expires } : {}),
-    ...(disabled ? { disabled: true } : {}),
-  };
-  const asObject = useHash || Object.keys(extraFields).length > 0;
-  const entry = useHash
-    ? { keyHash: hashKey(key), ...extraFields }
-    : asObject
-      ? { key, ...extraFields }
-      : key;
-  const parsed = parseKeys([entry]);
-  if (parsed.issues.length) fail(`not added: ${parsed.issues[0]}`);
+  let added;
+  try {
+    added = addKey(cfg, { label, allow, deny, perDay, tokensPerDay, perMinute, expires, hash: useHash, disabled, allowUnknown: !!flags.allowUnknown, force: !!flags.force });
+  } catch (e) {
+    if (e instanceof KeyAdminError) return fail(e.message);
+    throw e;
+  }
+  for (const w of added.warnings) if (w.stderr) warn(w.message);
+  if (flags.out === true || flags.out === '') fail('--out takes a file path, e.g. --out ~/.config/<agent>/keysmith.key');
+  const { secret: key, entry } = added.result;
+  const next = added.doc;
   // The file first: a key that could not be handed over is not added either.
   const outFile = flags.out ? path.resolve(expand(String(flags.out))) : null;
   // `--force` has already truncated an existing file. Unlink would throw away the key
   // that still works; restore() writes those bytes back (or removes a file this add created).
   const restoreOut = outFile ? writeKeyFile(outFile, key, { force: !!flags.force }).restore : null;
-  cfg.auth.keys.push(entry);
   registerSecrets([key]);
   try {
-    saveConfig(cfg);
+    saveConfig(next);
   } catch (e) {
     if (restoreOut) {
       try { restoreOut(); } catch { /* report the save error, not a second failure */ }
@@ -2159,18 +2139,11 @@ function keyAdd(cfg, flags) {
   }
   const signalled = signalRunningGateway();
   showKeys([key], { reveal: flags.reveal, quiet: !!outFile, note: useHash ? 'shown once — only its SHA-256 keyHash is stored in config.json' : '' });
-  if (typeof entry === 'object') out(`  ${entry.label ? `label ${entry.label} · ` : ''}${describeKey(parsed.entries[0])}`);
+  if (added.result.describe) out(added.result.describe);
   if (outFile) out(`  written to ${rel(outFile)} (0600) — point the agent at that file ({file:${rel(outFile)}}, or KEY=$(cat ${rel(outFile)})); nothing printed the key`);
-  if (allow && !allow.length) out('! an empty --allow: this key reaches nothing');
-  if (perDay === 0) out('! --per-day 0: every request of this key is refused (429) until the cap is raised or lifted');
-  if (perDay !== undefined) out('  the cap counts every request this key makes in a local calendar day — each face, adapter and alias, failures included — and starts again at local midnight');
-  if (tokensPerDay === 0) out('! --tokens-per-day 0: every request of this key is refused (429) until the cap is raised or lifted');
-  if (tokensPerDay !== undefined) out('  the cap counts the tokens this key spends in a local calendar day (reported, else estimated from bytes; cache hits are free) and starts again at local midnight; a request already running may overshoot it by its own size');
-  if (perMinute === 0) out('! --per-minute 0: every request of this key is refused (429) until the limit is raised or lifted');
-  if (expires !== undefined && isKeyExpired(expires)) out(`! --expires ${expires} is already in the past: every request of this key is refused (401)`);
-  if (disabled) out('! --disable: every request of this key is refused (403) until --enable is run');
+  for (const line of added.result.lines) out(line);
   // The key and its scope are saved, and apply once auth is on; until then they keep nobody out.
-  if (!authEnabled(cfg)) warn(AUTH_OFF);
+  if (!authEnabled(next)) warn(AUTH_OFF);
   if (!signalled) return noteLiveReload('the new key');
 }
 
@@ -2187,11 +2160,13 @@ function keyScope(cfg, flags) {
   const m = String(flags._[1] ?? '').match(/^(?:fp:)?([0-9a-fA-F]{8})$/);
   if (!m || flags._.length > 2) fail(`${KEY_USAGE}\n  the fingerprint is what \`keysmith key list\` prints; the key itself is never taken on the command line`);
   const fp = m[1].toLowerCase();
-  const at = cfg.auth.keys.map((x, i) => (entryFp(x) === fp ? i : -1)).filter((i) => i >= 0);
-  if (!at.length) fail(`no key matched fp:${fp} — \`keysmith key list\` shows each key's fingerprint`);
-  if (at.length > 1) fail(`fp:${fp} matches ${at.length} entries — \`keysmith key list\` says which; leave one`);
-  const i = at[0];
-  const cur = cfg.auth.keys[i];
+  let cur;
+  try {
+    cur = cfg.auth.keys[findKey(cfg, fp)];
+  } catch (e) {
+    if (e instanceof KeyAdminError) return fail(e.message);
+    throw e;
+  }
   const allow = listFlag(flags, 'allow');
   const deny = listFlag(flags, 'deny');
   const label = flags.label;
@@ -2222,54 +2197,25 @@ function keyScope(cfg, flags) {
     const e = parseKeys([cur]).entries[0];
     return out(`fp:${fp}  ${e?.label || '-'}  ${e ? describeKey(e) : 'unreadable entry'}`);
   }
-  if (tokensPerDay !== undefined && flags.noTokensPerDay) fail('--tokens-per-day sets the token cap, --no-tokens-per-day lifts it: one of them');
-  if (perDay !== undefined && flags.noPerDay) fail('--per-day sets the daily cap, --no-per-day lifts it: one of them');
-  if (allow && (flags.noAllow || flags.clear)) fail('--allow sets the allow-list, --no-allow and --clear drop it: one of them');
-  if (deny && (flags.noDeny || flags.clear)) fail('--deny sets the deny-list, --no-deny and --clear drop it: one of them');
-  if (label === true) fail('--label takes a name');
-  if (allow) checkScopePatterns(cfg, allow, 'allow', flags);
-  if (deny) checkScopePatterns(cfg, deny, 'deny', flags);
-  const next = typeof cur === 'string' ? { key: cur } : { ...cur };
-  if (label !== undefined) {
-    checkLabel(cfg, label, fp);
-    next.label = label;
+  let changed;
+  try {
+    changed = scopeKey(cfg, fp, {
+      label, noLabel: !!flags.noLabel, allow, deny, noAllow: !!flags.noAllow, noDeny: !!flags.noDeny, clear: !!flags.clear,
+      perDay, noPerDay: !!flags.noPerDay, tokensPerDay, noTokensPerDay: !!flags.noTokensPerDay,
+      perMinute, noPerMinute: !!flags.noPerMinute, expires, noExpires: !!flags.noExpires,
+      disable: !!flags.disable, enable: !!flags.enable, allowUnknown: !!flags.allowUnknown, force: !!flags.force,
+    });
+  } catch (e) {
+    if (e instanceof KeyAdminError) return fail(e.message);
+    throw e;
   }
-  if (flags.noLabel) delete next.label;
-  if (flags.clear || flags.noAllow) delete next.allow;
-  if (flags.clear || flags.noDeny) delete next.deny;
-  if (allow) next.allow = allow;
-  if (deny) next.deny = deny;
-  if (flags.noPerDay) delete next.perDay;
-  if (perDay !== undefined) next.perDay = perDay;
-  if (flags.noTokensPerDay) delete next.tokensPerDay;
-  if (tokensPerDay !== undefined) next.tokensPerDay = tokensPerDay;
-  if (flags.noPerMinute) delete next.perMinute;
-  if (perMinute !== undefined) next.perMinute = perMinute;
-  if (flags.noExpires) delete next.expires;
-  if (expires !== undefined) next.expires = expires;
-  if (flags.enable) delete next.disabled;
-  if (flags.disable) next.disabled = true;
-  // Back to a bare string when nothing but the key is left: the form every reader knows.
-  const entry = Object.keys(next).length === 1 && Object.hasOwn(next, 'key') ? next.key : next;
-  const parsed = parseKeys([entry]);
-  if (parsed.issues.length) fail(`not saved: ${parsed.issues[0]}`);
-  cfg.auth.keys[i] = entry;
-  saveConfig(cfg);
+  for (const w of changed.warnings) if (w.stderr) warn(w.message);
+  const next = changed.doc;
+  saveConfig(next);
   const signalled = signalRunningGateway();
-  const e = parsed.entries[0];
-  out(`fp:${fp}${e.label ? ` (${e.label})` : ''}: ${describeKey(e)}`);
-  if (allow && !allow.length) out('! an empty --allow: this key reaches nothing');
-  if (perDay === 0) out('! --per-day 0: every request of this key is refused (429) until the cap is raised or lifted');
-  if (perDay !== undefined) out('  the cap counts every request this key makes in a local calendar day — each face, adapter and alias, failures included — and starts again at local midnight');
-  if (tokensPerDay === 0) out('! --tokens-per-day 0: every request of this key is refused (429) until the cap is raised or lifted');
-  if (tokensPerDay !== undefined) out('  the cap counts the tokens this key spends in a local calendar day (reported, else estimated from bytes; cache hits are free) and starts again at local midnight; a request already running may overshoot it by its own size');
-  if (perMinute === 0) out('! --per-minute 0: every request of this key is refused (429) until the limit is raised or lifted');
-  if (expires !== undefined && isKeyExpired(expires)) out(`! --expires ${expires} is already in the past: every request of this key is refused (401)`);
-  if (flags.disable) out('! --disable: every request of this key is refused (403) until --enable is run');
-  if (i === 0 && typeof entry === 'object' && typeof cur === 'string') {
-    out("  auth.keys[0] is an object now: a script that reads the key with jq takes .auth.keys[0] | .key? // .");
-  }
-  if (!authEnabled(cfg)) warn(AUTH_OFF);
+  out(changed.result.describe);
+  for (const line of changed.result.lines) out(line);
+  if (!authEnabled(next)) warn(AUTH_OFF);
   if (!signalled) return noteLiveReload(`the scope of fp:${fp}`);
 }
 
@@ -2440,71 +2386,6 @@ function listFlag(flags, name) {
     for (const part of String(v).split(',')) if (part.trim()) list.push(part.trim());
   }
   return [...new Set(list)];
-}
-
-const LABEL = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/;
-
-function checkLabel(cfg, label, ownFp) {
-  if (typeof label !== 'string' || !LABEL.test(label) || /^ks_/i.test(label)) {
-    fail('a key label is 1–32 letters, digits, ".", "_" or "-", starting with a letter or digit, and not ks_… (a label is printed; a key never is)');
-  }
-  const taken = parseKeys(cfg.auth.keys).entries.find((e) => e.label === label && e.fp !== ownFp);
-  if (taken) fail(`key fp:${taken.fp} is labelled "${label}" already — a label names one key`);
-}
-
-/**
- * Every pattern has to parse, and name something this config has: a deny-list entry with a
- * typo (`claude_api`, `Claude-API`) keeps nothing out, which is the mistake a scope exists to
- * prevent. `--allow-unknown` saves one anyway (an adapter you are about to add). `--force` does
- * not: it replaces an `--out` file, and a script that rotates an agent's key into the same file
- * passes it every time — it must not switch this check off along the way.
- */
-function checkScopePatterns(cfg, patterns, field, flags) {
-  const parsed = [];
-  for (const raw of patterns) {
-    try {
-      parsed.push({ raw, pattern: parsePattern(raw) });
-    } catch (e) {
-      fail(`--${field}: ${e.message}`);
-    }
-  }
-  const problems = unnamedPatterns(cfg, patterns);
-  if (problems.length) {
-    if (!flags.allowUnknown) {
-      fail(
-        `not saved: --${field} ${problems.join('; ')}.\n  adapters: ${Object.keys(cfg.adapters || {}).join(', ') || 'none'}\n  aliases : ${Object.keys(cfg.aliases || {}).join(', ') || 'none'}\n  A ${field === 'deny' ? 'deny pattern that names nothing keeps nothing out' : 'pattern that names nothing lets nothing in'}; --allow-unknown saves it anyway${flags.force ? ' (--force only replaces the --out file)' : ''}.`,
-      );
-    }
-    for (const p of problems) warn(`! --${field} ${p} — saved anyway (--allow-unknown)`);
-  }
-  if (field === 'allow') {
-    const compiled = compileScope({ allow: patterns });
-    const warnedAliases = new Set();
-    for (const { raw, pattern } of parsed) {
-      if (pattern.kind !== 'alias') continue;
-      for (const alias of Object.keys(cfg.aliases || {})) {
-        if (!pattern.re.test(alias) || warnedAliases.has(alias)) continue;
-        const legs = aliasLegs(cfg, alias);
-        if (!legs.length) continue;
-        const reachable = legs.some((leg) => {
-          const id = legAdapter(leg);
-          const model = legModel(leg);
-          return requestDecision(compiled, id, own(cfg.adapters, id) ? cfg.adapters[id] : null, model).ok;
-        });
-        if (!reachable) {
-          warnedAliases.add(alias);
-          warn(`! --allow "${raw}": alias "${alias}" also checks each leg against --allow, and none of its legs (${legs.join(', ')}) is in --allow yet`);
-        }
-      }
-    }
-  }
-  if (field === 'deny') {
-    for (const { raw, pattern } of parsed) {
-      if (pattern.kind === 'glob' && pattern.glob.includes('/') && !pattern.glob.includes('*')) {
-        warn(`! --deny "${raw}" is an exact-model deny: dated snapshots, effort suffixes or model variants may not match it — consider a wildcard such as "${raw}*" or denying the whole adapter`);
-      }
-    }
-  }
 }
 
 /**
