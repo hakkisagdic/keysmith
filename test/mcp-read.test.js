@@ -5,11 +5,13 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { discoveredPath, writeDiscovered } from '../src/catalogue.js';
 import { DEFAULT_HEALTH_TIMEOUT_MS } from '../src/http-adapter.js';
 import { createMcpServer, createToolRegistry, loadBuiltInTools } from '../src/mcp.js';
+import { resolveHttpProbeKey } from '../src/mcp-read.js';
+import { forgetSecrets, redactSecrets } from '../src/redact.js';
 import { UsageLog } from '../src/usage.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
@@ -1324,4 +1326,153 @@ test('keysmith doctor shares health probe, distinguishes timeout/unreachable/aut
   assert.equal(srv.requests.some((x) => x.method === 'POST' || x.url.includes('/chat/completions')), false, 'doctor must never POST or call completions');
   assert.equal(r.all.includes(doctorKey), false, 'doctor output must never contain secret key');
   assert.equal(r.all.includes(cfAcct), false, 'doctor output must never contain raw account ID');
+});
+
+function installFakeSecurity(t, readBody) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-mcp-read-kc-'));
+  const bin = path.join(dir, 'security');
+  const script = [
+    '#!/bin/sh',
+    'want_w=0',
+    'for arg in "$@"; do',
+    '  if [ "$arg" = "-w" ]; then want_w=1; fi',
+    'done',
+    'if [ "$want_w" = "1" ]; then',
+    readBody,
+    'fi',
+    'exit 0',
+    '',
+  ].join('\n');
+  fs.writeFileSync(bin, script, { mode: 0o755 });
+  // Pay macOS's first-exec scan on the new script outside the test's 300 ms read timeout.
+  spawnSync(bin, [], { stdio: 'ignore', timeout: 5_000 });
+  const prev = process.env.KEYSMITH_SECURITY_BIN;
+  process.env.KEYSMITH_SECURITY_BIN = bin;
+  t.after(() => {
+    if (prev === undefined) delete process.env.KEYSMITH_SECURITY_BIN;
+    else process.env.KEYSMITH_SECURITY_BIN = prev;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { dir, bin };
+}
+
+test('resolveHttpProbeKey registers Keychain value on spawnSync exit 0', async (t) => {
+  const val = 'kc_fakeProbeSecOk112233';
+  t.after(() => forgetSecrets([val]));
+  assert.equal(redactSecrets('x ' + val + ' y').includes(val), true);
+
+  installFakeSecurity(t, `  printf '%s\\n' '${val}'`);
+  const raw = {
+    kind: 'http',
+    baseUrl: 'https://api.example.invalid/v1',
+    apiKey: '{exec:/usr/bin/security find-generic-password -s fake-probe-ok -a keysmith -w}',
+  };
+
+  const res = await resolveHttpProbeKey(raw, {});
+  assert.equal(res.ok, true);
+  assert.equal(res.key, val);
+  assert.equal(redactSecrets('x ' + val + ' y').includes(val), false);
+});
+
+test('resolveHttpProbeKey registers partial stdout and hides value on spawnSync timeout', async (t) => {
+  const val = 'kc_fakeProbeSecTimeout445566';
+  t.after(() => forgetSecrets([val]));
+  assert.equal(redactSecrets('x ' + val + ' y').includes(val), true);
+
+  installFakeSecurity(t, `  printf '%s\\n' '${val}'\n  exec sleep 30`);
+  const raw = {
+    kind: 'http',
+    baseUrl: 'https://api.example.invalid/v1',
+    apiKey: '{exec:/usr/bin/security find-generic-password -s fake-probe-timeout -a keysmith -w}',
+  };
+
+  const res = await resolveHttpProbeKey(raw, { keychainTimeoutMs: 300 });
+  assert.equal(res.ok, false);
+  assert.equal(res.status, 'missing_credentials');
+  assert.equal(res.key, null);
+  assert.equal(JSON.stringify(res).includes(val), false);
+  assert.equal(redactSecrets('x ' + val + ' y').includes(val), false);
+});
+
+test('resolveHttpProbeKey registers stdout and hides value on spawnSync exit 1', async (t) => {
+  const val = 'kc_fakeProbeSecFail778899';
+  t.after(() => forgetSecrets([val]));
+  assert.equal(redactSecrets('x ' + val + ' y').includes(val), true);
+
+  installFakeSecurity(t, `  printf '%s\\n' '${val}'\n  exit 1`);
+  const raw = {
+    kind: 'http',
+    baseUrl: 'https://api.example.invalid/v1',
+    apiKey: '{exec:/usr/bin/security find-generic-password -s fake-probe-fail -a keysmith -w}',
+  };
+
+  const res = await resolveHttpProbeKey(raw, {});
+  assert.equal(res.ok, false);
+  assert.equal(res.status, 'missing_credentials');
+  assert.equal(res.key, null);
+  assert.equal(JSON.stringify(res).includes(val), false);
+  assert.equal(redactSecrets('x ' + val + ' y').includes(val), false);
+});
+
+test('resolveHttpProbeKey registers Keychain value returned by ctx.keychainRead', async (t) => {
+  const val = 'kc_fakeProbeReadCb113355';
+  t.after(() => forgetSecrets([val]));
+  assert.equal(redactSecrets('x ' + val + ' y').includes(val), true);
+
+  const raw = {
+    kind: 'http',
+    baseUrl: 'https://api.example.invalid/v1',
+    apiKey: '{exec:/usr/bin/security find-generic-password -s fake-probe-cb -a keysmith -w}',
+  };
+
+  const res = await resolveHttpProbeKey(raw, {
+    keychainHas: async () => true,
+    keychainRead: async () => `  ${val}\n`,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.key, val);
+  assert.equal(redactSecrets('x ' + val + ' y').includes(val), false);
+});
+
+test('keysmith_test redacts Keychain value when fetch throws an error quoting it', async (t) => {
+  const val = 'kc_fakeProbeToolErr224466';
+  t.after(() => forgetSecrets([val]));
+  assert.equal(redactSecrets('x ' + val + ' y').includes(val), true);
+
+  const sb = makeSandbox();
+  writeConfig(sb.configFile, {
+    adapters: {
+      kc_probe: {
+        kind: 'http',
+        wire: 'openai',
+        baseUrl: 'https://api.example.invalid/v1',
+        apiKey: '{exec:/usr/bin/security find-generic-password -s fake-probe-tool -a keysmith -w}',
+      },
+    },
+  });
+
+  installFakeSecurity(t, `  printf '%s\\n' '${val}'`);
+
+  const reg = createToolRegistry();
+  await loadBuiltInTools(reg);
+  const replies = [];
+  const server = createMcpServer({
+    registry: reg,
+    configFile: sb.configFile,
+    dataDir: sb.dataDir,
+    send: (m) => replies.push(m),
+    context: {
+      fetch: async () => {
+        throw new Error(`upstream failed with ${val}`);
+      },
+    },
+  });
+
+  await callTool(server, 'keysmith_test', { source: 'kc_probe' }, 1);
+  const reply = replies[0];
+  assert.equal(reply.result.structuredContent.ok, false);
+  const dump = JSON.stringify(reply);
+  assert.equal(dump.includes(val), false);
+  assert.equal(dump.includes(val.slice(0, 12)), false);
+  assert.equal(redactSecrets('x ' + val + ' y').includes(val), false);
 });

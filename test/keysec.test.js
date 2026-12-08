@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -17,6 +17,10 @@ import { UsageLog } from '../src/usage.js';
 import { pickChatRelayFields } from '../src/http-adapter.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
+const TEST_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-keysec-home-'));
+after(() => {
+  fs.rmSync(TEST_HOME, { recursive: true, force: true });
+});
 
 class StubAdapter {
   constructor(id = 'stub', modelList = [{ id: 'm1', efforts: ['low', 'high'] }, { id: 'secret', efforts: ['low', 'high'] }], opts = {}) {
@@ -31,6 +35,8 @@ class StubAdapter {
     this._models = modelList;
     this.calls = [];
     this.delayMs = opts.delayMs || 0;
+    this.gate = opts.gate || null;
+    this.onStart = opts.onStart || null;
     this.usage = opts.usage || { input: 100, output: 50 };
   }
   async effortCatalogue() { return this._models; }
@@ -38,6 +44,8 @@ class StubAdapter {
   upstreamModel(m) { return m; }
   async *complete(args) {
     this.calls.push(args);
+    if (this.onStart) this.onStart(args);
+    if (this.gate) await this.gate;
     if (this.delayMs > 0) await new Promise((r) => setTimeout(r, this.delayMs));
     yield { type: 'session', id: args.session || `up-${this.id}-${this.calls.length}` };
     yield { type: 'delta', text: `from:${this.id}:${args.model}:s=${args.session || 'none'}` };
@@ -81,13 +89,17 @@ function req(port, method, urlPath, headers = {}, body = null) {
 }
 
 function runCli(args, env = {}) {
+  const childEnv = {
+    ...process.env,
+    HOME: TEST_HOME,
+    NO_COLOR: '1',
+    ...(env.KEYSMITH_DIR ? { KEYSMITH_DATA: env.KEYSMITH_DIR } : {}),
+  };
+  delete childEnv.XDG_CONFIG_HOME;
+  delete childEnv.XDG_DATA_HOME;
+  Object.assign(childEnv, env);
   const res = spawnSync(process.execPath, [CLI, ...args], {
-    env: {
-      ...process.env,
-      NO_COLOR: '1',
-      ...(env.KEYSMITH_DIR ? { KEYSMITH_DATA: env.KEYSMITH_DIR } : {}),
-      ...env,
-    },
+    env: childEnv,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -914,7 +926,11 @@ describe('Security fixes M1-M6 and L1-L6', () => {
       };
       const usage = new UsageLog(usageFile);
       const gw = new Gateway(cfg, { usage });
-      gw.adapters.set('stub', new StubAdapter('stub', [{ id: 'm1' }], { delayMs: 80 }));
+      let releaseGate;
+      const gate = new Promise((r) => { releaseGate = r; });
+      let markStarted;
+      const started = new Promise((r) => { markStarted = r; });
+      gw.adapters.set('stub', new StubAdapter('stub', [{ id: 'm1' }], { gate, onStart: markStarted }));
       const srv = createServer(gw, cfg, { usage });
       const port = await listen(srv);
 
@@ -923,20 +939,22 @@ describe('Security fixes M1-M6 and L1-L6', () => {
         const p1 = req(port, 'POST', '/v1/chat/completions',
           { authorization: `Bearer ${k}` },
           { model: 'stub/m1', messages: [{ role: 'user', content: 'first' }] });
-        await new Promise((r) => setTimeout(r, 15));
-        const p2 = req(port, 'POST', '/v1/chat/completions',
+        await started;
+        const r2 = await req(port, 'POST', '/v1/chat/completions',
           { authorization: `Bearer ${k}` },
           { model: 'stub/m1', messages: [{ role: 'user', content: 'second' }] });
-        const [r1, r2] = await Promise.all([p1, p2]);
-        assert.equal(r1.status, 200);
         assert.equal(r2.status, 429);
         assert.match(r2.json.error.message, /concurrent/i, '2nd request must be rejected by maxConcurrent, not perDay');
+        releaseGate();
+        const r1 = await p1;
+        assert.equal(r1.status, 200);
 
         // Only 1 usage row must be written (for r1, none for r2)
         const rows = fs.readFileSync(usageFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
         assert.equal(rows.length, 1, 'maxConcurrent 429 must not write a usage row');
         assert.equal(rows[0].status, 'ok');
       } finally {
+        releaseGate();
         srv.close();
       }
     } finally {

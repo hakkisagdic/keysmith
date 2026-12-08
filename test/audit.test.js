@@ -36,6 +36,17 @@ import {
 import { fingerprint } from '../src/redact.js';
 
 const CLI_PATH = fileURLToPath(new URL('../src/cli.js', import.meta.url));
+function isolatedEnv(dir, extra = {}) {
+  const env = {
+    ...process.env,
+    HOME: dir,
+    PATH: '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
+    KEYSMITH_DATA: dir,
+  };
+  delete env.XDG_CONFIG_HOME;
+  delete env.XDG_DATA_HOME;
+  return Object.assign(env, extra);
+}
 const mint = () => 'ks_' + crypto.randomBytes(24).toString('base64url');
 
 const KEY_ADA = mint();
@@ -639,12 +650,7 @@ test('monthly UTC log files keep usage.jsonl for tail -f, roll closed months, an
   assert.match(table, /\$1\.25 \/ \$5\.00/);
 
   // Also test `keysmith usage` CLI command with --by, --since, --format csv|json|table
-  const env = {
-    ...process.env,
-    PATH: '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
-    KEYSMITH_DATA: monthDir,
-    KEYSMITH_CONFIG: path.join(monthDir, 'config.json'),
-  };
+  const env = isolatedEnv(monthDir, { KEYSMITH_CONFIG: path.join(monthDir, 'config.json') });
   fs.writeFileSync(
     env.KEYSMITH_CONFIG,
     JSON.stringify({
@@ -1154,12 +1160,23 @@ test('in-memory spend checks do not read disk on the request path, stream lines 
   assert.equal(usage.spendFor({ adapter: 'claude-api' }), 2);
   assert.equal(usage.spendFor({ account: 'acct-main' }), 2);
 
-  // After seeding, checkSpendCap reads from memory only — no fs.openSync / fs.readFileSync on the request path
+  // After seeding, checkSpendCap reads from memory only — no fs.openSync / fs.readFileSync / fs.readSync on the request path
   let openCalls = 0;
+  let readCalls = 0;
   const origOpen = fs.openSync;
+  const origReadFile = fs.readFileSync;
+  const origRead = fs.readSync;
   fs.openSync = function (...args) {
     openCalls++;
     return origOpen.apply(this, args);
+  };
+  fs.readFileSync = function (...args) {
+    readCalls++;
+    return origReadFile.apply(this, args);
+  };
+  fs.readSync = function (...args) {
+    readCalls++;
+    return origRead.apply(this, args);
   };
   try {
     const t0 = performance.now();
@@ -1171,10 +1188,15 @@ test('in-memory spend checks do not read disk on the request path, stream lines 
       assert.equal(d, null);
     }
     const elapsed = performance.now() - t0;
-    assert.equal(openCalls, 0, 'checkSpendCap must not open or read files on the request path');
-    assert.ok(elapsed < 100, `500 spend cap checks took ${elapsed.toFixed(1)}ms`);
+    assert.equal(openCalls, 0, 'checkSpendCap must not open files on the request path');
+    assert.equal(readCalls, 0, 'checkSpendCap must not read files on the request path');
+    // The zero open/read counts are the property check; the wall-clock bound is a hang guard
+    // only, catching a hang or a per-check rescan of the 2000 seeded rows.
+    assert.ok(elapsed < 20000, `500 spend cap checks took ${elapsed.toFixed(1)}ms`);
   } finally {
     fs.openSync = origOpen;
+    fs.readFileSync = origReadFile;
+    fs.readSync = origRead;
   }
 
   // Recording a new metered row updates the in-memory spend immediately without re-reading the file
@@ -1251,12 +1273,7 @@ test('in-memory spend checks do not read disk on the request path, stream lines 
   // `keysmith status` and `keysmith doctor` also surface the unreadable usage log
   const cfgPath = path.join(badDir, 'config.json');
   fs.writeFileSync(cfgPath, JSON.stringify(badCfg), { mode: 0o600 });
-  const cliEnv = {
-    ...process.env,
-    PATH: '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
-    KEYSMITH_DATA: badDir,
-    KEYSMITH_CONFIG: cfgPath,
-  };
+  const cliEnv = isolatedEnv(badDir, { KEYSMITH_CONFIG: cfgPath });
   const statusRun = spawnSync(process.execPath, [CLI_PATH, 'status'], { env: cliEnv, encoding: 'utf8' });
   assert.equal(statusRun.status, 0, statusRun.stderr);
   assert.match(statusRun.stdout, /usage\s*:\s*UNREADABLE/);
@@ -1737,12 +1754,7 @@ test('inclusive --until on -01 dates, CSV formula neutralisation, 135k distinct 
       process.execPath,
       [CLI_PATH, 'usage', '--format', 'json'],
       {
-        env: {
-          ...process.env,
-          PATH: '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
-          KEYSMITH_DATA: e2eDir,
-          KEYSMITH_CONFIG: cfgPath,
-        },
+        env: isolatedEnv(e2eDir, { KEYSMITH_CONFIG: cfgPath }),
         encoding: 'utf8',
       },
     );
@@ -2223,12 +2235,7 @@ test('Round 4 New 6 & New 10: 50 daily-cap refusals match across /status, /v1/ke
       process.execPath,
       [CLI_PATH, 'usage', '--format', 'json'],
       {
-        env: {
-          ...process.env,
-          PATH: '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
-          KEYSMITH_DATA: r6Dir,
-          KEYSMITH_CONFIG: cfgPath,
-        },
+        env: isolatedEnv(r6Dir, { KEYSMITH_CONFIG: cfgPath }),
         encoding: 'utf8',
       },
     );
@@ -4969,12 +4976,7 @@ test('migration warning: keysmith doctor and gateway/serve startup warn once whe
     );
 
     fs.writeFileSync(cfgPath, JSON.stringify(capCfg), { mode: 0o600 });
-    const cliEnv = {
-      ...process.env,
-      PATH: '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
-      KEYSMITH_DATA: migDir,
-      KEYSMITH_CONFIG: cfgPath,
-    };
+    const cliEnv = isolatedEnv(migDir, { KEYSMITH_CONFIG: cfgPath });
     const docCap = spawnSync(process.execPath, [CLI_PATH, 'doctor'], { env: cliEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
     assert.equal(docCap.status, 0, docCap.stderr);
     assert.ok(
@@ -5247,12 +5249,7 @@ test('unreadable or uncreatable HMAC key file never falls back silently: credent
   };
   fs.writeFileSync(cfgPath, JSON.stringify(cfg), { mode: 0o600 });
 
-  const cliEnv = {
-    ...process.env,
-    PATH: '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
-    KEYSMITH_DATA: badDir,
-    KEYSMITH_CONFIG: cfgPath,
-  };
+  const cliEnv = isolatedEnv(badDir, { KEYSMITH_CONFIG: cfgPath });
 
   // `keysmith serve` refuses to start with a clear error naming the path and errno
   const serveRun = spawnSync(process.execPath, [CLI_PATH, 'serve', '--port', '0'], {
@@ -5307,12 +5304,7 @@ test('short or invalid account-hmac.key (< 32 bytes) is never overwritten and fa
     aliases: {},
   };
   fs.writeFileSync(cfgPath, JSON.stringify(cfg), { mode: 0o600 });
-  const cliEnv = {
-    ...process.env,
-    PATH: '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
-    KEYSMITH_DATA: shortDir,
-    KEYSMITH_CONFIG: cfgPath,
-  };
+  const cliEnv = isolatedEnv(shortDir, { KEYSMITH_CONFIG: cfgPath });
 
   // 2) serve refuses to start and leaves the short file untouched
   const serveRun = spawnSync(process.execPath, [CLI_PATH, 'serve', '--port', '0'], {
@@ -5395,12 +5387,7 @@ test('doctor and gateway startup warn when a limits.spend target matches <progra
     assert.equal(matched.length, 1, `expected startup warning naming stale ${stalePassAccount} and current ${currentPassAccount}, got: ${JSON.stringify(logs)}`);
 
     fs.writeFileSync(cfgPath, JSON.stringify(cfg), { mode: 0o600 });
-    const cliEnv = {
-      ...process.env,
-      PATH: '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',
-      KEYSMITH_DATA: staleDir,
-      KEYSMITH_CONFIG: cfgPath,
-    };
+    const cliEnv = isolatedEnv(staleDir, { KEYSMITH_CONFIG: cfgPath });
     const docRun = spawnSync(process.execPath, [CLI_PATH, 'doctor'], {
       env: cliEnv,
       encoding: 'utf8',

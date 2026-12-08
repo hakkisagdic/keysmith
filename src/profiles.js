@@ -976,6 +976,7 @@ export const HTTP_PROFILES = {
     apiKey: false,
     apiKeyEnv: 'HARNESSROUTER_API_KEY',
     defaultModel: 'default',
+    relays: true,
     media: ['image', 'pdf'],
     provenance: 'HarnessRouter Community Edition & Cloud UHP (/v1/responses, /v1/models, /v1/harnesses, /v1/uhp)',
     note: 'Connects a running HarnessRouter instance (local Community Edition on 127.0.0.1:8000 or Cloud at https://api.harnessrouter.ai/v1) as an upstream adapter over UHP. Set HARNESSROUTER_API_KEY (or --key) when talking to an authenticated instance. Address models as harnessrouter/<model>, harnessrouter/<backend>/<model> (e.g. harnessrouter/claude/claude-sonnet-4-6), or a custom harness as harnessrouter/chrn_<id>.',

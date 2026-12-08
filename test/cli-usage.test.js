@@ -19,6 +19,7 @@ import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
 import { HttpAdapter } from '../src/http-adapter.js';
 import { claudeStreamJson, codexJsonFinal } from '../src/parsers.js';
+import { KIRO_USAGE_ARGS } from '../src/credit-guard.js';
 import { truncate } from '../src/util.js';
 
 const KEY = 'ks_test_usage_00000000000000000000';
@@ -524,4 +525,15 @@ describe('keysmith usage recent-row filters', () => {
     assert.equal(csvTail.status, 0, csvTail.stderr);
     assert.equal(csvTail.stdout, csvPlain.stdout);
   });
+});
+
+test('Kiro /usage command in doctor output and docs matches KIRO_USAGE_ARGS (--v2)', () => {
+  assert.ok(KIRO_USAGE_ARGS.join(' ').startsWith('chat --v2 --no-interactive --trust-tools='));
+  for (const rel of ['../src/cli.js', '../README.md', '../docs/adapters.md']) {
+    const text = fs.readFileSync(new URL(rel, import.meta.url), 'utf8');
+    assert.ok(text.includes('chat --v2 --no-interactive --trust-tools='), rel);
+    assert.equal(text.includes('chat --no-interactive --trust-tools='), false, rel);
+  }
+  const cliText = fs.readFileSync(new URL('../src/cli.js', import.meta.url), 'utf8');
+  assert.ok(cliText.includes('kiro-cli chat --v2 --no-interactive --trust-tools= /usage'));
 });
