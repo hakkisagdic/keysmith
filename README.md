@@ -182,15 +182,16 @@ Every leg must be an HTTP adapter whose `baseUrl` is loopback (`127.0.0.1`, `loc
 A running gateway checks `config.json` on every request (`mtime`, `size`, `inode`) and picks up
 changes to `auth.keys` (added keys, revocations, scopes, `perDay`/`tokensPerDay`/`perMinute` caps,
 `expires`, and `disabled`), `promptCache` on running HTTP adapters, `creditGuardThreshold` on
-running Kiro adapters, and `structuredOutput` automatically on the next request (`SIGHUP` forces
+running Kiro adapters, `structuredOutput`, `limits.spend`, and disabling an adapter (`disabled: true`;
+re-enabling still needs a restart) automatically on the next request (`SIGHUP` forces
 a reload immediately, and `key add|scope|revoke` also send `SIGHUP`). No restart is needed for
 those. Everything else — adding or removing adapters, other adapter fields, `aliases`, `pricing`,
 other top-level settings, and code updates — is read when the gateway starts: `add`, `remove`,
 `set` (other fields), `alias`, `price set` and `config set` (other keys) print the restart command
 (`launchctl kickstart -k gui/$UID/dev.keysmith.gateway` under launchd, `keysmith stop && keysmith
 start` otherwise) while a gateway runs, and `keysmith status` notes when the config or code is
-newer than the gateway. Until that restart, a new alias is a 404 and a disabled adapter keeps
-answering.
+newer than the gateway. Until that restart, a new alias is a 404 and an adapter turned back on stays
+disabled.
 
 Which is also why a typo in a chain is invisible at request time: a leg naming an adapter
 you do not have gets skipped, and a leg naming a model the adapter never heard of gets
@@ -1616,8 +1617,9 @@ change it without opening the file that holds the gateway key:
 Each goes through `set`'s checks: a value the gateway would not load is refused before it
 replaces a working entry, and an `unsafeTools` adapter is served, or changed in what it runs,
 only with `--allow-unsafe-tools`. A running gateway picks up changes to `promptCache` (HTTP
-adapters) and `creditGuardThreshold` (Kiro adapters) automatically on the next request (or on
-`SIGHUP`); all other adapter changes take effect when it restarts.
+adapters), `creditGuardThreshold` (Kiro adapters), and disabling an adapter (`disabled: true`)
+automatically on the next request (or on `SIGHUP`); re-enabling an adapter and all other adapter
+changes take effect when it restarts.
 
 Fields people set often:
 

@@ -1372,9 +1372,9 @@ function staleCode(rec) {
 
 /**
  * The gateway reads adapters, aliases, prices and most top-level settings once, at start.
- * An alias set since then is a 404, and an adapter disabled since then still answers.
- * (`auth.keys`, `promptCache`, `creditGuardThreshold` and `structuredOutput` reload automatically
- * on the next request.)
+ * An alias set since then is a 404, and an adapter turned back on stays disabled.
+ * (`auth.keys`, `promptCache`, `creditGuardThreshold`, `structuredOutput`, `limits.spend` and
+ * disabling an adapter reload automatically on the next request.)
  */
 function staleConfig(rec) {
   const started = Date.parse(rec?.at || '');
@@ -1386,7 +1386,7 @@ function staleConfig(rec) {
     return null;
   }
   if (changed <= started) return null;
-  return `${rel(configPath())} changed ${new Date(changed).toISOString()}, after this gateway started (${rec.at}): it still serves the old config for adapters, aliases, prices and other settings (auth.keys, promptCache, creditGuardThreshold and structuredOutput reload automatically on the next request) — restart it if you changed anything else (${restartCommand(rec)})`;
+  return `${rel(configPath())} changed ${new Date(changed).toISOString()}, after this gateway started (${rec.at}): it still serves the old config for adapters, aliases, prices and other settings (auth.keys, promptCache, creditGuardThreshold, structuredOutput, limits.spend and disabling an adapter reload automatically on the next request) — restart it if you changed anything else (${restartCommand(rec)})`;
 }
 
 function restartCommand(rec = readPid()) {

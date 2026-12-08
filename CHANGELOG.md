@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- Live-reload `limits.spend` (via `reloadSpendLimits`, keeping the previous caps and logging why when a cap or window fails validation) and one-way adapter disabling (`reloadDisabledAdapters` for `adapters.<id>.disabled: true`, while re-enabling still requires a restart) on the next request in `src/server.js`, and list both in `staleConfig` (`src/cli.js`) and `README.md`.
 - Register a Keychain key's value for redaction where `src/source.js` reads it (`keysmith_source_add`, `keysmith source add`), so a provider answer that quotes the key back stays redacted even when the earlier redaction read in `src/mcp-write.js` failed or timed out.
 - Let the opencode permission preflight in `src/cli-adapter.js` use the `--version` it has just probed when that probe's cache entry has already expired (`versionCacheTtlMs: 0`, or a TTL shorter than a loaded machine's probe-to-preflight gap), instead of refusing a verified opencode as "unprobed".
 - Make the test suite hold under heavy machine load: event-ordered stubs, hang guards that are not speed claims, CPU time for the two linear-time checks, and a stand-in Keychain for the black-box source checks (they no longer write to the login Keychain).
