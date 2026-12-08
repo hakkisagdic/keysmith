@@ -6,23 +6,31 @@ import { realpathSync } from 'node:fs';
 import { logDir, precreatePrivateLogs } from './logfiles.js';
 
 /**
- * launchd persistence (macOS). Two agents, deliberately separate:
+ * Service persistence: launchd LaunchAgents on macOS and systemd user units on Linux.
+ * Two services, deliberately separate:
  *
- *   dev.keysmith.gateway  node cli.js serve   — dies → restart, boot → start
- *   dev.keysmith.tunnel   cloudflared run     — dies → restart, boot → start
+ *   macOS:  dev.keysmith.gateway      node cli.js serve   — dies → restart, boot → start
+ *           dev.keysmith.tunnel       cloudflared run     — dies → restart, boot → start
+ *   Linux:  keysmith-gateway.service  node cli.js serve   — dies → restart, login/boot → start
+ *           keysmith-tunnel.service   cloudflared run     — dies → restart, login/boot → start
  *
  * Separate so a tunnel restart never takes the gateway down with it, and so the
- * tunnel agent can be absent entirely when only a quick tunnel is configured
+ * tunnel service can be absent entirely when only a quick tunnel is configured
  * (a quick tunnel's hostname is random per start; persisting it buys nothing).
  *
- * `keysmith start` (nohup) and these agents fight over the same port, so
+ * `keysmith start` (nohup) and these services fight over the same port, so
  * install hands over explicitly: a hand-started gateway in the pidfile is stopped
- * after the agent is loaded (never launchd's own, which writes the same pidfile),
- * and launchd's throttled retry picks the port up.
+ * after the service is loaded (never the service's own, which writes the same pidfile),
+ * and the service manager's restart picks the port up.
  */
 
 export function launchAgentsDir() {
   return path.join(os.homedir(), 'Library', 'LaunchAgents');
+}
+
+export function systemdUserDir(env = process.env) {
+  const base = env.XDG_CONFIG_HOME?.trim() || path.join(os.homedir(), '.config');
+  return path.join(base, 'systemd', 'user');
 }
 
 export { logDir };
@@ -36,6 +44,20 @@ const GATEWAY_LABEL = 'dev.keysmith.gateway';
 const TUNNEL_LABEL = 'dev.keysmith.tunnel';
 
 export const labels = { gateway: GATEWAY_LABEL, tunnel: TUNNEL_LABEL };
+
+const GATEWAY_UNIT = 'keysmith-gateway.service';
+const TUNNEL_UNIT = 'keysmith-tunnel.service';
+
+export const systemdUnits = { gateway: GATEWAY_UNIT, tunnel: TUNNEL_UNIT };
+
+export const UNSUPPORTED_PLATFORM_MSG = 'service install supports macOS and Linux';
+
+export function assertSupportedPlatform(platform = process.platform) {
+  if (platform !== 'darwin' && platform !== 'linux') {
+    throw new Error(UNSUPPORTED_PLATFORM_MSG);
+  }
+  return platform;
+}
 
 /**
  * A binary or PATH directory as launchd should keep it: a path that still leads to the same
@@ -162,6 +184,59 @@ export function tunnelPlist({ cloudflared, name, configFile }) {
   });
 }
 
+function quoteSystemdArg(arg) {
+  const s = String(arg).replace(/%/g, '%%');
+  if (s === '' || /[\s"'\\]/.test(s)) {
+    return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  }
+  return s;
+}
+
+function escapeSystemdPath(p) {
+  return String(p).replace(/%/g, '%%');
+}
+
+function escapeSystemdEnvValue(v) {
+  return String(v).replace(/%/g, '%%').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function systemdUnit({ description, after, programArguments, workingDirectory }) {
+  return `[Unit]
+Description=${description}
+After=${after}
+
+[Service]
+Type=simple
+ExecStart=${programArguments.map(quoteSystemdArg).join(' ')}
+WorkingDirectory=${escapeSystemdPath(workingDirectory)}
+Environment="PATH=${escapeSystemdEnvValue(servicePath())}"
+UMask=0077
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+`;
+}
+
+export function gatewayUnit({ nodeBin, entry, port }) {
+  return systemdUnit({
+    description: 'Keysmith LLM gateway',
+    after: 'network-online.target',
+    programArguments: [resolveBin(nodeBin), entry, 'serve', '--port', String(port)],
+    workingDirectory: path.dirname(entry),
+  });
+}
+
+export function tunnelUnit({ cloudflared, name, configFile }) {
+  return systemdUnit({
+    description: 'Keysmith Cloudflare tunnel',
+    after: `network-online.target ${GATEWAY_UNIT}`,
+    programArguments: [resolveBin(cloudflared), 'tunnel', '--no-autoupdate', '--config', configFile, 'run', name],
+    workingDirectory: path.dirname(configFile),
+  });
+}
+
 function uid() {
   return process.getuid();
 }
@@ -199,9 +274,24 @@ export function launchdPid(label, run = launchctl) {
   }
 }
 
-/** What launchctl said on stderr, first line ("Bootstrap failed: 5: Input/output error"). */
-function launchctlError(e) {
+/** What launchctl or systemctl said on stderr, first line ("Bootstrap failed: 5: Input/output error"). */
+function commandError(e) {
   return String(e?.stderr || e?.message || e).trim().split('\n')[0];
+}
+
+function systemctl(args) {
+  return execFileSync('systemctl', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+/** The MainPID systemd reports for a user unit; null when inactive or not running. */
+export function systemdPid(unit, run = systemctl) {
+  try {
+    const raw = String(run(['--user', 'show', '-p', 'MainPID', '--value', unit])).trim();
+    const pid = Number(raw);
+    return Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -228,7 +318,7 @@ export async function reloadAgent(label, file, { run = launchctl, timeoutMs = 30
       return;
     } catch (e) {
       if (Date.now() >= deadline) {
-        throw new Error(`${label} did not load (${launchctlError(e)}), retried for ${timeoutMs / 1000}s — load it by hand: launchctl bootstrap ${domain} ${file}`);
+        throw new Error(`${label} did not load (${commandError(e)}), retried for ${timeoutMs / 1000}s — load it by hand: launchctl bootstrap ${domain} ${file}`);
       }
       await wait();
     }
@@ -236,12 +326,20 @@ export async function reloadAgent(label, file, { run = launchctl, timeoutMs = 30
 }
 
 /**
- * Write + load the agents. `nodeBin` and `cloudflared` should be absolute paths
+ * Write + load/enable the services. `nodeBin` and `cloudflared` should be absolute paths
  * (e.g. process.execPath and tunnel.cloudflaredBin()). A named tunnel config
- * yields two agents; otherwise only the gateway. An agent that did not load is in
+ * yields two services; otherwise only the gateway. A service that did not load is in
  * `failed` ({ label, error }); the others are loaded all the same.
  */
-export async function installService({ nodeBin, entry, port, cloudflared = null, tunnelName = null, tunnelConfig = null }, reload = {}) {
+export async function installService({ nodeBin, entry, port, cloudflared = null, tunnelName = null, tunnelConfig = null }, opts = {}) {
+  const platform = assertSupportedPlatform(opts.platform ?? process.platform);
+  if (platform === 'linux') {
+    return installSystemd({ nodeBin, entry, port, cloudflared, tunnelName, tunnelConfig }, opts);
+  }
+  return installLaunchd({ nodeBin, entry, port, cloudflared, tunnelName, tunnelConfig }, opts);
+}
+
+async function installLaunchd({ nodeBin, entry, port, cloudflared = null, tunnelName = null, tunnelConfig = null }, reload = {}) {
   const dir = launchAgentsDir();
   fs.mkdirSync(dir, { recursive: true });
   // launchd creates a missing StandardOutPath with the default umask — 0644, readable by
@@ -273,23 +371,87 @@ export async function installService({ nodeBin, entry, port, cloudflared = null,
   return { files: written, tunnel: tunnelFile != null, failed };
 }
 
+function installSystemd({ nodeBin, entry, port, cloudflared = null, tunnelName = null, tunnelConfig = null }, opts = {}) {
+  const dir = opts.dir || systemdUserDir(opts.env);
+  fs.mkdirSync(dir, { recursive: true });
+
+  const written = [];
+  const gwFile = path.join(dir, GATEWAY_UNIT);
+  fs.writeFileSync(gwFile, gatewayUnit({ nodeBin, entry, port }), { mode: 0o644 });
+  fs.chmodSync(gwFile, 0o644);
+  written.push(gwFile);
+
+  let tunnelFile = null;
+  if (tunnelName && tunnelConfig && cloudflared) {
+    tunnelFile = path.join(dir, TUNNEL_UNIT);
+    fs.writeFileSync(tunnelFile, tunnelUnit({ cloudflared, name: tunnelName, configFile: tunnelConfig }), { mode: 0o644 });
+    fs.chmodSync(tunnelFile, 0o644);
+    written.push(tunnelFile);
+  }
+
+  const run = opts.run || systemctl;
+  const failed = [];
+  try {
+    run(['--user', 'daemon-reload']);
+  } catch (e) {
+    const errMsg = commandError(e);
+    for (const file of written) {
+      const unit = path.basename(file);
+      failed.push({ label: unit, error: `${unit}: systemctl --user daemon-reload failed (${errMsg})` });
+    }
+    return { files: written, tunnel: tunnelFile != null, failed };
+  }
+
+  for (const file of written) {
+    const unit = path.basename(file);
+    try {
+      run(['--user', 'enable', '--now', unit]);
+    } catch (e) {
+      failed.push({
+        label: unit,
+        error: `${unit} did not start (${commandError(e)}) — run by hand: systemctl --user enable --now ${unit}`,
+      });
+    }
+  }
+  return { files: written, tunnel: tunnelFile != null, failed };
+}
+
 /**
- * The gateway the handover stops once the agents are loaded: the pidfile's process when it is
- * alive and is not the one launchd runs for the gateway agent (`launchdPid`). Both write the same
- * pidfile, so a record alone does not say which; stopping launchd's own would take down the
- * gateway just started. Null when there is nothing to stop.
+ * The gateway the handover stops once the services are loaded: the pidfile's process when it is
+ * alive and is not the one the service manager runs (`servicePid` / `launchdPid`). Both write the
+ * same pidfile, so a record alone does not say which; stopping the service's own would take down
+ * the gateway just started. Null when there is nothing to stop.
  */
-export function handoverPid(rec, { launchdPid = null, alive }) {
+export function handoverPid(rec, { launchdPid = null, servicePid = launchdPid, alive }) {
   const pid = Number(rec?.pid);
-  if (!Number.isInteger(pid) || pid <= 0 || pid === launchdPid) return null;
+  if (!Number.isInteger(pid) || pid <= 0 || pid === servicePid) return null;
   return alive(pid) ? pid : null;
 }
 
-export function uninstallService() {
+export function uninstallService(opts = {}) {
+  const platform = assertSupportedPlatform(opts.platform ?? process.platform);
+  if (platform === 'linux') {
+    const dir = opts.dir || systemdUserDir(opts.env);
+    const run = opts.run || systemctl;
+    const removed = [];
+    for (const unit of [GATEWAY_UNIT, TUNNEL_UNIT]) {
+      try {
+        run(['--user', 'disable', '--now', unit]);
+      } catch {}
+      const file = path.join(dir, unit);
+      try {
+        fs.unlinkSync(file);
+        removed.push(file);
+      } catch {}
+    }
+    return removed;
+  }
+
   const dir = launchAgentsDir();
+  const run = opts.run || launchctl;
   const removed = [];
   for (const label of [GATEWAY_LABEL, TUNNEL_LABEL]) {
-    bootout(label);
+    bootout(label, run);
     const file = path.join(dir, `${label}.plist`);
     try {
       fs.unlinkSync(file);

@@ -187,7 +187,7 @@ a reload immediately, and `key add|scope|revoke` also send `SIGHUP`). No restart
 those. Everything else — adding or removing adapters, other adapter fields, `aliases`, `pricing`,
 other top-level settings, and code updates — is read when the gateway starts: `add`, `remove`,
 `set` (other fields), `alias`, `price set` and `config set` (other keys) print the restart command
-(`launchctl kickstart -k gui/$UID/dev.keysmith.gateway` under launchd, `keysmith stop && keysmith
+(`launchctl kickstart -k gui/$UID/dev.keysmith.gateway` under launchd, `systemctl --user restart keysmith-gateway.service` under systemd, `keysmith stop && keysmith
 start` otherwise) while a gateway runs, and `keysmith status` notes when the config or code is
 newer than the gateway. Until that restart, a new alias is a 404 and a disabled adapter keeps
 answering.
@@ -1576,28 +1576,11 @@ the tunnel is public even when the gateway binds loopback. There are no rate lim
 and a CLI adapter is a process spawner: an unauthenticated public gateway is a
 denial-of-wallet machine.
 
-On macOS, `keysmith install-service` writes two LaunchAgents
-(`~/Library/LaunchAgents/dev.keysmith.{gateway,tunnel}.plist`) so the gateway — and
-the named tunnel, when configured — come back at login without a terminal. It embeds
-absolute binary paths and a PATH that can find your CLIs, written so they outlive the shell
-that ran it and follow the upgrades you make: an fnm multishell path (which dies with that
-shell) and a path in your default fnm version go through `<fnm>/aliases/default/…`, another
-fnm version through its own directory, a Homebrew keg (`…/Cellar/node/26.12.0/…`, gone after
-`brew upgrade`) through `…/opt/<formula>/…`. Re-running it replaces the loaded agents: it
-waits until launchd has let go of the old one before loading the new, and retries a load
-launchd refuses ("Bootstrap failed: 5") for up to 30 s, then says which agent is down and the
-`launchctl bootstrap …` that loads it. It stops the foreground `keysmith start` / `tunnel run`
-processes it is replacing — never launchd's own gateway, which writes the same pidfile — and
-lets launchd's throttled retry rebind the port.
-`keysmith install-service --dry-run` prints the agents it would write and touches nothing.
-`keysmith uninstall-service` reverses it. Quick tunnels are not persisted: a random hostname
-that changes every start earns nothing from a service.
+`keysmith install-service` installs user-level background persistence on macOS (launchd) and Linux (systemd), so the gateway — and the named tunnel, when configured — start automatically without a terminal. On both platforms it embeds absolute binary paths and a `PATH` that can find your CLIs, written so they outlive the shell that ran it and follow the upgrades you make: an fnm multishell path (which dies with that shell) and a path in your default fnm version go through `<fnm>/aliases/default/…`, another fnm version through its own directory, and a Homebrew keg (`…/Cellar/node/26.12.0/…`, gone after `brew upgrade`) through `…/opt/<formula>/…`. It stops any foreground `keysmith start` / `tunnel run` processes it is replacing — never the service manager's own gateway, which writes the same pidfile. `keysmith install-service --dry-run` prints the service definitions it would write and touches nothing. `keysmith uninstall-service` reverses it. Quick tunnels are not persisted: a random hostname that changes every start earns nothing from a service.
 
-The gateway agent is `ProcessType: Interactive`. Without it launchd runs the gateway, and
-every CLI the gateway spawns, at utility priority with throttled I/O; on a busy machine
-that tripled the wait for an agent's first token (9–30 s against 4–5 s, same code). An
-agent installed by an older keysmith keeps its old plist — run `keysmith install-service`
-again to rewrite it.
+On macOS, `keysmith install-service` writes LaunchAgents (`~/Library/LaunchAgents/dev.keysmith.{gateway,tunnel}.plist`). Re-running it replaces the loaded agents: it waits until launchd has let go of the old one before loading the new, and retries a load launchd refuses ("Bootstrap failed: 5") for up to 30 s, then says which agent is down and the `launchctl bootstrap …` that loads it, letting launchd's throttled retry rebind the port. The gateway agent is `ProcessType: Interactive`; without it launchd runs the gateway, and every CLI the gateway spawns, at utility priority with throttled I/O (on a busy machine that tripled the wait for an agent's first token: 9–30 s against 4–5 s, same code). An agent installed by an older keysmith keeps its old plist — run `keysmith install-service` again to rewrite it.
+
+On Linux, `keysmith install-service` writes systemd user units (`$XDG_CONFIG_HOME/systemd/user/keysmith-{gateway,tunnel}.service`, defaulting to `~/.config/systemd/user/`), runs `systemctl --user daemon-reload`, and enables and starts each unit with `systemctl --user enable --now`. Output is sent to the systemd user journal (`journalctl --user -u keysmith-gateway.service -f`). By default, systemd user services stop when your last login session closes and start at login; run `loginctl enable-linger $USER` once if you want the units to start at boot before login and keep running after logout.
 
 ## Changing an attached adapter
 

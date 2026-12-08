@@ -59,8 +59,8 @@ const HELP = `keysmith ${PKG.version} — forge an API key out of any coding CLI
   keysmith models [--refresh]        what this gateway exposes, and from where
   keysmith serve [--port N]          run the gateway  (http://127.0.0.1:<port>/v1)
   keysmith start | stop | status     keep it running in the background
-  keysmith install-service           run gateway (+ named tunnel) at login via launchd; --dry-run prints the agents instead
-  keysmith uninstall-service         remove those launchd agents
+  keysmith install-service           run gateway (+ named tunnel) at login via launchd (macOS) or systemd (Linux); --dry-run prints the units instead
+  keysmith uninstall-service         remove those launchd agents or systemd units
   keysmith chat <model> <prompt>     one-shot request against your own gateway
   keysmith doctor [--probe-models]   is each adapter actually alive, and at what cost
   keysmith tunnel <status|setup|run> cloudflared: named tunnel first, quick as fallback
@@ -1203,15 +1203,68 @@ function cmdStop() {
 /* ---------------------------------------------------------------------- service */
 
 async function cmdInstallService(flags = {}) {
+  const platform = service.assertSupportedPlatform();
   const cfg = loadOrFail();
   const named = cfg.tunnel?.name && cfg.tunnel?.configFile ? cfg.tunnel : null;
   if (!named) {
-    out('no named tunnel configured — installing the gateway agent only.');
+    out(
+      platform === 'linux'
+        ? 'no named tunnel configured — installing the gateway unit only.'
+        : 'no named tunnel configured — installing the gateway agent only.'
+    );
     out('(a quick tunnel earns nothing from persistence: the hostname is random every start)\n');
   }
   const cloudflared = named ? tunnel.cloudflaredBin() : null;
   if (named && !cloudflared) fail('named tunnel configured but cloudflared is not on PATH — install it first');
   if (named && !fs.existsSync(named.configFile)) fail(`ingress file missing: ${rel(named.configFile)} — re-run \`keysmith tunnel setup <hostname> --yes\``);
+
+  if (platform === 'linux') {
+    const dir = service.systemdUserDir();
+    const gwFile = path.join(dir, service.systemdUnits.gateway);
+    const tnFile = named ? path.join(dir, service.systemdUnits.tunnel) : null;
+    if (flags.dryRun) {
+      out(`${gwFile}:\n${service.gatewayUnit({ nodeBin: process.execPath, entry: currentEntry(), port: cfg.port })}`);
+      if (named) out(`${tnFile}:\n${service.tunnelUnit({ cloudflared, name: named.name, configFile: named.configFile })}`);
+      out('commands:');
+      out('  systemctl --user daemon-reload');
+      out(`  systemctl --user enable --now ${service.systemdUnits.gateway}`);
+      if (named) out(`  systemctl --user enable --now ${service.systemdUnits.tunnel}`);
+      out('\ndry run: nothing written, nothing loaded — without --dry-run these write the units and enable them');
+      return;
+    }
+
+    const res = await service.installService({
+      nodeBin: process.execPath,
+      entry: currentEntry(),
+      port: cfg.port,
+      cloudflared,
+      tunnelName: named?.name,
+      tunnelConfig: named?.configFile,
+    });
+    const failedLabels = new Set(res.failed.map((f) => f.label));
+
+    if (!failedLabels.has(service.systemdUnits.gateway)) {
+      const pid = service.handoverPid(readPid(), { servicePid: service.systemdPid(service.systemdUnits.gateway), alive });
+      if (pid) {
+        process.kill(pid, 'SIGTERM');
+        removePid();
+        out(`handover: stopped foreground gateway pid ${pid}`);
+      }
+    }
+    if (!failedLabels.has(service.systemdUnits.tunnel)) {
+      killStrayTunnel(named?.configFile, { servicePid: service.systemdPid(service.systemdUnits.tunnel) });
+    }
+
+    secureLogFiles();
+    out(`installed:\n${res.files.map((f) => `  ${f}`).join('\n')}`);
+    out(`logs: journalctl --user -u ${service.systemdUnits.gateway}${named ? ` -u ${service.systemdUnits.tunnel}` : ''} -f`);
+    if (res.failed.length) {
+      fail(`not loaded:\n${res.failed.map((f) => `  ${f.error}`).join('\n')}\n(a gateway or tunnel started by hand was left running)`);
+    }
+    out(`verify: systemctl --user status ${service.systemdUnits.gateway}${named ? ` ${service.systemdUnits.tunnel}` : ''}`);
+    out('boot: run `loginctl enable-linger $USER` once if you want the units to start at boot before login');
+    return;
+  }
 
   // What would be written, and nothing else: no file, no launchctl, no handover.
   if (flags.dryRun) {
@@ -1253,8 +1306,8 @@ async function cmdInstallService(flags = {}) {
   out(`verify: launchctl list | grep keysmith   (gateway answers within ~10s of the handover)`);
 }
 
-/** Kill cloudflared processes matching our ingress file that are NOT owned by launchd. */
-function killStrayTunnel(configFile) {
+/** Kill cloudflared processes matching our ingress file that are NOT owned by launchd/systemd. */
+function killStrayTunnel(configFile, { servicePid = null } = {}) {
   if (!configFile) return;
   let lines = '';
   try {
@@ -1267,6 +1320,7 @@ function killStrayTunnel(configFile) {
     if (!m) continue;
     const [, pid, ppid, cmd] = m;
     if (Number(ppid) === 1) continue; // launchd's own connector — leave it
+    if (servicePid && Number(pid) === servicePid) continue; // systemd's own connector — leave it
     if (cmd.includes('cloudflared') && cmd.includes(configFile)) {
       try {
         process.kill(Number(pid), 'SIGTERM');
@@ -1277,10 +1331,17 @@ function killStrayTunnel(configFile) {
 }
 
 function cmdUninstallService() {
+  const platform = service.assertSupportedPlatform();
   const removed = service.uninstallService();
-  if (!removed.length) return out('no keysmith launchd agents installed');
+  if (!removed.length) {
+    return out(platform === 'linux' ? 'no keysmith systemd units installed' : 'no keysmith launchd agents installed');
+  }
   out(`removed:\n${removed.map((f) => `  ${f}`).join('\n')}`);
-  out('the gateway keeps running until killed — `keysmith stop` if you want it down too');
+  out(
+    platform === 'linux'
+      ? 'units disabled and stopped — `keysmith stop` if a foreground gateway is still running'
+      : 'the gateway keeps running until killed — `keysmith stop` if you want it down too'
+  );
 }
 
 async function cmdStatus() {
@@ -1390,6 +1451,19 @@ function staleConfig(rec) {
 }
 
 function restartCommand(rec = readPid()) {
+  if (process.platform === 'linux') {
+    const spid = service.systemdPid(service.systemdUnits.gateway);
+    if (rec?.pid && alive(rec.pid)) {
+      if (spid && rec.pid === spid) {
+        return `systemd (pid ${rec.pid}): systemctl --user restart ${service.systemdUnits.gateway}`;
+      }
+      return `pid ${rec.pid}${rec.port ? ` (port ${rec.port})` : ''}: keysmith stop && keysmith start`;
+    }
+    if (spid) {
+      return `systemd (pid ${spid}): systemctl --user restart ${service.systemdUnits.gateway}`;
+    }
+    return `systemd: systemctl --user restart ${service.systemdUnits.gateway}; otherwise keysmith stop && keysmith start`;
+  }
   const lpid = service.launchdPid(service.labels.gateway);
   if (rec?.pid && alive(rec.pid)) {
     if (lpid && rec.pid === lpid) {
