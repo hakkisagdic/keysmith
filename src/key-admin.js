@@ -41,7 +41,7 @@ const LABEL = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/;
 /** A key entry's scope, caps, expiry and disabled state: `deny: claude-api · 300 requests/day`. */
 export function describeKey(e) {
   const exp = e.expires ? ` · ${isKeyExpired(e.expires) ? `expired (${e.expires})` : `expires ${e.expires}`}` : '';
-  return `${describeScope(e.scope)}${e.perDay != null ? ` · ${describePerDay(e.perDay)}` : ''}${e.tokensPerDay != null ? ` · ${describeTokensPerDay(e.tokensPerDay)}` : ''}${e.perMinute != null ? ` · ${describePerMinute(e.perMinute)}` : ''}${exp}${e.disabled ? ' · disabled' : ''}${e.hashed ? ' · hashed (sha256)' : ''}`;
+  return `${describeScope(e.scope)}${e.perDay != null ? ` · ${describePerDay(e.perDay)}` : ''}${e.tokensPerDay != null ? ` · ${describeTokensPerDay(e.tokensPerDay)}` : ''}${e.perMinute != null ? ` · ${describePerMinute(e.perMinute)}` : ''}${exp}${e.disabled ? ' · disabled' : ''}${e.admin ? ' · admin (panel)' : ''}${e.hashed ? ' · hashed (sha256)' : ''}`;
 }
 
 /** A private copy of `doc` with `auth.keys` guaranteed to be a list. */
@@ -140,7 +140,7 @@ function limitLines({ allow, perDay, tokensPerDay, perMinute, expires, disabled 
  * as it always was). Throws KeyAdminError.
  */
 export function addKey(doc, opts = {}) {
-  const { label, allow, deny, perDay, tokensPerDay, perMinute, expires, hash, disabled, allowUnknown, force } = opts;
+  const { label, allow, deny, perDay, tokensPerDay, perMinute, expires, hash, disabled, admin, allowUnknown, force } = opts;
   const next = working(doc);
   const warnings = [];
   if (label !== undefined) checkLabel(next, label, null);
@@ -156,6 +156,7 @@ export function addKey(doc, opts = {}) {
     ...(perMinute !== undefined ? { perMinute } : {}),
     ...(expires !== undefined ? { expires } : {}),
     ...(disabled ? { disabled: true } : {}),
+    ...(admin ? { admin: true } : {}),
   };
   const asObject = !!hash || Object.keys(extra).length > 0;
   const entry = hash ? { keyHash: hashKey(secret), ...extra } : asObject ? { key: secret, ...extra } : secret;

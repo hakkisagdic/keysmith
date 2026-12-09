@@ -15,6 +15,7 @@ import { AnthropicStream, KEEPALIVE_MS, OpenaiChatStream, ResponsesStream, anthr
 import { MAX_TOOLS_HARD, anthropicToolMessages, anthropicToolSpec, openaiLegacy, openaiToolCount, openaiToolMessages, openaiToolSpec, responsesStateRefusal, responsesToolCount, responsesToolMessages, responsesToolSpec } from './tools/model.js';
 import { addUsage } from './tools/emulate.js';
 import { loginPage, statusPage } from './status-page.js';
+import { createUiHandler } from './ui/shell.js';
 import { redactSecrets, registerSecrets } from './redact.js';
 import { pickChatRelayFields, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
 import { toolPath } from './tools/router.js';
@@ -350,6 +351,14 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
   if (structuredResolved.error) log(`structuredOutput: ${structuredResolved.error}`);
   const startedAt = Date.now();
   const pages = pageSessions(now);
+  // The management panel under /ui (src/ui/): loopback only, admin keys only, read-only here.
+  const handleUi = createUiHandler({
+    gateway, cfg, usage, now, startedAt, responseCache,
+    authOn: () => authOn,
+    keys: () => keys,
+    matchKey,
+    isExpired: isKeyExpired,
+  });
   const responseStore = createResponseStore({ now });
   const idempotencyStore = createIdempotencyStore({ now });
   let inFlight = 0;
@@ -455,6 +464,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
         },
       });
     }
+    if (route === '/ui' || route.startsWith('/ui/')) return handleUi(req, res, route);
     // The status page lists every model and token count this gateway knows about, so it is
     // gated like the API — but never by `?api_key=`: a URL is kept by browser history and
     // sync, and behind a tunnel by the edge's request logs. A browser posts the key once

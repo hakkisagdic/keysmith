@@ -99,7 +99,7 @@ const HELP = `keysmith ${PKG.version} — forge an API key out of any coding CLI
   keysmith source list               the profiles, which are attached, and what to know about each
                                      take that adapter, its catalogue row and discovery entry out again
   keysmith key <add|list> [--reveal] client-facing API keys; --reveal prints them in full, to a terminal only
-  keysmith key add <label> [--allow p,…] [--deny p,…] [--per-day N] [--tokens-per-day N] [--per-minute N] [--expires <date>] [--disable] [--out <file>]
+  keysmith key add <label> [--allow p,…] [--deny p,…] [--per-day N] [--tokens-per-day N] [--per-minute N] [--expires <date>] [--disable] [--admin] [--out <file>]
                                      a labelled key with a scope and limits; --out writes the key to a new 0600 file
                                      (--force replaces that file; --allow-unknown saves a pattern that names nothing yet)
   keysmith key scope fp:<8 hex> [--allow p,…] [--deny p,…] [--clear] [--per-day N|--no-per-day] [--tokens-per-day N|--no-tokens-per-day] [--per-minute N|--no-per-minute] [--expires <date>|--no-expires] [--disable|--enable]
@@ -2035,7 +2035,7 @@ function cmdUsage(flags) {
 
 const KEY_USAGE = [
   'usage: keysmith key list [--reveal]',
-  '       keysmith key add [<label>] [--allow <patterns>] [--deny <patterns>] [--per-day <N>] [--tokens-per-day <N>] [--per-minute <N> | --no-per-minute] [--expires <date> | --no-expires] [--disable | --enable] [--hash] [--out <file> [--force]] [--allow-unknown] [--reveal]',
+  '       keysmith key add [<label>] [--allow <patterns>] [--deny <patterns>] [--per-day <N>] [--tokens-per-day <N>] [--per-minute <N> | --no-per-minute] [--expires <date> | --no-expires] [--disable | --enable] [--hash] [--admin] [--out <file> [--force]] [--allow-unknown] [--reveal]',
   '       keysmith key scope fp:<8 hex> [--allow <patterns>] [--deny <patterns>] [--no-allow] [--no-deny] [--clear] [--label <name>] [--allow-unknown] [--per-day <N> | --no-per-day] [--tokens-per-day <N> | --no-tokens-per-day] [--per-minute <N> | --no-per-minute] [--expires <date> | --no-expires] [--disable | --enable]',
   '       keysmith key usage fp:<8 hex> [--json]',
   '       keysmith key who-can <adapter> | <adapter/model> | alias:<name>',
@@ -2114,7 +2114,7 @@ function keyAdd(cfg, flags) {
   const useHash = !!flags.hash;
   let added;
   try {
-    added = addKey(cfg, { label, allow, deny, perDay, tokensPerDay, perMinute, expires, hash: useHash, disabled, allowUnknown: !!flags.allowUnknown, force: !!flags.force });
+    added = addKey(cfg, { label, allow, deny, perDay, tokensPerDay, perMinute, expires, hash: useHash, disabled, admin: flags.admin ? true : undefined, allowUnknown: !!flags.allowUnknown, force: !!flags.force });
   } catch (e) {
     if (e instanceof KeyAdminError) return fail(e.message);
     throw e;
@@ -2507,7 +2507,7 @@ function cmdScrubLogs(flags) {
 /** Every value a flag was given, in order, under `flags[ALL][name]`: `--allow a --allow b`. */
 const ALL = Symbol('every value of each flag');
 
-const BOOL_FLAGS = new Set(['local-only', 'no-local-only', 'allow-explicit-only', 'no-allow-explicit-only', 'probe-models', 'no-per-minute', 'no-expires', 'disable', 'enable', 'json']);
+const BOOL_FLAGS = new Set(['local-only', 'no-local-only', 'allow-explicit-only', 'no-allow-explicit-only', 'probe-models', 'no-per-minute', 'no-expires', 'disable', 'enable', 'admin', 'json']);
 
 function parseFlags(args) {
   const out = { _: [] };

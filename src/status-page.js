@@ -13,8 +13,8 @@ export function statusPage({ cfg, models, usage, usageFilter = null, spend = nul
   const failed = Object.entries(loadErrors);
   const aliasList = Object.entries(aliasIssues);
   const logErrors = usageErrors?.length ? usageErrors : (usage?.readErrors?.() || []);
-  const summary = usage?.summarize?.(undefined, usageFilter) || { requests: 0, failures: 0, tokensIn: 0, tokensOut: 0, models: [], keys: [] };
-  const spendCaps = spend ?? (usage?.spendSummary?.(cfg?.limits?.spend, { adapters: cfg?.adapters, filter: usageFilter }) || []);
+  const summary = usageSummary(usage, usageFilter);
+  const spendCaps = spend ?? spendCapsOf(usage, cfg, usageFilter);
   const spendRows = spendCaps
     .map((s) => {
       const spentCell = s.error || s.spent == null
@@ -80,6 +80,16 @@ ${spendRows ? `<h2>Spend caps${spendCaps.find((s) => s.month) ? ` (${esc(spendCa
 ${rows ? `<h2>Last 24h by model (rounded to the UTC hour)</h2><table><thead><tr><th>model</th><th class="n">req</th><th class="n">err</th><th class="n">in</th><th class="n">out</th><th class="n">p50 / p95</th><th class="n">avg</th></tr></thead><tbody>${rows}</tbody></table>` : ''}
 <p class="muted">Keys never leave this machine's config. <code>Authorization: Bearer &lt;key&gt;</code> is required on /v1. This page takes the key once, through its form, and keeps a cookie that opens this page alone for an hour.</p>
 </body></html>`;
+}
+
+/** The 24 h request summary the status page and the panel both show. */
+export function usageSummary(usage, usageFilter = null) {
+  return usage?.summarize?.(undefined, usageFilter) || { requests: 0, failures: 0, tokensIn: 0, tokensOut: 0, models: [], keys: [] };
+}
+
+/** Spend caps the status page and the panel both show. */
+export function spendCapsOf(usage, cfg, usageFilter = null) {
+  return usage?.spendSummary?.(cfg?.limits?.spend, { adapters: cfg?.adapters, filter: usageFilter }) || [];
 }
 
 /**
@@ -191,7 +201,7 @@ function fmt(n) {
   n = n || 0;
   return n > 1e6 ? (n / 1e6).toFixed(1) + 'M' : n > 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n);
 }
-function humanUptime(ms) {
+export function humanUptime(ms) {
   const m = Math.floor(ms / 60000);
   if (m < 60) return `${m}m`;
   const h = Math.floor(m / 60);

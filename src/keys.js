@@ -37,7 +37,7 @@ import { fingerprint } from './redact.js';
  * fingerprint.
  */
 
-const ENTRY_FIELDS = new Set(['key', 'keyHash', 'label', 'allow', 'deny', 'perDay', 'tokensPerDay', 'perMinute', 'expires', 'disabled']);
+const ENTRY_FIELDS = new Set(['key', 'keyHash', 'label', 'allow', 'deny', 'perDay', 'tokensPerDay', 'perMinute', 'expires', 'disabled', 'admin']);
 
 /** A key string out of an `auth.keys` entry, or null. */
 export function keyOf(entry) {
@@ -141,7 +141,7 @@ function patternList(value, field) {
 export function compileScope(entry) {
   if (typeof entry === 'string') return null;
   for (const field of Object.keys(entry)) {
-    if (!ENTRY_FIELDS.has(field)) throw new Error(`unknown field "${field}" (a key entry has key, keyHash, label, allow, deny, perDay, tokensPerDay, perMinute, expires, disabled)`);
+    if (!ENTRY_FIELDS.has(field)) throw new Error(`unknown field "${field}" (a key entry has key, keyHash, label, allow, deny, perDay, tokensPerDay, perMinute, expires, disabled, admin)`);
   }
   if (entry.label != null && typeof entry.label !== 'string') throw new Error('"label" must be a string');
   perDayOf(entry);
@@ -149,6 +149,7 @@ export function compileScope(entry) {
   perMinuteOf(entry);
   expiresOf(entry);
   disabledOf(entry);
+  adminOf(entry);
   const allow = entry.allow === undefined ? null : patternList(entry.allow, 'allow');
   const deny = entry.deny === undefined ? [] : patternList(entry.deny, 'deny');
   if (!allow && !deny.length) return null;
@@ -262,9 +263,16 @@ export function disabledOf(entry) {
   return entry.disabled;
 }
 
+/** Whether an `auth.keys` entry may use the management panel's write endpoints (`admin: true`); throws on non-booleans. */
+export function adminOf(entry) {
+  if (!entry || typeof entry !== 'object' || entry.admin === undefined) return false;
+  if (typeof entry.admin !== 'boolean') throw new Error(`"admin" must be a boolean, true or false (got ${JSON.stringify(entry.admin)})`);
+  return entry.admin;
+}
+
 /**
  * `auth.keys` as the gateway uses it:
- * `{ entries: [{ key, keyHash, hashed, label, fp, scope, perDay, tokensPerDay, perMinute, expires, disabled }], issues }`.
+ * `{ entries: [{ key, keyHash, hashed, label, fp, scope, perDay, tokensPerDay, perMinute, expires, disabled, admin }], issues }`.
  * An entry with no usable key is left out (and named in `issues`); one whose scope or limits cannot
  * be read stays in — it authenticates, so its client hears a 403 that says why, not a 401 — with
  * a scope that reaches nothing.
@@ -292,6 +300,7 @@ export function parseKeys(list) {
     let perMinute = null;
     let expires = null;
     let disabled = false;
+    let admin = false;
     try {
       if (item && typeof item === 'object' && item.key != null && item.keyHash != null) {
         const h = keyHashOf(item);
@@ -303,6 +312,7 @@ export function parseKeys(list) {
       perMinute = perMinuteOf(item);
       expires = expiresOf(item);
       disabled = disabledOf(item);
+      admin = adminOf(item);
     } catch (e) {
       scope = NOTHING(e.message);
       issues.push(`key fp:${fp}${label ? ` (${label})` : ''}: ${e.message} — it reaches nothing until that is fixed`);
@@ -310,7 +320,7 @@ export function parseKeys(list) {
     if (scope && typeof scope === 'object') {
       Object.defineProperty(scope, '_fp', { value: fp, enumerable: false, configurable: true });
     }
-    entries.push({ key: key || null, keyHash: keyHash || null, hashed, label, fp, scope, perDay, tokensPerDay, perMinute, expires, disabled });
+    entries.push({ key: key || null, keyHash: keyHash || null, hashed, label, fp, scope, perDay, tokensPerDay, perMinute, expires, disabled, admin });
   }
   // The same key twice: the gateway would match the first entry, and a hand edit that adds an
   // unscoped (or uncapped) copy above a scoped (or capped) one would quietly widen it. Two
@@ -328,7 +338,8 @@ export function parseKeys(list) {
     const rpms = new Set(same.map((e) => e.perMinute));
     const expiries = new Set(same.map((e) => e.expires));
     const disableds = new Set(same.map((e) => e.disabled));
-    if (scopes.size < 2 && caps.size < 2 && tcaps.size < 2 && rpms.size < 2 && expiries.size < 2 && disableds.size < 2) continue;
+    const admins = new Set(same.map((e) => e.admin));
+    if (scopes.size < 2 && caps.size < 2 && tcaps.size < 2 && rpms.size < 2 && expiries.size < 2 && disableds.size < 2 && admins.size < 2) continue;
     const what =
       scopes.size > 1
         ? 'different scopes'
@@ -340,10 +351,13 @@ export function parseKeys(list) {
               ? 'different per-minute limits'
               : expiries.size > 1
                 ? 'different expiry dates'
-                : 'different disabled states';
+                : disableds.size > 1
+                  ? 'different disabled states'
+                  : 'different admin flags';
     for (const e of same) {
       e.scope = NOTHING(`listed ${same.length} times with ${what}`);
       e.disabled = false;
+      e.admin = false;
       e.expires = null;
     }
     issues.push(`key fp:${same[0].fp} is listed ${same.length} times with ${what} — it reaches nothing until one entry is left`);
