@@ -26,7 +26,7 @@ import { DailyQuota, MinuteLimiter, overCapMessage, overMinuteMessage, overToken
 import { requestEffort } from './effort.js';
 import { checkCreditGuard } from './credit-guard.js';
 import { creditGuardLines, creditGuardRows, recentSkips, skipLines } from './failover-report.js';
-import { TAIL_RING_MAX, RECENT_STATUSES, computeCost, credentialAccount, entryFilter, parseFilterNumber, parseTag } from './usage.js';
+import { TAIL_RING_MAX, RECENT_STATUSES, computeCost, credentialAccount, entryFilter, parseFilterNumber, parseSpendCaps, parseSpendWindow, parseTag } from './usage.js';
 import { formatPrometheus, PROMETHEUS_CONTENT_TYPE } from './metrics.js';
 import { cachePlanScope, checkPromptCache } from './prompt-cache.js';
 import { applySecretGuard, findSecrets, guardConfig } from './secret-guard.js';
@@ -168,6 +168,98 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
     log(`structuredOutput reloaded: ${next.mode}`);
   }
 
+  /**
+   * Re-read `limits.spend` from `disk`, validate every entry (and any windowed cap's
+   * `since`/`until`), and replace `cfg.limits.spend` in place when valid. Invalid values keep
+   * the previous caps and log why.
+   */
+  function reloadSpendLimits(disk) {
+    if (!disk || typeof disk !== 'object' || Array.isArray(disk)) return;
+    if (disk.limits !== undefined && disk.limits !== null && (typeof disk.limits !== 'object' || Array.isArray(disk.limits))) {
+      log('limits.spend reload refused, keeping the previous value: limits must be an object');
+      return;
+    }
+    const rawSpend = disk.limits?.spend;
+    if (rawSpend !== undefined && rawSpend !== null && (typeof rawSpend !== 'object' || Array.isArray(rawSpend))) {
+      log('limits.spend reload refused, keeping the previous value: limits.spend must be an object');
+      return;
+    }
+    const nextSpend = rawSpend ?? {};
+    const bad = validateSpendConfig(nextSpend);
+    if (bad) {
+      log(`limits.spend reload refused${bad.target ? ` for "${bad.target}"` : ''}, keeping the previous value: ${bad.reason}`);
+      return;
+    }
+    const nextCaps = parseSpendCaps(nextSpend, cfg?.adapters);
+    const badWindowCap = nextCaps.find((c) => c.window?.invalid);
+    if (badWindowCap) {
+      log(`limits.spend reload refused for "${badWindowCap.target}", keeping the previous value: ${badWindowCap.window.invalid}`);
+      return;
+    }
+    const prevCaps = parseSpendCaps(cfg?.limits?.spend, cfg?.adapters);
+    const groupCaps = (caps) => {
+      const m = new Map();
+      for (const c of caps) {
+        const key = `${c.kind}:${c.target}`;
+        if (!m.has(key)) m.set(key, []);
+        m.get(key).push(c);
+      }
+      return m;
+    };
+    const capSig = (list) =>
+      list
+        .map((c) => `${c.cap}|${c.window?.since ?? ''}|${c.window?.until ?? ''}|${c.window?.invalid ?? ''}`)
+        .join(';');
+    const prevMap = groupCaps(prevCaps);
+    const nextMap = groupCaps(nextCaps);
+    const allKeys = new Set([...prevMap.keys(), ...nextMap.keys()]);
+    const changes = [];
+    for (const key of allKeys) {
+      const prev = prevMap.get(key);
+      const next = nextMap.get(key);
+      if (prev && next && capSig(prev) === capSig(next)) continue;
+      gateway?._spendCapSaid?.delete?.(key);
+      if (!next) {
+        changes.push(`${prev[0].target}=off`);
+      } else {
+        changes.push(
+          next
+            .map((c) => (c.window ? `${c.target}=$${c.cap} (${c.window.since}..${c.window.until})` : `${c.target}=$${c.cap}`))
+            .join(', '),
+        );
+      }
+    }
+    if (!changes.length) return;
+    if (!cfg.limits || typeof cfg.limits !== 'object' || Array.isArray(cfg.limits)) cfg.limits = {};
+    cfg.limits.spend = nextSpend;
+    if (gateway?.cfg && gateway.cfg !== cfg) {
+      if (!gateway.cfg.limits || typeof gateway.cfg.limits !== 'object' || Array.isArray(gateway.cfg.limits)) gateway.cfg.limits = {};
+      gateway.cfg.limits.spend = nextSpend;
+    }
+    log(`limits.spend reloaded: ${changes.join(', ')}`);
+  }
+
+  /**
+   * One-way stop on reload: any served adapter set `disabled: true` on disk stops being served
+   * on the next request. Re-enabling (`disabled: false`) still requires a gateway restart.
+   */
+  function reloadDisabledAdapters(disk) {
+    const rawAdapters = disk?.adapters && typeof disk.adapters === 'object' && !Array.isArray(disk.adapters) ? disk.adapters : null;
+    if (!rawAdapters || !gateway?.adapters?.entries) return;
+    for (const [id, adapter] of gateway.adapters.entries()) {
+      const raw = Object.hasOwn(rawAdapters, id) ? rawAdapters[id] : null;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !adapter) continue;
+      if (raw.disabled === true && !adapter.disabled) {
+        adapter.disabled = true;
+        if (cfg?.adapters?.[id] && typeof cfg.adapters[id] === 'object') cfg.adapters[id].disabled = true;
+        if (gateway?.cfg && gateway.cfg !== cfg && gateway.cfg?.adapters?.[id] && typeof gateway.cfg.adapters[id] === 'object') {
+          gateway.cfg.adapters[id].disabled = true;
+        }
+        log(`adapter "${id}" disabled via config reload`);
+      }
+    }
+  }
+
   function reloadKeys(force = false) {
     let st = null;
     try {
@@ -186,6 +278,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
         reloadPromptCache(disk);
         reloadCreditGuards(disk);
         reloadStructuredOutput(disk);
+        reloadSpendLimits(disk);
+        reloadDisabledAdapters(disk);
         if (disk && typeof disk === 'object' && !Array.isArray(disk)) {
           const nextAuth = disk.auth && typeof disk.auth === 'object' && !Array.isArray(disk.auth)
             ? { ...disk.auth, enabled: disk.auth.enabled === false ? false : true }
@@ -3007,6 +3101,67 @@ function safeEqual(a, b) {
   const bb = Buffer.from(b);
   if (ba.length !== bb.length) return false;
   return timingSafeEqual(ba, bb);
+}
+
+/**
+ * Validate a `limits.spend` object before swapping it into a running gateway.
+ * Returns `{ target, reason }` on the first invalid entry, or `null` when valid.
+ */
+function validateSpendConfig(spendCfg) {
+  const checkEntry = (target, raw) => {
+    if (!target) return { target: '', reason: 'spend cap target must not be empty' };
+    if (raw === null || raw === false || (typeof raw === 'string' && !raw.trim())) return null;
+    if (Array.isArray(raw)) {
+      return { target, reason: 'spend cap must be a non-negative number or { usd, since?, until? }' };
+    }
+    if (typeof raw === 'object') {
+      const hasWindow = raw.since != null || raw.until != null;
+      if (hasWindow) {
+        const w = parseSpendWindow(raw.since, raw.until);
+        if (w.invalid) return { target, reason: w.invalid };
+      }
+      const val = raw.usd ?? raw.cap ?? raw.limit;
+      if (val === null || val === false || (typeof val === 'string' && !val.trim())) {
+        return hasWindow ? { target, reason: 'windowed spend cap needs a non-negative usd amount' } : null;
+      }
+      if (val === undefined || typeof val === 'boolean') {
+        return { target, reason: 'spend cap must be a non-negative number' };
+      }
+      const num = Number(val);
+      if (!Number.isFinite(num) || num < 0) {
+        return { target, reason: `spend cap must be a non-negative number (got ${JSON.stringify(val)})` };
+      }
+      return null;
+    }
+    if (typeof raw === 'boolean') {
+      return { target, reason: 'spend cap must be a non-negative number' };
+    }
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num < 0) {
+      return { target, reason: `spend cap must be a non-negative number (got ${JSON.stringify(raw)})` };
+    }
+    return null;
+  };
+
+  for (const [k, v] of Object.entries(spendCfg)) {
+    if (k === 'adapters' || k === 'adapter' || k === 'byAdapter' || k === 'accounts' || k === 'account' || k === 'byAccount') {
+      if (v === null || v === undefined) continue;
+      if (typeof v !== 'object' || Array.isArray(v)) {
+        return { target: k, reason: `limits.spend.${k} must be an object` };
+      }
+      for (const [subKey, cap] of Object.entries(v)) {
+        const err = checkEntry(subKey.trim(), cap);
+        if (err) return err;
+      }
+    } else if (k.startsWith('adapter:') || k.startsWith('account:')) {
+      const err = checkEntry(k.slice(8).trim(), v);
+      if (err) return err;
+    } else {
+      const err = checkEntry(k.trim(), v);
+      if (err) return err;
+    }
+  }
+  return null;
 }
 
 export { openaiResult, errorBody };
