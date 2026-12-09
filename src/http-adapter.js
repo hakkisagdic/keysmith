@@ -7,7 +7,7 @@ import { credentialAccount, hostOf } from './usage.js';
 import { catalogueLimitError, discoveredPath, readDiscovered } from './catalogue.js';
 import { dataDir } from './config.js';
 import { cachePlanScope, checkPromptCache, planCache } from './prompt-cache.js';
-import { resolveHttpHealthTarget } from './profiles.js';
+import { getProfile, isLoopbackUrl, resolveHttpHealthTarget } from './profiles.js';
 import { noteRateLimits } from './ratelimits.js';
 
 export const DEFAULT_HEALTH_TIMEOUT_MS = 15_000;
@@ -24,6 +24,46 @@ const UHP_TOOL_MODES = ['off', 'emulate', 'uhp', 'auto'];
  *   uhp        POST {base}/responses         — Unified Harness Protocol (HarnessRouter CE / Cloud, Keysmith UHP)
  *   traycer    GET  {base}/api/traycer/models & POST {base}/inference/{anthropic/messages,openai/responses,{xai,meta,openrouter}/chat/completions}
  */
+const SECRET_REF_RE = /^\{(exec|file|env|json|dotenv):\s*\S[\s\S]*\}$/;
+
+/**
+ * Enforce adapter-level isolation policies (`loopbackOnly`, `apiKeyRefOnly`) from the adapter
+ * config or its built-in profile by id. Never relies on hostname matching (which would fail
+ * if `baseUrl` were repointed to a remote host).
+ */
+export function checkHttpAdapterPolicy(id, cfg = {}) {
+  const byId = id ? getProfile(id) : null;
+  const loopbackOnly = cfg.loopbackOnly === true || byId?.loopbackOnly === true;
+  const apiKeyRefOnly = cfg.apiKeyRefOnly === true || byId?.apiKeyRefOnly === true;
+
+  if (loopbackOnly) {
+    const baseUrl = String(cfg.baseUrl || cfg.url || '').replace(/\/+$/, '');
+    let ok = isLoopbackUrl(baseUrl);
+    if (ok) {
+      try {
+        const u = new URL(baseUrl.trim());
+        if (u.username || u.password) ok = false;
+      } catch {
+        ok = false;
+      }
+    }
+    if (!ok) {
+      throw new Error(`adapter "${id}": baseUrl must be a loopback address (127.0.0.1, localhost, or ::1), got "${baseUrl}"`);
+    }
+  }
+
+  if (apiKeyRefOnly) {
+    for (const v of [cfg._rawKeyRef, cfg.apiKey, cfg.key]) {
+      if (v === undefined || v === null || v === false) continue;
+      if (typeof v !== 'string' || !SECRET_REF_RE.test(v)) {
+        throw new Error(`adapter "${id}": apiKey must be a secret reference (Keychain {exec:...} or {file:...}), never a literal value in config`);
+      }
+    }
+  }
+
+  return { loopbackOnly, apiKeyRefOnly };
+}
+
 export class HttpAdapter {
   constructor(id, cfg) {
     this.id = id;
@@ -31,6 +71,9 @@ export class HttpAdapter {
     this.wire = cfg.wire || 'openai';
     this.baseUrl = (cfg.baseUrl || '').replace(/\/+$/, '');
     if (!this.baseUrl) throw new Error(`adapter "${id}": baseUrl is required`);
+    const { loopbackOnly, apiKeyRefOnly } = checkHttpAdapterPolicy(id, cfg);
+    this.loopbackOnly = loopbackOnly;
+    this.apiKeyRefOnly = apiKeyRefOnly;
     this.host = hostOf(this.baseUrl);
     this.account = credentialAccount(cfg);
     this.headers = cfg.headers || {};

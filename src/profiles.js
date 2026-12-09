@@ -999,6 +999,18 @@ export const HTTP_PROFILES = {
     provenance: 'Traycer inference gateway (https://server.traycer.ai/api/traycer/models & /inference/{openai,anthropic,xai,meta,openrouter}) — verified live against GET /api/traycer/models (32 models across openai, anthropic, xai, meta, openrouter) and POST /inference/{anthropic/messages,openai/responses,{xai,meta,openrouter}/chat/completions}',
     note: 'Uses your Traycer sign-in (~/.traycer/cli/credentials, or TRAYCER_BEARER_TOKEN) and Traycer inference credits, so it is explicit-only: it answers traycer/<model> and is in no alias and no doctor --probe-models (`keysmith set traycer explicitOnly false` opts out). Routes each model to its native Traycer inference endpoint (/inference/anthropic/messages, /inference/openai/responses, or /inference/{xai,meta,openrouter}/chat/completions) with x-traycer-account-context: PERSONAL.',
   },
+  litellm: {
+    kind: 'http',
+    wire: 'openai',
+    baseUrl: 'http://127.0.0.1:4000/v1',
+    apiKey: '{exec:/usr/bin/security find-generic-password -s keysmith-litellm-master -a keysmith -w}',
+    health: { path: '/models', method: 'GET' },
+    explicitOnly: true,
+    loopbackOnly: true,
+    apiKeyRefOnly: true,
+    relays: true,
+    note: 'Isolated, optional local LiteLLM proxy on 127.0.0.1:4000. Explicit-only: answers litellm/<model>, never an alias leg, refuses any non-loopback baseUrl or literal apiKey. Keeps only its own master key reference (Keychain or file) and the single provider key under trial; set costBasis after the trial according to the provider behind it. See docs/upstream-litellm.md.',
+  },
 };
 
 export const DECISION_PROFILES = {
@@ -1053,6 +1065,13 @@ export const SOURCE_FACTS = {
     documented: { tokensPerDay: 100_000 }, // 10,000 neurons a day; tokens per neuron varies by model, this is a floor
     limits: { requestsPerDay: 500, tokensPerDay: 50_000 },
   },
+  litellm: {
+    freeOnly: false,
+    localProxy: true,
+    allowKeyFile: true,
+    defaultKeyRef: 'keysmith-litellm-master',
+    note: 'isolated optional loopback LiteLLM proxy (127.0.0.1:4000); explicit-only, never in aliases; set costBasis after the trial',
+  },
 };
 
 /** Canonical profile aliases matching HarnessRouter and Traycer backend naming conventions. */
@@ -1081,6 +1100,20 @@ export function profileNames() {
 }
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+/** Whether `rawUrl` points to a loopback HTTP(S) host (`127.0.0.1`, `localhost`, or `::1`). */
+export function isLoopbackUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+  let u;
+  try {
+    u = new URL(rawUrl.trim());
+  } catch {
+    return false;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
 
 /**
  * Look up the built-in HTTP profile for an attached adapter, matching Cloudflare Workers AI's URL

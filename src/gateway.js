@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { HttpAdapter } from './http-adapter.js';
+import { HttpAdapter, checkHttpAdapterPolicy } from './http-adapter.js';
 import { CliAdapter, which } from './cli-adapter.js';
-import { HTTP_PROFILES, httpProfileFor } from './profiles.js';
+import { HTTP_PROFILES, httpProfileFor, isLoopbackUrl } from './profiles.js';
 import { LlmError, routeError, truncate } from './util.js';
 import { aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, isLocalOnlyAlias, resolveSecret } from './config.js';
 import { headerSecrets, redactSecrets, registerSecrets } from './redact.js';
@@ -51,6 +51,7 @@ export {
   classifyPrompt,
   buildVirtualCandidateList,
   isFallthroughError,
+  isLoopbackUrl,
 };
 
 /**
@@ -2609,20 +2610,6 @@ export function keptOutOfAliases(id, adapter) {
     : `adapter "${id}" is explicit-only: it answers a request that names it, never an alias leg`;
 }
 
-/** Whether `rawUrl` points to a loopback HTTP(S) host (`127.0.0.1`, `localhost`, or `::1`). */
-export function isLoopbackUrl(rawUrl) {
-  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
-  let u;
-  try {
-    u = new URL(rawUrl.trim());
-  } catch {
-    return false;
-  }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
-}
-
 function hasNonZeroPriceRate(rate) {
   if (!rate || typeof rate !== 'object') return false;
   for (const field of ['input', 'output', 'cacheRead', 'cacheWrite', 'cacheWrite1h']) {
@@ -2776,6 +2763,7 @@ export function checkAdapter(id, raw) {
   const cfg = { ...raw, _rawKeyRef: raw?.apiKey ?? raw?.key ?? null, _apiKey: null };
   delete cfg.key;
   const kind = kindOf(cfg);
+  if (kind === 'http' && raw?.baseUrl) checkHttpAdapterPolicy(id, { ...raw, _rawKeyRef: cfg._rawKeyRef });
   return kind === 'cli' ? new CliAdapter(id, cfg) : kind === 'decision' ? new DecisionAdapter(id, cfg) : new HttpAdapter(id, cfg);
 }
 
@@ -2825,6 +2813,9 @@ export function prepareAdapter(id, raw) {
   const cfg = { ...raw };
   const ref = cfg.apiKey ?? cfg.key ?? null;
   cfg._rawKeyRef = ref;
+  if (kindOf(cfg) === 'http' && cfg.baseUrl) {
+    checkHttpAdapterPolicy(id, cfg);
+  }
   delete cfg.key;
   if (ref == null || ref === false) {
     cfg._apiKey = null;

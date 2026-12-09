@@ -62,12 +62,13 @@ function helpText() {
   keysmith config get|set|unset <key> [value] [--dry-run]
                                      top-level settings (discovery.enabled, catalogue, tunnel.*, limits.*, port …);
                                      a dated backup first, 0600; an unknown key is refused with the list
-  keysmith source enable <profile> --key-ref <Keychain service> [--model id[,id]] [--models-url <url>] [--account-id id] [--header-ref '{file:…}'] [--as id] [--dry-run]
+  keysmith source enable <profile> [--key-ref <Keychain service> | --key-file <path>] [--model id[,id]] [--models-url <url>] [--account-id id] [--header-ref '{file:…}'] [--as id] [--dry-run]
                                      --models-url lists models from that address instead of <baseUrl>/models; the key
                                      goes along only to an https address with the baseUrl's own origin (else none)
                                      --header-ref: where a paid source's private header value lives (kilo-gateway's organization id)
-                                     open a free-tier source (tokenrouter, groq, mistral, cloudflare): adapter with a Keychain
-                                     key reference, out of every alias, catalogue limits, discovery on
+                                     --key-file: secret file reference for local loopback sources (such as litellm)
+                                     open a source (tokenrouter, groq, mistral, cloudflare, kilo-gateway, litellm): adapter with a
+                                     key reference, out of every alias, catalogue limits where applicable
   keysmith source disable <profile> [--as id] [--dry-run]
   keysmith source list               the profiles, which are attached, and what to know about each
                                      take that adapter, its catalogue row and discovery entry out again

@@ -1,0 +1,44 @@
+# Isolated, stateless LiteLLM proxy config for optional local trial with keysmith.
+# See docs/upstream-litellm.md before starting.
+#
+# Rules:
+# - No database_url (stateless YAML-only mode)
+# - Telemetry and callbacks explicitly disabled
+# - Master key comes from process environment (os.environ/LITELLM_MASTER_KEY), never this file
+# - Only the single provider under trial is configured here (Phase 1: local Ollama, keyless)
+
+model_list:
+  # Phase 1: local Ollama without any cloud provider credentials.
+  # Address from keysmith as: litellm/ollama/<model>
+  - model_name: "ollama/*"
+    litellm_params:
+      model: "ollama_chat/*"
+      api_base: "http://127.0.0.1:11434"
+
+  # Alternative (single pinned Ollama model):
+  # - model_name: "ollama/llama3.2"
+  #   litellm_params:
+  #     model: "ollama_chat/llama3.2"
+  #     api_base: "http://127.0.0.1:11434"
+
+  # Phase 2 example (uncomment ONLY when testing a single cloud provider family
+  # not natively in keysmith, with ONLY that provider's env vars in the process env):
+  # - model_name: "bedrock/claude-3-5-sonnet"
+  #   litellm_params:
+  #     model: "bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0"
+  #     aws_region_name: "us-east-1"
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  disable_spend_logs: true
+  disable_error_logs: true
+  allow_requests_on_db_unavailable: true
+
+litellm_settings:
+  telemetry: false
+  callbacks: []
+  success_callback: []
+  failure_callback: []
+  turn_off_message_logging: true
+  set_verbose: false
+  drop_params: true

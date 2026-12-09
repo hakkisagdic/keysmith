@@ -114,7 +114,8 @@ export function sourceList(cfgFile) {
   const doc = readRaw(cfgFile);
   return sourceNames().map((n) => {
     const f = SOURCE_FACTS[n];
-    return `${n}${getPath(doc, `adapters.${n}`) ? ' (attached)' : ''}  ${f.freeOnly ? 'freeOnly' : 'named models'}${f.note ? `  note: ${f.note}` : ''}`;
+    const mode = f.freeOnly ? 'freeOnly' : f.localProxy ? 'local loopback' : 'named models';
+    return `${n}${getPath(doc, `adapters.${n}`) ? ' (attached)' : ''}  ${mode}${f.note ? `  note: ${f.note}` : ''}`;
   });
 }
 
@@ -141,15 +142,53 @@ export async function sourceEnable(cfgFile, name, flags = {}) {
   if (!facts) throw new Error(`no source "${name}" — one of: ${sourceNames().join(', ')}`);
   const id = typeof flags.as === 'string' ? flags.as : name;
   if (!ID.test(id)) throw new Error(`"${id}" cannot be an adapter id`);
-  const service = flags.keyRef;
-  const account = typeof flags.keyAccount === 'string' ? flags.keyAccount : 'keysmith';
-  if (typeof service !== 'string' || !SAFE.test(service) || !SAFE.test(account)) {
-    throw new Error(`usage: keysmith source enable ${name} --key-ref <Keychain service> [--key-account keysmith]${facts.needsAccount ? ' --account-id <id>' : ''}${facts.freeOnly ? '' : ' --model <id[,id]>'}`);
+  const hasKeyRef = flags.keyRef !== undefined;
+  const hasKeyFile = flags.keyFile !== undefined;
+  if (hasKeyRef && hasKeyFile) {
+    throw new Error('use either --key-ref (Keychain service) or --key-file (file path), not both');
+  }
+  let keySpec;
+  let verifyCred;
+  if (hasKeyFile) {
+    if (!facts.allowKeyFile) {
+      throw new Error(`${name}: --key-file is only supported for local proxy sources; use --key-ref <Keychain service>`);
+    }
+    const keyFile = typeof flags.keyFile === 'string' ? flags.keyFile.trim() : '';
+    if (!keyFile || /[}\r\n]/.test(keyFile) || /^\{\w+:/.test(keyFile)) {
+      throw new Error(`--key-file takes a file path, not "${String(flags.keyFile)}"`);
+    }
+    const ref = `{file:${keyFile}}`;
+    keySpec = { ref, label: `key from file "${keyFile}"`, mode: 'file', keyFile };
+    verifyCred = () => {
+      let resolved = null;
+      try { resolved = resolveSecret(ref); } catch (e) { throw new Error(`--key-file: ${e.message}`); }
+      if (!resolved) throw new Error(`--key-file "${keyFile}" does not exist or is empty: nothing written`);
+      registerSecrets([resolved]);
+    };
+  } else {
+    const service = flags.keyRef ?? facts.defaultKeyRef;
+    const account = typeof flags.keyAccount === 'string' ? flags.keyAccount : 'keysmith';
+    if (typeof service !== 'string' || !SAFE.test(service) || !SAFE.test(account)) {
+      throw new Error(`usage: keysmith source enable ${name} --key-ref <Keychain service> [--key-account keysmith]${facts.needsAccount ? ' --account-id <id>' : ''}${facts.freeOnly || facts.localProxy ? '' : ' --model <id[,id]>'}`);
+    }
+    keySpec = {
+      ref: `{exec:/usr/bin/security find-generic-password -s ${service} -a ${account} -w}`,
+      label: `key from Keychain "${service}"`,
+      mode: 'exec',
+      service,
+      account,
+    };
+    verifyCred = () => {
+      if (!keychainHas(service, account)) {
+        const hint = facts.allowKeyFile ? ' or pass --key-ref <service> / --key-file <path>' : '';
+        throw new Error(`no Keychain item "${service}" for account "${account}": nothing written (add it with \`security add-generic-password -s ${service} -a ${account} -w\`${hint})`);
+      }
+    };
   }
   let models = list(flags.model);
   const doc = readRaw(cfgFile);
   if (getPath(doc, `adapters.${id}`) && !flags.force) throw new Error(`adapter "${id}" already exists: keysmith source disable ${name} first, or pass --force`);
-  if (!keychainHas(service, account)) throw new Error(`no Keychain item "${service}" for account "${account}": nothing written (add it with \`security add-generic-password -s ${service} -a ${account} -w\`)`);
+  verifyCred();
 
   const entry = structuredClone(getProfile(name));
   if (facts.needsAccount) {
@@ -159,8 +198,8 @@ export async function sourceEnable(cfgFile, name, flags = {}) {
     }
   }
   const notes = facts.note ? [`note: ${name}: ${facts.note}`] : [];
-  if (!facts.freeOnly) {
-    const listed = await providerModels(entry.baseUrl, keychainValue(service, account), typeof flags.modelsUrl === 'string' ? flags.modelsUrl : null);
+  if (!facts.freeOnly && !facts.localProxy) {
+    const listed = await providerModels(entry.baseUrl, keychainValue(keySpec.service, keySpec.account), typeof flags.modelsUrl === 'string' ? flags.modelsUrl : null);
     if (models.length) {
       if (listed) {
         const missing = models.filter((m) => !listed.includes(m));
@@ -185,22 +224,22 @@ export async function sourceEnable(cfgFile, name, flags = {}) {
       entry.headers = { ...(entry.headers || {}), [facts.headerRef]: ref };
     }
   }
-  entry.apiKey = `{exec:/usr/bin/security find-generic-password -s ${service} -a ${account} -w}`;
+  entry.apiKey = keySpec.ref;
   entry.explicitOnly = true;
   if (facts.freeOnly) entry.freeOnly = true;
   if (models.length) entry.models = models;
-  if (!facts.freeOnly) entry.modelsOnly = true;
+  if (!facts.freeOnly && (!facts.localProxy || models.length)) entry.modelsOnly = true;
   checkAdapter(id, entry);
 
   const lines = [...notes];
   setPath(doc, `adapters.${id}`, entry);
-  lines.push(`+ adapters.${id}  ${entry.baseUrl}, key from Keychain "${service}", explicitOnly${facts.freeOnly ? ', freeOnly' : ', modelsOnly'}${models.length ? `, models ${models.join(',')}` : ''}`);
+  lines.push(`+ adapters.${id}  ${entry.baseUrl}, ${keySpec.label}, explicitOnly${facts.freeOnly ? ', freeOnly' : entry.modelsOnly ? ', modelsOnly' : ''}${models.length ? `, models ${models.join(',')}` : ''}`);
   if (facts.spendCapUsd && getPath(doc, `limits.spend.adapters.${id}`) === undefined) {
     setPath(doc, `limits.spend.adapters.${id}`, facts.spendCapUsd);
     lines.push(`+ limits.spend.adapters.${id}  ${facts.spendCapUsd} (USD a month, UTC; its requests get 429 once spent)`);
   }
-  if (facts.paid) {
-    // No free-tier catalogue row or discovery for a paid source: nothing here is free.
+  if (facts.paid || facts.localProxy) {
+    // No free-tier catalogue row or discovery for a paid or local-proxy source.
     if (flags.dryRun) return { lines: [...lines, '(dry run: nothing written)'] };
     const backup = backupFile(cfgFile, 'source');
     writeJsonAtomic(cfgFile, doc);
