@@ -1379,14 +1379,23 @@ test('resolveHttpProbeKey registers partial stdout and hides value on spawnSync 
   t.after(() => forgetSecrets([val]));
   assert.equal(redactSecrets('x ' + val + ' y').includes(val), true);
 
-  installFakeSecurity(t, `  printf '%s\\n' '${val}'\n  exec sleep 30`);
+  const { dir } = installFakeSecurity(
+    t,
+    `  printf '%s\\n' '${val}'\n  : > "\${0%/*}/printed"\n  exec sleep 30`,
+  );
+  const marker = path.join(dir, 'printed');
   const raw = {
     kind: 'http',
     baseUrl: 'https://api.example.invalid/v1',
     apiKey: '{exec:/usr/bin/security find-generic-password -s fake-probe-timeout -a keysmith -w}',
   };
 
-  const res = await resolveHttpProbeKey(raw, { keychainTimeoutMs: 300 });
+  let res;
+  for (const keychainTimeoutMs of [5_000, 15_000]) {
+    res = await resolveHttpProbeKey(raw, { keychainTimeoutMs });
+    if (fs.existsSync(marker)) break;
+  }
+  assert.equal(fs.existsSync(marker), true, 'fake security must print before spawnSync timeout');
   assert.equal(res.ok, false);
   assert.equal(res.status, 'missing_credentials');
   assert.equal(res.key, null);
