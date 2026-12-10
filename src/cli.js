@@ -3,7 +3,7 @@ import fs, { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fingerprint, knownSecrets, redactKey, redactSecrets, registerSecrets, streamRedactor } from './redact.js';
-import { configPath, dataDir } from './paths.js';
+import { configPath, dataDir, workspaceDir } from './paths.js';
 import { kindOf, own, rel, truncate } from './util.js';
 
 const PKG = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -284,7 +284,7 @@ async function cmdAdd(flags) {
     if (!flags.as && generic) fail(`"${name}" only says the kind — name the adapter itself: --as <id>, which becomes the model prefix`);
     // A hand-written agent runs in an empty directory keysmith owns too, never in whatever
     // directory the gateway happens to run in (under launchd: keysmith's own source tree).
-    entry = kind === 'cli' ? { kind: 'cli', bin: flags.bin || id, args: ['{prompt}'], parser: 'raw', cwd: `~/.local/share/keysmith/workspaces/${id}`, maxConcurrent: 1 } : { kind: 'http', wire: 'openai', baseUrl: flags.baseUrl || flags.url || '', apiKey: flags.key || null };
+    entry = kind === 'cli' ? { kind: 'cli', bin: flags.bin || id, args: ['{prompt}'], parser: 'raw', cwd: workspaceDir(id), maxConcurrent: 1 } : { kind: 'http', wire: 'openai', baseUrl: flags.baseUrl || flags.url || '', apiKey: flags.key || null };
     entry.note = 'hand-written template — nothing about this argv is verified; `keysmith doctor` and one `keysmith chat` will tell you fast.';
     if (kind === 'http' && !entry.baseUrl) fail('an http adapter needs --base-url https://host/v1');
   }

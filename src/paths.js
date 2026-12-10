@@ -19,3 +19,15 @@ export function dataDir() {
   // and `account-hmac.key` from that custom directory rather than the launchd agent's directory.
   return process.env.KEYSMITH_DATA || path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'keysmith');
 }
+
+/**
+ * Default working directory for a CLI adapter. Keeps the tilde-relative default when neither
+ * `KEYSMITH_DATA` nor `XDG_DATA_HOME` is set so standard configs do not change, and resolves an
+ * absolute path under `dataDir()` when either is set so isolated instances never touch live workspaces.
+ */
+export function workspaceDir(id) {
+  if (process.env.KEYSMITH_DATA || process.env.XDG_DATA_HOME) {
+    return path.resolve(dataDir(), 'workspaces', id);
+  }
+  return `~/.local/share/keysmith/workspaces/${id}`;
+}

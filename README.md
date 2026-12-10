@@ -1778,6 +1778,8 @@ Config: `~/.config/keysmith/config.json` (`$KEYSMITH_CONFIG`).
 State: `~/.local/share/keysmith/` (`$KEYSMITH_DATA`, `0700`) — pid, logs, `usage.jsonl`, all `0600`;
 see [what is logged](#the-gateway-key-and-what-is-logged).
 
+A second keysmith (test, showcase, CI) must set `KEYSMITH_DATA` (alongside `KEYSMITH_CONFIG`) so its CLI adapters get their own workspaces under `$KEYSMITH_DATA/workspaces/` instead of sharing `~/.local/share/keysmith/workspaces/`.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

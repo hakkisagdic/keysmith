@@ -22,6 +22,7 @@ import { cmdNdjson, kiroStreamJson, opencodeNdjson, toLines, warpNdjson } from '
 import { CliAdapter } from '../src/cli-adapter.js';
 import { HttpAdapter } from '../src/http-adapter.js';
 import { CLI_PROFILES } from '../src/profiles.js';
+import { workspaceDir } from '../src/paths.js';
 import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
@@ -191,7 +192,7 @@ test('every CLI profile is tool-less or marked: no auto-approve flag, a keysmith
       if (TOOL_LESS.includes(name)) assert.equal(argv.at(-1), 'User: hi', `${name}: the prompt is last`);
     }
     // Under launchd the gateway's own cwd is keysmith's source tree: an agent never runs there.
-    assert.match(p.cwd || '', /^~\/\.local\/share\/keysmith\/workspaces\//, `${name}: an empty directory keysmith owns, not whatever cwd the gateway has`);
+    assert.equal(p.cwd, workspaceDir(name), `${name}: an empty directory keysmith owns, not whatever cwd the gateway has`);
     if (TOOL_LESS.includes(name)) {
       assert.ok(!p.unsafeTools, `${name} is not marked tool-capable`);
     } else {

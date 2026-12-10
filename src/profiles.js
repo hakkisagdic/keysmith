@@ -3,6 +3,7 @@
  * every field stays yours to edit, so a profile is a starting config, not an opaque
  * plugin. Fields marked "verified" were read off the live tools listed in `provenance`.
  */
+import { workspaceDir } from './paths.js';
 
 /**
  * agy's own agent format, verified on agy 1.3.3: markdown with YAML frontmatter, the H1
@@ -319,7 +320,7 @@ function harnessCliProfile(id, { bin = id, args, resumeArgs = null, persistSessi
     persistSessions,
     parser,
     modelsFrom,
-    cwd: `~/.local/share/keysmith/workspaces/${id}`,
+    get cwd() { return workspaceDir(id); },
     ...(bridge ? { bridge } : {}),
     unsafeTools: true,
     disabled: true,
@@ -342,7 +343,7 @@ export const CLI_PROFILES = {
     persistSessions: false,
     parser: 'cmd-ndjson',
     modelsFrom: { args: ['--list-models'] },
-    cwd: '~/.local/share/keysmith/workspaces/cmd',
+    get cwd() { return workspaceDir('cmd'); },
     // Command Code keeps its tools in print mode and approves them itself: a headless run
     // answers every tool confirmation with "allow" (1.81.0: `headlessInteraction({autoAllow:
     // true})`), and `-p` withholds only the interactive tools (ask_user_question, plan mode,
@@ -369,7 +370,7 @@ export const CLI_PROFILES = {
     persistSessions: true,
     parser: 'opencode-ndjson',
     modelsFrom: { args: ['models'] },
-    cwd: '~/.local/share/keysmith/workspaces/opencode',
+    get cwd() { return workspaceDir('opencode'); },
     workspaceFiles: {
       'opencode.json': OPENCODE_WORKSPACE_CONFIG,
       [`.opencode/agent/${OPENCODE_TEXT_AGENT_NAME}.md`]: OPENCODE_TEXT_AGENT,
@@ -403,7 +404,7 @@ export const CLI_PROFILES = {
     noSessionFlag: '--no-session-persistence',
     parser: 'raw',
     modelsFrom: { args: ['--list-models'] },
-    cwd: '~/.local/share/keysmith/workspaces/qoder',
+    get cwd() { return workspaceDir('qoder'); },
     // A request that offers tools: the MCP bridge where it can, EMULATE otherwise — through the
     // same tool-less argv as text (the tool-bridge probe, qodercli 1.1.59: two parallel calls in
     // one strictly parseable reply).
@@ -447,7 +448,7 @@ export const CLI_PROFILES = {
     // Claude Code's model listing is its answer to an `initialize` control request on stdin
     // (stream-json): each model with the effort levels it takes. No prompt is sent, nothing is spent.
     modelsFrom: { args: ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--tools', '', '--strict-mcp-config', '--permission-prompts', 'none', '--disable-slash-commands', '--safe-mode'], stdin: `${JSON.stringify({ type: 'control_request', request_id: 'keysmith-models', request: { subtype: 'initialize' } })}\n` },
-    cwd: '~/.local/share/keysmith/workspaces/claude',
+    get cwd() { return workspaceDir('claude'); },
     // Every request spends your Claude subscription, so it answers only a request that names
     // it: never an alias leg, never probed. `keysmith set claude explicitOnly false` opts out.
     explicitOnly: true,
@@ -483,7 +484,7 @@ export const CLI_PROFILES = {
     // `.agents/agents/` under its cwd, so the tool-less agent lives there and is rewritten
     // whenever it drifts — an agent name agy cannot find is silently the full harness, the
     // one that runs commands.
-    cwd: '~/.local/share/keysmith/workspaces/agy',
+    get cwd() { return workspaceDir('agy'); },
     workspaceFiles: {
       [`.agents/agents/${AGY_TEXT_AGENT_NAME}.md`]: AGY_TEXT_AGENT,
       [`.agents/agents/${AGY_TOOLS_AGENT_NAME}.md`]: AGY_TOOLS_AGENT,
@@ -542,7 +543,7 @@ export const CLI_PROFILES = {
     parser: 'codex-json-final',
     // `codex debug models` prints the model catalogue as JSON (slug, display_name, visibility).
     modelsFrom: { args: ['debug', 'models'] },
-    cwd: '~/.local/share/keysmith/workspaces/codex',
+    get cwd() { return workspaceDir('codex'); },
     timeoutMs: 300_000,
     maxConcurrent: 1,
     provenance: 'Codex CLI 0.163.0 — every flag here is in `codex exec --help`; the feature names were accepted by 0.163 (`codex debug prompt-input` refuses an unknown one) and `codex debug models` lists the catalogue as JSON. This argv was run against a stub Responses endpoint (scratch CODEX_HOME): gpt-5.5 was offered request_user_input and apply_patch only; gpt-6-astra code-mode exec/wait, request_user_input, clock.sleep and the collaboration (sub-agent) namespace, with 2 concurrency slots. The stdout shape (`raw`: the final message) is from the stub and its documented interface; 2026-10-20, EMULATE through this argv answered a two-turn tool round trip live on gpt-5.6-luna, the final message alone on stdout; so did the MCP bridge (`exec --json`, the session\'s server approved alone, `--ephemeral`: no session file) — two calls of one step came one after the other, the second after the first one\'s result. 2026-11-03: the text argv with `--json` (codex-json-final) answered live on gpt-6-astra with the last agent message and turn.completed\'s usage.',
@@ -559,7 +560,7 @@ export const CLI_PROFILES = {
     persistSessions: false,
     parser: 'kiro-stream-json',
     modelsFrom: { args: ['chat', '--list-models', '--format', 'json'] },
-    cwd: '~/.local/share/keysmith/workspaces/kiro',
+    get cwd() { return workspaceDir('kiro'); },
     workspaceFiles: { [`.kiro/agents/${KIRO_TEXT_AGENT_NAME}.json`]: KIRO_TEXT_AGENT },
     stopAtToolCall: true,
     // Kiro's text events were never seen live (the run hit the overage limit, again on 2026-10-20),
@@ -580,7 +581,7 @@ export const CLI_PROFILES = {
     persistSessions: false,
     parser: 'warp-ndjson',
     modelsFrom: { args: ['model', 'list', '--output-format', 'json'] },
-    cwd: '~/.local/share/keysmith/workspaces/warp',
+    get cwd() { return workspaceDir('warp'); },
     // Warp's agent keeps its tools: run_command, edit_files, read_files. `oz agent run` takes
     // an agent profile by id, profiles are made in the Warp app only, the default one lets
     // the agent run commands and edit files, and no permission setting denies all three.
@@ -600,7 +601,7 @@ export const CLI_PROFILES = {
     args: ['-p', '{prompt}', ['--model', '{model}']],
     parser: 'raw',
     modelsFrom: null,
-    cwd: '~/.local/share/keysmith/workspaces/gemini',
+    get cwd() { return workspaceDir('gemini'); },
     bridge: {
       driver: 'gemini',
       args: ['-p', '{prompt}', '--output-format', 'stream-json', ['--model', '{model}']],
