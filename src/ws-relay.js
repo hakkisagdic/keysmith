@@ -841,19 +841,27 @@ function runSession({ clientSocket, clientHead, found, model, now, log, recordSe
     let upFragBytes = 0;
     let upFragChunks = [];
     let upFragActive = false;
-    let upFragOverflow = false;
+    let upFragSkip = false;
+    let upFragLeadingChecked = false;
 
     const resetUpFrag = () => {
       upFragBytes = 0;
       upFragChunks = [];
       upFragActive = false;
-      upFragOverflow = false;
+      upFragSkip = false;
+      upFragLeadingChecked = false;
+    };
+
+    const firstNonWsByte = (buf) => {
+      for (let i = 0; i < buf.length; i++) {
+        const b = buf[i];
+        if (b !== 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d) return b;
+      }
+      return -1;
     };
 
     const inspectUsageBuffer = (buf) => {
-      let i = 0;
-      while (i < buf.length && (buf[i] === 0x20 || buf[i] === 0x09 || buf[i] === 0x0a || buf[i] === 0x0d)) i++;
-      if (i >= buf.length || buf[i] !== 0x7b) return; // fast check for '{'
+      if (firstNonWsByte(buf) !== 0x7b) return; // fast check for '{'
       try {
         const obj = JSON.parse(buf.toString('utf8'));
         usageTracker.onMessage(obj);
@@ -880,36 +888,56 @@ function runSession({ clientSocket, clientHead, found, model, now, log, recordSe
 
           if (frame.opcode === 0x1 || frame.opcode === 0x2 || frame.opcode === 0x0) {
             bytesOut += frame.payloadLen;
-            if (frame.opcode === 0x1) {
+            if (frame.opcode === 0x1 || frame.opcode === 0x2) {
+              resetUpFrag();
               if (frame.fin) {
                 if (frame.payloadLen <= MAX_USAGE_JSON_BYTES) inspectUsageBuffer(frame.getPayload());
               } else {
                 upFragActive = true;
                 if (frame.payloadLen <= MAX_USAGE_JSON_BYTES) {
-                  upFragBytes = frame.payloadLen;
-                  upFragChunks = [frame.getPayload()];
+                  const payload = frame.getPayload();
+                  const lead = firstNonWsByte(payload);
+                  if (lead !== -1) {
+                    upFragLeadingChecked = true;
+                    if (lead !== 0x7b) upFragSkip = true;
+                  }
+                  if (!upFragSkip) {
+                    upFragBytes = frame.payloadLen;
+                    upFragChunks = [payload];
+                  }
                 } else {
-                  upFragOverflow = true;
+                  upFragSkip = true;
                 }
               }
             } else if (frame.opcode === 0x0 && upFragActive) {
-              if (!upFragOverflow) {
+              if (!upFragSkip) {
                 upFragBytes += frame.payloadLen;
                 if (upFragBytes <= MAX_USAGE_JSON_BYTES) {
-                  upFragChunks.push(frame.getPayload());
+                  const payload = frame.getPayload();
+                  if (!upFragLeadingChecked) {
+                    const lead = firstNonWsByte(payload);
+                    if (lead !== -1) {
+                      upFragLeadingChecked = true;
+                      if (lead !== 0x7b) {
+                        upFragSkip = true;
+                        upFragChunks = [];
+                      }
+                    }
+                  }
+                  if (!upFragSkip) {
+                    upFragChunks.push(payload);
+                  }
                 } else {
-                  upFragOverflow = true;
+                  upFragSkip = true;
                   upFragChunks = [];
                 }
               }
               if (frame.fin) {
-                if (!upFragOverflow && upFragChunks.length) {
+                if (!upFragSkip && upFragChunks.length) {
                   inspectUsageBuffer(Buffer.concat(upFragChunks));
                 }
                 resetUpFrag();
               }
-            } else if (frame.opcode === 0x2) {
-              resetUpFrag();
             }
           }
           return true;

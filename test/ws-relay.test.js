@@ -24,6 +24,7 @@ const KEY_DISABLED = 'ks_' + crypto.randomBytes(24).toString('base64url');
 const KEY_EXPIRED = 'ks_' + crypto.randomBytes(24).toString('base64url');
 const KEY_LIMITED_MIN = 'ks_' + crypto.randomBytes(24).toString('base64url');
 const KEY_LIMITED_DAY = 'ks_' + crypto.randomBytes(24).toString('base64url');
+const KEY_LIMITED_TOKENS = 'ks_' + crypto.randomBytes(24).toString('base64url');
 const GOOGLE_KEY = 'AIzaSy' + crypto.randomBytes(30).toString('base64url').replace(/[^A-Za-z0-9]/g, 'x').slice(0, 33);
 const GOOGLE_KEY_2 = 'AIzaSy' + crypto.randomBytes(30).toString('base64url').replace(/[^A-Za-z0-9]/g, 'y').slice(0, 33);
 
@@ -202,6 +203,13 @@ function attachWsSession(socket, head, { clientSide }) {
         socket.write(makeFrame(opcode, parts[i], { masked: clientSide, fin }));
       }
     },
+    sendFragmentedBinary(parts) {
+      for (let i = 0; i < parts.length; i++) {
+        const opcode = i === 0 ? 0x2 : 0x0;
+        const fin = i === parts.length - 1;
+        socket.write(makeFrame(opcode, parts[i], { masked: clientSide, fin }));
+      }
+    },
     sendClose(code = 1000, reason = '') {
       const rBuf = Buffer.from(reason, 'utf8');
       const p = Buffer.allocUnsafe(2 + rBuf.length);
@@ -323,6 +331,7 @@ before(async () => {
         { key: KEY_EXPIRED, label: 'expired', expires: '2020-01-01T00:00:00Z' },
         { key: KEY_LIMITED_MIN, label: 'rpm1', perMinute: 1 },
         { key: KEY_LIMITED_DAY, label: 'rpd1', perDay: 1 },
+        { key: KEY_LIMITED_TOKENS, label: 'tpd500', tokensPerDay: 500 },
       ],
     },
     adapters: {
@@ -718,10 +727,249 @@ test('key scope deny, disabled, expired, perMinute, and perDay limits are enforc
   assert.ok(d2.headers['retry-after']);
 });
 
+test('binary upstream frames: usageMetadata populates usage row and key token count uses real value', async () => {
+  const beforeRows = readUsageRows().length;
+  const audioChunk = Buffer.alloc(8192);
+  for (let i = 0; i < audioChunk.length; i += 4) {
+    audioChunk[i] = 0x00;
+    audioChunk[i + 1] = 0x01;
+    audioChunk[i + 2] = 0xde;
+    audioChunk[i + 3] = 0xad;
+  }
+  const setupCompleteBuf = Buffer.from(JSON.stringify({ setupComplete: {} }), 'utf8');
+  const usageBuf1 = Buffer.from(
+    JSON.stringify({
+      usageMetadata: { promptTokenCount: 120, responseTokenCount: 47 },
+      serverContent: { turnComplete: true },
+    }),
+    'utf8',
+  );
+
+  nextStubBehavior = async (conn) => {
+    await conn.waitMessage(0);
+    conn.sendBinary(setupCompleteBuf);
+    conn.sendBinary(audioChunk);
+    conn.sendBinary(usageBuf1);
+  };
+
+  const r1 = await wsClientConnect(base, '/v1/live/gemini?model=gemini-2.0-flash-live-001', {
+    headers: { Authorization: `Bearer ${KEY_LIMITED_TOKENS}` },
+  });
+  assert.equal(r1.upgraded, true);
+  r1.conn.sendText(JSON.stringify({ setup: { model: 'gemini-2.0-flash-live-001' } }));
+
+  const m0 = await r1.conn.waitMessage(0);
+  const m1 = await r1.conn.waitMessage(1);
+  const m2 = await r1.conn.waitMessage(2);
+  assert.equal(m0.opcode, 0x2);
+  assert.equal(Buffer.compare(m0.data, setupCompleteBuf), 0);
+  assert.equal(m1.opcode, 0x2);
+  assert.equal(Buffer.compare(m1.data, audioChunk), 0);
+  assert.equal(m2.opcode, 0x2);
+  assert.equal(Buffer.compare(m2.data, usageBuf1), 0);
+
+  r1.conn.sendClose(1000, 'done');
+  await r1.conn.waitClose();
+  await r1.conn.waitSocketClosed();
+
+  await waitFor(() => readUsageRows().length === beforeRows + 1, 'binary usage row 1 written');
+  const row1 = readUsageRows().at(-1);
+  assert.equal(row1.status, 'ok');
+  assert.deepEqual(row1.usage, { input: 120, output: 47 });
+
+  const usageRes1 = await fetch(`${base}/v1/keysmith/usage`, {
+    headers: { Authorization: `Bearer ${KEY_ADMIN}` },
+  });
+  assert.equal(usageRes1.status, 200);
+  const usageJson1 = await usageRes1.json();
+  const d1 = usageJson1.daily.find((x) => x.label === 'tpd500');
+  assert.ok(d1, 'tpd500 entry present in daily usage');
+  assert.equal(d1.tokens, 167);
+  assert.equal(d1.tokensEstimated, false);
+
+  // Session 2 is admitted (167 < 500; byte estimate of 8192B audio would have exceeded 500)
+  // and pushes cumulative tokens to 567 >= 500.
+  const usageBuf2 = Buffer.from(
+    JSON.stringify({
+      usageMetadata: { promptTokenCount: 300, responseTokenCount: 100 },
+      serverContent: { turnComplete: true },
+    }),
+    'utf8',
+  );
+  nextStubBehavior = async (conn) => {
+    await conn.waitMessage(0);
+    conn.sendBinary(setupCompleteBuf);
+    conn.sendBinary(usageBuf2);
+  };
+
+  const r2 = await wsClientConnect(base, '/v1/live/gemini?model=gemini-2.0-flash-live-001', {
+    headers: { Authorization: `Bearer ${KEY_LIMITED_TOKENS}` },
+  });
+  assert.equal(r2.upgraded, true);
+  r2.conn.sendText(JSON.stringify({ setup: { model: 'gemini-2.0-flash-live-001' } }));
+  await r2.conn.waitMessage(0);
+  await r2.conn.waitMessage(1);
+  r2.conn.sendClose(1000, 'done');
+  await r2.conn.waitClose();
+  await r2.conn.waitSocketClosed();
+
+  await waitFor(() => readUsageRows().length === beforeRows + 2, 'binary usage row 2 written');
+  const row2 = readUsageRows().at(-1);
+  assert.equal(row2.status, 'ok');
+  assert.deepEqual(row2.usage, { input: 300, output: 100 });
+
+  const usageRes2 = await fetch(`${base}/v1/keysmith/usage`, {
+    headers: { Authorization: `Bearer ${KEY_ADMIN}` },
+  });
+  assert.equal(usageRes2.status, 200);
+  const usageJson2 = await usageRes2.json();
+  const d2 = usageJson2.daily.find((x) => x.label === 'tpd500');
+  assert.equal(d2.tokens, 567);
+  assert.equal(d2.tokensEstimated, false);
+
+  // Session 3 is refused with 429 because real token count reached 567 >= 500.
+  const r3 = await wsClientConnect(base, '/v1/live/gemini?model=gemini-2.0-flash-live-001', {
+    headers: { Authorization: `Bearer ${KEY_LIMITED_TOKENS}` },
+  });
+  assert.equal(r3.upgraded, false);
+  assert.equal(r3.status, 429);
+  assert.ok(r3.headers['retry-after']);
+});
+
+test('fragmented binary upstream frames: usageMetadata across continuation frames is read and relayed byte-for-byte', async () => {
+  const beforeRows = readUsageRows().length;
+  const setupCompleteBuf = Buffer.from(JSON.stringify({ setupComplete: {} }), 'utf8');
+  const turn1 = Buffer.from(
+    JSON.stringify({
+      usageMetadata: { promptTokenCount: 80, responseTokenCount: 35 },
+      serverContent: { turnComplete: true },
+    }),
+    'utf8',
+  );
+  const turn2 = Buffer.from(
+    JSON.stringify({
+      usageMetadata: { promptTokenCount: 20, responseTokenCount: 15 },
+      serverContent: { turnComplete: true },
+    }),
+    'utf8',
+  );
+  const turn2WithLeadWs = Buffer.concat([Buffer.from('  ', 'utf8'), turn2]);
+
+  nextStubBehavior = async (conn) => {
+    await conn.waitMessage(0);
+    conn.sendBinary(setupCompleteBuf);
+    conn.sendFragmentedBinary([turn1.subarray(0, 24), turn1.subarray(24)]);
+    conn.sendFragmentedBinary([Buffer.from('  ', 'utf8'), turn2.subarray(0, 20), turn2.subarray(20)]);
+  };
+
+  const r = await wsClientConnect(base, '/v1/live/gemini?model=gemini-2.0-flash-live-001', {
+    headers: { Authorization: `Bearer ${KEY_ADMIN}` },
+  });
+  assert.equal(r.upgraded, true);
+  r.conn.sendText(JSON.stringify({ setup: { model: 'gemini-2.0-flash-live-001' } }));
+
+  const m0 = await r.conn.waitMessage(0);
+  const m1 = await r.conn.waitMessage(1);
+  const m2 = await r.conn.waitMessage(2);
+  assert.equal(m0.opcode, 0x2);
+  assert.equal(Buffer.compare(m0.data, setupCompleteBuf), 0);
+  assert.equal(m1.opcode, 0x2);
+  assert.equal(Buffer.compare(m1.data, turn1), 0);
+  assert.equal(m2.opcode, 0x2);
+  assert.equal(Buffer.compare(m2.data, turn2WithLeadWs), 0);
+
+  assert.ok(r.conn.frames.some((f) => f.opcode === 0x2 && f.fin === false));
+  assert.ok(r.conn.frames.some((f) => f.opcode === 0x0 && f.fin === true));
+
+  r.conn.sendClose(1000, 'bye');
+  await r.conn.waitClose();
+  await r.conn.waitSocketClosed();
+
+  await waitFor(() => readUsageRows().length === beforeRows + 1, 'fragmented binary usage row written');
+  const row = readUsageRows().at(-1);
+  assert.equal(row.status, 'ok');
+  assert.deepEqual(row.usage, { input: 100, output: 50 });
+});
+
+test('large non-JSON binary frames are relayed unchanged and do not break later usage reading', async () => {
+  const beforeRows = readUsageRows().length;
+  const setupCompleteBuf = Buffer.from(JSON.stringify({ setupComplete: {} }), 'utf8');
+  const largeBin = Buffer.alloc(2 * 1024 * 1024 + 4096, 0xab);
+  largeBin[0] = 0xde;
+  largeBin[largeBin.length - 1] = 0xef;
+  const badBraceBin = Buffer.from([0x7b, 0xff, 0x00, 0xfe, 0x01]);
+  const fragAudioA = Buffer.alloc(64 * 1024, 0xcc);
+  const fragAudioB = Buffer.alloc(64 * 1024, 0xdd);
+  const fragAudio = Buffer.concat([fragAudioA, fragAudioB]);
+  const fragOverflowA = Buffer.concat([Buffer.from('{', 'utf8'), Buffer.alloc(1024 * 1024 + 1024, 0x61)]);
+  const fragOverflowB = Buffer.alloc(1024 * 1024 + 1024, 0x62);
+  const fragOverflow = Buffer.concat([fragOverflowA, fragOverflowB]);
+  const validBinUsage = Buffer.from(
+    JSON.stringify({
+      usageMetadata: { promptTokenCount: 90, responseTokenCount: 30 },
+      serverContent: { turnComplete: true },
+    }),
+    'utf8',
+  );
+  const validTextUsage = JSON.stringify({
+    usageMetadata: { promptTokenCount: 10, responseTokenCount: 5 },
+    serverContent: { turnComplete: true },
+  });
+
+  nextStubBehavior = async (conn) => {
+    await conn.waitMessage(0);
+    conn.sendBinary(setupCompleteBuf);
+    conn.sendBinary(largeBin);
+    conn.sendBinary(badBraceBin);
+    conn.sendFragmentedBinary([fragAudioA, fragAudioB]);
+    conn.sendFragmentedBinary([fragOverflowA, fragOverflowB]);
+    conn.sendBinary(validBinUsage);
+    conn.sendText(validTextUsage);
+  };
+
+  const r = await wsClientConnect(base, '/v1/live/gemini?model=gemini-2.0-flash-live-001', {
+    headers: { Authorization: `Bearer ${KEY_ADMIN}` },
+  });
+  assert.equal(r.upgraded, true);
+  r.conn.sendText(JSON.stringify({ setup: { model: 'gemini-2.0-flash-live-001' } }));
+
+  const m0 = await r.conn.waitMessage(0);
+  const m1 = await r.conn.waitMessage(1);
+  const m2 = await r.conn.waitMessage(2);
+  const m3 = await r.conn.waitMessage(3);
+  const m4 = await r.conn.waitMessage(4);
+  const m5 = await r.conn.waitMessage(5);
+  const m6 = await r.conn.waitMessage(6);
+
+  assert.equal(m0.opcode, 0x2);
+  assert.equal(Buffer.compare(m0.data, setupCompleteBuf), 0);
+  assert.equal(m1.opcode, 0x2);
+  assert.equal(Buffer.compare(m1.data, largeBin), 0);
+  assert.equal(m2.opcode, 0x2);
+  assert.equal(Buffer.compare(m2.data, badBraceBin), 0);
+  assert.equal(m3.opcode, 0x2);
+  assert.equal(Buffer.compare(m3.data, fragAudio), 0);
+  assert.equal(m4.opcode, 0x2);
+  assert.equal(Buffer.compare(m4.data, fragOverflow), 0);
+  assert.equal(m5.opcode, 0x2);
+  assert.equal(Buffer.compare(m5.data, validBinUsage), 0);
+  assert.equal(m6.opcode, 0x1);
+  assert.equal(m6.data.toString('utf8'), validTextUsage);
+
+  r.conn.sendClose(1000, 'bye');
+  await r.conn.waitClose();
+  await r.conn.waitSocketClosed();
+
+  await waitFor(() => readUsageRows().length === beforeRows + 1, 'large binary relay usage row written');
+  const row = readUsageRows().at(-1);
+  assert.equal(row.status, 'ok');
+  assert.deepEqual(row.usage, { input: 100, output: 35 });
+});
+
 test('(i) no provider key, keysmith key, or query string ever appears in logs or usage.jsonl', () => {
   const logText = logs.join('\n');
   const usageText = fs.existsSync(usageFile) ? fs.readFileSync(usageFile, 'utf8') : '';
-  for (const secret of [GOOGLE_KEY, GOOGLE_KEY_2, KEY_ADMIN, KEY_SCOPED_DENY, KEY_DISABLED, KEY_EXPIRED, KEY_LIMITED_MIN, KEY_LIMITED_DAY]) {
+  for (const secret of [GOOGLE_KEY, GOOGLE_KEY_2, KEY_ADMIN, KEY_SCOPED_DENY, KEY_DISABLED, KEY_EXPIRED, KEY_LIMITED_MIN, KEY_LIMITED_DAY, KEY_LIMITED_TOKENS]) {
     assertNoKey(logText, secret, 'server logs');
     assertNoKey(usageText, secret, 'usage.jsonl');
   }
