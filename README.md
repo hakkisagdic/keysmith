@@ -1573,9 +1573,9 @@ tunnels for anything you paste into a client you will not reopen. Details:
 
 Keep `host: "127.0.0.1"`. With auth off, `serve` refuses a null, non-string, blank, or
 non-loopback host, and `tunnel run` refuses to start (the same rule as `serve --tunnel`):
-the tunnel is public even when the gateway binds loopback. There are no rate limits here,
-and a CLI adapter is a process spawner: an unauthenticated public gateway is a
-denial-of-wallet machine.
+the tunnel is public even when the gateway binds loopback. With auth off there is no key, so
+none of the per-key limits (`perMinute`, `perDay`, `tokensPerDay`, `expires`) applies, and a CLI
+adapter is a process spawner: an unauthenticated public gateway is a denial-of-wallet machine.
 
 On macOS, `keysmith install-service` writes two LaunchAgents
 (`~/Library/LaunchAgents/dev.keysmith.{gateway,tunnel}.plist`) so the gateway — and
