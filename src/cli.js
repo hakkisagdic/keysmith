@@ -1,38 +1,38 @@
 #!/usr/bin/env node
 import fs, { realpathSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { loadConfig, saveConfig, configPath, dataDir, newApiKey, newUniqueApiKey, configExists, expand, resolveSecret, aliasLegs, isLocalOnlyAlias } from './config.js';
-import { Gateway, aliasAllowsExplicitOnly, checkAdapter, checkLocalOnlyLeg, formatRouteExplain, kindOf, own } from './gateway.js';
-import { DEFAULT_HEALTH_TIMEOUT_MS, probeHttpHealth } from './http-adapter.js';
-import { createServer, hasTunnelConfigured, isLoopbackHost, LEGACY_MAX_CONCURRENT_WARNING } from './server.js';
-import { resolveCacheConfig } from './response-cache.js';
-import { resolveBreakerConfig } from './circuit-breaker.js';
-import { resolveStructuredConfig } from './structured-output.js';
-import { UsageLog, accountHmacKey, entryFilter, execAccountMigrationWarnings, formatUsageCsv, formatUsageTable, parseFilterNumber } from './usage.js';
-import { formatRateLimitLines, readRateLimits } from './ratelimits.js';
-import { CLI_PROFILES, DECISION_PROFILES, FORMER_PARSERS, HTTP_PROFILES, getProfile, profileNames } from './profiles.js';
-import { autoApproveFlag, which } from './cli-adapter.js';
-import { CreditGuard, readCreditState } from './credit-guard.js';
-import { breakerLines, carriageLines, creditGuardLines, creditGuardRows, guardShiftLines, recentSkips, skipLines, toolCarriage } from './failover-report.js';
-import * as tunnel from './tunnel.js';
-import { catalogueSettings, discoveredPath, freeModels, freeModelsFromPriceTable, writeDiscovered } from './catalogue.js';
-import * as service from './service.js';
-import { configEdit } from './config-edit.js';
-import { priceList, priceSet } from './price-cmd.js';
-import { sourceDisable, sourceEnable, sourceList, fillAccount } from './source.js';
-import { rel, truncate } from './util.js';
-import { formatQuota, quotaReport, readKeyflip } from './quota-view.js';
-import { BatchError, batchEnabled, cancel as batchCancel, describeJob, fetchResults, listJobs, loadJob, refresh as batchRefresh, submit as batchSubmit } from './batch.js';
-import { fmtUsd } from './usage.js';
-import { nextMidnight, rowTokens, startOfDay } from './quota.js';
 import { fingerprint, knownSecrets, redactKey, redactSecrets, registerSecrets, streamRedactor } from './redact.js';
-import { ensurePrivateDir, logFiles, openPrivateLog, rotatedLogFiles, scrubLogFile, secureLogFiles, FILE_MODE } from './logfiles.js';
-import { guardConfig } from './secret-guard.js';
-import { addKey, describeKey, findKey, KeyAdminError, revokeKey, scopeKey } from './key-admin.js';
-import { adapterReach, aliasDecision, authEnabled, compileScope, describePerDay, describePerMinute, describeTokensPerDay, describeScope, entryFp, expiresOf, hashKey, isKeyExpired, keyOf, parseKeys, parsePattern, requestDecision, scopeWarnings, unnamedPatterns } from './keys.js';
-import { runMcpCli } from './mcp.js';
+
+function configPath() {
+  return (
+    process.env.KEYSMITH_CONFIG ||
+    path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'keysmith', 'config.json')
+  );
+}
+
+function dataDir() {
+  return process.env.KEYSMITH_DATA || path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'keysmith');
+}
+
+function rel(p) {
+  return p.startsWith(os.homedir()) ? '~' + p.slice(os.homedir().length) : path.relative(process.cwd(), p) || '.';
+}
+
+function truncate(s, n = 160) {
+  s = redactSecrets(String(s ?? '')).replace(/\s+/g, ' ');
+  return s.length > n ? s.slice(0, n - 1) + '…' : s;
+}
+
+function own(obj, name) {
+  return !!obj && typeof obj === 'object' && typeof name === 'string' && Object.hasOwn(obj, name);
+}
+
+function kindOf(cfg) {
+  if (cfg?.kind === 'decision') return 'decision';
+  return cfg?.kind === 'cli' || cfg?.bin ? 'cli' : 'http';
+}
 
 const PKG = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
@@ -42,7 +42,8 @@ const PKG = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.ur
  */
 const GENERIC_PROFILES = { custom: 'cli', cli: 'cli', agent: 'cli', tool: 'cli', http: 'http', api: 'http', proxy: 'http' };
 
-const HELP = `keysmith ${PKG.version} — forge an API key out of any coding CLI
+function helpText() {
+  return `keysmith ${PKG.version} — forge an API key out of any coding CLI
 
   keysmith init [--reveal]           write a starter config (+ one API key; --reveal shows it, to a terminal only)
   keysmith add <profile>             attach an adapter (see: keysmith adapters); --explicit-only keeps it out of aliases
@@ -129,19 +130,21 @@ const HELP = `keysmith ${PKG.version} — forge an API key out of any coding CLI
   in a sandbox, or in CI given its own key and nothing else (the --out file, or a secret holding
   it) — never where the config, or an unscoped key, can be read.
 `;
+}
 
 /** The HELP entries for one command: its `keysmith <cmd>` lines and their continuation lines. */
 export function helpFor(cmd) {
   const name = { rm: 'remove', aliases: 'alias' }[cmd] || cmd;
   const keep = [];
   let on = false;
-  for (const line of HELP.split('\n')) {
+  const help = helpText();
+  for (const line of help.split('\n')) {
     const m = /^ {2}keysmith ([a-z-]+(?:\s*\|\s*[a-z-]+)*)/.exec(line);
     if (m) on = m[1].split(/\s*\|\s*/).includes(name);
     else if (!/^ {20,}\S/.test(line)) on = false;
     if (on) keep.push(line);
   }
-  return keep.length ? `usage:\n${keep.join('\n')}` : HELP;
+  return keep.length ? `usage:\n${keep.join('\n')}` : help;
 }
 
 export async function main(argv) {
@@ -161,7 +164,7 @@ export async function main(argv) {
       case '-h':
       case '--help':
       case 'help':
-        return out(HELP);
+        return out(helpText());
       case '-v':
       case '--version':
       case 'version':
@@ -215,9 +218,9 @@ export async function main(argv) {
       case 'discover':
         return await cmdDiscover(flags);
       case 'config':
-        return cmdConfig(flags);
+        return await cmdConfig(flags);
       case 'price':
-        return cmdPrice(flags);
+        return await cmdPrice(flags);
       case 'source':
         return await cmdSource(flags);
       case 'usage':
@@ -231,10 +234,12 @@ export async function main(argv) {
         return await cmdKey(flags);
       case 'scrub-logs':
         return await cmdScrubLogs(flags);
-      case 'mcp':
+      case 'mcp': {
+        const { runMcpCli } = await import('./mcp.js');
         return await runMcpCli(flags);
+      }
       default:
-        fail(`unknown command "${cmd}"\n\n${HELP}`);
+        fail(`unknown command "${cmd}"\n\n${helpText()}`);
     }
   } catch (e) {
     fail(e.message || String(e));
@@ -243,9 +248,10 @@ export async function main(argv) {
 
 /* ------------------------------------------------------------------------ config */
 
-function cmdInit(flags) {
+async function cmdInit(flags) {
+  const { configExists, saveConfig } = await import('./config.js');
   if (configExists() && !flags.force) return out(`${rel(configPath())} already exists — ${flags.force ? 'overwriting' : 'pass --force to overwrite'}`);
-  const cfg = structuredClone(DEFAULT_CONFIG());
+  const cfg = structuredClone(await DEFAULT_CONFIG());
   const written = saveConfig(cfg);
   fs.chmodSync(written, 0o600);
   out(`wrote ${rel(written)} (0600)\n`);
@@ -253,7 +259,8 @@ function cmdInit(flags) {
   out('\nNext: keysmith adapters (the profiles), keysmith add <profile>, keysmith serve --tunnel');
 }
 
-function DEFAULT_CONFIG() {
+async function DEFAULT_CONFIG() {
+  const { newApiKey } = await import('./config.js');
   return {
     host: '127.0.0.1',
     port: 8787,
@@ -267,19 +274,25 @@ function DEFAULT_CONFIG() {
   };
 }
 
-function loadOrFail(opts = {}) {
+async function loadOrFail(opts = {}) {
+  const { configExists, loadConfig } = await import('./config.js');
   if (!configExists()) {
     fail(`no config at ${rel(configPath())} — run \`keysmith init\`, or \`keysmith add <profile>\``);
   }
   return loadConfig(opts);
 }
 
-function cmdAdd(flags) {
+async function cmdAdd(flags) {
   const name = flags._[0];
+  const { CLI_PROFILES, DECISION_PROFILES, HTTP_PROFILES, getProfile, profileNames } = await import('./profiles.js');
   if (!name) {
     return out(`profiles:\n\n  cli     : ${Object.keys(CLI_PROFILES).join(', ')}\n  http    : ${Object.keys(HTTP_PROFILES).join(', ')}\n  decision: ${Object.keys(DECISION_PROFILES).join(', ')}\n\nusage: keysmith add <profile> [--as <id>] [--key <ref|literal>] [--base-url <url>]\n\n  a CLI nobody ships a profile for:\n  keysmith add custom --as myagent --bin myagent --args '["-p","{prompt}"]' --parser raw\n  an HTTP endpoint nobody ships a profile for:\n  keysmith add http --as mygateway --base-url https://llm.internal/v1 --key '{env:MY_KEY}'`);
   }
-  const cfg = configExists() ? loadConfig() : structuredClone(DEFAULT_CONFIG());
+  const [{ aliasAllowsExplicitOnly, aliasLegs, configExists, loadConfig, resolveSecret, saveConfig }, { checkAdapter }] = await Promise.all([
+    import('./config.js'),
+    import('./gateway.js'),
+  ]);
+  const cfg = configExists() ? loadConfig() : structuredClone(await DEFAULT_CONFIG());
   const id = flags.as || name;
   if (typeof id !== 'string' || !id || /[/\s]/.test(id) || id.startsWith('-') || FORBIDDEN_FIELDS.has(id)) {
     fail(`"${id}" cannot be an adapter id: it becomes the model prefix, so no "/", no spaces, not starting with "-", and not __proto__, prototype or constructor`);
@@ -307,11 +320,14 @@ function cmdAdd(flags) {
     entry.apiKey = looksLikeRef(flags.key) ? flags.key : flags.key;
   }
   if (flags.baseUrl || flags.url) entry.baseUrl = flags.baseUrl || flags.url;
-  if (typeof entry.baseUrl === 'string' && entry.baseUrl.includes('{account}')) {
-    entry.baseUrl = fillAccount(entry.baseUrl, flags.accountId);
-  }
-  if (typeof entry.health?.path === 'string' && entry.health.path.includes('{account}')) {
-    entry.health.path = fillAccount(entry.health.path, flags.accountId);
+  if ((typeof entry.baseUrl === 'string' && entry.baseUrl.includes('{account}')) || (typeof entry.health?.path === 'string' && entry.health.path.includes('{account}'))) {
+    const { fillAccount } = await import('./source.js');
+    if (typeof entry.baseUrl === 'string' && entry.baseUrl.includes('{account}')) {
+      entry.baseUrl = fillAccount(entry.baseUrl, flags.accountId);
+    }
+    if (typeof entry.health?.path === 'string' && entry.health.path.includes('{account}')) {
+      entry.health.path = fillAccount(entry.health.path, flags.accountId);
+    }
   }
   if (flags.bin) entry.bin = flags.bin;
   if (flags.args) entry.args = JSON.parse(flags.args);
@@ -347,8 +363,11 @@ function cmdAdd(flags) {
     if (!flags.force) fail(`not added: ${e.message}`);
     out(`! saved although "${id}" will not load: ${e.message}`);
   }
-  if (entry.kind === 'cli' && !which(entry.bin)) {
-    out(`! ${entry.bin} is not on PATH right now — the adapter is saved, \`keysmith doctor\` will keep reporting it until it is`);
+  if (entry.kind === 'cli') {
+    const { which } = await import('./cli-adapter.js');
+    if (!which(entry.bin)) {
+      out(`! ${entry.bin} is not on PATH right now — the adapter is saved, \`keysmith doctor\` will keep reporting it until it is`);
+    }
   }
   if (entry.unsafeTools) {
     out(`! ${id} can run commands and edit files: keysmith could not take its tools away (unsafeTools).\n  It is added ${entry.disabled ? 'disabled' : 'ENABLED'}, is never an alias leg and is never probed.${entry.disabled ? `\n  To serve it anyway: keysmith set ${id} disabled false --allow-unsafe-tools` : ''}`);
@@ -384,22 +403,23 @@ function cmdAdd(flags) {
   cfg.adapters[id] = entry;
   saveConfig(cfg);
   out(`added adapter "${id}" (${entry.kind}) → ${rel(configPath())}\n  models will appear as ${id}/<model>`);
-  noteRestart(`adapter "${id}"`);
+  await noteRestart(`adapter "${id}"`);
 }
 
 function looksLikeRef(v) {
   return /^\{\w+:/.test(v);
 }
 
-function cmdRemove(flags) {
+async function cmdRemove(flags) {
   const id = flags._[0];
   if (!id) fail('usage: keysmith remove <adapter>');
-  const cfg = loadOrFail();
+  const cfg = await loadOrFail();
   if (!own(cfg.adapters, id)) fail(`no adapter named "${id}"`);
   delete cfg.adapters[id];
+  const { saveConfig } = await import('./config.js');
   saveConfig(cfg);
   out(`removed "${id}"`);
-  noteRestart(`removing "${id}"`);
+  await noteRestart(`removing "${id}"`);
 }
 
 /** Names `keysmith` refuses for a field, an adapter or an alias: they would reach Object.prototype, not the config. */
@@ -414,7 +434,7 @@ const FORBIDDEN_FIELDS = new Set(['__proto__', 'prototype', 'constructor']);
 const SAFE_ON_UNSAFE = new Set(['note', 'provenance', 'models', 'defaultModel', 'priority', 'timeoutMs', 'maxConcurrent', 'maxPromptChars', 'maxTools', 'explicitOnly']);
 
 /** Why setting `field` (entry → next) needs --allow-unsafe-tools, or null when it does not. */
-function unsafeChange(entry, next, field) {
+async function unsafeChange(entry, next, field) {
   if (JSON.stringify(entry[field]) === JSON.stringify(next[field])) return null;
   if (entry.unsafeTools) {
     if (field === 'disabled') return next.disabled ? null : 'serving it';
@@ -424,8 +444,12 @@ function unsafeChange(entry, next, field) {
   }
   // The mark is what lets an auto-approving argv load at all: on an enabled entry, adding it
   // serves an agent that approves its own tool calls.
-  const approving = field === 'unsafeTools' && next.unsafeTools && !next.disabled ? autoApproveFlag(next) : null;
-  return approving ? `marking it unsafeTools while its argv passes ${approving}, which serves an agent that approves its own tool calls` : null;
+  if (field === 'unsafeTools' && next.unsafeTools && !next.disabled) {
+    const { autoApproveFlag } = await import('./cli-adapter.js');
+    const approving = autoApproveFlag(next);
+    return approving ? `marking it unsafeTools while its argv passes ${approving}, which serves an agent that approves its own tool calls` : null;
+  }
+  return null;
 }
 
 /**
@@ -435,14 +459,15 @@ function unsafeChange(entry, next, field) {
  * `42`, `["a","b"]`, `{"k":1}`) and a plain string otherwise. Nothing is echoed back: the
  * field might be `apiKey`.
  */
-function cmdSet(flags) {
+async function cmdSet(flags) {
   const [id, field, raw] = flags._;
-  if (id && !field && !flags.unset) return showAdapter(id);
+  if (id && !field && !flags.unset) return await showAdapter(id);
   if (!id || !field || (raw === undefined && !flags.unset)) {
     fail('usage: keysmith set <adapter> <field> <value>   (value: JSON when it parses, a string otherwise)\n       keysmith set <adapter> <field> --unset');
   }
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(field) || FORBIDDEN_FIELDS.has(field)) fail(`"${field}" is not a field name`);
-  const cfg = loadOrFail();
+  const cfg = await loadOrFail();
+  const [{ saveConfig }, { checkAdapter }] = await Promise.all([import('./config.js'), import('./gateway.js')]);
   if (!own(cfg.adapters, id)) fail(`no adapter named "${id}" — keysmith add <profile> first`);
   const entry = cfg.adapters[id];
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) fail(`adapter "${id}" is not an object in ${rel(configPath())}`);
@@ -468,13 +493,13 @@ function cmdSet(flags) {
   if (engineOff) next.toolMode = 'off';
   // A tool engine needs its templates: an entry attached before they existed gets the ones its
   // built-in profile has and it lacks (never one it has), when the profile is the same CLI.
-  const filled = field === 'toolMode' && !flags.unset && typeof value === 'string' && value !== 'off' && kindOf(next) === 'cli' ? fillToolTemplates(id, next) : null;
+  const filled = field === 'toolMode' && !flags.unset && typeof value === 'string' && value !== 'off' && kindOf(next) === 'cli' ? await fillToolTemplates(id, next) : null;
   // Likewise media: `vision true` (or a `media` list) brings the profile's visionArgs, when the entry has none.
   const mediaOn = (field === 'vision' && value === true) || (field === 'media' && Array.isArray(value) && value.length > 0);
-  const filledVision = mediaOn && !flags.unset && kindOf(next) === 'cli' ? fillVisionArgs(id, next) : null;
+  const filledVision = mediaOn && !flags.unset && kindOf(next) === 'cli' ? await fillVisionArgs(id, next) : null;
   // A tool-capable CLI is served only by someone who said so: turning it on, taking the mark
   // off, or changing what it runs and how it is stopped needs the flag that names what it means.
-  const unsafe = unsafeChange(entry, next, field);
+  const unsafe = await unsafeChange(entry, next, field);
   if (unsafe && !flags.allowUnsafeTools) {
     fail(`"${id}" can run commands and edit files: keysmith could not take its tools away, and ${unsafe} needs --allow-unsafe-tools.\n  Serving it means a request through this gateway — from any client holding a key, through the tunnel too — can make it act on this machine.\n  If you accept that: keysmith set ${id} ${field} ${flags.unset ? '--unset' : raw} --allow-unsafe-tools`);
   }
@@ -485,7 +510,7 @@ function cmdSet(flags) {
   // after the next restart the adapter, its routes and every alias leg on it would be gone.
   try {
     checkAdapter(id, next);
-    if ((field === 'apiKey' || field === 'key') && !flags.unset) checkKeyRef(value);
+    if ((field === 'apiKey' || field === 'key') && !flags.unset) await checkKeyRef(value);
   } catch (e) {
     if (!flags.force) fail(`not saved: ${e.message}\n  (--force saves it anyway; the gateway then refuses to load "${id}" until it is fixed)`);
     out(`! saved although "${id}" will not load: ${e.message}`);
@@ -499,9 +524,9 @@ function cmdSet(flags) {
   if (engineOff) out(`  and ${id}.toolMode ${engineOff} → off: a CLI marked unsafeTools takes no tool request (after unsafeTools false: keysmith set ${id} toolMode ${engineOff})`);
   if (unsafe) out(`! "${id}": ${unsafe}, with --allow-unsafe-tools. It can run commands and edit files on this machine${next.disabled ? ' once it is enabled' : ''}; it is still never an alias leg.`);
   if (field === 'promptCache' || field === 'creditGuardThreshold') {
-    if (!signalRunningGateway()) noteLiveReload(`${id}.${field}`);
+    if (!(await signalRunningGateway())) noteLiveReload(`${id}.${field}`);
   } else {
-    noteRestart(`${id}.${field}`);
+    await noteRestart(`${id}.${field}`);
   }
 }
 
@@ -509,7 +534,8 @@ function cmdSet(flags) {
  * The built-in CLI profile an entry was made from, judged by what it runs: the same binary name
  * and the same parser. `[name, profile]`, or null.
  */
-function profileFor(id, entry) {
+async function profileFor(id, entry) {
+  const { CLI_PROFILES, FORMER_PARSERS } = await import('./profiles.js');
   const bin = path.basename(String(entry.bin || id));
   const parser = entry.parser || 'raw';
   for (const [name, p] of Object.entries(CLI_PROFILES)) {
@@ -524,9 +550,9 @@ function profileFor(id, entry) {
  * its profile has them. What was done, in one line, or null (the entry's own visionArgs stand, or
  * there is no profile to take them from — and checkAdapter then says what is missing).
  */
-function fillVisionArgs(id, next) {
+async function fillVisionArgs(id, next) {
   if (next.visionArgs) return null;
-  const found = profileFor(id, next);
+  const found = await profileFor(id, next);
   if (!found?.[1].visionArgs) return null;
   next.visionArgs = structuredClone(found[1].visionArgs);
   return `filled from the built-in "${found[0]}" profile: visionArgs`;
@@ -537,8 +563,8 @@ function fillVisionArgs(id, next) {
  * the bridge's settings, the workspace files they name (agy's `keysmith-tools` agent) — copied in
  * from its built-in profile. Never over one the entry has. What was done, in one line.
  */
-function fillToolTemplates(id, next) {
-  const found = profileFor(id, next);
+async function fillToolTemplates(id, next) {
+  const found = await profileFor(id, next);
   if (!found) {
     return `no built-in profile runs "${path.basename(String(next.bin || id))}" with parser ${next.parser || 'raw'}: EMULATE runs this adapter's own args (set emulateArgs for another argv)`;
   }
@@ -567,8 +593,9 @@ function fillToolTemplates(id, next) {
  * The built-in profile an attached entry was made from: a CLI by what it runs (profileFor), an
  * HTTP adapter by where it goes — the same baseUrl and wire. `[name, profile]`, or null.
  */
-function entryProfile(id, entry) {
-  if (kindOf(entry) === 'cli') return profileFor(id, entry);
+async function entryProfile(id, entry) {
+  if (kindOf(entry) === 'cli') return await profileFor(id, entry);
+  const { DECISION_PROFILES, HTTP_PROFILES } = await import('./profiles.js');
   if (kindOf(entry) === 'decision') {
     for (const [name, p] of Object.entries(DECISION_PROFILES)) {
       if (p.baseUrl === entry.baseUrl || name === id) return [name, p];
@@ -607,12 +634,12 @@ const SETTABLE = {
  * changed (the profile's value after it), `+` the profile has it and the entry does not
  * (`keysmith upgrade` brings it), `·` the entry's own — and the common fields it does not set.
  */
-function showAdapter(id) {
-  const cfg = loadOrFail();
+async function showAdapter(id) {
+  const cfg = await loadOrFail();
   if (!own(cfg.adapters, id)) fail(`no adapter named "${id}" — keysmith add <profile> first`);
   const entry = cfg.adapters[id];
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) fail(`adapter "${id}" is not an object in ${rel(configPath())}`);
-  const found = entryProfile(id, entry);
+  const found = await entryProfile(id, entry);
   const p = found?.[1] || {};
   const kind = kindOf(entry);
   const lines = [`${id}  ${kind}${found ? ` · built-in profile "${found[0]}"` : ' · no built-in profile'}`];
@@ -693,8 +720,9 @@ function upgradePlan(id, entry, profile, take = []) {
  * unless --apply; with no adapter named, every entry that has a profile. Every entry is checked as
  * `set` checks one before anything is written, and one that fails stops them all.
  */
-function cmdUpgrade(flags) {
-  const cfg = loadOrFail();
+async function cmdUpgrade(flags) {
+  const cfg = await loadOrFail();
+  const [{ saveConfig }, { checkAdapter }] = await Promise.all([import('./config.js'), import('./gateway.js')]);
   const ids = flags._.length ? flags._ : Object.keys(cfg.adapters || {});
   const take = typeof flags.take === 'string' ? flags.take.split(',').map((f) => f.trim()).filter(Boolean) : [];
   if (flags.take !== undefined && !take.length) fail('--take names fields: --take workspaceFiles,bridge');
@@ -706,7 +734,7 @@ function cmdUpgrade(flags) {
     if (!own(cfg.adapters, id)) fail(`no adapter named "${id}" — keysmith add <profile> first`);
     const entry = cfg.adapters[id];
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) fail(`adapter "${id}" is not an object in ${rel(configPath())}`);
-    const found = entryProfile(id, entry);
+    const found = await entryProfile(id, entry);
     if (!found) {
       if (flags._.length) lines.push(`${id}: no built-in profile runs it — nothing to upgrade from`);
       continue;
@@ -730,7 +758,11 @@ function cmdUpgrade(flags) {
     }
     // What `set` would refuse field by field, refused here too: an unsafeTools entry changes
     // what it runs only with the flag, and nothing is saved that the gateway would not load.
-    const unsafe = changed.map((f) => f.replace(/\[.*$/, '')).map((f) => unsafeChange(entry, plan.next, f)).find(Boolean);
+    let unsafe = null;
+    for (const f of changed) {
+      unsafe = await unsafeChange(entry, plan.next, f.replace(/\[.*$/, ''));
+      if (unsafe) break;
+    }
     if (unsafe && !flags.allowUnsafeTools) refused.push(`${id}: it can run commands and edit files, and ${unsafe} needs --allow-unsafe-tools`);
     try {
       checkAdapter(id, plan.next);
@@ -753,7 +785,7 @@ function cmdUpgrade(flags) {
   for (const [id, plan] of plans) cfg.adapters[id] = plan.next;
   saveConfig(cfg);
   out(`\nupgraded ${plans.map(([id]) => id).join(', ')} → ${rel(configPath())}`);
-  noteRestart(`upgrading ${plans.map(([id]) => id).join(', ')}`);
+  await noteRestart(`upgrading ${plans.map(([id]) => id).join(', ')}`);
 }
 
 /** `keysmith enable|disable <adapter>`: `keysmith set <adapter> disabled false|true`, with its checks. */
@@ -784,13 +816,14 @@ function cmdTools(flags) {
  * well-formed but empty in this shell is only said: launchd's environment is not this one.
  * `{env:…}` and `{exec:…}` are not resolved here, and nothing about the value is printed.
  */
-function checkKeyRef(value) {
+async function checkKeyRef(value) {
   if (value == null || value === false) return;
   if (typeof value !== 'string') throw new Error('apiKey must be a string reference, e.g. {env:GOOGLE_API_KEY}');
   const m = value.match(/^\{(\w+):([\s\S]*)\}$/);
   if (!m) return; // a literal key
   if (!['env', 'file', 'json', 'dotenv', 'exec'].includes(m[1])) throw new Error(`apiKey reference: unknown kind "${m[1]}" — env, file, json, dotenv or exec`);
   if (m[1] === 'env' || m[1] === 'exec') return;
+  const { resolveSecret } = await import('./config.js');
   let ok = false;
   try {
     ok = !!resolveSecret(value);
@@ -822,20 +855,21 @@ function legAdapter(leg) {
  * A leg must name an attached adapter (`--force` saves one that is not attached yet). Tool-capable
  * adapters are never allowed in aliases; explicit-only adapters require `--allow-explicit-only` on the alias.
  */
-function aliasBadges(cfg, name, { localOnly = isLocalOnlyAlias(cfg, name), allowExplicit = aliasAllowsExplicitOnly(cfg, name) } = {}) {
+function aliasBadges({ localOnly = false, allowExplicit = false } = {}) {
   return `${localOnly ? '  [local-only]' : ''}${allowExplicit ? '  [explicit-only legs allowed]' : ''}`;
 }
 
-function cmdAlias(flags) {
+async function cmdAlias(flags) {
   const [name, ...legs] = flags._;
-  const cfg = loadOrFail();
+  const cfg = await loadOrFail();
+  const { aliasAllowsExplicitOnly, aliasLegs, isLocalOnlyAlias, saveConfig } = await import('./config.js');
   cfg.aliases = cfg.aliases || {};
   if (!name) {
     const names = Object.keys(cfg.aliases);
     if (!names.length) return out('no aliases — keysmith alias <name> <adapter/model> [<adapter/model>…]');
     return out(
       names
-        .map((a) => `${a.padEnd(12)} ${aliasLegs(cfg, a).join('  →  ')}${aliasBadges(cfg, a)}`)
+        .map((a) => `${a.padEnd(12)} ${aliasLegs(cfg, a).join('  →  ')}${aliasBadges({ localOnly: isLocalOnlyAlias(cfg, a), allowExplicit: aliasAllowsExplicitOnly(cfg, a) })}`)
         .join('\n'),
     );
   }
@@ -860,7 +894,7 @@ function cmdAlias(flags) {
     }
     saveConfig(cfg);
     out(`removed alias "${name}"`);
-    return noteRestart(`removing alias "${name}"`);
+    return await noteRestart(`removing alias "${name}"`);
   }
 
   const effectiveAllowExplicit = flags.noAllowExplicitOnly ? false : flags.allowExplicitOnly ? true : aliasAllowsExplicitOnly(cfg, name);
@@ -873,22 +907,22 @@ function cmdAlias(flags) {
     const op = edits[0];
     const leg = flags[op];
     if (typeof leg !== 'string' || !leg) fail(`--${op} takes a leg: adapter/model`);
-    if (op !== 'drop') checkAliasLeg(cfg, leg, legFlags);
+    if (op !== 'drop') await checkAliasLeg(cfg, leg, legFlags);
     if (op === 'drop' && !current.includes(leg)) fail(`alias "${name}" has no leg ${leg}`);
     const rest = current.filter((l) => l !== leg);
     chain = op === 'prepend' ? [leg, ...rest] : op === 'append' ? [...rest, leg] : rest;
     if (!chain.length) fail(`that would leave alias "${name}" with no legs — keysmith alias ${name} --delete removes it`);
   } else if (legs.length) {
-    for (const leg of legs) checkAliasLeg(cfg, leg, legFlags);
+    for (const leg of legs) await checkAliasLeg(cfg, leg, legFlags);
     if (new Set(legs).size !== legs.length) fail('a leg is named twice: each one is tried once, in order');
     chain = legs;
   } else if (flags.allowExplicitOnly || flags.noAllowExplicitOnly || flags.localOnly || flags.noLocalOnly) {
     if (!exists) fail(`no alias named "${name}" — keysmith alias ${name} <adapter/model> [<adapter/model>…] creates it`);
-    for (const leg of current) checkAliasLeg(cfg, leg, legFlags);
+    for (const leg of current) await checkAliasLeg(cfg, leg, legFlags);
     chain = current;
   } else {
     if (!exists) fail(`no alias named "${name}" — keysmith alias ${name} <adapter/model> [<adapter/model>…] creates it`);
-    return out(`${name.padEnd(12)} ${current.join('  →  ')}${aliasBadges(cfg, name)}`);
+    return out(`${name.padEnd(12)} ${current.join('  →  ')}${aliasBadges({ localOnly: isLocalOnlyAlias(cfg, name), allowExplicit: aliasAllowsExplicitOnly(cfg, name) })}`);
   }
   cfg.aliases[name] = chain;
   if (effectiveAllowExplicit || effectiveLocalOnly) {
@@ -906,19 +940,20 @@ function cmdAlias(flags) {
     if (!Object.keys(cfg.aliasPolicy).length) delete cfg.aliasPolicy;
   }
   saveConfig(cfg);
-  out(`alias "${name}": ${chain.join('  →  ')}${aliasBadges(cfg, name, { localOnly: effectiveLocalOnly, allowExplicit: effectiveAllowExplicit })}`);
+  out(`alias "${name}": ${chain.join('  →  ')}${aliasBadges({ localOnly: effectiveLocalOnly, allowExplicit: effectiveAllowExplicit })}`);
   // The same check doctor and the status page run, so a model the adapter does not list is
   // said now rather than discovered as a slow failover later.
-  const { gateway } = buildGateway(cfg);
+  const { gateway } = await buildGateway(cfg);
   for (const p of gateway.aliasIssues[name] || []) warn(`! ${p}`);
-  noteRestart(`alias "${name}"`);
+  await noteRestart(`alias "${name}"`);
 }
 
-function checkAliasLeg(cfg, leg, flags) {
+async function checkAliasLeg(cfg, leg, flags) {
   if (typeof leg !== 'string' || !leg.trim() || /\s/.test(leg)) fail(`not a leg: "${leg}" — adapter/model, e.g. agy/gemini-4-argon-high`);
   const id = legAdapter(leg);
   if (own(cfg.aliases, leg)) fail(`${leg} is an alias: aliases cannot nest — name the adapter/model directly`);
   if (flags._localOnly) {
+    const { checkLocalOnlyLeg } = await import('./gateway.js');
     const chk = checkLocalOnlyLeg(cfg, leg);
     if (!chk.ok) fail(`${leg}: ${chk.reason}`, 3);
   }
@@ -932,6 +967,7 @@ function checkAliasLeg(cfg, leg, flags) {
   }
   // `--force` never lets these in: a tool-capable agent in a route the gateway picks legs from
   // on its own is exactly what the marks exist to prevent.
+  const { autoApproveFlag } = await import('./cli-adapter.js');
   const approving = autoApproveFlag(entry);
   if (entry.unsafeTools || approving) {
     fail(`${leg}: adapter "${id}" can run commands and edit files (${entry.unsafeTools ? 'unsafeTools' : `its argv passes ${approving}`}), so keysmith keeps it out of every alias`);
@@ -941,9 +977,14 @@ function checkAliasLeg(cfg, leg, flags) {
   }
 }
 
-function cmdAdapters() {
+async function cmdAdapters() {
+  const [{ configExists, loadConfig }, { CLI_PROFILES, DECISION_PROFILES, HTTP_PROFILES }] = await Promise.all([
+    import('./config.js'),
+    import('./profiles.js'),
+  ]);
   const cfg = configExists() ? loadConfig() : { adapters: {} };
   const attached = Object.entries(cfg.adapters || {});
+  const which = attached.some(([, a]) => kindOf(a) === 'cli') ? (await import('./cli-adapter.js')).which : null;
   const lines = [];
   lines.push('attached:');
   if (!attached.length) lines.push('  (none — keysmith add <profile>)');
@@ -977,7 +1018,12 @@ function creditStatePath() {
   return path.join(dataDir(), 'credit-guard.json');
 }
 
-function buildGateway(cfg, { deferAdapterChecks = false } = {}) {
+async function buildGateway(cfg, { deferAdapterChecks = false } = {}) {
+  const [{ Gateway }, { UsageLog }, { CreditGuard }] = await Promise.all([
+    import('./gateway.js'),
+    import('./usage.js'),
+    import('./credit-guard.js'),
+  ]);
   const usage = new UsageLog(undefined, { pricing: cfg?.pricing });
   // Under launchd this stderr is a log file. Adapter errors quote whatever a CLI printed,
   // which can be a prompt that held the key, so every line is redacted on the way out.
@@ -989,8 +1035,8 @@ function buildGateway(cfg, { deferAdapterChecks = false } = {}) {
 }
 
 async function cmdModels(flags) {
-  const cfg = loadOrFail();
-  const { gateway } = buildGateway(cfg);
+  const cfg = await loadOrFail();
+  const { gateway } = await buildGateway(cfg);
   const { models, errors } = await gateway.listModels({ refresh: !!flags.refresh });
   if (!models.length) {
     out('no models resolved. Adapters that need credentials/binaries are skipped silently — run `keysmith doctor`.');
@@ -1004,7 +1050,24 @@ async function cmdModels(flags) {
 /* -------------------------------------------------------------------- serve/start */
 
 async function cmdServe(flags) {
-  const cfg = loadOrFail();
+  const cfg = await loadOrFail();
+  const [
+    { authEnabled },
+    { createServer, hasTunnelConfigured, isLoopbackHost, LEGACY_MAX_CONCURRENT_WARNING },
+    { secureLogFiles },
+    { accountHmacKey, execAccountMigrationWarnings },
+    { resolveCacheConfig },
+    { resolveBreakerConfig },
+    { resolveStructuredConfig },
+  ] = await Promise.all([
+    import('./keys.js'),
+    import('./server.js'),
+    import('./logfiles.js'),
+    import('./usage.js'),
+    import('./response-cache.js'),
+    import('./circuit-breaker.js'),
+    import('./structured-output.js'),
+  ]);
   if (flags.port) cfg.port = Number(flags.port);
   if (flags.host) cfg.host = flags.host;
   // isLoopbackHost('') is true, but listen(port, null) and listen(port, '') bind every interface.
@@ -1023,7 +1086,7 @@ async function cmdServe(flags) {
   } catch (e) {
     fail(e.message);
   }
-  const { gateway, usage, log } = buildGateway(cfg, { deferAdapterChecks: true });
+  const { gateway, usage, log } = await buildGateway(cfg, { deferAdapterChecks: true });
   const server = createServer(gateway, cfg, { usage, log, tunnelActive: !!flags.tunnel });
 
   await new Promise((resolve, reject) => {
@@ -1034,9 +1097,9 @@ async function cmdServe(flags) {
   out(`keysmith listening on ${local}/v1  (status page at ${local}/)`);
   out(`  adapters: ${gateway.publicAdapters.map((a) => a.id).join(', ') || 'none — keysmith add <profile>'}`);
   // This banner is launchd's log file and keysmith.log: the key is named, never printed.
-  out(`  key     : ${keyBanner(cfg)}`);
+  out(`  key     : ${await keyBanner(cfg)}`);
   // A key whose scope cannot be read reaches nothing: said at start, where the owner looks.
-  for (const issue of keyProblems(cfg)) warn(`! auth.keys: ${issue}`);
+  for (const issue of await keyProblems(cfg)) warn(`! auth.keys: ${issue}`);
   if (Number(cfg?.limits?.maxConcurrent) === 4) warn(`! ${LEGACY_MAX_CONCURRENT_WARNING}`);
   const cacheResolved = resolveCacheConfig(cfg?.cache);
   if (cacheResolved.error) warn(`! cache: ${cacheResolved.error}`);
@@ -1069,10 +1132,11 @@ async function cmdServe(flags) {
       warn(`! MCP bridge: ${redactSecrets(e.message)} — tool requests run as EMULATE (toolMode auto) or fail (toolMode mcp)`);
     }
   }
-  writePid(cfg.port, process.pid);
+  await writePid(cfg.port, process.pid);
 
   let tn = null;
   if (flags.tunnel) {
+    const tunnel = await import('./tunnel.js');
     const named = cfg.tunnel?.name && tunnel.readTunnelConfig();
     tn = tunnel.startTunnel({
       port: cfg.port,
@@ -1107,7 +1171,8 @@ async function cmdServe(flags) {
 function pidFile() {
   return path.join(dataDir(), 'keysmith.pid');
 }
-function keyBanner(cfg) {
+async function keyBanner(cfg) {
+  const { authEnabled, parseKeys } = await import('./keys.js');
   if (!authEnabled(cfg)) return 'none — auth is disabled';
   const parsed = parseKeys(Array.isArray(cfg.auth?.keys) ? cfg.auth.keys : []);
   if (!parsed.entries.length) return 'none';
@@ -1118,12 +1183,14 @@ function keyBanner(cfg) {
 }
 
 /** What `serve` says about `auth.keys` at start: entries it cannot read, and patterns that name nothing. */
-function keyProblems(cfg) {
+async function keyProblems(cfg) {
+  const { authEnabled, parseKeys, scopeWarnings } = await import('./keys.js');
   const { entries, issues } = parseKeys(Array.isArray(cfg.auth?.keys) ? cfg.auth.keys : []);
   return [...issues, ...(authEnabled(cfg) ? scopeWarnings(cfg, entries).map((w) => w.message) : [])];
 }
 
-function writePid(port, pid) {
+async function writePid(port, pid) {
+  const { ensurePrivateDir, FILE_MODE } = await import('./logfiles.js');
   ensurePrivateDir(dataDir());
   fs.writeFileSync(pidFile(), JSON.stringify({ pid, port, config: path.resolve(configPath()), at: new Date().toISOString() }), { mode: FILE_MODE });
 }
@@ -1138,9 +1205,10 @@ function readPid() {
   }
 }
 
-function isKeysmithServeProcess(pid) {
+async function isKeysmithServeProcess(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
+    const { execFileSync } = await import('node:child_process');
     const cmd = execFileSync('ps', ['-p', String(pid), '-o', 'command='], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -1151,11 +1219,11 @@ function isKeysmithServeProcess(pid) {
   }
 }
 
-function signalRunningGateway() {
+async function signalRunningGateway() {
   const rec = readPid();
   if (!rec || !alive(rec.pid)) return false;
   if (!rec.config || path.resolve(rec.config) !== path.resolve(configPath())) return false;
-  if (!isKeysmithServeProcess(rec.pid)) return false;
+  if (!(await isKeysmithServeProcess(rec.pid))) return false;
   try {
     process.kill(rec.pid, 'SIGHUP');
     return true;
@@ -1164,9 +1232,13 @@ function signalRunningGateway() {
   }
 }
 
-function cmdStart(flags) {
+async function cmdStart(flags) {
   const rec = readPid();
   if (rec && alive(rec.pid)) return out(`already running (pid ${rec.pid}, port ${rec.port})`);
+  const [{ spawn }, { openPrivateLog, secureLogFiles }] = await Promise.all([
+    import('node:child_process'),
+    import('./logfiles.js'),
+  ]);
   const logFile = path.join(dataDir(), 'keysmith.log');
   secureLogFiles();
   const fd = openPrivateLog(logFile);
@@ -1204,13 +1276,14 @@ function cmdStop() {
 /* ---------------------------------------------------------------------- service */
 
 async function cmdInstallService(flags = {}) {
-  const cfg = loadOrFail();
+  const cfg = await loadOrFail();
+  const [service, { secureLogFiles }] = await Promise.all([import('./service.js'), import('./logfiles.js')]);
   const named = cfg.tunnel?.name && cfg.tunnel?.configFile ? cfg.tunnel : null;
   if (!named) {
     out('no named tunnel configured — installing the gateway agent only.');
     out('(a quick tunnel earns nothing from persistence: the hostname is random every start)\n');
   }
-  const cloudflared = named ? tunnel.cloudflaredBin() : null;
+  const cloudflared = named ? (await import('./tunnel.js')).cloudflaredBin() : null;
   if (named && !cloudflared) fail('named tunnel configured but cloudflared is not on PATH — install it first');
   if (named && !fs.existsSync(named.configFile)) fail(`ingress file missing: ${rel(named.configFile)} — re-run \`keysmith tunnel setup <hostname> --yes\``);
 
@@ -1243,7 +1316,7 @@ async function cmdInstallService(flags = {}) {
       out(`handover: stopped foreground gateway pid ${pid}`);
     }
   }
-  if (!failedLabels.has(service.labels.tunnel)) killStrayTunnel(named?.configFile);
+  if (!failedLabels.has(service.labels.tunnel)) await killStrayTunnel(named?.configFile);
 
   secureLogFiles();
   out(`installed:\n${res.files.map((f) => `  ${f}`).join('\n')}`);
@@ -1255,10 +1328,11 @@ async function cmdInstallService(flags = {}) {
 }
 
 /** Kill cloudflared processes matching our ingress file that are NOT owned by launchd. */
-function killStrayTunnel(configFile) {
+async function killStrayTunnel(configFile) {
   if (!configFile) return;
   let lines = '';
   try {
+    const { execFileSync } = await import('node:child_process');
     lines = execFileSync('ps', ['-Ao', 'pid=,ppid=,command='], { encoding: 'utf8' });
   } catch {
     return;
@@ -1277,7 +1351,8 @@ function killStrayTunnel(configFile) {
   }
 }
 
-function cmdUninstallService() {
+async function cmdUninstallService() {
+  const service = await import('./service.js');
   const removed = service.uninstallService();
   if (!removed.length) return out('no keysmith launchd agents installed');
   out(`removed:\n${removed.map((f) => `  ${f}`).join('\n')}`);
@@ -1285,12 +1360,29 @@ function cmdUninstallService() {
 }
 
 async function cmdStatus() {
+  const [{ configExists, loadConfig }, { formatRateLimitLines, readRateLimits }] = await Promise.all([
+    import('./config.js'),
+    import('./ratelimits.js'),
+  ]);
   const cfg = configExists() ? loadConfig() : null;
   const rec = readPid();
   const lines = [];
   lines.push(`process : ${rec && alive(rec.pid) ? `running (pid ${rec.pid}, port ${rec.port})` : 'not running'}`);
   lines.push(`config  : ${rel(configPath())}${cfg ? '' : ' (missing — keysmith init)'}`);
   if (cfg) {
+    const [
+      { UsageLog },
+      tunnel,
+      { readCreditState },
+      { breakerLines, creditGuardLines, creditGuardRows, recentSkips, skipLines },
+      { resolveBreakerConfig },
+    ] = await Promise.all([
+      import('./usage.js'),
+      import('./tunnel.js'),
+      import('./credit-guard.js'),
+      import('./failover-report.js'),
+      import('./circuit-breaker.js'),
+    ]);
     lines.push(`adapters: ${Object.keys(cfg.adapters || {}).join(', ') || 'none'}`);
     for (const err of new UsageLog(undefined, { pricing: cfg?.pricing }).checkReadable()) {
       lines.push(`usage   : UNREADABLE (${err})`);
@@ -1317,9 +1409,9 @@ async function cmdStatus() {
       }
     }
     if (rec && alive(rec.pid)) {
-      const stale = staleCode(rec);
+      const stale = await staleCode(rec);
       if (stale) lines.push(`code    : ${stale}`);
-      const changed = staleConfig(rec);
+      const changed = await staleConfig(rec);
       if (changed) lines.push(`changes : ${changed}`);
       try {
         const r = await fetch(`http://127.0.0.1:${rec.port}/healthz`);
@@ -1335,6 +1427,7 @@ async function cmdStatus() {
 
 /** The running gateway's circuit breakers, read with the config's first unscoped key; null when it cannot be asked. */
 async function liveBreakers(cfg, port) {
+  const { parseKeys } = await import('./keys.js');
   const { entries } = parseKeys(Array.isArray(cfg?.auth?.keys) ? cfg.auth.keys : []);
   const key = entries.find((e) => e.key && !e.scope && !e.disabled)?.key;
   if (cfg?.auth?.enabled !== false && !key) return null;
@@ -1352,7 +1445,7 @@ async function liveBreakers(cfg, port) {
  * A gateway keeps running the code it started with. After an upgrade — a fix to what it
  * logs, say — it goes on doing the old thing until it is restarted, and nothing says so.
  */
-function staleCode(rec) {
+async function staleCode(rec) {
   const started = Date.parse(rec?.at || '');
   if (!Number.isFinite(started)) return null;
   const src = path.dirname(currentEntry());
@@ -1368,7 +1461,7 @@ function staleCode(rec) {
     return null;
   }
   if (newest <= started) return null;
-  return `${rel(path.join(src, newestFile))} changed ${new Date(newest).toISOString()}, after this gateway started (${rec.at}): it still runs the old code — restart it (${restartCommand(rec)})`;
+  return `${rel(path.join(src, newestFile))} changed ${new Date(newest).toISOString()}, after this gateway started (${rec.at}): it still runs the old code — restart it (${await restartCommand(rec)})`;
 }
 
 /**
@@ -1377,7 +1470,7 @@ function staleCode(rec) {
  * (`auth.keys`, `promptCache`, `creditGuardThreshold`, `structuredOutput`, `limits.spend` and
  * disabling an adapter reload automatically on the next request.)
  */
-function staleConfig(rec) {
+async function staleConfig(rec) {
   const started = Date.parse(rec?.at || '');
   if (!Number.isFinite(started)) return null;
   let changed = 0;
@@ -1387,10 +1480,11 @@ function staleConfig(rec) {
     return null;
   }
   if (changed <= started) return null;
-  return `${rel(configPath())} changed ${new Date(changed).toISOString()}, after this gateway started (${rec.at}): it still serves the old config for adapters, aliases, prices and other settings (auth.keys, promptCache, creditGuardThreshold, structuredOutput, limits.spend and disabling an adapter reload automatically on the next request) — restart it if you changed anything else (${restartCommand(rec)})`;
+  return `${rel(configPath())} changed ${new Date(changed).toISOString()}, after this gateway started (${rec.at}): it still serves the old config for adapters, aliases, prices and other settings (auth.keys, promptCache, creditGuardThreshold, structuredOutput, limits.spend and disabling an adapter reload automatically on the next request) — restart it if you changed anything else (${await restartCommand(rec)})`;
 }
 
-function restartCommand(rec = readPid()) {
+async function restartCommand(rec = readPid()) {
+  const service = await import('./service.js');
   const lpid = service.launchdPid(service.labels.gateway);
   if (rec?.pid && alive(rec.pid)) {
     if (lpid && rec.pid === lpid) {
@@ -1410,10 +1504,10 @@ function restartCommand(rec = readPid()) {
  * while a gateway runs: what they changed is not what it serves until it restarts — in the safe
  * direction too (`set warp disabled true`).
  */
-function noteRestart(what) {
+async function noteRestart(what) {
   const rec = readPid();
   if (!rec || !alive(rec.pid)) return;
-  out(`! the running gateway (pid ${rec.pid}) still serves the config it started with — ${what} takes effect when it restarts: ${restartCommand(rec)}`);
+  out(`! the running gateway (pid ${rec.pid}) still serves the config it started with — ${what} takes effect when it restarts: ${await restartCommand(rec)}`);
 }
 
 /**
@@ -1433,8 +1527,11 @@ async function cmdRoute(flags) {
     fail('usage: keysmith route explain <virtual-model|alias> "<prompt>" [--json]');
   }
   const prompt = promptParts.join(' ');
-  const cfg = loadOrFail();
-  const { gateway } = buildGateway(cfg, { deferAdapterChecks: true });
+  const cfg = await loadOrFail();
+  const [{ gateway }, { formatRouteExplain }] = await Promise.all([
+    buildGateway(cfg, { deferAdapterChecks: true }),
+    import('./gateway.js'),
+  ]);
   const explanation = await gateway.explainRoute(targetName, prompt);
   // The classifier call writes its usage row once its reply has ended.
   await gateway.settleClassifierCalls();
@@ -1451,7 +1548,7 @@ async function cmdRoute(flags) {
  * `keysmith chat` talks to the gateway object directly, not through the server that writes usage
  * rows, so it records its own: a metered request made here counts toward the spend caps like any other.
  */
-function recordChat(usage, gateway, model, started, { status = 'ok', usage: used = null, usageReason = null, error = null } = {}) {
+function recordChat(usage, gateway, model, started, { status = 'ok', usage: used = null, usageReason = null, error = null, isLocalOnlyAlias = () => false } = {}) {
   try {
     const leg = gateway.resolveLegMeta(model) || {};
     const localOnly = isLocalOnlyAlias(gateway?.cfg, model);
@@ -1478,8 +1575,11 @@ function recordChat(usage, gateway, model, started, { status = 'ok', usage: used
 async function cmdChat(flags) {
   const [model, ...prompt] = flags._;
   if (!model || !prompt.length) fail('usage: keysmith chat <adapter/model> "prompt"  [--stream]');
-  const cfg = loadOrFail();
-  const { gateway, usage } = buildGateway(cfg);
+  const cfg = await loadOrFail();
+  const [{ gateway, usage }, { isLocalOnlyAlias }] = await Promise.all([
+    buildGateway(cfg),
+    import('./config.js'),
+  ]);
   const messages = [{ role: 'user', content: prompt.join(' ') }];
   const started = Date.now();
   if (!flags.stream) {
@@ -1487,10 +1587,10 @@ async function cmdChat(flags) {
     try {
       res = await gateway.collect({ model, messages });
     } catch (e) {
-      recordChat(usage, gateway, model, started, { status: 'error', usage: e?.usage ?? null, error: e?.message });
+      recordChat(usage, gateway, model, started, { status: 'error', usage: e?.usage ?? null, error: e?.message, isLocalOnlyAlias });
       throw e;
     }
-    recordChat(usage, gateway, model, started, { usage: res.usage, usageReason: res.usageReason });
+    recordChat(usage, gateway, model, started, { usage: res.usage, usageReason: res.usageReason, isLocalOnlyAlias });
     out(`${res.text.trim()}\n\n— ${model}, ${((Date.now() - started) / 1000).toFixed(1)}s`);
     await gateway.settleClassifierCalls();
     return;
@@ -1511,7 +1611,7 @@ async function cmdChat(flags) {
       warn(`\nerror: ${evt.message}`);
     }
   }
-  recordChat(usage, gateway, model, started, { status: failed ? 'error' : 'ok', usage: used, usageReason, error: failed });
+  recordChat(usage, gateway, model, started, { status: failed ? 'error' : 'ok', usage: used, usageReason, error: failed, isLocalOnlyAlias });
   process.stdout.write(`${redactor.end()}\n\n— ${model}, ${((Date.now() - started) / 1000).toFixed(1)}s\n`);
   await gateway.settleClassifierCalls();
 }
@@ -1519,8 +1619,34 @@ async function cmdChat(flags) {
 /* ------------------------------------------------------------------------ doctor */
 
 async function cmdDoctor(flags) {
-  const cfg = loadOrFail();
-  const { gateway, usage, log } = buildGateway(cfg);
+  const cfg = await loadOrFail();
+  const [
+    { gateway, usage, log },
+    { guardConfig },
+    { resolveBreakerConfig },
+    { which },
+    { DEFAULT_HEALTH_TIMEOUT_MS, probeHttpHealth },
+    { UsageLog, accountHmacKey, execAccountMigrationWarnings },
+    { carriageLines, creditGuardLines, creditGuardRows, guardShiftLines, recentSkips, skipLines, toolCarriage },
+    tunnel,
+    { parseKeys, scopeWarnings },
+    { LEGACY_MAX_CONCURRENT_WARNING },
+    { resolveCacheConfig },
+    { resolveStructuredConfig },
+  ] = await Promise.all([
+    buildGateway(cfg),
+    import('./secret-guard.js'),
+    import('./circuit-breaker.js'),
+    import('./cli-adapter.js'),
+    import('./http-adapter.js'),
+    import('./usage.js'),
+    import('./failover-report.js'),
+    import('./tunnel.js'),
+    import('./keys.js'),
+    import('./server.js'),
+    import('./response-cache.js'),
+    import('./structured-output.js'),
+  ]);
   const rows = [];
   out(`keysmith ${PKG.version} — config ${rel(configPath())}\n`);
   for (const e of guardConfig(cfg).errors) rows.push(['config', 'config error', `guard.${e.key}: ${e.message}`]);
@@ -1676,7 +1802,8 @@ async function cmdDoctor(flags) {
 
 async function cmdTunnel(flags) {
   const sub = flags._[0] || 'status';
-  const cfg = loadOrFail();
+  const cfg = await loadOrFail();
+  const tunnel = await import('./tunnel.js');
   if (sub === 'status') {
     const st = tunnel.tunnelStatus(cfg);
     out(JSON.stringify(st, null, 2));
@@ -1694,13 +1821,17 @@ async function cmdTunnel(flags) {
       out('Re-run with --yes if that is what you want.');
       return;
     }
-    const res = await tunnel.createNamedTunnel({ hostname, port: cfg.port, name: flags.name || 'keysmith' });
+    const [{ saveConfig }, res] = await Promise.all([
+      import('./config.js'),
+      tunnel.createNamedTunnel({ hostname, port: cfg.port, name: flags.name || 'keysmith' }),
+    ]);
     cfg.tunnel = { ...(cfg.tunnel || {}), provider: 'cloudflared', name: res.tunnel.name, hostname, configFile: res.configFile };
     saveConfig(cfg);
     out(`named tunnel ready: https://${hostname}\n  ingress: ${rel(res.configFile)}\n  start with: keysmith serve --tunnel   (or keysmith tunnel run)`);
     return;
   }
   if (sub === 'run') {
+    const { authEnabled } = await import('./keys.js');
     if (!authEnabled(cfg)) fail('refusing to start a tunnel with auth.enabled === false: the tunnel is public, so authentication has to stay on');
     const named = cfg.tunnel?.name;
     const t = tunnel.startTunnel({
@@ -1723,7 +1854,12 @@ async function cmdTunnel(flags) {
 
 async function cmdBatch(flags) {
   const [sub, arg] = flags._;
-  const cfg = loadOrFail({ mint: false });
+  const cfg = await loadOrFail({ mint: false });
+  const [
+    { BatchError, batchEnabled, cancel: batchCancel, describeJob, fetchResults, listJobs, loadJob, refresh: batchRefresh, submit: batchSubmit },
+    { expand },
+    { fmtUsd },
+  ] = await Promise.all([import('./batch.js'), import('./config.js'), import('./usage.js')]);
   if (!batchEnabled(cfg)) fail('batch is off (set "batch": { "enabled": true } in the config)');
   try {
     if (sub === 'submit') {
@@ -1762,9 +1898,10 @@ async function cmdBatch(flags) {
 
 /* ------------------------------------------------------------- discover / usage record */
 
-function cmdConfig(flags) {
+async function cmdConfig(flags) {
   const [op, key, value] = flags._;
   if (!['get', 'set', 'unset'].includes(op)) fail(helpFor('config'));
+  const [{ configExists }, { configEdit }] = await Promise.all([import('./config.js'), import('./config-edit.js')]);
   if (!configExists()) fail(`no config at ${rel(configPath())} — run \`keysmith init\``);
   const res = configEdit(configPath(), op, key, value, { write: !flags.dryRun });
   for (const l of res.lines) out(l);
@@ -1772,15 +1909,19 @@ function cmdConfig(flags) {
   if (res.changed) {
     out(`backup ${rel(res.backup)}`);
     if (key === 'structuredOutput.mode') {
-      if (!signalRunningGateway()) noteLiveReload(key);
+      if (!(await signalRunningGateway())) noteLiveReload(key);
     } else {
-      noteRestart(key);
+      await noteRestart(key);
     }
   }
 }
 
-function cmdPrice(flags) {
+async function cmdPrice(flags) {
   const [op, ...rest] = flags._;
+  const [{ configExists, loadConfig }, { priceList, priceSet }] = await Promise.all([
+    import('./config.js'),
+    import('./price-cmd.js'),
+  ]);
   if (op === 'list') {
     const cfg = configExists() ? loadConfig({ mint: false }) : { pricing: {} };
     for (const l of priceList(cfg.pricing, rest[0])) out(l);
@@ -1794,12 +1935,16 @@ function cmdPrice(flags) {
   if (flags.dryRun) out('(dry run: nothing written)');
   if (res.changed) {
     out(`backup ${rel(res.backup)}`);
-    noteRestart('the new price');
+    await noteRestart('the new price');
   }
 }
 
 async function cmdSource(flags) {
   const [op, name, ...extra] = flags._;
+  const [{ configExists }, { sourceDisable, sourceEnable, sourceList }] = await Promise.all([
+    import('./config.js'),
+    import('./source.js'),
+  ]);
   if (op === 'list' && !name) {
     if (!configExists()) fail(`no config at ${rel(configPath())} — run \`keysmith init\``);
     for (const l of sourceList(configPath())) out(l);
@@ -1814,14 +1959,18 @@ async function cmdSource(flags) {
 async function cmdDiscover(flags) {
   const id = flags._[0];
   if (!id) fail('usage: keysmith discover <adapterId>');
-  const cfg = loadOrFail();
+  const cfg = await loadOrFail();
+  const [{ resolveSecret }, { catalogueSettings, discoveredPath, freeModels, writeDiscovered }] = await Promise.all([
+    import('./config.js'),
+    import('./catalogue.js'),
+  ]);
   const settings = catalogueSettings(cfg);
   if (settings.discovery.enabled !== true) fail('discovery is off (discovery.enabled)');
   const raw = cfg.adapters?.[id];
   if (!raw) fail(`no adapter "${id}"`);
   if (!raw.baseUrl) fail(`adapter "${id}" has no baseUrl`);
   const priceUrl = discoveryPriceTableUrl(raw, settings.discovery[id]);
-  if (priceUrl) return discoverFromPriceTable(id, priceUrl);
+  if (priceUrl) return await discoverFromPriceTable(id, priceUrl);
   const key = resolveSecret(raw.apiKey ?? raw.key ?? null);
   if (key) registerSecrets([key]);
   const url = String(raw.baseUrl).replace(/\/+$/, '') + '/models';
@@ -1863,6 +2012,7 @@ function discoveryPriceTableUrl(raw, opts) {
  * is not today drops out. A table that cannot be read empties the list (the safe direction).
  */
 async function discoverFromPriceTable(id, priceUrl) {
+  const { discoveredPath, freeModelsFromPriceTable, writeDiscovered } = await import('./catalogue.js');
   let u;
   try { u = new URL(priceUrl); } catch { fail(`${id}: the price table address is not a URL (discovery.${id}.pricingUrl): no list written`); }
   if (u.protocol !== 'https:') fail(`${id}: the price table address must be https, not ${u.protocol.replace(':', '')} (discovery.${id}.pricingUrl): no list written`);
@@ -1889,10 +2039,12 @@ function hasPath(obj, dotted) {
   return true;
 }
 
-function cmdUsageRecord(flags) {
+async function cmdUsageRecord(flags) {
+  const { UsageLog } = await import('./usage.js');
   const usage = new UsageLog();
   const records = [];
   if (flags.from) {
+    const { expand } = await import('./config.js');
     const file = expand(String(flags.from));
     let text;
     try { text = fs.readFileSync(file, 'utf8'); } catch (e) { fail(`--from ${rel(file)}: ${e.code || e.message}`); }
@@ -1922,7 +2074,7 @@ function cmdUsageRecord(flags) {
  * Recent-row filters for `keysmith usage --tail`. Null when none were given. A value that cannot
  * be a filter stops the command. These never narrow stats, spend or daily.
  */
-function recentSpecFromFlags(flags) {
+function recentSpecFromFlags(flags, parseFilterNumber) {
   const spec = {};
   if (flags.status !== undefined) spec.status = flags.status;
   if (flags.tag !== undefined) spec.tag = flags.tag;
@@ -1942,10 +2094,23 @@ function recentSpecFromFlags(flags) {
 }
 
 /**
- * `keysmith quota`: keyflip's provider panel (read from keyflipd, never written) and keysmith's own
+ * `keysmith quota`: keyflip's provider usage panel (read from keyflipd, never written) and keysmith's own
  * per-source numbers (src/quota-view.js). keyflipd not answering is not a failure: its reason is shown.
  */
 async function cmdQuota(flags) {
+  const [
+    { configExists, loadConfig },
+    { UsageLog },
+    { formatQuota, quotaReport, readKeyflip },
+    { readRateLimits },
+    { readCreditState },
+  ] = await Promise.all([
+    import('./config.js'),
+    import('./usage.js'),
+    import('./quota-view.js'),
+    import('./ratelimits.js'),
+    import('./credit-guard.js'),
+  ]);
   const cfg = configExists() ? loadConfig({ mint: false }) : { adapters: {} };
   const hours = flags.hours !== undefined ? Number(flags.hours) : 24;
   if (!Number.isFinite(hours) || hours <= 0) fail('--hours takes a positive number');
@@ -1965,7 +2130,18 @@ async function cmdQuota(flags) {
   for (const e of report.usageErrors || []) out(`usage log unreadable: ${e}`);
 }
 
-function cmdUsage(flags) {
+async function cmdUsage(flags) {
+  const [
+    { configExists, loadConfig },
+    { UsageLog, entryFilter, formatUsageCsv, formatUsageTable, parseFilterNumber },
+    { authEnabled, parseKeys },
+    { readRateLimits },
+  ] = await Promise.all([
+    import('./config.js'),
+    import('./usage.js'),
+    import('./keys.js'),
+    import('./ratelimits.js'),
+  ]);
   const cfg = configExists() ? loadConfig({ mint: false }) : { limits: {}, pricing: {}, adapters: {} };
   const usage = new UsageLog(undefined, { pricing: cfg?.pricing });
   const format = String(flags.format || 'table').toLowerCase();
@@ -1973,7 +2149,7 @@ function cmdUsage(flags) {
     fail(`unknown --format "${flags.format}" — table | csv | json`);
   }
   // Filters apply to the recent list and to JSON entries only, and only with --tail.
-  const recent = recentSpecFromFlags(flags);
+  const recent = recentSpecFromFlags(flags, parseFilterNumber);
   if (recent && (flags.tail === undefined || flags.tail === true || !(Number(flags.tail) > 0))) {
     fail('--status, --tag, --key, --model, --min-cost and --min-ms filter the recent list and need --tail');
   }
@@ -2044,18 +2220,18 @@ const KEY_USAGE = [
   '  comma-separated, or the flag repeated. Quote a glob, or the shell expands it.',
 ].join('\n');
 
-function cmdKey(flags) {
+async function cmdKey(flags) {
   const sub = flags._[0] || 'list';
   // Key subcommands never auto-mint a hidden unscoped key when auth.keys is empty (L5).
-  const cfg = loadOrFail({ mint: false });
+  const cfg = await loadOrFail({ mint: false });
   cfg.auth = cfg.auth || { enabled: true, keys: [] };
   if (cfg.auth.keys == null) cfg.auth.keys = [];
   if (!Array.isArray(cfg.auth.keys)) fail(`auth.keys in ${rel(configPath())} is not a list — fix it by hand first`);
-  if (sub === 'list') return keyList(cfg, flags);
-  if (sub === 'add') return keyAdd(cfg, flags);
-  if (sub === 'scope') return keyScope(cfg, flags);
-  if (sub === 'usage') return keyUsage(cfg, flags);
-  if (sub === 'who-can') return keyWhoCan(cfg, flags);
+  if (sub === 'list') return await keyList(cfg, flags);
+  if (sub === 'add') return await keyAdd(cfg, flags);
+  if (sub === 'scope') return await keyScope(cfg, flags);
+  if (sub === 'usage') return await keyUsage(cfg, flags);
+  if (sub === 'who-can') return await keyWhoCan(cfg, flags);
   if (sub === 'revoke') {
     // The fingerprint only — what `key list`, the serve banner and every log line show. A
     // key on the command line is in shell history and, while it runs, in everyone's `ps`;
@@ -2063,10 +2239,15 @@ function cmdKey(flags) {
     const m = String(flags._[1] ?? '').match(/^(?:fp:)?([0-9a-fA-F]{8})$/);
     if (!m) fail('usage: keysmith key revoke fp:<8 hex>\n  the fingerprint `keysmith key list` prints next to each key; the key itself is never taken on the command line');
     const fp = m[1].toLowerCase();
+    const [{ saveConfig }, { revokeKey }, { entryFp, keyOf }] = await Promise.all([
+      import('./config.js'),
+      import('./key-admin.js'),
+      import('./keys.js'),
+    ]);
     const { doc: next, result: { removed: revoked } } = revokeKey(cfg, fp);
     if (!revoked.length) return out(`no key matched fp:${fp} — this would have removed nothing`);
     saveConfig(next);
-    const signalled = signalRunningGateway();
+    const signalled = await signalRunningGateway();
     const dispRevoked = (x) => (keyOf(x) ? redactKey(keyOf(x)) : `fp:${entryFp(x)} [hashed]`);
     out(`revoked ${revoked.length} key(s): ${revoked.map((x) => `${dispRevoked(x)}${x?.label ? ` (${x.label})` : ''}`).join(', ')}; ${next.auth.keys.length} left`);
     if (!signalled) return noteLiveReload('the revocation');
@@ -2076,8 +2257,12 @@ function cmdKey(flags) {
 }
 
 /** `keysmith key list`: each key redacted (in full with --reveal, to a terminal), its label and its scope. */
-function keyList(cfg, flags) {
+async function keyList(cfg, flags) {
   if (!cfg.auth.keys.length) return out('(none)');
+  const [{ authEnabled, parseKeys, scopeWarnings }, { describeKey }] = await Promise.all([
+    import('./keys.js'),
+    import('./key-admin.js'),
+  ]);
   const { entries, issues } = parseKeys(cfg.auth.keys);
   const w = maxLen(entries, (e) => (e.label || '-').length, 1);
   if (entries.length) showKeys(entries, { reveal: flags.reveal, describe: (e) => `  ${(e.label || '-').padEnd(w)}  ${describeKey(e)}` });
@@ -2096,19 +2281,24 @@ const AUTH_OFF = '! auth is disabled (auth.enabled is false): no key is asked fo
  * asked for (--reveal), and to `--out` — a new file, 0600 — for an agent to read; anywhere else
  * it is printed redacted.
  */
-function keyAdd(cfg, flags) {
+async function keyAdd(cfg, flags) {
   if (flags._[1] !== undefined && flags.label !== undefined) fail('the label once: keysmith key add <label>, or --label <label>');
   if (flags.label === true) fail('--label takes a name');
   if (flags.noTokensPerDay) fail('--no-tokens-per-day is for `keysmith key scope` — a new key has no token cap unless --tokens-per-day N is given');
   if (flags.noPerDay) fail('--no-per-day is for `keysmith key scope` — a new key has no cap unless --per-day N is given');
   const label = flags._[1] ?? flags.label;
   if (flags._.length > 2) fail(`key add takes one label, got ${flags._.length - 1} words — a list of patterns is comma-separated or a repeated flag: --allow agy,alias:argon\n${KEY_USAGE}`);
+  const [{ expand, saveConfig }, { addKey, KeyAdminError }, { authEnabled, expiresOf }] = await Promise.all([
+    import('./config.js'),
+    import('./key-admin.js'),
+    import('./keys.js'),
+  ]);
   const allow = listFlag(flags, 'allow');
   const deny = listFlag(flags, 'deny');
   const perDay = perDayFlag(flags);
   const tokensPerDay = tokensPerDayFlag(flags);
   const perMinute = perMinuteFlag(flags);
-  const expires = expiresFlag(flags);
+  const expires = expiresFlag(flags, expiresOf);
   checkKeyLimitFlags(flags, { perMinute, expires });
   const disabled = flags.disable ? true : undefined;
   const useHash = !!flags.hash;
@@ -2137,7 +2327,7 @@ function keyAdd(cfg, flags) {
     }
     throw e;
   }
-  const signalled = signalRunningGateway();
+  const signalled = await signalRunningGateway();
   showKeys([key], { reveal: flags.reveal, quiet: !!outFile, note: useHash ? 'shown once — only its SHA-256 keyHash is stored in config.json' : '' });
   if (added.result.describe) out(added.result.describe);
   if (outFile) out(`  written to ${rel(outFile)} (0600) — point the agent at that file ({file:${rel(outFile)}}, or KEY=$(cat ${rel(outFile)})); nothing printed the key`);
@@ -2156,10 +2346,15 @@ function keyAdd(cfg, flags) {
  * (`--clear` leaves caps, expiry and disabled state as they are). With no change asked for, it
  * shows the scope and limits.
  */
-function keyScope(cfg, flags) {
+async function keyScope(cfg, flags) {
   const m = String(flags._[1] ?? '').match(/^(?:fp:)?([0-9a-fA-F]{8})$/);
   if (!m || flags._.length > 2) fail(`${KEY_USAGE}\n  the fingerprint is what \`keysmith key list\` prints; the key itself is never taken on the command line`);
   const fp = m[1].toLowerCase();
+  const [{ saveConfig }, { describeKey, findKey, KeyAdminError, scopeKey }, { authEnabled, expiresOf, parseKeys }] = await Promise.all([
+    import('./config.js'),
+    import('./key-admin.js'),
+    import('./keys.js'),
+  ]);
   let cur;
   try {
     cur = cfg.auth.keys[findKey(cfg, fp)];
@@ -2173,7 +2368,7 @@ function keyScope(cfg, flags) {
   const perDay = perDayFlag(flags);
   const tokensPerDay = tokensPerDayFlag(flags);
   const perMinute = perMinuteFlag(flags);
-  const expires = expiresFlag(flags);
+  const expires = expiresFlag(flags, expiresOf);
   checkKeyLimitFlags(flags, { perMinute, expires });
   const changing =
     allow ||
@@ -2212,7 +2407,7 @@ function keyScope(cfg, flags) {
   for (const w of changed.warnings) if (w.stderr) warn(w.message);
   const next = changed.doc;
   saveConfig(next);
-  const signalled = signalRunningGateway();
+  const signalled = await signalRunningGateway();
   out(changed.result.describe);
   for (const line of changed.result.lines) out(line);
   if (!authEnabled(next)) warn(AUTH_OFF);
@@ -2240,10 +2435,15 @@ function tokensPerDayFlag(flags) {
  * usage.jsonl (so it works without the gateway running). With `--json` ONE line with fixed
  * fields. Exit 2 for a fingerprint no key has. Never prints the key.
  */
-function keyUsage(cfg, flags) {
+async function keyUsage(cfg, flags) {
   const m = String(flags._[1] ?? '').match(/^(?:fp:)?([0-9a-fA-F]{8})$/);
   if (!m || flags._.length > 2) fail(`usage: keysmith key usage fp:<8 hex> [--json]\n  the fingerprint is what \`keysmith key list\` prints; the key itself is never taken on the command line`);
   const fp = m[1].toLowerCase();
+  const [{ parseKeys }, { UsageLog }, { nextMidnight, rowTokens, startOfDay }] = await Promise.all([
+    import('./keys.js'),
+    import('./usage.js'),
+    import('./quota.js'),
+  ]);
   const { entries } = parseKeys(cfg.auth.keys);
   const e = entries.find((x) => x.fp === fp);
   if (!e) {
@@ -2290,7 +2490,7 @@ function perMinuteFlag(flags) {
 }
 
 /** `--expires <ISO date or date-time>`; undefined when the flag is absent. */
-function expiresFlag(flags) {
+function expiresFlag(flags, expiresOf) {
   if (flags.expires === undefined) return undefined;
   const raw = flags.expires;
   if (raw === true || typeof raw !== 'string') fail(`--expires takes an ISO date or date-time, e.g. --expires 2027-01-31 (got ${raw === true ? 'nothing' : JSON.stringify(raw)})`);
@@ -2321,9 +2521,14 @@ function checkKeyLimitFlags(flags, { perMinute, expires }) {
  * alias leg is checked against a key's scope the way a direct request is, so an adapter a key
  * cannot reach directly it cannot reach through an alias either.
  */
-function keyWhoCan(cfg, flags) {
+async function keyWhoCan(cfg, flags) {
   const target = flags._[1];
   if (!target || typeof target !== 'string' || flags._.length > 2) fail(KEY_USAGE);
+  const [{ aliasLegs }, { describeKey }, { adapterReach, aliasDecision, authEnabled, parseKeys, requestDecision }] = await Promise.all([
+    import('./config.js'),
+    import('./key-admin.js'),
+    import('./keys.js'),
+  ]);
   const adapterCfg = (id) => (own(cfg.adapters, id) ? cfg.adapters[id] : null);
   let decide;
   const notes = [];
@@ -2372,7 +2577,7 @@ function keyWhoCan(cfg, flags) {
   for (const issue of issues) warn(`! ${issue}`);
   // auth.keys reloads automatically on the next request; adapters and aliases still need a restart when this file is newer.
   const rec = readPid();
-  const changed = rec && alive(rec.pid) ? staleConfig(rec) : null;
+  const changed = rec && alive(rec.pid) ? await staleConfig(rec) : null;
   if (changed) warn(`! ${changed}`);
 }
 
@@ -2461,7 +2666,11 @@ function legModel(leg) {
  * KEYSMITH_DATA wrote, an agent's transcript) — and say how many replacements were made,
  * never what was replaced.
  */
-function cmdScrubLogs(flags) {
+async function cmdScrubLogs(flags) {
+  const [{ configExists, expand, loadConfig }, { logFiles, rotatedLogFiles, scrubLogFile, secureLogFiles }] = await Promise.all([
+    import('./config.js'),
+    import('./logfiles.js'),
+  ]);
   if (configExists()) loadConfig(); // registers the configured keys
   const { changed, failed } = secureLogFiles();
   const rotated = rotatedLogFiles();
