@@ -833,7 +833,15 @@ describe('Security fixes M1-M6 and L1-L6', () => {
 
     let releaseUpstream;
     const upstreamGate = new Promise((r) => { releaseUpstream = r; });
+    let markFirstAtUpstream;
+    const firstAtUpstream = new Promise((r) => { markFirstAtUpstream = r; });
+    let markSecondAtUpstream;
+    const secondAtUpstream = new Promise((r) => { markSecondAtUpstream = r; });
+    let upstreamHits = 0;
     const upstream = http.createServer(async (uReq, uRes) => {
+      upstreamHits += 1;
+      if (upstreamHits === 1) markFirstAtUpstream();
+      else if (upstreamHits === 2) markSecondAtUpstream();
       let raw = '';
       for await (const c of uReq) raw += c;
       await upstreamGate;
@@ -878,24 +886,36 @@ describe('Security fixes M1-M6 and L1-L6', () => {
     const port = await listen(srv);
 
     try {
+      const waitBounded = (promise, ms, label) => {
+        let timer;
+        return Promise.race([
+          promise,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`timed out waiting for ${label} after ${ms}ms`)), ms);
+          }),
+        ]).finally(() => clearTimeout(timer));
+      };
+
       const largePrompt = 'a'.repeat(60_000); // 15,000 input tokens -> $0.045 >= $0.04 cap
       const tools = [{ type: 'function', function: { name: 'ping', parameters: { type: 'object', properties: {} } } }];
 
-      // Launch request 1 (tool-call passthrough relay) and request 2 concurrently
+      // Launch request 1 (tool-call passthrough relay) and wait until it reaches upstream
+      // (meaning its spend reservation is already held) before launching request 2.
       const p1 = req(port, 'POST', '/v1/chat/completions',
         { authorization: `Bearer ${k}` },
         { model: 'relay-up/claude-sonnet-5-5', max_tokens: 100, messages: [{ role: 'user', content: largePrompt }], tools });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitBounded(Promise.race([firstAtUpstream, p1]), 15_000, 'first request to reach upstream');
       const p2 = req(port, 'POST', '/v1/chat/completions',
         { authorization: `Bearer ${k}` },
         { model: 'relay-up/claude-sonnet-5-5', max_tokens: 100, messages: [{ role: 'user', content: 'short' }], tools });
-      await new Promise((r) => setTimeout(r, 40));
+      await waitBounded(Promise.race([p2, secondAtUpstream]), 15_000, 'second request to be rejected or reach upstream');
       releaseUpstream();
 
       const [r1, r2] = await Promise.all([p1, p2]);
       const statuses = [r1.status, r2.status].sort((a, b) => a - b);
       assert.deepEqual(statuses, [200, 429], `expected tool-call passthrough relay to reserve realistic prompt spend and reject 2nd request with 429, got ${statuses}`);
     } finally {
+      releaseUpstream();
       srv.close();
       upstream.close();
       fs.rmSync(dir, { recursive: true, force: true });
