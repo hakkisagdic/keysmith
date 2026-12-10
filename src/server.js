@@ -1476,7 +1476,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
     const cacheHeader = cacheKey && calls.length === 0 && !cutAt && responseCache.set(cacheKey, payload, semanticMeta) ? 'miss' : null;
     meta.done = true;
     json(res, 200, payload, sid, cacheHeader ? { 'x-keysmith-cache': cacheHeader } : null);
-    const rowFailed = out.failed?.length ? out.failed : failedLegs;
+    const rowFailed = mergeFailedLegs(out.failed, failedLegs);
     const soState = structured ? (structured.healed ? 'healed' : 'valid') : null;
     record(usage, {
       model: requested,
@@ -1520,6 +1520,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
   let bridge = null;
   let leg = null;
   let upstreamId = null;
+  let failedLegs = null;
   for await (const evt of events) {
     if (evt.type === 'relayed') {
       // An HTTP leg took the open stream over (relayLeg) and finished it, row and all.
@@ -1531,6 +1532,8 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
     } else if (evt.type === 'upstream' && evt.upstreamId) {
       upstreamId = evt.upstreamId;
       meta.upstreamId = upstreamId;
+    } else if (evt.type === 'failed_legs') {
+      failedLegs = evt.failedLegs;
     } else if (evt.type === 'retry') {
       retries++;
     } else if (evt.type === 'cut') {
@@ -1568,7 +1571,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
     model: requested,
     status: errMessage ? 'error' : 'ok',
     ms: Date.now() - t0,
-    ...usageMarks(out.failed, u, uReason),
+    ...usageMarks(mergeFailedLegs(out.failed, failedLegs), u, uReason),
     stream: true,
     error: errMessage,
     client: req.headers['user-agent'],
@@ -1623,7 +1626,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
   };
   // The Messages API defaults to a single JSON reply; SSE only when asked.
   if (!stream) {
-    const { text, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, leg, upstreamId, virtual: vRoute } = await gateway.collect({ model: requested, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, scope, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
+    const { text, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, leg, upstreamId, failedLegs, virtual: vRoute } = await gateway.collect({ model: requested, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, scope, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
     if (vRoute) onVirtual(vRoute);
     if (relayed) {
       // An anthropic-wire leg's answer went out verbatim, with its own usage row.
@@ -1639,7 +1642,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
       model: requested,
       status: 'ok',
       ms: Date.now() - t0,
-      ...usageMarks(out.failed, u, usageReason),
+      ...usageMarks(mergeFailedLegs(out.failed, failedLegs), u, usageReason),
       stream: false,
       client: req.headers['user-agent'] || 'anthropic',
       via: '/v1/messages',
@@ -1676,6 +1679,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
   let bridge = null;
   let leg = null;
   let upstreamId = null;
+  let failedLegs = null;
   for await (const evt of events) {
     if (evt.type === 'relayed') {
       // An anthropic-wire leg took the open stream over (relayMessagesLeg) and finished it, row and all.
@@ -1688,7 +1692,8 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
     } else if (evt.type === 'upstream' && evt.upstreamId) {
       upstreamId = evt.upstreamId;
       meta.upstreamId = upstreamId;
-    } else if (evt.type === 'retry') retries++;
+    } else if (evt.type === 'failed_legs') failedLegs = evt.failedLegs;
+    else if (evt.type === 'retry') retries++;
     else if (evt.type === 'cut') cutAt = evt.tool;
     else if (evt.type === 'usage_unknown') uReason ||= evt.reason;
     else if (evt.type === 'effort') ran = evt;
@@ -1707,7 +1712,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
     model: requested,
     status: errMessage ? 'error' : 'ok',
     ms: Date.now() - t0,
-    ...usageMarks(out.failed, u, uReason),
+    ...usageMarks(mergeFailedLegs(out.failed, failedLegs), u, uReason),
     stream: true,
     error: errMessage,
     client: req.headers['user-agent'] || 'anthropic',
@@ -1871,6 +1876,7 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
   let cutAt = null;
   let leg = null;
   let upstreamId = null;
+  let failedLegs = null;
   for await (const evt of events) {
     if (evt.type === 'leg') {
       leg = evt.leg;
@@ -1878,7 +1884,8 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
     } else if (evt.type === 'upstream' && evt.upstreamId) {
       upstreamId = evt.upstreamId;
       meta.upstreamId = upstreamId;
-    } else if (evt.type === 'retry') retries++;
+    } else if (evt.type === 'failed_legs') failedLegs = evt.failedLegs;
+    else if (evt.type === 'retry') retries++;
     else if (evt.type === 'cut') cutAt = evt.tool;
     else if (evt.type === 'usage_unknown') uReason ||= evt.reason;
     else if (evt.type === 'effort') ran = evt;
@@ -1900,7 +1907,7 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
     model: requestedModel,
     status: errMessage ? 'error' : 'ok',
     ms: Date.now() - t0,
-    ...usageMarks(null, u, uReason),
+    ...usageMarks(failedLegs, u, uReason),
     stream: true,
     error: errMessage,
     client: req.headers['user-agent'],
@@ -1930,7 +1937,7 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
     if (v?.skipped?.length) meta.skipped = v.skipped;
   };
   if (!stream) {
-    const { text, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, leg, upstreamId, virtual: vRoute } = await gateway.collect({ model: body.model, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxOutputTokens: body.max_output_tokens, scope, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
+    const { text, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, leg, upstreamId, failedLegs, virtual: vRoute } = await gateway.collect({ model: body.model, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxOutputTokens: body.max_output_tokens, scope, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
     if (vRoute) onVirtual(vRoute);
     const calls = toolCalls.map((c) => faceCall(c, 'responses'));
     const payload = responsesBody({ id, model: body.model, created, text, usage: faceUsage(u, usageReason), toolCalls: calls, request });
@@ -1942,7 +1949,7 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
       model: body.model,
       status: 'ok',
       ms: Date.now() - t0,
-      ...usageMarks(out.failed, u, usageReason),
+      ...usageMarks(mergeFailedLegs(out.failed, failedLegs), u, usageReason),
       stream: false,
       client: req.headers['user-agent'],
       via: '/v1/responses',
@@ -1970,9 +1977,11 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
   let bridge = null;
   let leg = null;
   let upstreamId = null;
+  let failedLegs = null;
   for await (const evt of events) {
     if (evt.type === 'leg') leg = evt.leg;
     else if (evt.type === 'upstream' && evt.upstreamId) upstreamId = evt.upstreamId;
+    else if (evt.type === 'failed_legs') failedLegs = evt.failedLegs;
     else if (evt.type === 'retry') retries++;
     else if (evt.type === 'cut') cutAt = evt.tool;
     else if (evt.type === 'usage_unknown') uReason ||= evt.reason;
@@ -1994,7 +2003,7 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
     model: body.model,
     status: errMessage ? 'error' : 'ok',
     ms: Date.now() - t0,
-    ...usageMarks(out.failed, u, uReason),
+    ...usageMarks(mergeFailedLegs(out.failed, failedLegs), u, uReason),
     stream: true,
     error: errMessage,
     client: req.headers['user-agent'],
@@ -2621,6 +2630,12 @@ function extractW3cTrace(req, res) {
  * (gateway._toolRoute's `state.failed`), and those legs named (`failedLegs`). Added, not merged:
  * mergeUsage keeps the larger of two reports of one run, and these are other runs.
  */
+function mergeFailedLegs(a, b) {
+  if (!a?.length) return b?.length ? b : null;
+  if (!b?.length) return a;
+  return [...a, ...b];
+}
+
 function failedMarks(failed, usage) {
   if (!failed?.length) return usage === undefined ? {} : { usage, _ownUsage: usage };
   return {

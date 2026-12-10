@@ -1535,7 +1535,7 @@ export class Gateway {
   async *_failover(chain, args, run, carried) {
     let lastError = carried;
     let heldBack = null; // a leg the credit guard passed by: the answer only when no other leg had one
-    const failed = args.structured ? [] : null;
+    const failed = [];
     for (const leg of chain) {
       const { adapter, model: upstreamModel } = leg;
       const held = (await this._heldBack(leg, run)) || this._breakerOpen(leg, run, chain);
@@ -1581,8 +1581,7 @@ export class Gateway {
         const legEvents = args.structured
           ? withStructuredOutput(withEffort(events, planned), args.structured, adapter.id)
           : withEffort(events, planned);
-        yield* this._leg({ ...leg, model: planned.model }, legEvents, run, state, { canResume, sessions: true });
-        if (failed?.length) yield { type: 'failed_legs', failedLegs: failed.map((f) => ({ ...f })) };
+        yield* this._leg({ ...leg, model: planned.model }, legEvents, run, state, { canResume, sessions: true, failed });
         return;
       } catch (e) {
         releaseSpend();
@@ -1598,7 +1597,7 @@ export class Gateway {
           throw failed?.length ? withFailedLegs(e, failed) : e;
         }
         const err = this._legFailed(leg, e, state, args.signal, chain.length > 1 ? 'trying next candidate' : 'giving up');
-        if (failed) {
+        if (args.structured || err.usage) {
           const failure = failureOf(err);
           const entry = {
             target: leg.target || `${adapter.id}/${upstreamModel}`,
@@ -1826,10 +1825,13 @@ export class Gateway {
    * its answer went out (`state.emitted` says whether one did). `sessions`: a tool leg resumes no
    * CLI session and maps none.
    */
-  async *_leg({ adapter, model: upstreamModel, target, tier }, events, run, state, { canResume = false, sessions = true } = {}) {
+  async *_leg({ adapter, model: upstreamModel, target, tier }, events, run, state, { canResume = false, sessions = true, failed = null } = {}) {
     // Which effort the leg ran at is said once its answer is: a leg that fails before answering
     // takes its `effort` event with it.
     let effort = null;
+    let committed = false;
+    const pendingUsage = [];
+    let pendingFailed = failed?.length ? failed.map((f) => ({ ...f })) : null;
     if (run.virtualState) {
       run.virtualState.chosen = target || `${adapter.id}/${upstreamModel}`;
       run.virtualState.chosenAdapter = adapter.id;
@@ -1851,9 +1853,23 @@ export class Gateway {
           effort = evt;
           continue;
         }
-        if (effort && (evt.type === 'delta' || evt.type === 'tool_call' || evt.type === 'done')) {
-          yield effort;
-          effort = null;
+        if (!committed && (evt.type === 'usage' || evt.type === 'usage_unknown')) {
+          pendingUsage.push(evt);
+          continue;
+        }
+        if (evt.type === 'delta' || evt.type === 'tool_call' || evt.type === 'done') {
+          committed = true;
+          if (effort) {
+            yield effort;
+            effort = null;
+          }
+          if (pendingFailed) {
+            yield { type: 'failed_legs', failedLegs: pendingFailed };
+            pendingFailed = null;
+          }
+          if (pendingUsage.length) {
+            for (const uEvt of pendingUsage.splice(0)) yield uEvt;
+          }
         }
         if (evt.type === 'done') {
           if (run.virtualState) {
@@ -1933,6 +1949,13 @@ export class Gateway {
       if (!state.breakerNoted) this.breakers.release(adapter.id);
     }
     if (effort) yield effort;
+    if (pendingFailed) {
+      yield { type: 'failed_legs', failedLegs: pendingFailed };
+      pendingFailed = null;
+    }
+    if (pendingUsage.length) {
+      for (const uEvt of pendingUsage.splice(0)) yield uEvt;
+    }
     if (sessions && !run.reportedSession && run.known) {
       run.reportedSession = true;
       yield { type: 'session', id: run.publicId, resumed: true };
@@ -2087,6 +2110,17 @@ export class Gateway {
             throw e;
           }
           const err = this._legFailed(leg, e, st, args.signal, i + 1 < chain.length ? 'trying next candidate' : 'giving up');
+          if (err.usage) {
+            const failure = failureOf(err);
+            const entry = {
+              target: leg.target || `${leg.adapter.id}/${leg.model}`,
+              status: err.status,
+              ...(failure ? { failure } : {}),
+              usage: err.usage,
+            };
+            Object.defineProperty(entry, 'error', { value: err, enumerable: false });
+            failed.push(entry);
+          }
           lastError = routeError(lastError, err);
           refused.push({ target: leg.target, status: err.status });
         }
@@ -2697,7 +2731,8 @@ function withLocalOnlyCause(localErr, cause, failed = null) {
     if (cause.upstreamId && !localErr.upstreamId) localErr.upstreamId = cause.upstreamId;
     if (Array.isArray(cause.failedLegs) && !localErr.failedLegs) localErr.failedLegs = cause.failedLegs;
   }
-  return failed?.length ? withFailedLegs(localErr, failed) : localErr;
+  const others = failed?.length ? failed.filter((f) => f.error !== cause) : null;
+  return others?.length ? withFailedLegs(localErr, others) : localErr;
 }
 
 /** Format the human-readable output of `keysmith route explain <virtualModel|alias> "<prompt>"`. */

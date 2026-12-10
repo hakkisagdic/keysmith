@@ -345,7 +345,7 @@ for (const gen of GENERATIONS) {
         assert.equal(lastRows('mixed', 1)[0].status, 'ok', label());
       });
 
-      test('the same route: the row keeps the failed leg\'s counts and says the answering leg had none', { todo: 'gateway.js/server.js: a failed leg\'s usage events reach the face, so the wire writes its counts as the answer\'s (output 0, no marker) and the row is { input: 500, output: 0 } with no usageReason: the answering leg\'s gap is lost' }, async () => {
+      test('the same route: the row keeps the failed leg\'s counts and says the answering leg had none', async () => {
         const ai = mods[gen.ai];
         await streamRun(ai, { model: make('mixed'), prompt: `Hi ${tag()}`, providerOptions: providerOptions(face) });
         const [row] = lastRows('mixed', 1);
