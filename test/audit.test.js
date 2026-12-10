@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Gateway, prepareAdapter } from '../src/gateway.js';
 import { resolveSecret } from '../src/config.js';
@@ -46,6 +46,22 @@ function isolatedEnv(dir, extra = {}) {
   delete env.XDG_CONFIG_HOME;
   delete env.XDG_DATA_HOME;
   return Object.assign(env, extra);
+}
+function runCliAsync(args, env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI_PATH, ...args], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.on('error', reject);
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+  });
 }
 const mint = () => 'ks_' + crypto.randomBytes(24).toString('base64url');
 
@@ -1267,6 +1283,7 @@ test('in-memory spend checks do not read disk on the request path, stream lines 
     assert.match(html, /unreadable/);
     assert.ok(!html.includes(badDir), 'status page never exposes absolute log path');
   } finally {
+    badSrv.closeAllConnections?.();
     await new Promise((r) => badSrv.close(r));
   }
 
@@ -1274,11 +1291,13 @@ test('in-memory spend checks do not read disk on the request path, stream lines 
   const cfgPath = path.join(badDir, 'config.json');
   fs.writeFileSync(cfgPath, JSON.stringify(badCfg), { mode: 0o600 });
   const cliEnv = isolatedEnv(badDir, { KEYSMITH_CONFIG: cfgPath });
-  const statusRun = spawnSync(process.execPath, [CLI_PATH, 'status'], { env: cliEnv, encoding: 'utf8' });
+  const [statusRun, doctorRun] = await Promise.all([
+    runCliAsync(['status'], cliEnv),
+    runCliAsync(['doctor'], cliEnv),
+  ]);
   assert.equal(statusRun.status, 0, statusRun.stderr);
   assert.match(statusRun.stdout, /usage\s*:\s*UNREADABLE/);
 
-  const doctorRun = spawnSync(process.execPath, [CLI_PATH, 'doctor'], { env: cliEnv, encoding: 'utf8' });
   assert.equal(doctorRun.status, 0, doctorRun.stderr);
   assert.match(doctorRun.stdout, /usage log\s+unreadable/);
 });
