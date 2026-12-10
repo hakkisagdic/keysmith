@@ -22,23 +22,24 @@ import { fingerprint } from './redact.js';
  * still cannot take a key that is denied `claude-api` there.
  *
  * An entry may also carry a daily cap (`"perDay": 300`, counted per local calendar day), a
- * rolling 60-second limit (`"perMinute": 30`), a per-key concurrent metered-POST limit
- * (`"parallel": 4`, 1..256), an ISO expiry date or date-time (`"expires":
- * "2027-01-31"` or `"2027-01-31T00:00:00Z"`, where a date alone means `00:00` UTC), and a
- * suspend switch (`"disabled": true`, refusing requests with 403 without deleting the key). None
- * of these are part of the scope: a key with limits and no lists is still unscoped, and
+ * daily token cap (`"tokensPerDay": 200000`), a rolling 60-second limit (`"perMinute": 30`), a
+ * per-key concurrent metered-POST limit (`"parallel": 4`, 1..256), a monthly metered USD budget
+ * (`"usdPerMonth": 25.00`, > 0, up to 2 decimals, max 100000), an ISO expiry date or date-time
+ * (`"expires": "2027-01-31"` or `"2027-01-31T00:00:00Z"`, where a date alone means `00:00` UTC),
+ * and a suspend switch (`"disabled": true`, refusing requests with 403 without deleting the key).
+ * None of these are part of the scope: a key with limits and no lists is still unscoped, and
  * `key scope --clear` leaves them where they are.
  *
  * Fails closed: an entry with a field keysmith does not know (`"alow"` would otherwise read as
- * "no allow list"), a list that is not a list of patterns, a cap or limit that is not a whole
- * number of requests, a malformed `expires` or non-boolean `disabled`, or the same key twice with
+ * "no allow list"), a list that is not a list of patterns, a cap or limit that is not valid,
+ * a malformed `expires` or non-boolean `disabled`, or the same key twice with
  * two different scopes, caps, limits, expiries or disabled states, leaves that key reaching
  * nothing until the config is fixed — and says so in `doctor`, on the status page and in
  * `keysmith key list`. Nothing here ever puts a key in a message: a key is named by its
  * fingerprint.
  */
 
-const ENTRY_FIELDS = new Set(['key', 'keyHash', 'label', 'allow', 'deny', 'perDay', 'tokensPerDay', 'perMinute', 'parallel', 'expires', 'disabled', 'admin']);
+const ENTRY_FIELDS = new Set(['key', 'keyHash', 'label', 'allow', 'deny', 'perDay', 'tokensPerDay', 'perMinute', 'parallel', 'usdPerMonth', 'expires', 'disabled', 'admin']);
 
 /** A key string out of an `auth.keys` entry, or null. */
 export function keyOf(entry) {
@@ -142,13 +143,14 @@ function patternList(value, field) {
 export function compileScope(entry) {
   if (typeof entry === 'string') return null;
   for (const field of Object.keys(entry)) {
-    if (!ENTRY_FIELDS.has(field)) throw new Error(`unknown field "${field}" (a key entry has key, keyHash, label, allow, deny, perDay, tokensPerDay, perMinute, parallel, expires, disabled, admin)`);
+    if (!ENTRY_FIELDS.has(field)) throw new Error(`unknown field "${field}" (a key entry has key, keyHash, label, allow, deny, perDay, tokensPerDay, perMinute, parallel, usdPerMonth, expires, disabled, admin)`);
   }
   if (entry.label != null && typeof entry.label !== 'string') throw new Error('"label" must be a string');
   perDayOf(entry);
   tokensPerDayOf(entry);
   perMinuteOf(entry);
   parallelOf(entry);
+  usdPerMonthOf(entry);
   expiresOf(entry);
   disabledOf(entry);
   adminOf(entry);
@@ -227,6 +229,39 @@ export function describeParallel(parallel) {
   return parallel == null ? '' : `parallel ${parallel}`;
 }
 
+function fmtUsdAmount(n) {
+  const v = Number(n) || 0;
+  const fixed6 = v.toFixed(6).replace(/0+$/, '');
+  const [, dec = ''] = fixed6.split('.');
+  return `$${dec.length <= 2 ? v.toFixed(2) : fixed6}`;
+}
+
+/**
+ * The monthly USD budget an `auth.keys` entry carries: a number > 0 with at most 2 decimals,
+ * up to 100000, or null for none. Throws on anything else so parseKeys fails closed.
+ */
+export function usdPerMonthOf(entry) {
+  if (!entry || typeof entry !== 'object' || entry.usdPerMonth === undefined) return null;
+  const n = entry.usdPerMonth;
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0 || n > 100_000) {
+    throw new Error(`"usdPerMonth" must be a positive number up to 100000 with at most 2 decimals, e.g. 25.00 (got ${JSON.stringify(n)})`);
+  }
+  const cents = Math.round(n * 100);
+  if (cents < 1 || cents > 10_000_000 || Math.abs(n * 100 - cents) > 1e-7) {
+    throw new Error(`"usdPerMonth" must have at most 2 decimal places, e.g. 25.00 (got ${JSON.stringify(n)})`);
+  }
+  return cents / 100;
+}
+
+/** One line for a monthly USD budget: `$25.00/month` or `$4.20 / $25.00/month`, or '' for none. */
+export function describeUsdPerMonth(usdPerMonth, monthSpend = undefined) {
+  if (usdPerMonth == null) return '';
+  const capStr = `$${Number(usdPerMonth).toFixed(2)}/month`;
+  if (monthSpend === undefined) return capStr;
+  if (monthSpend == null || monthSpend.error || monthSpend.spent == null) return `unreadable / ${capStr}`;
+  return `${fmtUsdAmount(monthSpend.spent)} / ${capStr}`;
+}
+
 const ISO_EXPIRES_RE = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|[+-](\d{2}):(\d{2}))?)?$/;
 
 /**
@@ -292,7 +327,7 @@ export function adminOf(entry) {
 
 /**
  * `auth.keys` as the gateway uses it:
- * `{ entries: [{ key, keyHash, hashed, label, fp, scope, perDay, tokensPerDay, perMinute, parallel, expires, disabled, admin }], issues }`.
+ * `{ entries: [{ key, keyHash, hashed, label, fp, scope, perDay, tokensPerDay, perMinute, parallel, usdPerMonth, expires, disabled, admin }], issues }`.
  * An entry with no usable key is left out (and named in `issues`); one whose scope or limits cannot
  * be read stays in — it authenticates, so its client hears a 403 that says why, not a 401 — with
  * a scope that reaches nothing.
@@ -319,6 +354,7 @@ export function parseKeys(list) {
     let tokensPerDay = null;
     let perMinute = null;
     let parallel = null;
+    let usdPerMonth = null;
     let expires = null;
     let disabled = false;
     let admin = false;
@@ -332,6 +368,7 @@ export function parseKeys(list) {
       tokensPerDay = tokensPerDayOf(item);
       perMinute = perMinuteOf(item);
       parallel = parallelOf(item);
+      usdPerMonth = usdPerMonthOf(item);
       expires = expiresOf(item);
       disabled = disabledOf(item);
       admin = adminOf(item);
@@ -342,7 +379,7 @@ export function parseKeys(list) {
     if (scope && typeof scope === 'object') {
       Object.defineProperty(scope, '_fp', { value: fp, enumerable: false, configurable: true });
     }
-    entries.push({ key: key || null, keyHash: keyHash || null, hashed, label, fp, scope, perDay, tokensPerDay, perMinute, parallel, expires, disabled, admin });
+    entries.push({ key: key || null, keyHash: keyHash || null, hashed, label, fp, scope, perDay, tokensPerDay, perMinute, parallel, usdPerMonth, expires, disabled, admin });
   }
   // The same key twice: the gateway would match the first entry, and a hand edit that adds an
   // unscoped (or uncapped) copy above a scoped (or capped) one would quietly widen it. Two
@@ -359,10 +396,11 @@ export function parseKeys(list) {
     const tcaps = new Set(same.map((e) => e.tokensPerDay));
     const rpms = new Set(same.map((e) => e.perMinute));
     const parallels = new Set(same.map((e) => e.parallel));
+    const usdCaps = new Set(same.map((e) => e.usdPerMonth));
     const expiries = new Set(same.map((e) => e.expires));
     const disableds = new Set(same.map((e) => e.disabled));
     const admins = new Set(same.map((e) => e.admin));
-    if (scopes.size < 2 && caps.size < 2 && tcaps.size < 2 && rpms.size < 2 && parallels.size < 2 && expiries.size < 2 && disableds.size < 2 && admins.size < 2) continue;
+    if (scopes.size < 2 && caps.size < 2 && tcaps.size < 2 && rpms.size < 2 && parallels.size < 2 && usdCaps.size < 2 && expiries.size < 2 && disableds.size < 2 && admins.size < 2) continue;
     const what =
       scopes.size > 1
         ? 'different scopes'
@@ -374,13 +412,16 @@ export function parseKeys(list) {
               ? 'different per-minute limits'
               : parallels.size > 1
                 ? 'different parallel limits'
-                : expiries.size > 1
-                  ? 'different expiry dates'
-                  : disableds.size > 1
-                    ? 'different disabled states'
-                    : 'different admin flags';
+                : usdCaps.size > 1
+                  ? 'different monthly USD caps'
+                  : expiries.size > 1
+                    ? 'different expiry dates'
+                    : disableds.size > 1
+                      ? 'different disabled states'
+                      : 'different admin flags';
     for (const e of same) {
       e.scope = NOTHING(`listed ${same.length} times with ${what}`);
+      e.usdPerMonth = null;
       e.disabled = false;
       e.admin = false;
       e.expires = null;

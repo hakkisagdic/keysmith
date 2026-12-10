@@ -27,7 +27,7 @@ import { DailyQuota, MinuteLimiter, overCapMessage, overMinuteMessage, overToken
 import { requestEffort } from './effort.js';
 import { checkCreditGuard } from './credit-guard.js';
 import { creditGuardLines, creditGuardRows, recentSkips, skipLines } from './failover-report.js';
-import { TAIL_RING_MAX, RECENT_STATUSES, computeCost, credentialAccount, entryFilter, parseFilterNumber, parseSpendCaps, parseSpendWindow, parseTag } from './usage.js';
+import { TAIL_RING_MAX, RECENT_STATUSES, computeCost, credentialAccount, entryFilter, fmtUsd, parseFilterNumber, parseSpendCaps, parseSpendWindow, parseTag } from './usage.js';
 import { formatPrometheus, PROMETHEUS_CONTENT_TYPE } from './metrics.js';
 import { cachePlanScope, checkPromptCache } from './prompt-cache.js';
 import { applySecretGuard, findSecrets, guardConfig } from './secret-guard.js';
@@ -339,6 +339,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
   const minute = new MinuteLimiter({ now });
   const refusalGate = new Map(); // `${fp}:${reason}` -> last logged refusal timestamp (ms)
   if (authOn) quota.seed(usage);
+  if (authOn && usage && keys.some((k) => k.usdPerMonth != null)) usage.seedSpend?.({ log });
   // Exact and optional semantic response cache (src/response-cache.js). Off unless cache.enabled is true.
   // A bad value is logged and the cache stays off — same answer doctor prints.
   const cacheResolved = resolveCacheConfig(cfg?.cache);
@@ -541,7 +542,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
           models,
           usage,
           usageFilter: uFilter,
-          spend: visibleSpend(usage, cfg, gateway, scope, viewer.entry),
+          spend: visibleSpend(usage, cfg, gateway, scope, viewer.entry, authOn ? keys : []),
           usageErrors: usage?.readErrors?.() || [],
           startedAt,
           loadErrors: visibleEntries(gateway.loadErrors, (id) => gateway.adapterVisible(id, scope)),
@@ -555,6 +556,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
                 tokensPerDay: viewer.entry.tokensPerDay ?? null,
                 perMinute: viewer.entry.perMinute ?? null,
                 parallel: viewer.entry.parallel ?? null,
+                usdPerMonth: viewer.entry.usdPerMonth ?? null,
+                ...(viewer.entry.usdPerMonth != null && usage?.keyMonthSpend ? { monthSpend: usage.keyMonthSpend(viewer.entry.fp) } : {}),
                 expires: viewer.entry.expires ?? null,
                 disabled: Boolean(viewer.entry.disabled),
                 expired: isKeyExpired(viewer.entry.expires, nowMs),
@@ -570,6 +573,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
                 tokensPerDay: k.tokensPerDay ?? null,
                 perMinute: k.perMinute ?? null,
                 parallel: k.parallel ?? null,
+                usdPerMonth: k.usdPerMonth ?? null,
+                ...(k.usdPerMonth != null && usage?.keyMonthSpend ? { monthSpend: usage.keyMonthSpend(k.fp) } : {}),
                 expires: k.expires ?? null,
                 disabled: Boolean(k.disabled),
                 expired: isKeyExpired(k.expires, nowMs),
@@ -743,7 +748,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
         } catch (err) {
           throw new LlmError(err.message, { status: 400, type: 'invalid_request_error' });
         }
-        const spend = visibleSpend(usage, cfg, gateway, scope, who);
+        const spend = visibleSpend(usage, cfg, gateway, scope, who, authOn ? keys : []);
         const daily = authOn ? (usage?.dailySummary?.(keys, { who, quota, now: now() }) || []) : [];
         const entries = n ? usage.tail(n, entriesFilter) : null;
         return json(res, 200, {
@@ -784,11 +789,14 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
         const body = formatPrometheus(report || { groups: [] }, { windowHours: hours });
         return send(res, 200, { 'content-type': PROMETHEUS_CONTENT_TYPE }, body);
       }
-      if (route === '/v1/chat/completions' && req.method === 'POST') return await handleChat(req, res, gateway, { usage: stamped, log, caller, holdMs, keepaliveMs, scope, holdSpend, guard: secretGuardMode, responseCache, semanticCache, structuredOutput: structuredResolved, now });
-      if (route === '/v1/messages' && req.method === 'POST') return await handleAnthropic(req, res, gateway, { usage: stamped, log, caller, holdMs, keepaliveMs, scope, holdSpend, guard: secretGuardMode });
+      const reserveBudget = who.fp && who.usdPerMonth != null
+        ? (opts) => reserveKeySpend({ who, route, req, res, stamped, scope, holdSpend, ...opts })
+        : null;
+      if (route === '/v1/chat/completions' && req.method === 'POST') return await handleChat(req, res, gateway, { usage: stamped, log, caller, holdMs, keepaliveMs, scope, holdSpend, reserveBudget, guard: secretGuardMode, responseCache, semanticCache, structuredOutput: structuredResolved, now });
+      if (route === '/v1/messages' && req.method === 'POST') return await handleAnthropic(req, res, gateway, { usage: stamped, log, caller, holdMs, keepaliveMs, scope, holdSpend, reserveBudget, guard: secretGuardMode });
       if (route === '/v1/messages/count_tokens' && req.method === 'POST') return await handleCountTokens(req, res, gateway, { usage: stamped, scope, guard: secretGuardMode });
-      if (route === '/v1/responses' && req.method === 'POST') return await handleResponses(req, res, gateway, { usage: stamped, log, caller, holdMs, keepaliveMs, scope, responseStore, idempotencyStore, holdSpend, guard: secretGuardMode, structuredOutput: structuredResolved });
-      if (route === '/v1/embeddings' && req.method === 'POST') return await handleEmbeddings(req, res, gateway, { usage: stamped, scope, holdSpend, guard: secretGuardMode });
+      if (route === '/v1/responses' && req.method === 'POST') return await handleResponses(req, res, gateway, { usage: stamped, log, caller, holdMs, keepaliveMs, scope, responseStore, idempotencyStore, holdSpend, reserveBudget, guard: secretGuardMode, structuredOutput: structuredResolved });
+      if (route === '/v1/embeddings' && req.method === 'POST') return await handleEmbeddings(req, res, gateway, { usage: stamped, scope, holdSpend, reserveBudget, guard: secretGuardMode });
       if ((route === '/v1/systemone' || route === '/v1/decisions') && req.method === 'POST') return await handleDecision(req, res, gateway, { usage: stamped, scope, route });
       if (route === '/v1/keysmith/decision/models' && req.method === 'GET') return await handleDecisionModels(req, res, gateway, { scope, url });
       return json(res, 404, errorBody(`no route for ${req.method}`, faceName === 'messages' ? 'not_found_error' : 'invalid_request_error', 404, null, faceName));
@@ -835,7 +843,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
           ...(e?.upstreamId || meta?.upstreamId ? { upstreamId: e?.upstreamId || meta.upstreamId } : {}),
           ...errorMarks(e, meta),
         });
-      } else if (meteredRequest && !meta && who?.fp) {
+      } else if (meteredRequest && !meta && who?.fp && !e?._keyBudgetRefused) {
         usage?.noteUnloggedFailure?.(who.fp, now(), {
           label: who.label,
           route,
@@ -892,12 +900,82 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
     if (isKeyExpired(who.expires, now())) throw new LlmError('key expired', { status: 401, type: 'authentication_error' });
   }
 
+  function unadmitMeter(fp) {
+    if (!fp) return;
+    minute.unadmit(fp);
+    const cur = quota.counts.get(fp) || 0;
+    if (cur > 0) quota.counts.set(fp, cur - 1);
+    usage?.unnoteDaily?.(fp, now());
+  }
+
+  function overKeyBudgetMessage(capped) {
+    if (capped.error) {
+      return `this key's monthly budget of ${fmtUsd(capped.cap)} cannot be checked because the usage log is unreadable (${capped.error}) (resets ${capped.resetAt})`;
+    }
+    return `this key's monthly budget of ${fmtUsd(capped.cap)} is spent (resets ${capped.resetAt})`;
+  }
+
+  function refuseKeyBudget(who, capped, route, stamped, req, res = null, { undoMeter = false } = {}) {
+    if (undoMeter) unadmitMeter(who.fp);
+    if (res?._keysmith) res._keysmith.done = true;
+    const message = overKeyBudgetMessage(capped);
+    if (firstInMinute(who.fp, 'usdPerMonth')) {
+      log(`key fp:${who.fp}${who.label ? ` (${who.label})` : ''} reached its monthly budget of ${fmtUsd(capped.cap)}: refused until ${capped.resetAt}`);
+      recordLimitedRow(stamped, route, req, message, 'rate_limit_error', 429, 'usdPerMonth');
+    }
+    const e = new LlmError(message, { status: 429, type: 'rate_limit_error' });
+    e.retryAfter = capped.retryAfter;
+    e._keyBudgetRefused = true;
+    throw e;
+  }
+
+  function estimateKeySpend({ scope, requested, chain = null, adapter = null, upstreamModel = '', estArgs = null, tools = null, tokens = null }) {
+    if (!usage?.estimateSpendUsd) return 0;
+    let legAdapter = adapter;
+    let legModel = upstreamModel;
+    if (!legAdapter) {
+      let resolved = chain;
+      if (!resolved && requested) {
+        try {
+          resolved = gateway.resolve(requested, { scope });
+        } catch {
+          resolved = null;
+        }
+      }
+      const leg = resolved?.[0];
+      if (!leg?.adapter) return 0;
+      legAdapter = leg.adapter;
+      legModel = leg.model || '';
+    }
+    const estTokens = tokens || (typeof gateway.estimateTokens === 'function'
+      ? gateway.estimateTokens(legAdapter, legModel, estArgs || {}, tools)
+      : { inputTokens: 1, outputTokens: 256 });
+    const upModel = typeof legAdapter.upstreamModel === 'function' ? legAdapter.upstreamModel(legModel) : legModel;
+    return usage.estimateSpendUsd(legAdapter, {
+      model: legModel,
+      upstreamModel: upModel,
+      inputTokens: estTokens.inputTokens,
+      outputTokens: estTokens.outputTokens,
+    });
+  }
+
+  function reserveKeySpend({ who, route, req, res, stamped, scope, holdSpend, requested = '', chain = null, adapter = null, upstreamModel = '', estArgs = null, tools = null, tokens = null }) {
+    if (!who?.fp || who.usdPerMonth == null || !usage?.checkKeySpendCap) return;
+    const est = estimateKeySpend({ scope, requested, chain, adapter, upstreamModel, estArgs, tools, tokens });
+    const capped = usage.checkKeySpendCap(who.fp, who.usdPerMonth, { extraUsd: est });
+    if (capped) refuseKeyBudget(who, capped, route, stamped, req, res, { undoMeter: true });
+    if (est > 0 && typeof usage.reserveKeySpend === 'function' && typeof holdSpend === 'function') {
+      holdSpend(usage.reserveKeySpend(who.fp, est));
+    }
+  }
+
   /**
    * Check and count one metered request of the key `who` came with, in strict order:
-   * disabled (403), expired (401), parallel (429, metered POSTs only), perMinute (429),
-   * tokensPerDay (429), then perDay (429). A refused request counts toward neither limit.
-   * Disabled, expired, parallel and perMinute write one `limited` usage row and one log line per
-   * key per minute; `perDay` writes one on the day's first refusal.
+   * disabled (403), expired (401), parallel (429, metered POSTs only), usdPerMonth (429, metered
+   * POSTs only), perMinute (429), tokensPerDay (429), then perDay (429). A refused request counts
+   * toward no daily/minute limit. Disabled, expired, parallel, usdPerMonth and perMinute write one
+   * `limited` usage row and one log line per key per minute; `perDay` writes one on the day's first
+   * refusal.
    */
   function meter(who, route, stamped, req = null, { meteredPost = false } = {}) {
     if (!who.fp) return; // auth off: there is no key to count against
@@ -929,6 +1007,10 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
         e.retryAfter = 1;
         throw e;
       }
+    }
+    if (meteredPost && who.usdPerMonth != null && usage?.checkKeySpendCap) {
+      const capped = usage.checkKeySpendCap(who.fp, who.usdPerMonth);
+      if (capped) refuseKeyBudget(who, capped, route, stamped, req, null);
     }
     const m = minute.admit(who.fp, who.perMinute ?? null);
     if (!m.ok) {
@@ -1220,14 +1302,19 @@ function visibleLimits(cfg, gateway, scope) {
   return { ...raw, spend };
 }
 
-/** Monthly spend caps visible to a caller (`scope` null: all; scoped: only adapters/accounts it can reach). */
-function visibleSpend(usage, cfg, gateway, scope, who = null) {
+/** Monthly spend caps visible to a caller (`scope` null: all; scoped: only adapters/accounts it can reach + own key budget). */
+function visibleSpend(usage, cfg, gateway, scope, who = null, keys = []) {
   const callerKey = scope && who?.fp ? `fp:${who.fp}` : null;
   const raw = usage?.spendSummary?.(cfg?.limits?.spend, { adapters: cfg?.adapters, callerKey }) || [];
-  if (!scope) return raw;
-  const visibleAdapters = reachableAdapters(cfg, gateway, scope);
-  const visibleAccounts = reachableAccounts(cfg, gateway, scope);
-  return raw.filter((s) => (s.kind === 'adapter' ? visibleAdapters.has(s.target) : visibleAccounts.has(s.target)));
+  const adapterRows = !scope
+    ? raw
+    : (() => {
+        const visibleAdapters = reachableAdapters(cfg, gateway, scope);
+        const visibleAccounts = reachableAccounts(cfg, gateway, scope);
+        return raw.filter((s) => (s.kind === 'adapter' ? visibleAdapters.has(s.target) : visibleAccounts.has(s.target)));
+      })();
+  const keyRows = usage?.keySpendSummary?.(keys, { who: scope ? who : null }) || [];
+  return [...adapterRows, ...keyRows];
 }
 
 function cookieFrom(req, name) {
@@ -1390,7 +1477,7 @@ function usageFromCachedCompletion(payload) {
   };
 }
 
-async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs = STREAM_HOLD_MS, keepaliveMs = KEEPALIVE_MS, scope = null, holdSpend = null, guard = 'off', responseCache = null, semanticCache = null, structuredOutput = null, now = null }) {
+async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs = STREAM_HOLD_MS, keepaliveMs = KEEPALIVE_MS, scope = null, holdSpend = null, reserveBudget = null, guard = 'off', responseCache = null, semanticCache = null, structuredOutput = null, now = null }) {
   const body = guardRequestBody(await readJson(req), { guard, req, res, route: '/v1/chat/completions', gateway, scope, usage });
   const messages = openaiMessages(body);
   if (!messages.length) throw new LlmError('messages is empty', { status: 400 });
@@ -1504,6 +1591,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
         return;
       }
     }
+    reserveBudget?.({ requested, chain, estArgs: { messages, maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens }, tools });
     const { text, reasoning, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, leg, upstreamId, structured, failedLegs, virtual: vRoute } = await gateway.collect({ model: requested, messages, session: publicId, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens, temperature: body.temperature, includeReasoning: !!body.include_reasoning, scope, tools, effort, harnessId: upstreamHarness, trace, holdSpend, ...(structuredSpec ? { structured: structuredSpec } : {}), onVirtual, onSkip: meta.onSkip });
     if (vRoute) onVirtual(vRoute);
     if (relayed) {
@@ -1541,6 +1629,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
     return;
   }
 
+  reserveBudget?.({ requested, chain, estArgs: { messages, maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens }, tools });
   const events = await held(gateway.complete({ model: requested, messages, session: publicId, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens, temperature: body.temperature, includeReasoning: !!body.include_reasoning, scope, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
   if (meta.virtual?.chosen && !res.headersSent) res.setHeader('x-keysmith-route', meta.virtual.chosen);
   if (res.headersSent) {
@@ -1630,7 +1719,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
   });
 }
 
-async function handleAnthropic(req, res, gateway, { usage, log, caller = '', holdMs = STREAM_HOLD_MS, keepaliveMs = KEEPALIVE_MS, scope = null, holdSpend = null, guard = 'off' }) {
+async function handleAnthropic(req, res, gateway, { usage, log, caller = '', holdMs = STREAM_HOLD_MS, keepaliveMs = KEEPALIVE_MS, scope = null, holdSpend = null, reserveBudget = null, guard = 'off' }) {
   const body = guardRequestBody(await readJson(req), { guard, req, res, route: '/v1/messages', gateway, scope, usage });
   const messages = anthropicMessages(body);
   if (!messages.length) throw new LlmError('messages is empty', { status: 400 });
@@ -1673,6 +1762,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
     if (v?.skipped?.length) meta.skipped = v.skipped;
   };
   // The Messages API defaults to a single JSON reply; SSE only when asked.
+  reserveBudget?.({ requested, estArgs: { messages, maxTokens: body.max_tokens }, tools });
   if (!stream) {
     const { text, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, leg, upstreamId, failedLegs, virtual: vRoute } = await gateway.collect({ model: requested, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, scope, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
     if (vRoute) onVirtual(vRoute);
@@ -1843,7 +1933,7 @@ async function handleCountTokens(req, res, gateway, { usage, scope = null, guard
   throw lastError || new LlmError(`no anthropic-wire leg of ${requested} answered count_tokens`, { status: 502, type: 'upstream_error' });
 }
 
-async function handleResponses(req, res, gateway, { usage, log, caller = '', holdMs = STREAM_HOLD_MS, keepaliveMs = KEEPALIVE_MS, scope = null, responseStore = null, idempotencyStore = null, holdSpend = null, guard = 'off', structuredOutput = null }) {
+async function handleResponses(req, res, gateway, { usage, log, caller = '', holdMs = STREAM_HOLD_MS, keepaliveMs = KEEPALIVE_MS, scope = null, responseStore = null, idempotencyStore = null, holdSpend = null, reserveBudget = null, guard = 'off', structuredOutput = null }) {
   const body = guardRequestBody(await readJson(req), { guard, req, res, route: '/v1/responses', gateway, scope, usage });
   const trace = extractW3cTrace(req, res);
 
@@ -1926,6 +2016,12 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
       idempotencyStore.set(caller, idemKey, { hash: idemHash, response: respObj, session: sid || null, status: 200 });
     }
   };
+
+  reserveBudget?.({
+    requested: requestedModel,
+    estArgs: { messages, maxTokens: effectiveBody.max_tokens, maxOutputTokens: effectiveBody.max_output_tokens },
+    tools: offered ? { spec: responsesToolSpec(effectiveBody), messages: responsesToolMessages(effectiveBody) } : null,
+  });
 
   if (offered) {
     return await responsesWithTools(req, res, gateway, effectiveBody, {
@@ -2142,7 +2238,7 @@ function noResponsesToolCalls() {
   return new LlmError('this answer is a tool call, and the request offered no tools', { status: 502 });
 }
 
-async function handleEmbeddings(req, res, gateway, { usage, scope = null, holdSpend = null, guard = 'off' } = {}) {
+async function handleEmbeddings(req, res, gateway, { usage, scope = null, holdSpend = null, reserveBudget = null, guard = 'off' } = {}) {
   const body = guardRequestBody(await readJson(req), { guard, req, res, route: '/v1/embeddings', gateway, scope, usage });
   const t0 = Date.now();
   const meta = track(res, body.model, false, t0, '/v1/embeddings');
@@ -2165,6 +2261,7 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, holdSp
   const tokens = typeof gateway.estimateTokens === 'function'
     ? gateway.estimateTokens(adapter, upstreamModel, { input: body.input, maxTokens: 0 })
     : { inputTokens: 16, outputTokens: 0 };
+  reserveBudget?.({ adapter, upstreamModel, tokens });
   const releaseSpend = gateway.reserveSpend(adapter, upstreamModel, scope, tokens);
   if (typeof holdSpend === 'function') holdSpend(releaseSpend);
   let r;
@@ -3214,7 +3311,7 @@ function isDirectLoopback(req) {
  * `perDay` its daily cap (null: none).
  */
 function identify(req, entries, url, authOn, cfg = null) {
-  if (!authOn) return { caller: '', fp: null, label: null, scope: null, perDay: null, tokensPerDay: null, perMinute: null, parallel: null, expires: null, disabled: false };
+  if (!authOn) return { caller: '', fp: null, label: null, scope: null, perDay: null, tokensPerDay: null, perMinute: null, parallel: null, usdPerMonth: null, expires: null, disabled: false };
   let entry = headerEntry(req, entries);
   if (!entry && req.headers.authorization === undefined && req.headers['x-api-key'] === undefined) {
     const queryAllowed = cfg?.auth?.allowQueryApiKey === true || cfg?.auth?.queryKey === true;
@@ -3236,6 +3333,7 @@ function identify(req, entries, url, authOn, cfg = null) {
     tokensPerDay: entry.tokensPerDay ?? null,
     perMinute: entry.perMinute ?? null,
     parallel: entry.parallel ?? null,
+    usdPerMonth: entry.usdPerMonth ?? null,
     expires: entry.expires ?? null,
     disabled: Boolean(entry.disabled),
   };

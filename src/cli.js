@@ -72,12 +72,12 @@ function helpText() {
   keysmith source list               the profiles, which are attached, and what to know about each
                                      take that adapter, its catalogue row and discovery entry out again
   keysmith key <add|list> [--reveal] client-facing API keys; --reveal prints them in full, to a terminal only
-  keysmith key add <label> [--allow p,…] [--deny p,…] [--per-day N] [--tokens-per-day N] [--per-minute N] [--parallel N] [--expires <date>] [--disable] [--admin] [--out <file>]
+  keysmith key add <label> [--allow p,…] [--deny p,…] [--per-day N] [--tokens-per-day N] [--per-minute N] [--parallel N] [--usd-per-month N] [--expires <date>] [--disable] [--admin] [--out <file>]
                                      a labelled key with a scope and limits; --out writes the key to a new 0600 file
                                      (--force replaces that file; --allow-unknown saves a pattern that names nothing yet)
-  keysmith key scope fp:<8 hex> [--allow p,…] [--deny p,…] [--clear] [--per-day N|--no-per-day] [--tokens-per-day N|--no-tokens-per-day] [--per-minute N|--no-per-minute] [--parallel N|--no-parallel] [--expires <date>|--no-expires] [--disable|--enable]
+  keysmith key scope fp:<8 hex> [--allow p,…] [--deny p,…] [--clear] [--per-day N|--no-per-day] [--tokens-per-day N|--no-tokens-per-day] [--per-minute N|--no-per-minute] [--parallel N|--no-parallel] [--usd-per-month N|--no-usd-per-month] [--expires <date>|--no-expires] [--disable|--enable]
                                      what an existing key may reach (p: claude-api, 'agy/*', alias:argon),
-                                     its daily, per-minute and parallel caps, its ISO expiry, and whether it is disabled
+                                     its daily, per-minute, parallel and monthly USD caps, its ISO expiry, and whether it is disabled
   keysmith key who-can <adapter>     the keys, by fingerprint, that can reach an adapter (or adapter/model, alias:<name>)
   keysmith key revoke fp:<8 hex>     revoke by the fingerprint list/logs print (never the key itself: argv is public)
                                      auth.keys changes (add, scope, caps, revoke) reload automatically on the next request
@@ -2145,8 +2145,9 @@ async function cmdUsage(flags) {
   } catch (e) {
     fail(e.message);
   }
-  const spend = usage.spendSummary(cfg?.limits?.spend, { adapters: cfg?.adapters });
-  const daily = authEnabled(cfg) ? usage.dailySummary(parseKeys(cfg?.auth?.keys || []).entries) : [];
+  const parsedKeys = authEnabled(cfg) ? parseKeys(cfg?.auth?.keys || []).entries : [];
+  const spend = [...usage.spendSummary(cfg?.limits?.spend, { adapters: cfg?.adapters }), ...usage.keySpendSummary(parsedKeys)];
+  const daily = authEnabled(cfg) ? usage.dailySummary(parsedKeys) : [];
   const limits = readRateLimits();
   const tailEntries = () => usage.tail(Number(flags.tail), entriesFilter);
   if (format === 'json') {
@@ -2183,8 +2184,8 @@ async function cmdUsage(flags) {
 
 const KEY_USAGE = [
   'usage: keysmith key list [--reveal]',
-  '       keysmith key add [<label>] [--allow <patterns>] [--deny <patterns>] [--per-day <N>] [--tokens-per-day <N>] [--per-minute <N> | --no-per-minute] [--parallel <N> | --no-parallel] [--expires <date> | --no-expires] [--disable | --enable] [--hash] [--admin] [--out <file> [--force]] [--allow-unknown] [--reveal]',
-  '       keysmith key scope fp:<8 hex> [--allow <patterns>] [--deny <patterns>] [--no-allow] [--no-deny] [--clear] [--label <name>] [--allow-unknown] [--per-day <N> | --no-per-day] [--tokens-per-day <N> | --no-tokens-per-day] [--per-minute <N> | --no-per-minute] [--parallel <N> | --no-parallel] [--expires <date> | --no-expires] [--disable | --enable]',
+  '       keysmith key add [<label>] [--allow <patterns>] [--deny <patterns>] [--per-day <N>] [--tokens-per-day <N>] [--per-minute <N> | --no-per-minute] [--parallel <N> | --no-parallel] [--usd-per-month <N>] [--expires <date> | --no-expires] [--disable | --enable] [--hash] [--admin] [--out <file> [--force]] [--allow-unknown] [--reveal]',
+  '       keysmith key scope fp:<8 hex> [--allow <patterns>] [--deny <patterns>] [--no-allow] [--no-deny] [--clear] [--label <name>] [--allow-unknown] [--per-day <N> | --no-per-day] [--tokens-per-day <N> | --no-tokens-per-day] [--per-minute <N> | --no-per-minute] [--parallel <N> | --no-parallel] [--usd-per-month <N> | --no-usd-per-month] [--expires <date> | --no-expires] [--disable | --enable]',
   '       keysmith key usage fp:<8 hex> [--json]',
   '       keysmith key who-can <adapter> | <adapter/model> | alias:<name>',
   '       keysmith key revoke fp:<8 hex>',
@@ -2237,7 +2238,17 @@ async function keyList(cfg, flags) {
   ]);
   const { entries, issues } = parseKeys(cfg.auth.keys);
   const w = maxLen(entries, (e) => (e.label || '-').length, 1);
-  if (entries.length) showKeys(entries, { reveal: flags.reveal, describe: (e) => `  ${(e.label || '-').padEnd(w)}  ${describeKey(e)}` });
+  let usage = null;
+  if (entries.some((e) => e.usdPerMonth != null)) {
+    const { UsageLog } = await import('./usage.js');
+    usage = new UsageLog(undefined, { pricing: cfg?.pricing });
+  }
+  if (entries.length) {
+    showKeys(entries, {
+      reveal: flags.reveal,
+      describe: (e) => `  ${(e.label || '-').padEnd(w)}  ${describeKey(e, e.usdPerMonth != null && usage ? { monthSpend: usage.keyMonthSpend(e.fp) } : undefined)}`,
+    });
+  }
   for (const issue of issues) warn(`! ${issue}`);
   for (const w of scopeWarnings(cfg, entries)) warn(`! ${w.message}`);
   if (!authEnabled(cfg)) warn(AUTH_OFF);
@@ -2258,9 +2269,10 @@ async function keyAdd(cfg, flags) {
   if (flags.label === true) fail('--label takes a name');
   if (flags.noTokensPerDay) fail('--no-tokens-per-day is for `keysmith key scope` — a new key has no token cap unless --tokens-per-day N is given');
   if (flags.noPerDay) fail('--no-per-day is for `keysmith key scope` — a new key has no cap unless --per-day N is given');
+  if (flags.noUsdPerMonth) fail('--no-usd-per-month is for `keysmith key scope` — a new key has no monthly budget unless --usd-per-month N is given');
   const label = flags._[1] ?? flags.label;
   if (flags._.length > 2) fail(`key add takes one label, got ${flags._.length - 1} words — a list of patterns is comma-separated or a repeated flag: --allow agy,alias:argon\n${KEY_USAGE}`);
-  const [{ expand, saveConfig }, { addKey, KeyAdminError }, { authEnabled, expiresOf }] = await Promise.all([
+  const [{ expand, saveConfig }, { addKey, KeyAdminError }, { authEnabled, expiresOf, usdPerMonthOf }] = await Promise.all([
     import('./config.js'),
     import('./key-admin.js'),
     import('./keys.js'),
@@ -2271,13 +2283,14 @@ async function keyAdd(cfg, flags) {
   const tokensPerDay = tokensPerDayFlag(flags);
   const perMinute = perMinuteFlag(flags);
   const parallel = parallelFlag(flags);
+  const usdPerMonth = usdPerMonthFlag(flags, usdPerMonthOf);
   const expires = expiresFlag(flags, expiresOf);
-  checkKeyLimitFlags(flags, { perMinute, parallel, expires });
+  checkKeyLimitFlags(flags, { perMinute, parallel, usdPerMonth, expires });
   const disabled = flags.disable ? true : undefined;
   const useHash = !!flags.hash;
   let added;
   try {
-    added = addKey(cfg, { label, allow, deny, perDay, tokensPerDay, perMinute, parallel, expires, hash: useHash, disabled, admin: flags.admin ? true : undefined, allowUnknown: !!flags.allowUnknown, force: !!flags.force });
+    added = addKey(cfg, { label, allow, deny, perDay, tokensPerDay, perMinute, parallel, usdPerMonth, expires, hash: useHash, disabled, admin: flags.admin ? true : undefined, allowUnknown: !!flags.allowUnknown, force: !!flags.force });
   } catch (e) {
     if (e instanceof KeyAdminError) return fail(e.message);
     throw e;
@@ -2323,7 +2336,7 @@ async function keyScope(cfg, flags) {
   const m = String(flags._[1] ?? '').match(/^(?:fp:)?([0-9a-fA-F]{8})$/);
   if (!m || flags._.length > 2) fail(`${KEY_USAGE}\n  the fingerprint is what \`keysmith key list\` prints; the key itself is never taken on the command line`);
   const fp = m[1].toLowerCase();
-  const [{ saveConfig }, { describeKey, findKey, KeyAdminError, scopeKey }, { authEnabled, expiresOf, parseKeys }] = await Promise.all([
+  const [{ saveConfig }, { describeKey, findKey, KeyAdminError, scopeKey }, { authEnabled, expiresOf, parseKeys, usdPerMonthOf }] = await Promise.all([
     import('./config.js'),
     import('./key-admin.js'),
     import('./keys.js'),
@@ -2342,8 +2355,9 @@ async function keyScope(cfg, flags) {
   const tokensPerDay = tokensPerDayFlag(flags);
   const perMinute = perMinuteFlag(flags);
   const parallel = parallelFlag(flags);
+  const usdPerMonth = usdPerMonthFlag(flags, usdPerMonthOf);
   const expires = expiresFlag(flags, expiresOf);
-  checkKeyLimitFlags(flags, { perMinute, parallel, expires });
+  checkKeyLimitFlags(flags, { perMinute, parallel, usdPerMonth, expires });
   const changing =
     allow ||
     deny ||
@@ -2360,20 +2374,28 @@ async function keyScope(cfg, flags) {
     flags.noPerMinute ||
     parallel !== undefined ||
     flags.noParallel ||
+    usdPerMonth !== undefined ||
+    flags.noUsdPerMonth ||
     expires !== undefined ||
     flags.noExpires ||
     flags.disable ||
     flags.enable;
   if (!changing) {
     const e = parseKeys([cur]).entries[0];
-    return out(`fp:${fp}  ${e?.label || '-'}  ${e ? describeKey(e) : 'unreadable entry'}`);
+    let monthSpend;
+    if (e?.usdPerMonth != null) {
+      const { UsageLog } = await import('./usage.js');
+      monthSpend = new UsageLog(undefined, { pricing: cfg?.pricing }).keyMonthSpend(fp);
+    }
+    return out(`fp:${fp}  ${e?.label || '-'}  ${e ? describeKey(e, monthSpend !== undefined ? { monthSpend } : undefined) : 'unreadable entry'}`);
   }
   let changed;
   try {
     changed = scopeKey(cfg, fp, {
       label, noLabel: !!flags.noLabel, allow, deny, noAllow: !!flags.noAllow, noDeny: !!flags.noDeny, clear: !!flags.clear,
       perDay, noPerDay: !!flags.noPerDay, tokensPerDay, noTokensPerDay: !!flags.noTokensPerDay,
-      perMinute, noPerMinute: !!flags.noPerMinute, parallel, noParallel: !!flags.noParallel, expires, noExpires: !!flags.noExpires,
+      perMinute, noPerMinute: !!flags.noPerMinute, parallel, noParallel: !!flags.noParallel,
+      usdPerMonth, noUsdPerMonth: !!flags.noUsdPerMonth, expires, noExpires: !!flags.noExpires,
       disable: !!flags.disable, enable: !!flags.enable, allowUnknown: !!flags.allowUnknown, force: !!flags.force,
     });
   } catch (e) {
@@ -2415,7 +2437,7 @@ async function keyUsage(cfg, flags) {
   const m = String(flags._[1] ?? '').match(/^(?:fp:)?([0-9a-fA-F]{8})$/);
   if (!m || flags._.length > 2) fail(`usage: keysmith key usage fp:<8 hex> [--json]\n  the fingerprint is what \`keysmith key list\` prints; the key itself is never taken on the command line`);
   const fp = m[1].toLowerCase();
-  const [{ parseKeys }, { UsageLog }, { nextMidnight, rowTokens, startOfDay }] = await Promise.all([
+  const [{ parseKeys }, { fmtUsd, UsageLog }, { nextMidnight, rowTokens, startOfDay }] = await Promise.all([
     import('./keys.js'),
     import('./usage.js'),
     import('./quota.js'),
@@ -2427,11 +2449,12 @@ async function keyUsage(cfg, flags) {
     process.exit(2);
   }
   const t = Date.now();
+  const usage = new UsageLog(undefined, { pricing: cfg?.pricing });
   let requests = 0;
   let refused = 0;
   let tokens = 0;
   let estimated = false;
-  for (const row of new UsageLog(undefined, { pricing: cfg?.pricing }).rowsSince(startOfDay(t))) {
+  for (const row of usage.rowsSince(startOfDay(t))) {
     if (row.key !== `fp:${fp}`) continue;
     if (row.status === 'limited') {
       refused++;
@@ -2442,6 +2465,7 @@ async function keyUsage(cfg, flags) {
     tokens += r.tokens;
     if (r.estimated) estimated = true;
   }
+  const ms = e.usdPerMonth != null ? usage.keyMonthSpend(fp) : null;
   const line = {
     fp,
     label: e.label ?? null,
@@ -2452,9 +2476,11 @@ async function keyUsage(cfg, flags) {
     tokensPerDay: e.tokensPerDay ?? null,
     refused,
     resets_at: new Date(nextMidnight(t)).toISOString(),
+    ...(ms ? { usdThisMonth: ms.error ? null : ms.spent, usdPerMonth: e.usdPerMonth, month_resets_at: ms.resetAt } : {}),
   };
   if (flags.json) return out(JSON.stringify(line));
-  out(`fp:${fp}${line.label ? ` (${line.label})` : ''}: ${requests} request${requests === 1 ? '' : 's'}${line.perDay != null ? ` of ${line.perDay}` : ''}, ${tokens}${estimated ? ' (estimated)' : ''} token${tokens === 1 ? '' : 's'}${line.tokensPerDay != null ? ` of ${line.tokensPerDay}` : ''} today, ${refused} refused; resets ${line.resets_at}`);
+  const monthPart = ms ? `, ${ms.error || ms.spent == null ? 'unreadable' : fmtUsd(ms.spent)} / ${fmtUsd(e.usdPerMonth)} this month (resets ${ms.resetAt})` : '';
+  out(`fp:${fp}${line.label ? ` (${line.label})` : ''}: ${requests} request${requests === 1 ? '' : 's'}${line.perDay != null ? ` of ${line.perDay}` : ''}, ${tokens}${estimated ? ' (estimated)' : ''} token${tokens === 1 ? '' : 's'}${line.tokensPerDay != null ? ` of ${line.tokensPerDay}` : ''} today, ${refused} refused; resets ${line.resets_at}${monthPart}`);
 }
 
 /** `--per-minute N` as a whole number of requests; undefined when the flag is absent. */
@@ -2476,6 +2502,20 @@ function parallelFlag(flags) {
   return n;
 }
 
+/** `--usd-per-month N` as a positive number up to 100000 with at most 2 decimals; undefined when absent. */
+function usdPerMonthFlag(flags, usdPerMonthOf) {
+  if (flags.usdPerMonth === undefined) return undefined;
+  const raw = flags.usdPerMonth;
+  if (raw === true || typeof raw !== 'string' || !/^\d+(?:\.\d{1,2})?$/.test(raw.trim())) {
+    fail(`--usd-per-month takes a positive USD amount up to 100000 with at most 2 decimals, e.g. --usd-per-month 25.00 (got ${raw === true ? 'nothing' : JSON.stringify(String(raw))})`);
+  }
+  try {
+    return usdPerMonthOf({ usdPerMonth: Number(raw.trim()) });
+  } catch (e) {
+    fail(`--usd-per-month: ${e.message}`);
+  }
+}
+
 /** `--expires <ISO date or date-time>`; undefined when the flag is absent. */
 function expiresFlag(flags, expiresOf) {
   if (flags.expires === undefined) return undefined;
@@ -2488,10 +2528,11 @@ function expiresFlag(flags, expiresOf) {
   }
 }
 
-function checkKeyLimitFlags(flags, { perMinute, parallel, expires }) {
+function checkKeyLimitFlags(flags, { perMinute, parallel, usdPerMonth, expires }) {
   for (const [val, name] of [
     [flags.noPerMinute, '--no-per-minute'],
     [flags.noParallel, '--no-parallel'],
+    [flags.noUsdPerMonth, '--no-usd-per-month'],
     [flags.noExpires, '--no-expires'],
     [flags.disable, '--disable'],
     [flags.enable, '--enable'],
@@ -2500,6 +2541,7 @@ function checkKeyLimitFlags(flags, { perMinute, parallel, expires }) {
   }
   if (perMinute !== undefined && flags.noPerMinute) fail('--per-minute sets the per-minute limit, --no-per-minute lifts it: one of them');
   if (parallel !== undefined && flags.noParallel) fail('--parallel sets the concurrent-request cap, --no-parallel lifts it: one of them');
+  if (usdPerMonth !== undefined && flags.noUsdPerMonth) fail('--usd-per-month sets the monthly budget, --no-usd-per-month lifts it: one of them');
   if (expires !== undefined && flags.noExpires) fail('--expires sets the expiry, --no-expires clears it: one of them');
   if (flags.disable && flags.enable) fail('--disable suspends a key, --enable restores it: one of them');
 }
@@ -2705,7 +2747,7 @@ async function cmdScrubLogs(flags) {
 /** Every value a flag was given, in order, under `flags[ALL][name]`: `--allow a --allow b`. */
 const ALL = Symbol('every value of each flag');
 
-const BOOL_FLAGS = new Set(['local-only', 'no-local-only', 'allow-explicit-only', 'no-allow-explicit-only', 'probe-models', 'no-per-minute', 'no-parallel', 'no-expires', 'disable', 'enable', 'admin', 'json']);
+const BOOL_FLAGS = new Set(['local-only', 'no-local-only', 'allow-explicit-only', 'no-allow-explicit-only', 'probe-models', 'no-per-minute', 'no-parallel', 'no-usd-per-month', 'no-expires', 'disable', 'enable', 'admin', 'json']);
 
 function parseFlags(args) {
   const out = { _: [] };

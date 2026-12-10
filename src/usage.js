@@ -985,7 +985,7 @@ export function windowCapLabel(s) {
 }
 
 function emptySpendBuckets() {
-  return { byAdapter: new Map(), byAccount: new Map(), byKeyAdapter: new Map(), byKeyAccount: new Map() };
+  return { byAdapter: new Map(), byAccount: new Map(), byKey: new Map(), byKeyAdapter: new Map(), byKeyAccount: new Map() };
 }
 
 /** `usd` of metered spend onto `b`'s per-adapter, per-account and per-key maps. */
@@ -993,6 +993,7 @@ function addSpendTo(b, { adapter, account, key, usd }) {
   if (adapter) b.byAdapter.set(adapter, roundUsd((b.byAdapter.get(adapter) || 0) + usd));
   if (account) b.byAccount.set(account, roundUsd((b.byAccount.get(account) || 0) + usd));
   if (typeof key === 'string' && key) {
+    b.byKey.set(key, roundUsd((b.byKey.get(key) || 0) + usd));
     if (adapter) {
       let ka = b.byKeyAdapter.get(key);
       if (!ka) b.byKeyAdapter.set(key, (ka = new Map()));
@@ -1569,6 +1570,7 @@ export class UsageLog {
       byDay: new Map(), // YYYY-MM-DD -> emptySpendBuckets(): what a windowed cap sums
       reservedByAdapter: new Map(),
       reservedByAccount: new Map(),
+      reservedByKey: new Map(),
       adaptersSeen: new Set(),
       accountsSeen: new Set(),
       readError: null,
@@ -2024,6 +2026,16 @@ export class UsageLog {
         count: deltaRefused,
       });
     }
+    this._writeDailySidecar(state);
+  }
+
+  /** Decrement a key's live daily request count when a post-meter check (e.g. concurrent key budget) refuses it. */
+  unnoteDaily(fp, now = null) {
+    if (!fp) return;
+    const nowMs = now != null ? (now instanceof Date ? now.getTime() : Number(now)) : this._nowDate().getTime();
+    const state = this._ensureDailyState(nowMs);
+    const cur = state.counts.get(fp) || 0;
+    if (cur > 0) state.counts.set(fp, cur - 1);
     this._writeDailySidecar(state);
   }
 
@@ -2554,7 +2566,7 @@ export class UsageLog {
       if (target) {
         return roundUsd((state.byKeyAdapter.get(key)?.get(target) || 0) + (state.byKeyAccount.get(key)?.get(target) || 0));
       }
-      return 0;
+      return state.byKey.get(key) || 0;
     }
     if (adapter) return state.byAdapter.get(adapter) || 0;
     if (account) return state.byAccount.get(account) || 0;
@@ -2686,6 +2698,150 @@ export class UsageLog {
         else state.reservedByAccount.delete(account);
       }
     };
+  }
+
+  /** Estimate metered USD cost for an adapter call (0 for unpriced or subscription adapters). */
+  estimateSpendUsd(adapter, { model = null, upstreamModel = null, inputTokens = 1, outputTokens = 256 } = {}) {
+    if (!adapter || adapter.costBasis === 'subscription' || adapter.kind === 'cli') return 0;
+    const adapterId = adapter.id || adapter.adapter || null;
+    const rates = matchPrice(this.pricing, adapterId, model, { upstreamModel, anyAdapter: false });
+    if (!rates) return 0;
+    const estIn = Number.isFinite(Number(inputTokens)) && Number(inputTokens) >= 0 ? Math.max(1, Number(inputTokens)) : 1;
+    const estOut = Number.isFinite(Number(outputTokens)) && Number(outputTokens) >= 0 ? Number(outputTokens) : 256;
+    return Math.max(tokensToUsd({ input: estIn, output: estOut }, rates), 1e-6);
+  }
+
+  /**
+   * Check whether key `fp` has reached its monthly `usdPerMonth` budget (including in-flight holds).
+   * Returns null when allowed, or a refusal descriptor when spent or unreadable.
+   */
+  checkKeySpendCap(fp, cap, { extraUsd = 0, month = null } = {}) {
+    if (!fp || cap == null) return null;
+    const key = String(fp).startsWith('fp:') ? String(fp) : `fp:${fp}`;
+    const nowMs = this._nowDate().getTime();
+    const m = month || utcMonth(nowMs);
+    const resetAt = nextMonthStartUtc(m);
+    const state = this._ensureSpendMonth(m);
+    if (state.readError) {
+      return {
+        key,
+        fp: key.slice(3),
+        cap,
+        spent: null,
+        reserved: 0,
+        error: state.readError,
+        retryAfter: Math.max(1, Math.ceil(SPEND_RETRY_BACKOFF_MS / 1000)),
+        month: m,
+        resetAt,
+      };
+    }
+    const spent = state.byKey.get(key) || 0;
+    const reserved = state.reservedByKey.get(key) || 0;
+    const effective = roundUsd(spent + reserved);
+    const extra = Number(extraUsd) > 0 ? Number(extraUsd) : 0;
+    const overNow = Math.round(effective * 1e9) >= Math.round(cap * 1e9);
+    const overWithConcurrent = reserved > 0 && extra > 0 && Math.round(roundUsd(effective + extra) * 1e9) > Math.round(cap * 1e9);
+    if (overNow || overWithConcurrent) {
+      const retryAfter = Math.max(1, Math.ceil((Date.parse(resetAt) - nowMs) / 1000));
+      return { key, fp: key.slice(3), cap, spent, reserved, effective, month: m, resetAt, retryAfter };
+    }
+    return null;
+  }
+
+  /**
+   * Reserve estimated in-flight metered spend for key `fp` while a request executes.
+   * Returns an idempotent `release()` function to call in `finally`.
+   */
+  reserveKeySpend(fp, estUsd, { month = null } = {}) {
+    if (!fp || !(estUsd > 0)) return () => {};
+    const key = String(fp).startsWith('fp:') ? String(fp) : `fp:${fp}`;
+    const m = month || utcMonth(this._nowDate());
+    const state = this._ensureSpendMonth(m);
+    if (state.readError) return () => {};
+    const est = roundUsd(estUsd);
+    state.reservedByKey.set(key, roundUsd((state.reservedByKey.get(key) || 0) + est));
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = roundUsd((state.reservedByKey.get(key) || 0) - est);
+      if (next > 0) state.reservedByKey.set(key, next);
+      else state.reservedByKey.delete(key);
+    };
+  }
+
+  /** Month-to-date metered spend and active hold for a single key fingerprint. */
+  keyMonthSpend(fp, { month = null } = {}) {
+    const key = String(fp).startsWith('fp:') ? String(fp) : `fp:${fp}`;
+    const m = month || utcMonth(this._nowDate());
+    const resetAt = nextMonthStartUtc(m);
+    const state = this._ensureSpendMonth(m);
+    if (state.readError) {
+      return { spent: null, reserved: 0, month: m, resetAt, error: state.readError };
+    }
+    return {
+      spent: state.byKey.get(key) || 0,
+      reserved: state.reservedByKey.get(key) || 0,
+      month: m,
+      resetAt,
+      error: null,
+    };
+  }
+
+  /** Status of every configured per-key `usdPerMonth` budget for the current UTC month. */
+  keySpendSummary(keys = [], { who = null, month = null } = {}) {
+    if (!Array.isArray(keys) || !keys.length) return [];
+    const listed = [];
+    for (const item of keys) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      if (item.scope?.invalid) continue;
+      if (typeof item.usdPerMonth !== 'number' || !Number.isFinite(item.usdPerMonth) || item.usdPerMonth <= 0) continue;
+      const fp = typeof item.fp === 'string' && item.fp ? item.fp : typeof item.key === 'string' && item.key ? fingerprint(item.key) : null;
+      if (!fp) continue;
+      if (who?.scope && who.fp && fp !== who.fp) continue;
+      listed.push({
+        fp,
+        label: typeof item.label === 'string' && item.label ? item.label : null,
+        cap: item.usdPerMonth,
+      });
+    }
+    if (!listed.length) return [];
+    const m = month || utcMonth(this._nowDate());
+    const resetAt = nextMonthStartUtc(m);
+    const state = this._ensureSpendMonth(m);
+    return listed.map((k) => {
+      const target = k.label ? `fp:${k.fp} (${k.label})` : `fp:${k.fp}`;
+      if (state.readError) {
+        return {
+          kind: 'key',
+          target,
+          fp: k.fp,
+          ...(k.label ? { label: k.label } : {}),
+          spent: null,
+          cap: k.cap,
+          exceeded: true,
+          error: state.readError,
+          month: m,
+          resetAt,
+        };
+      }
+      const key = `fp:${k.fp}`;
+      const spent = roundUsd((state.byKey.get(key) || 0) + (state.reservedByKey.get(key) || 0));
+      const remaining = roundUsd(Math.max(0, k.cap - spent));
+      const exceeded = Math.round(spent * 1e9) >= Math.round(k.cap * 1e9);
+      return {
+        kind: 'key',
+        target,
+        fp: k.fp,
+        ...(k.label ? { label: k.label } : {}),
+        spent,
+        cap: k.cap,
+        remaining,
+        exceeded,
+        month: m,
+        resetAt,
+      };
+    });
   }
 
   /**
