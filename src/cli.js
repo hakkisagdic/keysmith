@@ -72,12 +72,12 @@ function helpText() {
   keysmith source list               the profiles, which are attached, and what to know about each
                                      take that adapter, its catalogue row and discovery entry out again
   keysmith key <add|list> [--reveal] client-facing API keys; --reveal prints them in full, to a terminal only
-  keysmith key add <label> [--allow p,…] [--deny p,…] [--per-day N] [--tokens-per-day N] [--per-minute N] [--expires <date>] [--disable] [--admin] [--out <file>]
+  keysmith key add <label> [--allow p,…] [--deny p,…] [--per-day N] [--tokens-per-day N] [--per-minute N] [--parallel N] [--expires <date>] [--disable] [--admin] [--out <file>]
                                      a labelled key with a scope and limits; --out writes the key to a new 0600 file
                                      (--force replaces that file; --allow-unknown saves a pattern that names nothing yet)
-  keysmith key scope fp:<8 hex> [--allow p,…] [--deny p,…] [--clear] [--per-day N|--no-per-day] [--tokens-per-day N|--no-tokens-per-day] [--per-minute N|--no-per-minute] [--expires <date>|--no-expires] [--disable|--enable]
+  keysmith key scope fp:<8 hex> [--allow p,…] [--deny p,…] [--clear] [--per-day N|--no-per-day] [--tokens-per-day N|--no-tokens-per-day] [--per-minute N|--no-per-minute] [--parallel N|--no-parallel] [--expires <date>|--no-expires] [--disable|--enable]
                                      what an existing key may reach (p: claude-api, 'agy/*', alias:argon),
-                                     its daily and per-minute caps, its ISO expiry, and whether it is disabled
+                                     its daily, per-minute and parallel caps, its ISO expiry, and whether it is disabled
   keysmith key who-can <adapter>     the keys, by fingerprint, that can reach an adapter (or adapter/model, alias:<name>)
   keysmith key revoke fp:<8 hex>     revoke by the fingerprint list/logs print (never the key itself: argv is public)
                                      auth.keys changes (add, scope, caps, revoke) reload automatically on the next request
@@ -2183,8 +2183,8 @@ async function cmdUsage(flags) {
 
 const KEY_USAGE = [
   'usage: keysmith key list [--reveal]',
-  '       keysmith key add [<label>] [--allow <patterns>] [--deny <patterns>] [--per-day <N>] [--tokens-per-day <N>] [--per-minute <N> | --no-per-minute] [--expires <date> | --no-expires] [--disable | --enable] [--hash] [--admin] [--out <file> [--force]] [--allow-unknown] [--reveal]',
-  '       keysmith key scope fp:<8 hex> [--allow <patterns>] [--deny <patterns>] [--no-allow] [--no-deny] [--clear] [--label <name>] [--allow-unknown] [--per-day <N> | --no-per-day] [--tokens-per-day <N> | --no-tokens-per-day] [--per-minute <N> | --no-per-minute] [--expires <date> | --no-expires] [--disable | --enable]',
+  '       keysmith key add [<label>] [--allow <patterns>] [--deny <patterns>] [--per-day <N>] [--tokens-per-day <N>] [--per-minute <N> | --no-per-minute] [--parallel <N> | --no-parallel] [--expires <date> | --no-expires] [--disable | --enable] [--hash] [--admin] [--out <file> [--force]] [--allow-unknown] [--reveal]',
+  '       keysmith key scope fp:<8 hex> [--allow <patterns>] [--deny <patterns>] [--no-allow] [--no-deny] [--clear] [--label <name>] [--allow-unknown] [--per-day <N> | --no-per-day] [--tokens-per-day <N> | --no-tokens-per-day] [--per-minute <N> | --no-per-minute] [--parallel <N> | --no-parallel] [--expires <date> | --no-expires] [--disable | --enable]',
   '       keysmith key usage fp:<8 hex> [--json]',
   '       keysmith key who-can <adapter> | <adapter/model> | alias:<name>',
   '       keysmith key revoke fp:<8 hex>',
@@ -2270,13 +2270,14 @@ async function keyAdd(cfg, flags) {
   const perDay = perDayFlag(flags);
   const tokensPerDay = tokensPerDayFlag(flags);
   const perMinute = perMinuteFlag(flags);
+  const parallel = parallelFlag(flags);
   const expires = expiresFlag(flags, expiresOf);
-  checkKeyLimitFlags(flags, { perMinute, expires });
+  checkKeyLimitFlags(flags, { perMinute, parallel, expires });
   const disabled = flags.disable ? true : undefined;
   const useHash = !!flags.hash;
   let added;
   try {
-    added = addKey(cfg, { label, allow, deny, perDay, tokensPerDay, perMinute, expires, hash: useHash, disabled, admin: flags.admin ? true : undefined, allowUnknown: !!flags.allowUnknown, force: !!flags.force });
+    added = addKey(cfg, { label, allow, deny, perDay, tokensPerDay, perMinute, parallel, expires, hash: useHash, disabled, admin: flags.admin ? true : undefined, allowUnknown: !!flags.allowUnknown, force: !!flags.force });
   } catch (e) {
     if (e instanceof KeyAdminError) return fail(e.message);
     throw e;
@@ -2340,8 +2341,9 @@ async function keyScope(cfg, flags) {
   const perDay = perDayFlag(flags);
   const tokensPerDay = tokensPerDayFlag(flags);
   const perMinute = perMinuteFlag(flags);
+  const parallel = parallelFlag(flags);
   const expires = expiresFlag(flags, expiresOf);
-  checkKeyLimitFlags(flags, { perMinute, expires });
+  checkKeyLimitFlags(flags, { perMinute, parallel, expires });
   const changing =
     allow ||
     deny ||
@@ -2356,6 +2358,8 @@ async function keyScope(cfg, flags) {
     flags.noTokensPerDay ||
     perMinute !== undefined ||
     flags.noPerMinute ||
+    parallel !== undefined ||
+    flags.noParallel ||
     expires !== undefined ||
     flags.noExpires ||
     flags.disable ||
@@ -2369,7 +2373,7 @@ async function keyScope(cfg, flags) {
     changed = scopeKey(cfg, fp, {
       label, noLabel: !!flags.noLabel, allow, deny, noAllow: !!flags.noAllow, noDeny: !!flags.noDeny, clear: !!flags.clear,
       perDay, noPerDay: !!flags.noPerDay, tokensPerDay, noTokensPerDay: !!flags.noTokensPerDay,
-      perMinute, noPerMinute: !!flags.noPerMinute, expires, noExpires: !!flags.noExpires,
+      perMinute, noPerMinute: !!flags.noPerMinute, parallel, noParallel: !!flags.noParallel, expires, noExpires: !!flags.noExpires,
       disable: !!flags.disable, enable: !!flags.enable, allowUnknown: !!flags.allowUnknown, force: !!flags.force,
     });
   } catch (e) {
@@ -2461,6 +2465,17 @@ function perMinuteFlag(flags) {
   return Number(raw);
 }
 
+/** `--parallel N` as a whole number in 1..256; undefined when the flag is absent. */
+function parallelFlag(flags) {
+  if (flags.parallel === undefined) return undefined;
+  const raw = flags.parallel;
+  const n = Number(raw);
+  if (raw === true || !/^\d+$/.test(String(raw)) || !Number.isSafeInteger(n) || n < 1 || n > 256) {
+    fail(`--parallel takes a whole number from 1 to 256, e.g. --parallel 4 (got ${raw === true ? 'nothing' : JSON.stringify(String(raw))})`);
+  }
+  return n;
+}
+
 /** `--expires <ISO date or date-time>`; undefined when the flag is absent. */
 function expiresFlag(flags, expiresOf) {
   if (flags.expires === undefined) return undefined;
@@ -2473,9 +2488,10 @@ function expiresFlag(flags, expiresOf) {
   }
 }
 
-function checkKeyLimitFlags(flags, { perMinute, expires }) {
+function checkKeyLimitFlags(flags, { perMinute, parallel, expires }) {
   for (const [val, name] of [
     [flags.noPerMinute, '--no-per-minute'],
+    [flags.noParallel, '--no-parallel'],
     [flags.noExpires, '--no-expires'],
     [flags.disable, '--disable'],
     [flags.enable, '--enable'],
@@ -2483,6 +2499,7 @@ function checkKeyLimitFlags(flags, { perMinute, expires }) {
     if (val !== undefined && val !== true) fail(`${name} takes no value`);
   }
   if (perMinute !== undefined && flags.noPerMinute) fail('--per-minute sets the per-minute limit, --no-per-minute lifts it: one of them');
+  if (parallel !== undefined && flags.noParallel) fail('--parallel sets the concurrent-request cap, --no-parallel lifts it: one of them');
   if (expires !== undefined && flags.noExpires) fail('--expires sets the expiry, --no-expires clears it: one of them');
   if (flags.disable && flags.enable) fail('--disable suspends a key, --enable restores it: one of them');
 }
@@ -2688,7 +2705,7 @@ async function cmdScrubLogs(flags) {
 /** Every value a flag was given, in order, under `flags[ALL][name]`: `--allow a --allow b`. */
 const ALL = Symbol('every value of each flag');
 
-const BOOL_FLAGS = new Set(['local-only', 'no-local-only', 'allow-explicit-only', 'no-allow-explicit-only', 'probe-models', 'no-per-minute', 'no-expires', 'disable', 'enable', 'admin', 'json']);
+const BOOL_FLAGS = new Set(['local-only', 'no-local-only', 'allow-explicit-only', 'no-allow-explicit-only', 'probe-models', 'no-per-minute', 'no-parallel', 'no-expires', 'disable', 'enable', 'admin', 'json']);
 
 function parseFlags(args) {
   const out = { _: [] };

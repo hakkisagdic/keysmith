@@ -10,7 +10,7 @@ import { newUniqueApiKey, aliasLegs } from './config.js';
 import { backupFile, writeJsonAtomic } from './config-edit.js';
 import { own as gatewayOwn } from './gateway.js';
 import {
-  compileScope, describePerDay, describePerMinute, describeScope, describeTokensPerDay, entryFp, hashKey,
+  compileScope, describeParallel, describePerDay, describePerMinute, describeScope, describeTokensPerDay, entryFp, hashKey,
   isKeyExpired, parseKeys, parsePattern, requestDecision, unnamedPatterns,
 } from './keys.js';
 
@@ -41,7 +41,7 @@ const LABEL = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/;
 /** A key entry's scope, caps, expiry and disabled state: `deny: claude-api · 300 requests/day`. */
 export function describeKey(e) {
   const exp = e.expires ? ` · ${isKeyExpired(e.expires) ? `expired (${e.expires})` : `expires ${e.expires}`}` : '';
-  return `${describeScope(e.scope)}${e.perDay != null ? ` · ${describePerDay(e.perDay)}` : ''}${e.tokensPerDay != null ? ` · ${describeTokensPerDay(e.tokensPerDay)}` : ''}${e.perMinute != null ? ` · ${describePerMinute(e.perMinute)}` : ''}${exp}${e.disabled ? ' · disabled' : ''}${e.admin ? ' · admin (panel)' : ''}${e.hashed ? ' · hashed (sha256)' : ''}`;
+  return `${describeScope(e.scope)}${e.perDay != null ? ` · ${describePerDay(e.perDay)}` : ''}${e.tokensPerDay != null ? ` · ${describeTokensPerDay(e.tokensPerDay)}` : ''}${e.perMinute != null ? ` · ${describePerMinute(e.perMinute)}` : ''}${e.parallel != null ? ` · ${describeParallel(e.parallel)}` : ''}${exp}${e.disabled ? ' · disabled' : ''}${e.admin ? ' · admin (panel)' : ''}${e.hashed ? ' · hashed (sha256)' : ''}`;
 }
 
 /** A private copy of `doc` with `auth.keys` guaranteed to be a list. */
@@ -140,7 +140,7 @@ function limitLines({ allow, perDay, tokensPerDay, perMinute, expires, disabled 
  * as it always was). Throws KeyAdminError.
  */
 export function addKey(doc, opts = {}) {
-  const { label, allow, deny, perDay, tokensPerDay, perMinute, expires, hash, disabled, admin, allowUnknown, force } = opts;
+  const { label, allow, deny, perDay, tokensPerDay, perMinute, parallel, expires, hash, disabled, admin, allowUnknown, force } = opts;
   const next = working(doc);
   const warnings = [];
   if (label !== undefined) checkLabel(next, label, null);
@@ -154,6 +154,7 @@ export function addKey(doc, opts = {}) {
     ...(perDay !== undefined ? { perDay } : {}),
     ...(tokensPerDay !== undefined ? { tokensPerDay } : {}),
     ...(perMinute !== undefined ? { perMinute } : {}),
+    ...(parallel !== undefined ? { parallel } : {}),
     ...(expires !== undefined ? { expires } : {}),
     ...(disabled ? { disabled: true } : {}),
     ...(admin ? { admin: true } : {}),
@@ -191,9 +192,9 @@ export function findKey(doc, fp) {
 
 /**
  * Change what key `fp` may reach and its limits. `changes`: label, noLabel, allow, deny, noAllow,
- * noDeny, clear, perDay, noPerDay, tokensPerDay, noTokensPerDay, perMinute, noPerMinute, expires,
- * noExpires, disable, enable, allowUnknown, force. Numbers and the normalised expiry come in
- * parsed; flag text is the caller's.
+ * noDeny, clear, perDay, noPerDay, tokensPerDay, noTokensPerDay, perMinute, noPerMinute, parallel,
+ * noParallel, expires, noExpires, disable, enable, allowUnknown, force. Numbers and the normalised
+ * expiry come in parsed; flag text is the caller's.
  */
 export function scopeKey(doc, fp, changes = {}) {
   const c = changes;
@@ -203,6 +204,7 @@ export function scopeKey(doc, fp, changes = {}) {
   const warnings = [];
   if (c.tokensPerDay !== undefined && c.noTokensPerDay) fail('--tokens-per-day sets the token cap, --no-tokens-per-day lifts it: one of them');
   if (c.perDay !== undefined && c.noPerDay) fail('--per-day sets the daily cap, --no-per-day lifts it: one of them');
+  if (c.parallel !== undefined && c.noParallel) fail('--parallel sets the concurrent-request cap, --no-parallel lifts it: one of them');
   if (c.allow && (c.noAllow || c.clear)) fail('--allow sets the allow-list, --no-allow and --clear drop it: one of them');
   if (c.deny && (c.noDeny || c.clear)) fail('--deny sets the deny-list, --no-deny and --clear drop it: one of them');
   if (c.label === true) fail('--label takes a name');
@@ -224,6 +226,8 @@ export function scopeKey(doc, fp, changes = {}) {
   if (c.tokensPerDay !== undefined) e.tokensPerDay = c.tokensPerDay;
   if (c.noPerMinute) delete e.perMinute;
   if (c.perMinute !== undefined) e.perMinute = c.perMinute;
+  if (c.noParallel) delete e.parallel;
+  if (c.parallel !== undefined) e.parallel = c.parallel;
   if (c.noExpires) delete e.expires;
   if (c.expires !== undefined) e.expires = c.expires;
   if (c.enable) delete e.disabled;

@@ -182,7 +182,7 @@ keysmith alias local-triage ollama/<yerel-model> local-router/<yerel-model> --lo
 Every leg must be an HTTP adapter whose `baseUrl` is loopback (`127.0.0.1`, `localhost`, or `::1`), with no API key configured and zero cost in the price table (CLI adapters are rejected). Note that `--local-only` checks only the **first hop** (the leg's own `baseUrl`, credentials, and pricing): a router or proxy listening on loopback can still forward requests to a remote paid provider, so known forwarding profiles (`harnessrouter`) are rejected, and treating a custom-named local router (such as `local-router`) as truly local is the user's responsibility. Adding a non-local or forwarding leg exits with code `3` and names the leg and reason; at request time, if no local leg answers, keysmith returns `503` with `local_only_no_leg` instead of falling through elsewhere. Every request on a `--local-only` alias is recorded with tag `local-only` and cost `0` (`keysmith usage --tail 20 --tag local-only`), and `keysmith route explain local-triage "<prompt>"` shows `localOnly` and any skipped legs without calling an upstream.
 
 A running gateway checks `config.json` on every request (`mtime`, `size`, `inode`) and picks up
-changes to `auth.keys` (added keys, revocations, scopes, `perDay`/`tokensPerDay`/`perMinute` caps,
+changes to `auth.keys` (added keys, revocations, scopes, `perDay`/`tokensPerDay`/`perMinute`/`parallel` caps,
 `expires`, and `disabled`), `promptCache` on running HTTP adapters, `creditGuardThreshold` on
 running Kiro adapters, `structuredOutput`, `limits.spend`, and disabling an adapter (`disabled: true`;
 re-enabling still needs a restart) automatically on the next request (`SIGHUP` forces
@@ -1125,29 +1125,36 @@ keysmith key usage fp:3f9a0c12 --json                    # one line: how much of
   An unknown fingerprint exits 2. `/v1/keysmith/usage` lists `tokens`, `tokensEstimated` and
   `tokensPerDay` per key.
 
-### Per-minute limit, expiry and disable switch
+### Per-minute limit, parallel cap, expiry and disable switch
 
 Alongside `perDay`, an `auth.keys` entry can carry a rolling 60-second request limit (`perMinute`),
-an ISO expiry (`expires`), and a suspend switch (`disabled`):
+a per-key concurrent metered-POST limit (`parallel`, `1..256`), an ISO expiry (`expires`), and a
+suspend switch (`disabled`):
 
 ```json
-{ "key": "ks_…", "label": "ci", "perMinute": 30, "expires": "2027-01-31", "disabled": false }
+{ "key": "ks_…", "label": "ci", "perMinute": 30, "parallel": 4, "expires": "2027-01-31", "disabled": false }
 ```
 
 ```bash
-keysmith key add ci --per-minute 30 --expires 2027-01-31 --out ~/.config/ci/keysmith.key
-keysmith key scope fp:3f9a0c12 --per-minute 60 --expires 2027-06-01T00:00:00Z
+keysmith key add ci --per-minute 30 --parallel 4 --expires 2027-01-31 --out ~/.config/ci/keysmith.key
+keysmith key scope fp:3f9a0c12 --per-minute 60 --parallel 8 --expires 2027-06-01T00:00:00Z
 keysmith key scope fp:3f9a0c12 --disable        # refuse every request (403) without deleting the entry
 keysmith key scope fp:3f9a0c12 --enable         # restore it
-keysmith key scope fp:3f9a0c12 --no-per-minute --no-expires
-keysmith key list                               # … 30 requests/minute · expires 2027-01-31
+keysmith key scope fp:3f9a0c12 --no-per-minute --no-parallel --no-expires
+keysmith key list                               # … 30 requests/minute · parallel 4 · expires 2027-01-31
 ```
 
 - **Order of refusals:** `disabled` (**403** `permission_error`), then `expires` (**401**
-  `authentication_error`, `"key expired"`), then `perMinute` (**429** `rate_limit_error` with
-  `retry-after` in whole seconds from 1 to 60), then `perDay` (**429** up to local midnight). A
-  refused request counts toward neither `perMinute` nor `perDay`, and messages name the limit,
-  never the key.
+  `authentication_error`, `"key expired"`), then `parallel` (**429** `rate_limit_error` with
+  `Retry-After: 1` and `"too many concurrent requests for this key (parallel=N)"` on metered POST
+  routes), then `perMinute` (**429** `rate_limit_error` with `retry-after` in whole seconds from
+  1 to 60), then `perDay` (**429** up to local midnight). A refused request counts toward neither
+  `perMinute` nor `perDay`, and messages name the limit, never the key.
+- **Per-key concurrency (`parallel`):** counts active metered POST requests per key and always
+  decrements in `finally` (including stream aborts, upstream errors, cache hits, and client
+  disconnects). Live key reloads apply the new `parallel` cap on the next request without
+  resetting in-flight counts of requests still running. WebSocket Live sessions (`/v1/live/gemini`)
+  are not counted yet.
 - **`expires` format:** requires an ISO date (`YYYY-MM-DD`) or ISO date-time
   (`2027-01-31T00:00:00Z`). A date alone is **00:00 UTC** at the start of that date (end of that
   UTC day is not assumed).
@@ -1155,12 +1162,12 @@ keysmith key list                               # … 30 requests/minute · expi
   well (403 when disabled, 401 when expired). An unscoped key viewing `/status` — and
   `keysmith usage` — sees `disabled` or `expired` next to the key's fingerprint, including keys
   that carry `perMinute`, `expires` or `disabled` without `perDay`.
-- **Disk safety and fail-closed parsing:** like `perDay`, `perMinute` counts the metered routes
-  (listing models/routes and `/status` are not counted), and only the first refusal per key per
-  minute writes a `"status": "limited"` row to `usage.jsonl` and a log line. A malformed
-  `perMinute`, `expires` (`"tomorrow"`) or `disabled` (`"yes"`), or the same key listed twice with
-  different values of any of them, leaves that key reaching nothing and names its fingerprint in
-  `keysmith doctor` and `keysmith key list`.
+- **Disk safety and fail-closed parsing:** like `perDay`, `perMinute` and `parallel` count the
+  metered routes (listing models/routes and `/status` are not counted), and only the first refusal
+  per key per minute writes a `"status": "limited"` row to `usage.jsonl` and a log line. A
+  malformed `perMinute`, `parallel` (must be an integer `1..256`), `expires` (`"tomorrow"`) or
+  `disabled` (`"yes"`), or the same key listed twice with different values of any of them, leaves
+  that key reaching nothing and names its fingerprint in `keysmith doctor` and `keysmith key list`.
 
 ### Recipe: an agent key that cannot reach claude-api
 
@@ -1587,7 +1594,7 @@ tunnels for anything you paste into a client you will not reopen. Details:
 Keep `host: "127.0.0.1"`. With auth off, `serve` refuses a null, non-string, blank, or
 non-loopback host, and `tunnel run` refuses to start (the same rule as `serve --tunnel`):
 the tunnel is public even when the gateway binds loopback. With auth off there is no key, so
-none of the per-key limits (`perMinute`, `perDay`, `tokensPerDay`, `expires`) applies, and a CLI
+none of the per-key limits (`perMinute`, `parallel`, `perDay`, `tokensPerDay`, `expires`) applies, and a CLI
 adapter is a process spawner: an unauthenticated public gateway is a denial-of-wallet machine.
 
 On macOS, `keysmith install-service` writes two LaunchAgents

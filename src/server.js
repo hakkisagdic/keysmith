@@ -363,6 +363,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
   const responseStore = createResponseStore({ now });
   const idempotencyStore = createIdempotencyStore({ now });
   let inFlight = 0;
+  const inFlightByKey = new Map(); // fp -> active metered POST count (never cleared on key reload)
   // How long a streamed answer's headers wait for its first event (see `held`).
   const holdMs = Number.isFinite(cfg.limits?.streamHoldMs) && cfg.limits.streamHoldMs >= 0 ? cfg.limits.streamHoldMs : STREAM_HOLD_MS;
   // How long an open stream may go without a byte before it gets a keepalive (faces.js); 0: never.
@@ -553,6 +554,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
                 perDay: viewer.entry.perDay ?? null,
                 tokensPerDay: viewer.entry.tokensPerDay ?? null,
                 perMinute: viewer.entry.perMinute ?? null,
+                parallel: viewer.entry.parallel ?? null,
                 expires: viewer.entry.expires ?? null,
                 disabled: Boolean(viewer.entry.disabled),
                 expired: isKeyExpired(viewer.entry.expires, nowMs),
@@ -567,6 +569,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
                 perDay: k.perDay ?? null,
                 tokensPerDay: k.tokensPerDay ?? null,
                 perMinute: k.perMinute ?? null,
+                parallel: k.parallel ?? null,
                 expires: k.expires ?? null,
                 disabled: Boolean(k.disabled),
                 expired: isKeyExpired(k.expires, nowMs),
@@ -601,8 +604,10 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
 
     let meteredRequest = false;
     let countedInFlight = false;
+    let countedKeyFp = null;
+    const isMeteredPost = req.method === 'POST' && METERED.has(route);
     try {
-      if (req.method === 'POST' && METERED.has(route)) {
+      if (isMeteredPost) {
         const rawMax = cfg?.limits?.maxConcurrent;
         const numMax = rawMax === undefined ? 32 : Number(rawMax);
         const maxConcurrent = numMax === 4 ? 32 : numMax;
@@ -621,9 +626,13 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       // A request that asks a model (or queries /v1/keysmith/usage) counts against its key's daily
       // cap before anything is read: one per client request, whatever alias, failover or retry happens under it.
       // GET /v1/keysmith/metrics reads the same window and is intentionally not in this set.
-      if ((req.method === 'POST' && METERED.has(route)) || (req.method === 'GET' && route === '/v1/keysmith/usage')) {
-        meter(who, route, stamped, req);
+      if (isMeteredPost || (req.method === 'GET' && route === '/v1/keysmith/usage')) {
+        meter(who, route, stamped, req, { meteredPost: isMeteredPost });
         meteredRequest = true;
+        if (isMeteredPost && who.fp) {
+          inFlightByKey.set(who.fp, (inFlightByKey.get(who.fp) || 0) + 1);
+          countedKeyFp = who.fp;
+        }
       } else {
         ensureKeyUsable(who);
       }
@@ -841,6 +850,11 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       return;
     } finally {
       releaseHeldSpend();
+      if (countedKeyFp !== null) {
+        const nextCount = (inFlightByKey.get(countedKeyFp) || 0) - 1;
+        if (nextCount > 0) inFlightByKey.set(countedKeyFp, nextCount);
+        else inFlightByKey.delete(countedKeyFp);
+      }
       if (countedInFlight) {
         inFlight = Math.max(0, inFlight - 1);
         if (typeof gateway.inFlight === 'number') gateway.inFlight = Math.max(0, gateway.inFlight - 1);
@@ -880,11 +894,12 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
 
   /**
    * Check and count one metered request of the key `who` came with, in strict order:
-   * disabled (403), expired (401), perMinute (429), tokensPerDay (429), then perDay (429). A refused request counts
-   * toward neither limit. Disabled, expired and perMinute write one `limited` usage row and one
-   * log line per key per minute; `perDay` writes one on the day's first refusal.
+   * disabled (403), expired (401), parallel (429, metered POSTs only), perMinute (429),
+   * tokensPerDay (429), then perDay (429). A refused request counts toward neither limit.
+   * Disabled, expired, parallel and perMinute write one `limited` usage row and one log line per
+   * key per minute; `perDay` writes one on the day's first refusal.
    */
-  function meter(who, route, stamped, req = null) {
+  function meter(who, route, stamped, req = null, { meteredPost = false } = {}) {
     if (!who.fp) return; // auth off: there is no key to count against
     if (who.disabled) {
       const message = 'key disabled';
@@ -901,6 +916,19 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
         recordLimitedRow(stamped, route, req, message, 'authentication_error', 401);
       }
       throw new LlmError(message, { status: 401, type: 'authentication_error' });
+    }
+    if (meteredPost && who.parallel != null) {
+      const active = inFlightByKey.get(who.fp) || 0;
+      if (active >= who.parallel) {
+        const message = `too many concurrent requests for this key (parallel=${who.parallel})`;
+        if (firstInMinute(who.fp, 'parallel')) {
+          log(`key fp:${who.fp}${who.label ? ` (${who.label})` : ''} reached its parallel limit of ${who.parallel}`);
+          recordLimitedRow(stamped, route, req, message, 'rate_limit_error', 429, 'parallel');
+        }
+        const e = new LlmError(message, { status: 429, type: 'rate_limit_error' });
+        e.retryAfter = 1;
+        throw e;
+      }
     }
     const m = minute.admit(who.fp, who.perMinute ?? null);
     if (!m.ok) {
@@ -3186,7 +3214,7 @@ function isDirectLoopback(req) {
  * `perDay` its daily cap (null: none).
  */
 function identify(req, entries, url, authOn, cfg = null) {
-  if (!authOn) return { caller: '', fp: null, label: null, scope: null, perDay: null, tokensPerDay: null, perMinute: null, expires: null, disabled: false };
+  if (!authOn) return { caller: '', fp: null, label: null, scope: null, perDay: null, tokensPerDay: null, perMinute: null, parallel: null, expires: null, disabled: false };
   let entry = headerEntry(req, entries);
   if (!entry && req.headers.authorization === undefined && req.headers['x-api-key'] === undefined) {
     const queryAllowed = cfg?.auth?.allowQueryApiKey === true || cfg?.auth?.queryKey === true;
@@ -3207,6 +3235,7 @@ function identify(req, entries, url, authOn, cfg = null) {
     perDay: entry.perDay ?? null,
     tokensPerDay: entry.tokensPerDay ?? null,
     perMinute: entry.perMinute ?? null,
+    parallel: entry.parallel ?? null,
     expires: entry.expires ?? null,
     disabled: Boolean(entry.disabled),
   };
