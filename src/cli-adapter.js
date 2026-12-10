@@ -1373,11 +1373,6 @@ function readVersionCache(binPath, now = Date.now()) {
   return { installed: entry.installed ?? null, statKey, expiresAt: entry.expiresAt };
 }
 
-function getCachedInstalledVersion(binPath, now = Date.now()) {
-  const hit = readVersionCache(binPath, now);
-  return hit ? hit.installed : null;
-}
-
 export function clearOpencodeVersionCache() {
   _versionCache.clear();
   _versionInFlight.clear();

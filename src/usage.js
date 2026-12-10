@@ -1019,12 +1019,6 @@ function redactDeep(v) {
   return v;
 }
 
-function percentile(sorted, q) {
-  if (!sorted.length) return 0;
-  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(q * sorted.length) - 1));
-  return Math.round(sorted[idx]);
-}
-
 export function parseBy(by) {
   if (by == null || by === '' || by === false) return ['model'];
   const raw = Array.isArray(by) ? by : [by];
