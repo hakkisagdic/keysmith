@@ -68,6 +68,7 @@ that is the interesting part.
 | `GET /.well-known/uhp`, `GET /v1/uhp` | Universal Harness Protocol (`2026-10-19`) discovery (unauthenticated) |
 | `GET /v1/harnesses` | UHP harness catalogue (`GET /v1/harnesses/:id`, `GET /v1/harnesses/:id/models`) |
 | `POST /v1/embeddings` | forwarded to HTTP adapters only |
+| `GET /v1/live/gemini?model=<id>` | Gemini Live (`BidiGenerateContent`) WebSocket relay — direct loopback only, `Authorization: Bearer` / `x-api-key`, server-side `x-goog-api-key` |
 | `GET /v1/models` | the whole catalogue, namespaced; `?refresh` re-queries |
 | `GET /v1/keysmith/routes` | adapters, aliases, limits and any unusable alias leg (`alias_warnings`) as JSON |
 | `GET /v1/keysmith/usage` | whole-log audit statistics (`?by=…&since=…&until=…`), spend caps, `?tail=N` recent entries, and recent-row filters `status`, `tag`, `key`, `model`, `min_cost`, `min_ms` (with `tail` only) |
@@ -585,6 +586,17 @@ was refused with that 400, and the same history through the adapter answered.
 `RESOURCE_EXHAUSTED` that keysmith passes on as a 429 — and the count is the key's, shared
 with anything else that uses the same key, such as a direct `google:` client. A tool loop
 spends one request per step.
+
+**Gemini Live over WebSocket.** Connect directly from loopback to
+`GET /v1/live/gemini?model=<live model id>` with `Authorization: Bearer <keysmith key>` (or
+`x-api-key`; query-string keys and forwarded `x-forwarded-for`/`cf-connecting-ip` requests are
+refused). keysmith checks the key's scope, rate/daily limits, and the model against the first
+enabled `google` HTTP source before upgrading, verifies that the first client message's
+`setup.model` matches `?model=`, opens the upstream `BidiGenerateContent` WebSocket using the
+source's `live` endpoint (`liveUrl` overridable for local tests, plain `ws://` on loopback
+only) with `x-goog-api-key` injected server-side, relays frames unchanged in both directions
+without negotiating extensions, and records one usage row per session (`bytesIn`, `bytesOut`,
+and per-turn `usageMetadata` tokens).
 
 A CLI that emits thinking (`cmd`, Claude, opencode) keeps it to itself unless the request
 says `"include_reasoning": true` — then it arrives as `delta.reasoning_content` on

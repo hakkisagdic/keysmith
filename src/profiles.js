@@ -938,6 +938,10 @@ export const HTTP_PROFILES = {
     kind: 'http',
     wire: 'openai',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    live: {
+      url: 'wss://generativelanguage.googleapis.com',
+      path: '/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent',
+    },
     apiKey: '{env:GOOGLE_API_KEY}',
     // Gemini 3 returns a thought signature with its function calls and refuses the next
     // turn without it; most OpenAI clients drop the field. See thought-signatures.js.

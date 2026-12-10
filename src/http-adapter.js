@@ -130,6 +130,22 @@ export class HttpAdapter {
       }
     }
     this.health = cfg.health ?? null;
+    this.profile = typeof cfg.profile === 'string' && cfg.profile.trim() ? cfg.profile.trim() : null;
+    if (cfg.live === false) {
+      this.live = false;
+    } else if (cfg.live == null) {
+      this.live = null;
+    } else {
+      if (typeof cfg.live !== 'object' || Array.isArray(cfg.live)) {
+        throw new Error(`adapter "${id}": live must be false or { url: "wss://...", path: "/ws/..." }`);
+      }
+      const url = validateLiveUrl(cfg.live.url, id, 'live.url');
+      if (typeof cfg.live.path !== 'string' || !cfg.live.path.startsWith('/') || /\s/.test(cfg.live.path)) {
+        throw new Error(`adapter "${id}": live.path must be a path starting with "/"`);
+      }
+      this.live = { url, path: cfg.live.path.trim() };
+    }
+    this.liveUrl = cfg.liveUrl == null ? null : validateLiveUrl(cfg.liveUrl, id, 'liveUrl');
   }
 
   /** The body with cache breakpoints (when `promptCache` is on); counts what was planned. */
@@ -1665,6 +1681,31 @@ export function pickChatRelayFields(body) {
     out.extra_body = { google: body.extra_body.google };
   }
   return out;
+}
+
+const LIVE_LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+
+function validateLiveUrl(rawUrl, id, field) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+    throw new Error(`adapter "${id}": ${field} must be a non-empty ws:// or wss:// URL`);
+  }
+  const trimmed = rawUrl.trim();
+  let u;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    throw new Error(`adapter "${id}": ${field} is not a valid URL`);
+  }
+  if (u.protocol !== 'wss:' && u.protocol !== 'ws:') {
+    throw new Error(`adapter "${id}": ${field} must use wss:// or ws://`);
+  }
+  if (u.protocol === 'ws:') {
+    const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!LIVE_LOOPBACK_HOSTS.has(host)) {
+      throw new Error(`adapter "${id}": ${field} plain ws:// is only allowed for loopback hosts (127.0.0.1, localhost, ::1)`);
+    }
+  }
+  return trimmed;
 }
 
 /**

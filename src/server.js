@@ -37,6 +37,7 @@ import { MAX_INPUT_BYTES, buildVector, cosine, lastUserText } from './semantic-v
 import { extractResponseFormatSpec, resolveStructuredConfig } from './structured-output.js';
 import { noteRateLimits, readRateLimits } from './ratelimits.js';
 import { quotaReport } from './quota-view.js';
+import { attachWsRelay } from './ws-relay.js';
 
 export function isLoopbackHost(host) {
   if (!host) return true;
@@ -388,12 +389,46 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       } catch {}
     });
   });
+  const makeStamped = (who, req, res, route, releaseHeldSpend = null) => ({
+    record: (entry) => {
+      try {
+        if (usage) {
+          const row = stamp({ ts: new Date(now()).toISOString(), ...entry }, { who, req, res, route, gateway, cfg });
+          usage.record(row);
+          // The one funnel every route's usage row goes through: what it spent counts toward its key's token cap.
+          if (who?.fp && row.status !== 'limited') {
+            const r = rowTokens(row);
+            quota.addTokens(who.fp, r.tokens, r.estimated);
+          }
+        }
+      } finally {
+        if (releaseHeldSpend) releaseHeldSpend();
+      }
+    },
+  });
+
+  const wsRelay = attachWsRelay(server, {
+    gateway,
+    cfg,
+    usage,
+    log,
+    now,
+    reloadKeys,
+    getAuth: () => ({ authOn, keys }),
+    identify,
+    isDirectLoopback,
+    meter,
+    makeStamped,
+    record,
+  });
+
   const onHup = () => reloadKeys(true);
   server.on('listening', () => process.on('SIGHUP', onHup));
   server.on('close', () => process.off('SIGHUP', onHup));
   const origClose = server.close.bind(server);
   server.close = (...args) => {
     process.off('SIGHUP', onHup);
+    wsRelay.closeAll();
     return origClose(...args);
   };
   server.reloadKeys = () => reloadKeys(true);
@@ -562,23 +597,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       }
     };
     // Every usage row this request writes says which key it came with and what its scope did.
-    const stamped = {
-      record: (entry) => {
-        try {
-          if (usage) {
-            const row = stamp({ ts: new Date(now()).toISOString(), ...entry }, { who, req, res, route, gateway, cfg });
-            usage.record(row);
-            // The one funnel every route's usage row goes through: what it spent counts toward its key's token cap.
-            if (who?.fp && row.status !== 'limited') {
-              const r = rowTokens(row);
-              quota.addTokens(who.fp, r.tokens, r.estimated);
-            }
-          }
-        } finally {
-          releaseHeldSpend();
-        }
-      },
-    };
+    const stamped = makeStamped(who, req, res, route, releaseHeldSpend);
 
     let meteredRequest = false;
     let countedInFlight = false;
@@ -2944,6 +2963,7 @@ function faceFromRoute(route, via = null) {
   if (r === '/v1/responses') return 'responses';
   if (r === '/v1/embeddings') return 'embeddings';
   if (r === '/v1/systemone' || r === '/v1/decisions') return 'decision';
+  if (r === '/v1/live/gemini' || r.startsWith('/ws/')) return 'ws';
   return null;
 }
 
