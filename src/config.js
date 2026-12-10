@@ -4,6 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fingerprint, redactKey, registerSecrets } from './redact.js';
+import { configPath, dataDir } from './paths.js';
 import { CLAUDE_PRICING } from './prices.js';
 import { checkVirtualModel, validateVirtualModels } from './virtual-models.js';
 import { CACHE_DEFAULTS } from './response-cache.js';
@@ -21,19 +22,7 @@ export { checkVirtualModel, validateVirtualModels };
  * keep in a dotfile repo *as long as* secrets stay references (see resolveSecret).
  */
 
-export function configPath() {
-  return (
-    process.env.KEYSMITH_CONFIG ||
-    path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'keysmith', 'config.json')
-  );
-}
-
-export function dataDir() {
-  // Note: the launchd plist (`src/service.js`) only sets PATH and writes to `~/.local/share/keysmith`.
-  // Running CLI commands with a custom $KEYSMITH_DATA or $XDG_DATA_HOME reads both `usage.jsonl`
-  // and `account-hmac.key` from that custom directory rather than the launchd agent's directory.
-  return process.env.KEYSMITH_DATA || path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'keysmith');
-}
+export { configPath, dataDir };
 
 export function expand(p) {
   if (typeof p !== 'string') return p;

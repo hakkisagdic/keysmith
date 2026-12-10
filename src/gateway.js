@@ -33,6 +33,9 @@ import {
   parseClassifierLabel,
   validateVirtualModels,
 } from './virtual-models.js';
+import { kindOf, own } from './util.js';
+
+export { kindOf, own };
 
 export {
   LlmError,
@@ -2763,11 +2766,6 @@ export function formatRouteExplain(explanation) {
   return formatVirtualRouteExplain(explanation);
 }
 
-/** `name` is an entry of `obj` itself, not something every object inherits (`constructor`, `toString`). */
-export function own(obj, name) {
-  return !!obj && typeof obj === 'object' && typeof name === 'string' && Object.hasOwn(obj, name);
-}
-
 /**
  * The adapter a config entry builds, built the way the gateway builds it — or the error that
  * would keep it from loading (a malformed `modelParams`, an auto-approving argv, a missing
@@ -2865,11 +2863,6 @@ export function prepareAdapter(id, raw) {
   if (cfg.apiKeyEnv && !cfg._apiKey) cfg._apiKey = process.env[cfg.apiKeyEnv] || null;
   if (cfg.kind === 'cli' && !which(cfg.bin || id)) cfg._missingBin = cfg.bin || id;
   return cfg;
-}
-
-export function kindOf(cfg) {
-  if (cfg?.kind === 'decision') return 'decision';
-  return cfg?.kind === 'cli' || cfg?.bin ? 'cli' : 'http';
 }
 
 function countPromptChars(val) {

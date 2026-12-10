@@ -292,3 +292,14 @@ export class Semaphore {
     if (next) next();
   }
 }
+
+/** `name` is an entry of `obj` itself, not something every object inherits (`constructor`, `toString`). */
+export function own(obj, name) {
+  return !!obj && typeof obj === 'object' && typeof name === 'string' && Object.hasOwn(obj, name);
+}
+
+/** Which kind of adapter an adapter config describes. */
+export function kindOf(cfg) {
+  if (cfg?.kind === 'decision') return 'decision';
+  return cfg?.kind === 'cli' || cfg?.bin ? 'cli' : 'http';
+}

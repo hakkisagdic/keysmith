@@ -1,38 +1,10 @@
 #!/usr/bin/env node
 import fs, { realpathSync } from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fingerprint, knownSecrets, redactKey, redactSecrets, registerSecrets, streamRedactor } from './redact.js';
-
-function configPath() {
-  return (
-    process.env.KEYSMITH_CONFIG ||
-    path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'keysmith', 'config.json')
-  );
-}
-
-function dataDir() {
-  return process.env.KEYSMITH_DATA || path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'keysmith');
-}
-
-function rel(p) {
-  return p.startsWith(os.homedir()) ? '~' + p.slice(os.homedir().length) : path.relative(process.cwd(), p) || '.';
-}
-
-function truncate(s, n = 160) {
-  s = redactSecrets(String(s ?? '')).replace(/\s+/g, ' ');
-  return s.length > n ? s.slice(0, n - 1) + '…' : s;
-}
-
-function own(obj, name) {
-  return !!obj && typeof obj === 'object' && typeof name === 'string' && Object.hasOwn(obj, name);
-}
-
-function kindOf(cfg) {
-  if (cfg?.kind === 'decision') return 'decision';
-  return cfg?.kind === 'cli' || cfg?.bin ? 'cli' : 'http';
-}
+import { configPath, dataDir } from './paths.js';
+import { kindOf, own, rel, truncate } from './util.js';
 
 const PKG = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 

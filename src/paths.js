@@ -1,0 +1,21 @@
+import os from 'node:os';
+import path from 'node:path';
+
+/**
+ * Where keysmith keeps its config and data. Kept in a module of its own, with only node built-ins,
+ * so the CLI can name these paths without loading config.js and what it pulls in (FAB-2047).
+ */
+
+export function configPath() {
+  return (
+    process.env.KEYSMITH_CONFIG ||
+    path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'keysmith', 'config.json')
+  );
+}
+
+export function dataDir() {
+  // Note: the launchd plist (`src/service.js`) only sets PATH and writes to `~/.local/share/keysmith`.
+  // Running CLI commands with a custom $KEYSMITH_DATA or $XDG_DATA_HOME reads both `usage.jsonl`
+  // and `account-hmac.key` from that custom directory rather than the launchd agent's directory.
+  return process.env.KEYSMITH_DATA || path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'keysmith');
+}

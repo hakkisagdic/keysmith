@@ -1,5 +1,5 @@
 /**
- * FAB-2047: src/cli.js keeps only minimal top-level imports (node:* builtins and ./redact.js)
+ * FAB-2047: src/cli.js keeps only minimal top-level imports (node:* builtins and a few light modules)
  * and dynamically imports command-specific modules on demand.
  */
 import { test } from 'node:test';
@@ -53,12 +53,27 @@ function makeSandbox(t) {
   return { run };
 }
 
-test('src/cli.js top-level static imports are limited to node:* and ./redact.js', () => {
-  const src = fs.readFileSync(CLI, 'utf8');
-  const specifiers = [...src.matchAll(/^import\s+[\s\S]*?\s+from\s+['"]([^'"]+)['"];/gm)].map((m) => m[1]);
+// The modules src/cli.js may load at start-up: each imports only node:* builtins and this list.
+const LIGHT_MODULES = ['./redact.js', './paths.js', './util.js'];
+
+function staticImports(file) {
+  const src = fs.readFileSync(file, 'utf8');
+  return [...src.matchAll(/^import\s+[\s\S]*?\s+from\s+['"]([^'"]+)['"];/gm)].map((m) => m[1]);
+}
+
+test('src/cli.js top-level static imports are limited to node:* and the light modules', () => {
+  const specifiers = staticImports(CLI);
   assert.ok(specifiers.length > 0, 'expected static imports in src/cli.js');
-  const disallowed = specifiers.filter((s) => !s.startsWith('node:') && s !== './redact.js');
+  const disallowed = specifiers.filter((s) => !s.startsWith('node:') && !LIGHT_MODULES.includes(s));
   assert.deepEqual(disallowed, [], `disallowed top-level static imports: ${disallowed.join(', ')}`);
+});
+
+test('the light modules stay light: they import only node:* and each other', () => {
+  for (const mod of LIGHT_MODULES) {
+    const file = fileURLToPath(new URL(path.posix.join('../src', mod), import.meta.url));
+    const disallowed = staticImports(file).filter((s) => !s.startsWith('node:') && !LIGHT_MODULES.includes(s));
+    assert.deepEqual(disallowed, [], `${mod} imports ${disallowed.join(', ')}`);
+  }
 });
 
 test('--help, --version, and status --help exit 0 in an isolated sandbox', (t) => {
