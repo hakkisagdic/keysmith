@@ -59,7 +59,7 @@ const UHP_VERSIONS = ['2026-10-19', '2026-09-28', '2026-09-12', '2026-08-11'];
  * what a key's daily cap counts (quota.js). Listing models or routes, the status page, and
  * `GET /v1/keysmith/metrics` are not — a scrape must not spend `perDay`.
  */
-const METERED = new Set(['/v1/chat/completions', '/v1/messages', '/v1/responses', '/v1/embeddings', '/v1/systemone', '/v1/decisions']);
+const METERED = new Set(['/v1/chat/completions', '/v1/messages', '/v1/messages/count_tokens', '/v1/responses', '/v1/embeddings', '/v1/systemone', '/v1/decisions']);
 
 export const LEGACY_MAX_CONCURRENT_WARNING =
   'limits.maxConcurrent is 4 (the legacy value written by older keysmith init and examples/config.json): treating it as 32; set any other integer in config.json (e.g. 5 or 32) to enforce an explicit limit';
@@ -758,6 +758,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       }
       if (route === '/v1/chat/completions' && req.method === 'POST') return await handleChat(req, res, gateway, { usage: stamped, log, caller, holdMs, keepaliveMs, scope, holdSpend, guard: secretGuardMode, responseCache, semanticCache, structuredOutput: structuredResolved, now });
       if (route === '/v1/messages' && req.method === 'POST') return await handleAnthropic(req, res, gateway, { usage: stamped, log, caller, holdMs, keepaliveMs, scope, holdSpend, guard: secretGuardMode });
+      if (route === '/v1/messages/count_tokens' && req.method === 'POST') return await handleCountTokens(req, res, gateway, { usage: stamped, scope, guard: secretGuardMode });
       if (route === '/v1/responses' && req.method === 'POST') return await handleResponses(req, res, gateway, { usage: stamped, log, caller, holdMs, keepaliveMs, scope, responseStore, idempotencyStore, holdSpend, guard: secretGuardMode, structuredOutput: structuredResolved });
       if (route === '/v1/embeddings' && req.method === 'POST') return await handleEmbeddings(req, res, gateway, { usage: stamped, scope, holdSpend, guard: secretGuardMode });
       if ((route === '/v1/systemone' || route === '/v1/decisions') && req.method === 'POST') return await handleDecision(req, res, gateway, { usage: stamped, scope, route });
@@ -1723,6 +1724,76 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
     ...effortMarks(ran),
   });
   void log;
+}
+
+async function handleCountTokens(req, res, gateway, { usage, scope = null, guard = 'off' } = {}) {
+  const body = guardRequestBody(await readJson(req), { guard, req, res, route: '/v1/messages/count_tokens', gateway, scope, usage });
+  if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.model !== 'string' || !body.model.trim()) {
+    throw new LlmError('missing or invalid "model" (expected non-empty string)', { status: 400, type: 'invalid_request_error' });
+  }
+  if (!Array.isArray(body.messages)) {
+    throw new LlmError('missing or invalid "messages" (expected array)', { status: 400, type: 'invalid_request_error' });
+  }
+  const harnessId = extractHarnessId(req, body);
+  const requested = resolveRequestedModel(gateway, body.model, { harnessId, backend: body.backend, scope });
+  const legs = gateway.resolve(requested, { scope });
+
+  const eligible = [];
+  const skipped = [];
+  for (const leg of legs) {
+    const adapter = leg?.adapter;
+    if (adapter?.kind === 'http' && adapter.wire === 'anthropic' && typeof adapter.rawCountTokens === 'function') {
+      eligible.push(leg);
+    } else {
+      const target = leg?.target || (leg?.model ? `${adapter?.id}/${leg.model}` : adapter?.id || 'unknown');
+      const why = adapter?.kind !== 'http' ? `${adapter?.kind || 'non-http'} adapter` : `${adapter?.wire || 'unknown'} wire`;
+      skipped.push(`${target} (${why})`);
+    }
+  }
+  if (!eligible.length) {
+    throw new LlmError(
+      `no leg of ${requested} can count tokens: count_tokens needs an HTTP source on the anthropic wire${skipped.length ? ` (skipped: ${skipped.join(', ')})` : ''}`,
+      { status: 400, type: 'invalid_request_error' },
+    );
+  }
+
+  const signal = abortSignal(req, res);
+  let lastError = null;
+  for (const { adapter, model } of eligible) {
+    try {
+      const upstream = await adapter.rawCountTokens({ ...body, model }, { beta: req.headers['anthropic-beta'], signal });
+      if (upstream.ok) {
+        const buf = Buffer.from(await upstream.arrayBuffer());
+        send(
+          res,
+          upstream.status,
+          {
+            'content-type': upstream.headers.get('content-type') || 'application/json',
+            'x-keysmith-mode': 'passthrough',
+          },
+          buf,
+        );
+        return;
+      }
+      const errText = await upstream.text().catch(() => '');
+      const err = upstreamError(adapter.id, upstream, errText, { keepStatus: true });
+      if (upstream.status >= 400 && upstream.status < 500) throw err;
+      lastError = err;
+    } catch (e) {
+      if (signal.aborted) {
+        throw new LlmError('client disconnected', { status: 499, type: 'upstream_error', provider: adapter.id });
+      }
+      if (e instanceof LlmError && e.status >= 400 && e.status < 500) throw e;
+      lastError = e instanceof LlmError
+        ? e
+        : new LlmError(`${adapter.id}: ${e?.message || String(e)}`, {
+            status: e?.name === 'TimeoutError' || e?.code === 'ETIMEDOUT' ? 504 : 502,
+            type: 'upstream_error',
+            provider: adapter.id,
+          });
+    }
+  }
+  throw lastError || new LlmError(`no anthropic-wire leg of ${requested} answered count_tokens`, { status: 502, type: 'upstream_error' });
 }
 
 async function handleResponses(req, res, gateway, { usage, log, caller = '', holdMs = STREAM_HOLD_MS, keepaliveMs = KEEPALIVE_MS, scope = null, responseStore = null, idempotencyStore = null, holdSpend = null, guard = 'off', structuredOutput = null }) {

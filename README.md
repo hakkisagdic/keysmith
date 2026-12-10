@@ -62,6 +62,7 @@ that is the interesting part.
 |---|---|
 | `POST /v1/chat/completions` | OpenAI Chat Completions, streaming and not |
 | `POST /v1/messages` | Anthropic Messages, for Claude Code and friends |
+| `POST /v1/messages/count_tokens` | Anthropic token counting, verbatim passthrough to the first `anthropic`-wire HTTP leg |
 | `POST /v1/responses` | OpenAI Responses (Codex-style `input` arrays + UHP stateful `previous_response_id`) |
 | `GET /v1/responses/:id` | UHP / Responses API stored response lookup |
 | `GET /.well-known/uhp`, `GET /v1/uhp` | Universal Harness Protocol (`2026-10-19`) discovery (unauthenticated) |

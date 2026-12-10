@@ -492,6 +492,30 @@ export class HttpAdapter {
   }
 
   /**
+   * Shared header and timeout/abort setup for Anthropic wire verbatim relays (`/messages`,
+   * `/messages/count_tokens`): sets `anthropic-version`, filters `anthropic-beta` (dropping OAuth
+   * tokens), and wires the adapter timeout alongside the caller's abort signal.
+   */
+  _anthropicRelayOpts(beta = null, signal = null) {
+    const headers = { 'content-type': 'application/json', ...this.authHeaders(), ...this.headers };
+    const named = (h) => Object.keys(headers).find((k) => k.toLowerCase() === h);
+    if (!named('anthropic-version')) headers['anthropic-version'] = '2023-06-01';
+    const betas = anthropicBetas([named('anthropic-beta') ? headers[named('anthropic-beta')] : null, beta]);
+    if (named('anthropic-beta')) delete headers[named('anthropic-beta')];
+    if (betas) headers['anthropic-beta'] = betas;
+    // The adapter's budget (a typed timeout) or the client leaving, whichever comes first.
+    const ctrl = new AbortController();
+    const timer = setTimeout(
+      () => ctrl.abort(Object.assign(new Error(`timeout after ${this.timeoutMs}ms`), { name: 'TimeoutError', code: 'ETIMEDOUT' })),
+      this.timeoutMs,
+    );
+    timer.unref?.();
+    if (signal?.aborted) ctrl.abort(signal.reason);
+    else signal?.addEventListener('abort', () => ctrl.abort(signal.reason), { once: true });
+    return { headers, signal: ctrl.signal, clear: () => clearTimeout(timer) };
+  }
+
+  /**
    * Verbatim relay on the Messages face (server.js relayMessagesLeg): a request that offers tools,
    * reaching an upstream on the anthropic wire as the client wrote it — its fields of the Messages
    * API only (pickMessagesRelayFields), the upstream's model id, this adapter's own credential.
@@ -507,27 +531,43 @@ export class HttpAdapter {
     const upstream = this.upstreamModel(body.model);
     this.assertModelAllowed(body.model, upstream);
     const allowed = pickMessagesRelayFields(body);
-    const headers = { 'content-type': 'application/json', ...this.authHeaders(), ...this.headers };
-    const named = (h) => Object.keys(headers).find((k) => k.toLowerCase() === h);
-    if (!named('anthropic-version')) headers['anthropic-version'] = '2023-06-01';
-    const betas = anthropicBetas([named('anthropic-beta') ? headers[named('anthropic-beta')] : null, beta]);
-    if (named('anthropic-beta')) delete headers[named('anthropic-beta')];
-    if (betas) headers['anthropic-beta'] = betas;
-    // The adapter's budget (a typed timeout) or the client leaving, whichever comes first.
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(Object.assign(new Error(`timeout after ${this.timeoutMs}ms`), { name: 'TimeoutError', code: 'ETIMEDOUT' })), this.timeoutMs);
-    timer.unref?.();
-    if (signal?.aborted) ctrl.abort(signal.reason);
-    else signal?.addEventListener('abort', () => ctrl.abort(signal.reason), { once: true });
+    const { headers, signal: reqSignal } = this._anthropicRelayOpts(beta, signal);
     const res = await fetch(this.route('/messages'), {
       method: 'POST',
       headers,
       // The client's own fields win over `modelParams`, as on the chat relay.
       body: JSON.stringify(this._cached({ ...this.paramsFor(upstream), ...allowed, model: upstream }, upstream)),
-      signal: ctrl.signal,
+      signal: reqSignal,
     });
     noteRateLimits(this.id, upstream, res.headers, { status: res.status });
     return res;
+  }
+
+  /**
+   * Verbatim token-counting passthrough on the Messages face (`POST /v1/messages/count_tokens`):
+   * forwards only `ANTHROPIC_COUNT_TOKENS_FIELDS` with the upstream model id and adapter credential.
+   */
+  async rawCountTokens(body, { beta = null, signal = null } = {}) {
+    if (this.wire !== 'anthropic') {
+      throw new LlmError(`adapter "${this.id}" cannot count tokens on the ${this.wire} wire`, { status: 400, provider: this.id });
+    }
+    const upstream = this.upstreamModel(body.model);
+    this.assertModelAllowed(body.model, upstream);
+    const allowed = pickCountTokensFields(body);
+    const { headers, signal: reqSignal, clear } = this._anthropicRelayOpts(beta, signal);
+    try {
+      const res = await fetch(this.route('/messages/count_tokens'), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ ...allowed, model: upstream }),
+        signal: reqSignal,
+      });
+      noteRateLimits(this.id, upstream, res.headers, { status: res.status });
+      return res;
+    } catch (e) {
+      clear();
+      throw e;
+    }
   }
 
   async *complete({
@@ -1573,6 +1613,22 @@ export function pickMessagesRelayFields(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return {};
   const out = {};
   for (const k of Object.keys(body)) if (ANTHROPIC_MESSAGES_RELAY_FIELDS.has(k)) out[k] = body[k];
+  return out;
+}
+
+const ANTHROPIC_COUNT_TOKENS_FIELDS = new Set([
+  'model',
+  'messages',
+  'system',
+  'tools',
+  'tool_choice',
+  'thinking',
+]);
+
+export function pickCountTokensFields(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return {};
+  const out = {};
+  for (const k of Object.keys(body)) if (ANTHROPIC_COUNT_TOKENS_FIELDS.has(k)) out[k] = body[k];
   return out;
 }
 

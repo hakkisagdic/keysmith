@@ -152,7 +152,7 @@ describe('error shape per face (K1-K5)', () => {
       ['GET', '/v1/messages'],
       ['DELETE', '/v1/messages'],
       ['PUT', '/v1/messages'],
-      ['POST', '/v1/messages/count_tokens'],
+      ['GET', '/v1/messages/count_tokens'],
       ['GET', '/v1/messages/batches'],
       ['POST', '/v1/messages/probe-secret-subpath'],
     ];
