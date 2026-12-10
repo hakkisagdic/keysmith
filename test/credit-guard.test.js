@@ -154,11 +154,15 @@ test('runKiroUsage: the adapter\'s binary, workspace and agent; a run past its t
       };
       return { signals, spawnImpl };
     };
+    const timeoutMs = 100;
     const killAfterMs = 100;
     let f = fake({ diesOn: 'SIGKILL' });
-    await assert.rejects(runKiroUsage({ id: 'kiro', bin: 'kiro-cli', cwd: ws }, { timeoutMs: 100, killAfterMs, spawnImpl: f.spawnImpl }), /^Error: timed out after 100 ms$/);
+    const t0 = Date.now();
+    await assert.rejects(runKiroUsage({ id: 'kiro', bin: 'kiro-cli', cwd: ws }, { timeoutMs, killAfterMs, spawnImpl: f.spawnImpl }), /^Error: timed out after 100 ms$/);
     assert.deepEqual(f.signals.map((s) => s.sig), ['SIGTERM', 'SIGKILL']);
-    assert.ok(f.signals[1].at - f.signals[0].at >= killAfterMs - 10, `SIGKILL only after killAfterMs (gap ${f.signals[1].at - f.signals[0].at} ms)`);
+    // Both timers run from the spawn, and a timer never fires early: a lower bound from t0 holds on a
+    // loaded machine. The SIGTERM-to-SIGKILL gap does not: a late SIGTERM timer shrinks it.
+    assert.ok(f.signals[1].at - t0 >= timeoutMs + killAfterMs - 10, `SIGKILL only after timeoutMs + killAfterMs (${f.signals[1].at - t0} ms)`);
     // One that outlives SIGKILL too (a grandchild holding its pipes): settled anyway, never pinned.
     f = fake({ diesOn: null });
     const tPin = Date.now();
