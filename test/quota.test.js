@@ -3,9 +3,10 @@
  * clock the test moves. A capped key gets its N requests a local day — every face, adapter and
  * alias, failures included, an alias that fails over counted once — and warns once at 80 % and
  * once at the cap by label, never by key; past it a 429 names the cap and, because local
- * midnight is hours away, carries no retry-after so a retrying client fails at once. A wait
- * short enough to keep (under `limits.fastRefusalSeconds`) still gets the header. The count
- * survives a restart (it is rebuilt from usage.jsonl) and starts again at midnight.
+ * midnight is hours away, carries no retry-after so real opencode stops after its measured
+ * retry calendar (~144 s) instead of sleeping for hours. A wait short enough to keep (under
+ * `limits.fastRefusalSeconds`) still gets the header. The count survives a restart (it is
+ * rebuilt from usage.jsonl) and starts again at midnight.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -145,17 +146,19 @@ function assertOverCap(r, { perDay, retryAfter, keys, label }, where) {
 
 const RETRYABLE = new Set([408, 409, 429, 500, 502, 503, 504]);
 /**
- * How long a retrying client (ai-sdk/opencode shape: retry on 429, honour `retry-after`, else
- * exponential backoff) would wait in total. A `retry-after` is waited out; without one it retries
- * twice and fails. A daily cap without the header is therefore under a minute, not hours.
+ * Measured on 11 Dec 2026 against real opencode 1.19.5 with a fake 429 server and the kit's
+ * opencode settings: without a retry-after opencode made 9 requests at 0, 2, 3, 5, 6, 10, 83, 103
+ * and 140 s, then gave up at 144 s. This is that record, not a retry policy written here. With a
+ * retry-after opencode waits the header out, so `retry-after: 10800` parks it for hours (the same
+ * run was still waiting at 150 s and was stopped by hand).
  */
-function retryWaitMs(r, maxRetries = 2) {
+const OPENCODE_1_19_5_TOTAL_MS = 144_000;
+
+function opencodeEndMs(r) {
   if (!RETRYABLE.has(r.status)) return 0;
   const ra = r.headers.get('retry-after');
   if (ra != null) return Math.max(0, Number(ra)) * 1000;
-  let ms = 0;
-  for (let attempt = 1; attempt <= maxRetries; attempt++) ms += 2 ** attempt * 1000;
-  return ms;
+  return OPENCODE_1_19_5_TOTAL_MS;
 }
 
 /* ------------------------------------------------------------------------- tests */
@@ -231,9 +234,9 @@ test('a key warns once at 80 % and once at its daily cap without naming it, repo
   const refused = await chat();
   assertOverCap(refused, { perDay: 5, retryAfter: null, keys: [KEY], label: 'ada' }, 'the sixth');
   assert.match(refused.text, /daily cap of 5 requests/);
-  assert.ok(retryWaitMs(refused) < 60_000, 'a client fails within a minute, not at midnight');
-  const oldHeader = { status: 429, headers: new Headers({ 'retry-after': '3600' }) };
-  assert.ok(retryWaitMs(oldHeader) > 60_000, 'the old header would have parked it for an hour');
+  assert.ok(opencodeEndMs(refused) < 180_000, 'real opencode 1.19.5 ends in 144 s, under the 3-minute bound, not at midnight');
+  const oldHeader = { status: 429, headers: new Headers({ 'retry-after': '10800' }) };
+  assert.ok(opencodeEndMs(oldHeader) > 3_600_000, 'the old retry-after would have parked it for hours');
   // Still one line each: the refusals do not warn again.
   assert.equal(gw.log.filter((l) => /80% of its daily cap/.test(l)).length, 1);
   assert.equal(gw.log.filter((l) => /is at its daily cap/.test(l)).length, 1);

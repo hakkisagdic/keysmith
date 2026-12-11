@@ -869,7 +869,13 @@ async function handleUsage(args, ctx) {
 
     // Per-key daily caps from the config and the gateway's daily sidecar, when it has run today:
     // `requests`, `cap`, the tokens and a `state` of `ok`, `near` (80 %) or `out` (at the cap).
-    const daily = usage.dailySummary(parseKeys(cfg?.auth?.keys).entries, { now: ctx?.now ?? null });
+    // The MCP report names a key by its label only: the fingerprint (`fp`/`key: fp:…`) the
+    // sidecar carries stays out of a report a client reads. The UsageLog already holds the
+    // injected clock, so `dailySummary` uses it and does not need `ctx.now` (which is a function).
+    const daily = usage.dailySummary(parseKeys(cfg?.auth?.keys).entries).map(({ fp, key, label, ...rest }) => ({
+      ...rest,
+      label: typeof label === 'string' && label ? label : '(unlabelled key)',
+    }));
 
     return scrubOutput({
       ok: true,
