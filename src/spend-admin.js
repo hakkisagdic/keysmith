@@ -44,28 +44,37 @@ function working(doc) {
 }
 
 function checkSource(doc, source) {
+  if (['__proto__', 'constructor', 'prototype'].includes(source)) fail(`"${source}" cannot be a spend source name`);
   if (typeof source !== 'string' || !source || !isObj(doc?.adapters) || !Object.hasOwn(doc.adapters, source)) {
     fail(`unknown source "${source ?? ''}" — a cap names a configured adapter.\n  adapters: ${Object.keys(doc?.adapters || {}).join(', ') || 'none'}`);
   }
 }
 
-/** Where `source`'s cap is written now: `{ holder, key }` in the `limits.spend` object, or null. */
+/** Every place `source`'s cap is written in the `limits.spend` object: `[{ holder, key, path }]`. */
 function locate(spend, source) {
+  const found = [];
   const nested = ['adapters', 'adapter', 'byAdapter'];
   for (const n of nested) {
-    if (isObj(spend[n]) && Object.hasOwn(spend[n], source)) return { holder: spend[n], key: source };
+    if (isObj(spend[n]) && Object.hasOwn(spend[n], source)) found.push({ holder: spend[n], key: source, path: `limits.spend.${n}.${source}` });
   }
   for (const k of [`adapter:${source}`, source]) {
-    if (Object.hasOwn(spend, k) && !nested.includes(k) && !['accounts', 'account', 'byAccount'].includes(k)) return { holder: spend, key: k };
+    if (Object.hasOwn(spend, k) && !nested.includes(k) && !['accounts', 'account', 'byAccount'].includes(k)) found.push({ holder: spend, key: k, path: `limits.spend.${k}` });
   }
-  return null;
+  return found;
+}
+
+/** The one place of `source`'s cap (or null); a source with several is refused, since the gateway applies all of them. */
+function locateOne(spend, source) {
+  const at = locate(spend, source);
+  if (at.length > 1) fail(`${source} has ${at.length} spend caps in the config (${at.map((p) => p.path).join(', ')}): keep one by hand first`);
+  return at[0] ?? null;
 }
 
 /** The adapter caps of `doc`: `[{ source, usd, window? }]`. */
 export function listSpend(doc) {
-  return parseSpendCaps(doc?.limits?.spend, doc?.adapters)
-    .filter((c) => c.kind === 'adapter')
-    .map((c) => ({ source: c.target, usd: c.cap, ...(c.window ? { window: c.window.invalid ? { invalid: c.window.invalid } : { since: c.window.since, until: c.window.until } } : {}) }));
+  const caps = parseSpendCaps(doc?.limits?.spend, doc?.adapters).filter((c) => c.kind === 'adapter');
+  const count = (t) => caps.filter((c) => c.target === t).length;
+  return caps.map((c) => ({ source: c.target, usd: c.cap, ...(count(c.target) > 1 ? { caps: count(c.target) } : {}), ...(c.window ? { window: c.window.invalid ? { invalid: c.window.invalid } : { since: c.window.since, until: c.window.until } } : {}) }));
 }
 
 /** The cap `source` has now, in USD, or null. */
@@ -80,7 +89,7 @@ export function setSpend(doc, source, usd) {
   const next = working(doc);
   const spend = next.limits.spend;
   const was = capOf(doc, source);
-  const at = locate(spend, source);
+  const at = locateOne(spend, source);
   const warnings = [];
   if (at) {
     const cur = at.holder[at.key];
@@ -101,7 +110,7 @@ export function clearSpend(doc, source) {
   const was = capOf(doc, source);
   const next = structuredClone(doc);
   const spend = next.limits?.spend;
-  const at = isObj(spend) ? locate(spend, source) : null;
+  const at = isObj(spend) ? locateOne(spend, source) : null;
   if (!at) return { doc: next, result: { source, usd: null, was, removed: false }, warnings: [] };
   delete at.holder[at.key];
   return { doc: next, result: { source, usd: null, was, removed: true }, warnings: [] };

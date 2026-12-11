@@ -2312,10 +2312,11 @@ async function cmdSpend(flags) {
     } catch (e) {
       return fail(`${rel(file)}: ${e.message}`);
     }
+    if (flags._.length > 1) fail(SPEND_USAGE, 2);
     const caps = listSpend(doc);
     if (!caps.length) return out('(no spend caps)');
     const w = maxLen(caps, (c) => c.source.length);
-    for (const c of caps) out(`${c.source.padEnd(w)}  ${c.usd.toFixed(2)} USD${c.window ? (c.window.invalid ? '  (invalid window)' : `  total ${c.window.since} … ${c.window.until}`) : '  per month'}`);
+    for (const c of caps) out(`${c.source.padEnd(w)}  ${c.usd.toFixed(2)} USD${c.window ? (c.window.invalid ? '  (invalid window)' : `  total ${c.window.since} … ${c.window.until}`) : '  per month'}${c.caps ? `  (${c.caps} caps: the lower one applies)` : ''}`);
     return;
   }
   const source = flags._[1];
@@ -2336,7 +2337,8 @@ async function cmdSpend(flags) {
     const { UsageLog } = await import('./usage.js');
     const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
     const row = new UsageLog(undefined, { pricing: doc?.pricing }).spendSummary(doc?.limits?.spend, { adapters: doc?.adapters }).find((s) => s.kind === 'adapter' && s.target === source);
-    if (row?.exceeded) warn(`! ${source} has already spent ${Number(row.spent).toFixed(2)} USD this month, at or over the new cap: this source stops at once (429 rate_limit_error)`);
+    if (row?.error) warn(`! the usage log for this month could not be read: the gateway refuses metered requests to ${source} until it can be read`);
+    else if (row?.exceeded) warn(`! ${source} has already spent ${Number(row.spent).toFixed(2)} USD this month, at or over the new cap: this source stops at once (429 rate_limit_error)`);
   } else {
     out(`${source}: spend cap removed (was ${result.was.toFixed(2)} USD) — this source is no longer held to a cap`);
   }

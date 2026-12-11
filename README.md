@@ -1472,7 +1472,8 @@ kilo-gateway` removes it. The source is an adapter id from the config; an unknow
 negative amount or one that is not a number exits 2 and leaves the file as it was. A change makes
 a dated `config.json.bak-…` backup (0600) first, writes the file atomically and sends SIGHUP to
 the running gateway, which also picks the file up on the next request. A window on an existing cap
-is kept: `set` changes only its amount. Lowering a cap to or under the month's spend prints a
+is kept: `set` changes only its amount. A source whose cap is written in two places of `limits.spend`
+(for example `adapters.openai` and a flat `openai`) makes `set` and `clear` exit 2: reduce it to one by hand first. Lowering a cap to or under the month's spend prints a
 warning, because that source then stops at once (HTTP `429` `rate_limit_error` with `retry-after`,
 no model call). Each change appends one line `{ ts, kind: "spend.set" | "spend.clear", adapter,
 cost_usd }` (the new cap; `null` for `clear`) to `admin.jsonl` in the data directory, apart from

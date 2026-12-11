@@ -198,3 +198,52 @@ test('K4: a source lowered under this month\'s spend is refused with 429, Retry-
     await new Promise((r) => upstream.close(r));
   }
 });
+
+test('a source with two caps: set and clear exit 2, name both places and leave the file as it was', async () => {
+  write(baseDoc({ adapters: { other: 5 }, other: 10 }));
+  const before = fs.readFileSync(cfgFile);
+  for (const args of [['spend', 'set', 'other', '100'], ['spend', 'clear', 'other']]) {
+    const res = await cli(...args);
+    assert.equal(res.status, 2, res.stderr);
+    assert.match(res.stderr, /other has 2 spend caps in the config \(limits\.spend\.adapters\.other, limits\.spend\.other\)/);
+    assert.deepEqual(fs.readFileSync(cfgFile), before);
+  }
+  assert.equal(backups().length, 0);
+});
+
+test('spend list marks a source that has two caps', async () => {
+  write(baseDoc({ adapters: { other: 5 }, other: 10 }));
+  const res = await cli('spend', 'list');
+  assert.equal(res.status, 0, res.stderr);
+  const rows = res.stdout.split('\n').filter((l) => l.startsWith('other'));
+  assert.equal(rows.length, 2);
+  for (const r of rows) assert.match(r, /\(2 caps: the lower one applies\)/);
+});
+
+test('set with an unreadable usage log warns about the log, not about 0.00 USD', async () => {
+  write(baseDoc({ adapters: { other: 50 } }));
+  fs.writeFileSync(path.join(dataDir, 'usage.jsonl'), 'this is not json\n', { mode: 0o600 });
+  const res = await cli('spend', 'set', 'other', '20');
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stderr, /the usage log for this month could not be read: the gateway refuses metered requests to other until it can be read/);
+  assert.doesNotMatch(res.stderr, /0\.00 USD/);
+});
+
+test('names that reach an object prototype are refused as a source', async () => {
+  write(baseDoc());
+  for (const name of ['__proto__', 'constructor', 'prototype']) {
+    const doc = baseDoc();
+    Object.defineProperty(doc.adapters, name, { value: doc.adapters.other, enumerable: true, configurable: true, writable: true });
+    assert.throws(() => setSpend(doc, name, 5), /cannot be a spend source name/);
+    assert.throws(() => clearSpend(doc, name), /cannot be a spend source name/);
+  }
+  const res = await cli('spend', 'set', '__proto__', '5');
+  assert.equal(res.status, 2, res.stderr);
+});
+
+test('spend list with extra arguments exits 2 with the usage text', async () => {
+  write(baseDoc({ adapters: { other: 5 } }));
+  const res = await cli('spend', 'list', 'x');
+  assert.equal(res.status, 2);
+  assert.match(res.stderr, /usage: keysmith spend list/);
+});
