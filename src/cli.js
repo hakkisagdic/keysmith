@@ -2336,8 +2336,12 @@ async function cmdSpend(flags) {
     const { UsageLog } = await import('./usage.js');
     const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
     const row = new UsageLog(undefined, { pricing: doc?.pricing }).spendSummary(doc?.limits?.spend, { adapters: doc?.adapters }).find((s) => s.kind === 'adapter' && s.target === source);
-    const win = row?.window && !row.window.invalid ? row.window : null;
-    const label = win ? `window cap ${result.usd.toFixed(2)} USD (since ${win.since} until ${win.until})` : `monthly cap ${result.usd.toFixed(2)} USD`;
+    const win = row?.window;
+    const label = !win
+      ? `monthly cap ${result.usd.toFixed(2)} USD`
+      : win.invalid
+        ? `window cap ${result.usd.toFixed(2)} USD (invalid window)`
+        : `window cap ${result.usd.toFixed(2)} USD (since ${win.since} until ${win.until})`;
     out(`${source}: ${label}${result.was != null ? ` (was ${result.was.toFixed(2)})` : ''}`);
     if (row?.windowStatus === 'invalid') warn(`! the window of this cap is not valid (${row.error}): the gateway refuses metered requests to ${source} until it is fixed`);
     else if (row?.error) warn(`! the usage log for this ${row.windowStatus ? 'window' : 'month'} could not be read: the gateway refuses metered requests to ${source} until it can be read`);

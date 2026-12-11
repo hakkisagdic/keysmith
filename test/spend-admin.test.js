@@ -300,3 +300,12 @@ test('set on a window that has not opened says window cap and does not claim spe
   assert.doesNotMatch(res.stdout, /monthly cap/);
   assert.doesNotMatch(res.stderr, /already spent/);
 });
+
+test('set on an invalid window names it instead of claiming a monthly cap', async () => {
+  write(baseDoc({ adapters: { other: { usd: 50, since: '2026-02-01', until: '2026-01-01' } } }));
+  const res = await cli('spend', 'set', 'other', '5');
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /other: window cap 5\.00 USD \(invalid window\)/);
+  assert.doesNotMatch(res.stdout, /monthly cap/);
+  assert.match(res.stderr, /the window of this cap is not valid/);
+});
