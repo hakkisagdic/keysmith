@@ -855,108 +855,41 @@ async function cmdAlias(flags) {
         .join('\n'),
     );
   }
-  if (name.includes('/') || /\s/.test(name)) fail(`alias names cannot contain "/" or spaces: "${name}"`);
-  if (FORBIDDEN_FIELDS.has(name)) fail(`"${name}" cannot be an alias name`);
-  if (own(cfg.adapters, name)) fail(`"${name}" is an adapter: an alias with that name would hide it`);
-  if (flags.allowExplicitOnly && flags.noAllowExplicitOnly) fail('choose one of --allow-explicit-only or --no-allow-explicit-only');
-  if (flags.allowExplicitOnly !== undefined && flags.allowExplicitOnly !== true) fail('--allow-explicit-only takes no value');
-  if (flags.noAllowExplicitOnly !== undefined && flags.noAllowExplicitOnly !== true) fail('--no-allow-explicit-only takes no value');
-  if (flags.localOnly && flags.noLocalOnly) fail('choose one of --local-only or --no-local-only');
-  if (flags.localOnly !== undefined && flags.localOnly !== true) fail('--local-only takes no value');
-  if (flags.noLocalOnly !== undefined && flags.noLocalOnly !== true) fail('--no-local-only takes no value');
-  const exists = own(cfg.aliases, name);
-  const current = exists ? aliasLegs(cfg, name) : [];
-
-  if (flags.delete) {
-    if (!exists) fail(`no alias named "${name}"`);
-    delete cfg.aliases[name];
-    if (cfg.aliasPolicy && own(cfg.aliasPolicy, name)) {
-      delete cfg.aliasPolicy[name];
-      if (!Object.keys(cfg.aliasPolicy).length) delete cfg.aliasPolicy;
-    }
-    saveConfig(cfg);
+  const aliasAdmin = await import('./alias-admin.js');
+  let edit;
+  try {
+    edit = aliasAdmin.applyAliasEdit(cfg, {
+      name,
+      legs,
+      prepend: flags.prepend,
+      append: flags.append,
+      drop: flags.drop,
+      delete: flags.delete,
+      allowExplicitOnly: flags.allowExplicitOnly,
+      noAllowExplicitOnly: flags.noAllowExplicitOnly,
+      localOnly: flags.localOnly,
+      noLocalOnly: flags.noLocalOnly,
+      force: flags.force,
+    });
+  } catch (e) {
+    if (e instanceof aliasAdmin.AliasAdminError) fail(e.message, e.code);
+    throw e;
+  }
+  const { chain, deleted, allowExplicitOnly, localOnly } = edit.result;
+  if (!edit.result.changed) {
+    return out(`${name.padEnd(12)} ${chain.join('  →  ')}${aliasBadges({ localOnly, allowExplicit: allowExplicitOnly })}`);
+  }
+  saveConfig(edit.doc);
+  if (deleted) {
     out(`removed alias "${name}"`);
     return await noteRestart(`removing alias "${name}"`);
   }
-
-  const effectiveAllowExplicit = flags.noAllowExplicitOnly ? false : flags.allowExplicitOnly ? true : aliasAllowsExplicitOnly(cfg, name);
-  const effectiveLocalOnly = flags.noLocalOnly ? false : flags.localOnly ? true : isLocalOnlyAlias(cfg, name);
-  const legFlags = { ...flags, _allowExplicitOnly: effectiveAllowExplicit, _localOnly: effectiveLocalOnly };
-  const edits = ['prepend', 'append', 'drop'].filter((k) => flags[k] !== undefined);
-  if (edits.length > 1 || (edits.length && legs.length)) fail('one change at a time: legs to set the chain, or one of --prepend / --append / --drop');
-  let chain;
-  if (edits.length) {
-    const op = edits[0];
-    const leg = flags[op];
-    if (typeof leg !== 'string' || !leg) fail(`--${op} takes a leg: adapter/model`);
-    if (op !== 'drop') await checkAliasLeg(cfg, leg, legFlags);
-    if (op === 'drop' && !current.includes(leg)) fail(`alias "${name}" has no leg ${leg}`);
-    const rest = current.filter((l) => l !== leg);
-    chain = op === 'prepend' ? [leg, ...rest] : op === 'append' ? [...rest, leg] : rest;
-    if (!chain.length) fail(`that would leave alias "${name}" with no legs — keysmith alias ${name} --delete removes it`);
-  } else if (legs.length) {
-    for (const leg of legs) await checkAliasLeg(cfg, leg, legFlags);
-    if (new Set(legs).size !== legs.length) fail('a leg is named twice: each one is tried once, in order');
-    chain = legs;
-  } else if (flags.allowExplicitOnly || flags.noAllowExplicitOnly || flags.localOnly || flags.noLocalOnly) {
-    if (!exists) fail(`no alias named "${name}" — keysmith alias ${name} <adapter/model> [<adapter/model>…] creates it`);
-    for (const leg of current) await checkAliasLeg(cfg, leg, legFlags);
-    chain = current;
-  } else {
-    if (!exists) fail(`no alias named "${name}" — keysmith alias ${name} <adapter/model> [<adapter/model>…] creates it`);
-    return out(`${name.padEnd(12)} ${current.join('  →  ')}${aliasBadges({ localOnly: isLocalOnlyAlias(cfg, name), allowExplicit: aliasAllowsExplicitOnly(cfg, name) })}`);
-  }
-  cfg.aliases[name] = chain;
-  if (effectiveAllowExplicit || effectiveLocalOnly) {
-    cfg.aliasPolicy = cfg.aliasPolicy || {};
-    const policy = own(cfg.aliasPolicy, name) ? { ...cfg.aliasPolicy[name] } : {};
-    if (effectiveAllowExplicit) policy.allowExplicitOnly = true;
-    else delete policy.allowExplicitOnly;
-    if (effectiveLocalOnly) policy.localOnly = true;
-    else delete policy.localOnly;
-    cfg.aliasPolicy[name] = policy;
-  } else if (cfg.aliasPolicy && own(cfg.aliasPolicy, name)) {
-    delete cfg.aliasPolicy[name].allowExplicitOnly;
-    delete cfg.aliasPolicy[name].localOnly;
-    if (!Object.keys(cfg.aliasPolicy[name]).length) delete cfg.aliasPolicy[name];
-    if (!Object.keys(cfg.aliasPolicy).length) delete cfg.aliasPolicy;
-  }
-  saveConfig(cfg);
-  out(`alias "${name}": ${chain.join('  →  ')}${aliasBadges({ localOnly: effectiveLocalOnly, allowExplicit: effectiveAllowExplicit })}`);
+  out(`alias "${name}": ${chain.join('  →  ')}${aliasBadges({ localOnly, allowExplicit: allowExplicitOnly })}`);
   // The same check doctor and the status page run, so a model the adapter does not list is
   // said now rather than discovered as a slow failover later.
-  const { gateway } = await buildGateway(cfg);
+  const { gateway } = await buildGateway(edit.doc);
   for (const p of gateway.aliasIssues[name] || []) warn(`! ${p}`);
   await noteRestart(`alias "${name}"`);
-}
-
-async function checkAliasLeg(cfg, leg, flags) {
-  if (typeof leg !== 'string' || !leg.trim() || /\s/.test(leg)) fail(`not a leg: "${leg}" — adapter/model, e.g. agy/gemini-4-argon-high`);
-  const id = legAdapter(leg);
-  if (own(cfg.aliases, leg)) fail(`${leg} is an alias: aliases cannot nest — name the adapter/model directly`);
-  if (flags._localOnly) {
-    const { checkLocalOnlyLeg } = await import('./gateway.js');
-    const chk = checkLocalOnlyLeg(cfg, leg);
-    if (!chk.ok) fail(`${leg}: ${chk.reason}`, 3);
-  }
-  const entry = own(cfg.adapters, id) ? cfg.adapters[id] : null;
-  if (!entry || typeof entry !== 'object') {
-    if (!flags.force) fail(`no adapter named "${id}" — keysmith add ${id} first (or --force to save the leg anyway)`);
-    return;
-  }
-  if (kindOf(entry) === 'decision') {
-    fail(`${leg}: adapter "${id}" is a decision adapter (${id} serves decisions, not chat completions; use /v1/decisions or /v1/systemone)`);
-  }
-  // `--force` never lets these in: a tool-capable agent in a route the gateway picks legs from
-  // on its own is exactly what the marks exist to prevent.
-  const { autoApproveFlag } = await import('./cli-adapter.js');
-  const approving = autoApproveFlag(entry);
-  if (entry.unsafeTools || approving) {
-    fail(`${leg}: adapter "${id}" can run commands and edit files (${entry.unsafeTools ? 'unsafeTools' : `its argv passes ${approving}`}), so keysmith keeps it out of every alias`);
-  }
-  if (entry.explicitOnly && !flags._allowExplicitOnly) {
-    fail(`${leg}: adapter "${id}" is explicit-only — it answers requests that name it, never an alias. Pass --allow-explicit-only on the alias (or \`keysmith set ${id} explicitOnly false\`) first if you mean it`);
-  }
 }
 
 async function cmdAdapters() {

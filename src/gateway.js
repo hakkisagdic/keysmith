@@ -1123,7 +1123,7 @@ export class Gateway {
   /**
    * Perform the virtual model routing decision for a single request (`loadGate` -> `classifier` -> tier candidates).
    */
-  async routeVirtual(requested, { messages = [], prompt = '', session = null, exclude = null, scope = null, signal = null, hasTools = false } = {}) {
+  async routeVirtual(requested, { messages = [], prompt = '', session = null, exclude = null, scope = null, signal = null, hasTools = false, offline = false } = {}) {
     if (!this.isVirtualModel(requested)) {
       throw new LlmError(`unknown virtual model "${requested}"`, { status: 404 });
     }
@@ -1142,6 +1142,13 @@ export class Gateway {
     if (gate.congested) {
       label = vspec.tierLegs.congested ? 'congested' : 'medium';
       baseReason = `congested (${gate.detail})`;
+    } else if (offline) {
+      // The panel's dry run: rules (and nothing else) label the prompt. The classifier is a model
+      // call, and an explain from the panel must never make one or write a usage row.
+      const rule = matchVirtualRule(vspec, { promptText, hasTools, hasMedia: messagesCarryMedia(messages) });
+      label = rule ? rule.label : 'medium';
+      baseReason = rule ? `rule:${rule.rule}` : 'dry-run (classifier not asked)';
+      clf = { label, reason: rule ? 'rule' : 'dry-run', rule: rule?.rule || null, cached: false, classifyMs: 0, settled: null };
     } else {
       const classifierAllowed = !scope || this.checkVirtualTarget(vspec.classifierLeg.adapterId, vspec.classifierLeg.model, scope).ok;
       const clfAdapter = classifierAllowed ? this.adapters.get(vspec.classifierLeg.adapterId) || null : null;
@@ -1254,7 +1261,7 @@ export class Gateway {
    * Dry-run a virtual model or alias routing decision (`keysmith route explain <vm|alias> "<prompt>"`)
    * without calling the target adapter/model.
    */
-  async explainRoute(requested, prompt = '', { messages = null, scope = null, session = null, signal = null, hasTools = false } = {}) {
+  async explainRoute(requested, prompt = '', { messages = null, scope = null, session = null, signal = null, hasTools = false, offline = false } = {}) {
     const t0 = Date.now();
     const msgs = Array.isArray(messages) && messages.length ? messages : [{ role: 'user', content: String(prompt || '') }];
     if (!this.isVirtualModel(requested) && own(this.cfg?.aliases, requested)) {
@@ -1342,6 +1349,7 @@ export class Gateway {
       scope,
       signal,
       hasTools,
+      offline,
     });
     // routing.respectQuota passes the same legs by here as a real request would.
     const { chain, skips: quotaSkips } = await this._quotaPass(requested, routed.chain, true);
