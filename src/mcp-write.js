@@ -35,6 +35,15 @@ const SECRET_SHAPE_RE = /^(ks_|sk[-_]|gsk_|xai-|AIza|gh[pousr]_|Bearer\s|Basic\s
 const CF_ACCOUNT_SEG_RE = /(\/accounts\/)(?!\{account\})(?!\[redacted\])[^/?#]+/gi;
 const FORBIDDEN_IDS = new Set(['__proto__', 'prototype', 'constructor']);
 
+// Same seam as mcp-read: a caller may raise the Keychain lookup timeout for a loaded machine.
+// The default stays the product's 10 s (FAB-4779).
+const DEFAULT_KEYCHAIN_TIMEOUT_MS = 10_000;
+
+function keychainTimeoutMs(ctx) {
+  const v = ctx?.keychainTimeoutMs;
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : DEFAULT_KEYCHAIN_TIMEOUT_MS;
+}
+
 let writeQueue = Promise.resolve();
 
 function withWriteLock(fn) {
@@ -253,9 +262,13 @@ function requireExistingAdapter(doc, source, extraLiterals, ctx, { httpOnly = fa
 async function withScopedKeychainAndFetch(ctx, service, account, extraLiterals, fn, { readKeyValue = false } = {}) {
   const prevSec = process.env.KEYSMITH_SECURITY_BIN;
   const prevFetch = globalThis.fetch;
+  const prevKeychainTimeout = process.env.KEYSMITH_KEYCHAIN_TIMEOUT_MS;
   let tempDir = null;
 
   try {
+    if (typeof ctx?.keychainTimeoutMs === 'number' && Number.isFinite(ctx.keychainTimeoutMs) && ctx.keychainTimeoutMs > 0) {
+      process.env.KEYSMITH_KEYCHAIN_TIMEOUT_MS = String(ctx.keychainTimeoutMs);
+    }
     if (typeof ctx?.keychainHas === 'function') {
       const exists = Boolean(await ctx.keychainHas(service, account));
       if (!exists) {
@@ -300,12 +313,12 @@ async function withScopedKeychainAndFetch(ctx, service, account, extraLiterals, 
       const bin = process.env.KEYSMITH_SECURITY_BIN || '/usr/bin/security';
       const hasRes = spawnSync(bin, ['find-generic-password', '-s', service, '-a', account], {
         stdio: 'ignore',
-        timeout: 10_000,
+        timeout: keychainTimeoutMs(ctx),
       });
       if (hasRes.status === 0) {
         const valRes = spawnSync(bin, ['find-generic-password', '-s', service, '-a', account, '-w'], {
           encoding: 'utf8',
-          timeout: 10_000,
+          timeout: keychainTimeoutMs(ctx),
         });
         const secretOut = valRes.status === 0 ? String(valRes.stdout || '').trim() : '';
         if (secretOut) {
@@ -324,6 +337,8 @@ async function withScopedKeychainAndFetch(ctx, service, account, extraLiterals, 
   } finally {
     if (prevSec === undefined) delete process.env.KEYSMITH_SECURITY_BIN;
     else process.env.KEYSMITH_SECURITY_BIN = prevSec;
+    if (prevKeychainTimeout === undefined) delete process.env.KEYSMITH_KEYCHAIN_TIMEOUT_MS;
+    else process.env.KEYSMITH_KEYCHAIN_TIMEOUT_MS = prevKeychainTimeout;
     globalThis.fetch = prevFetch;
     if (tempDir) {
       try {

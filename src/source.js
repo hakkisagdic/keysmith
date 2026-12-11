@@ -18,6 +18,20 @@ const SAFE = /^[A-Za-z0-9._:@\/-]+$/; // goes into a shell command line: no quot
 const ID = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const ACCOUNT_ID = /^[0-9a-f]{32}$/i;
 
+// A Keychain lookup should not hang the tool; 10 s stays the product default. Tests scale it
+// through KEYSMITH_KEYCHAIN_TIMEOUT_MS so a loaded machine's scheduling delay is not read as a
+// missing item (FAB-4779).
+const DEFAULT_KEYCHAIN_TIMEOUT_MS = 10_000;
+
+function keychainTimeoutMs() {
+  const raw = process.env.KEYSMITH_KEYCHAIN_TIMEOUT_MS;
+  if (raw !== undefined && raw !== '') {
+    const v = Number(raw);
+    if (Number.isFinite(v) && v > 0) return v;
+  }
+  return DEFAULT_KEYCHAIN_TIMEOUT_MS;
+}
+
 export const sourceNames = () => Object.keys(SOURCE_FACTS);
 
 /** `{account}` in a profile's baseUrl, filled; the id is not a secret, but it must look like one. */
@@ -31,7 +45,7 @@ export function fillAccount(baseUrl, accountId) {
 /** Does the Keychain hold this item? Asks for its attributes only, never its value. */
 function keychainHas(service, account) {
   const bin = process.env.KEYSMITH_SECURITY_BIN || '/usr/bin/security';
-  const r = spawnSync(bin, ['find-generic-password', '-s', service, '-a', account], { stdio: 'ignore', timeout: 10_000 });
+  const r = spawnSync(bin, ['find-generic-password', '-s', service, '-a', account], { stdio: 'ignore', timeout: keychainTimeoutMs() });
   return r.status === 0;
 }
 
@@ -104,7 +118,7 @@ async function providerModels(baseUrl, key, override) {
  */
 function keychainValue(service, account) {
   const bin = process.env.KEYSMITH_SECURITY_BIN || '/usr/bin/security';
-  const r = spawnSync(bin, ['find-generic-password', '-s', service, '-a', account, '-w'], { encoding: 'utf8', timeout: 10_000 });
+  const r = spawnSync(bin, ['find-generic-password', '-s', service, '-a', account, '-w'], { encoding: 'utf8', timeout: keychainTimeoutMs() });
   const value = r.status === 0 ? String(r.stdout || '').trim() : '';
   if (value) registerSecrets([value]);
   return value;

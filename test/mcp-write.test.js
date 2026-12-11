@@ -15,6 +15,28 @@ const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const sha = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const modeOf = (file) => fs.statSync(file).mode & 0o777;
 
+// A loaded machine can stall a Keychain lookup past its 10 s product timeout; the gate sets a
+// factor (FAB_TEST_SLOW wins, then FAB_TIMEOUT_SCALE, never below 1) and the tool scales with it
+// (FAB-4779), the same reading as test/http-adapter-timeout.test.js.
+function readScale() {
+  for (const name of ['FAB_TEST_SLOW', 'FAB_TIMEOUT_SCALE']) {
+    const raw = process.env[name];
+    if (raw === undefined || raw === '') continue;
+    const value = Number(raw);
+    if (Number.isFinite(value)) return Math.max(1, value);
+  }
+  return 1;
+}
+
+const SCALE = readScale();
+const scaled = (ms) => Math.round(ms * SCALE);
+
+function toolError(res) {
+  const content = res?.content;
+  if (!Array.isArray(content)) return '';
+  return content.map((part) => (typeof part?.text === 'string' ? part.text : '')).join(' ').trim();
+}
+
 const cleanups = [];
 after(() => {
   for (const fn of cleanups.reverse()) {
@@ -189,6 +211,7 @@ test('keysmith_source_add writes Keychain exec reference, 0600 backup/files, val
     send: (m) => replies.push(m),
     context: {
       homeDir: sb.root,
+      keychainTimeoutMs: scaled(10_000),
       keychainHas: async (svc, acct) => knownItems.has(`${svc}:${acct}`),
       keychainRead: async (svc) => (svc === 'fake-svc-groq' ? 'tok_fakeGroqResolvedKey123456' : ''),
       fetch: async (url) => {
@@ -267,7 +290,7 @@ test('keysmith_source_add writes Keychain exec reference, 0600 backup/files, val
     4,
   );
   const cfRes = replies[3].result;
-  assert.equal(cfRes.isError, undefined);
+  assert.equal(cfRes.isError, undefined, `keysmith_source_add cloudflare failed: ${toolError(cfRes)}`);
   assert.equal(cfRes.structuredContent.source, 'cf_alt');
   assert.equal(cfRes.structuredContent.modelsOnly, true);
   assert.deepEqual(cfRes.structuredContent.models, ['@cf/meta/llama-3.1-8b-instruct']);
@@ -290,12 +313,12 @@ test('keysmith_source_add writes Keychain exec reference, 0600 backup/files, val
   const preErrBaks = listBackups(sb.configFile);
 
   await callTool(server, 'keysmith_source_add', { profile: 'mistral', keyRef: 'missing-svc', models: ['mistral-small-latest'], confirm: true }, 5);
-  assert.equal(replies[4].result.isError, true);
+  assert.equal(replies[4].result.isError, true, `missing Keychain item was not rejected: ${toolError(replies[4].result)}`);
   assert.equal(JSON.stringify(replies[4]).includes('missing-svc'), false);
 
   const rawSecretInput = 'sk' + '-fakeLiteralSecretShouldNeverBeAccepted1234';
   await callTool(server, 'keysmith_source_add', { profile: 'mistral', keyRef: rawSecretInput, models: ['m'], confirm: true }, 6);
-  assert.equal(replies[5].result.isError, true);
+  assert.equal(replies[5].result.isError, true, `raw secret keyRef was not rejected: ${toolError(replies[5].result)}`);
   assert.equal(JSON.stringify(replies[5]).includes(rawSecretInput), false);
 
   await callTool(
@@ -304,7 +327,7 @@ test('keysmith_source_add writes Keychain exec reference, 0600 backup/files, val
     { profile: 'mistral', keyRef: '{exec:/usr/bin/security find-generic-password -s secret-in-ref -w}', models: ['m'], confirm: true },
     7,
   );
-  assert.equal(replies[6].result.isError, true);
+  assert.equal(replies[6].result.isError, true, `{exec:...} keyRef was not rejected: ${toolError(replies[6].result)}`);
   assert.equal(JSON.stringify(replies[6]).includes('secret-in-ref'), false);
 
   await callTool(
@@ -313,7 +336,7 @@ test('keysmith_source_add writes Keychain exec reference, 0600 backup/files, val
     { profile: 'mistral', keyRef: 'fake-svc-tr', apiKey: rawSecretInput, models: ['m'], confirm: true },
     8,
   );
-  assert.equal(replies[7].result.isError, true);
+  assert.equal(replies[7].result.isError, true, `raw apiKey parameter was not rejected: ${toolError(replies[7].result)}`);
   assert.equal(JSON.stringify(replies[7]).includes(rawSecretInput), false);
 
   assert.equal(sha(sb.configFile), preErrSha, 'error paths never modified config');
