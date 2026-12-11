@@ -157,7 +157,7 @@ export async function* cmdNdjson(lines) {
  * free tier refuses the tool-less run with a 403 that says why).
  *
  * Text is a `text` line per text part, the part whole — opencode 1.19.3 prints it once, when the
- * part ends (`part.time.end`) — so it is forwarded per part (`part.id`; its message's id when it
+ * part ends (`part.time.end`; the step/text/step_finish format was re-measured on 1.19.5) — so it is forwarded per part (`part.id`; its message's id when it
  * has none): a new part whole, a part printed again only for what it grew. Two parts with no call
  * between them are two paragraphs; the part after a call is a new answer (on the MCP bridge, the
  * next HTTP turn's, read by this same parser), not a second paragraph of this one.

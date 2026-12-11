@@ -1048,7 +1048,7 @@ test('opencode bridge preflight: refuses inherited pattern-map allow and managed
       messages: [{ role: 'user', content: `Weather ${t3} SCENARIO=one-call` }],
     });
     assert.equal(r3.status, 502, r3.text);
-    assert.match(r3.text, /1\.19\.3 !== verifiedVersion 1\.19\.4/);
+    assert.match(r3.text, /1\.19\.5 !== verifiedVersion 1\.19\.4/);
     assert.equal(startsOf(t3).length, 0, 'opencode bridge process was never spawned on version mismatch');
     assert.equal(sessionFiles('opencode').length, 0, 'session file was cleaned up on version mismatch');
 

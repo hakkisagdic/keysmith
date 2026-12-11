@@ -164,7 +164,7 @@ adapter takes (`media`, and `vision` for images).
 | `promptVia` | `arg` | `"stdin"` pipes the prompt instead, for CLIs that choke on long argv. A command line cannot carry a NUL character (U+0000): a request with one in its argv (the prompt, a system prompt) is a 400 that quotes none of it, before anything is started — the route goes on to its next leg, which an HTTP upstream can take |
 | `cwd` | process cwd | the agent's workspace: an empty directory keysmith owns (`~/.local/share/keysmith/workspaces/<name>`), created 0700 on first spawn. Every built-in CLI profile sets one, and so does `keysmith add custom`; without it the agent runs in the gateway's own working directory (under launchd, keysmith's source tree). The child's `PWD` is set to it as well: spawn() would leave the gateway's, and opencode takes `PWD` as its project directory |
 | `workspaceFiles` | — | `{ "relative/path": "content" }` — files keysmith keeps inside a configured `cwd` (0600), put back before a spawn whenever they drift. Needs `cwd`; a path that leaves it is refused at load. See [agy as a plain text model](#agy-as-a-plain-text-model) |
-| `allowUnverifiedVersion` | `false` | owner override for keysmith-owned `opencode` workspaces: when `false` (default), preflight refuses `opencode` runs if `--version` is unknown/unprobed or differs from `verifiedVersion` (`"1.19.3"`). Set `keysmith set oc allowUnverifiedVersion true` to allow running an unverified `opencode` version |
+| `allowUnverifiedVersion` | `false` | owner override for keysmith-owned `opencode` workspaces: when `false` (default), preflight refuses `opencode` runs if `--version` is unknown/unprobed or differs from `verifiedVersion` (`"1.19.5"`). Set `keysmith set oc allowUnverifiedVersion true` to allow running an unverified `opencode` version |
 | `toolDenialRetry` | — | an instruction; when a run ends in a refused tool call and no text, the request runs once more with this text in front of the prompt, inside the same `timeoutMs` |
 | `stopAtToolCall` | `false` | for a CLI run as a text model: once the answer has text, the first tool call ends the run — the process is stopped and anything it says after that call is not part of the reply. A tool call before any text is left alone. `"always"` stops a call before any text too, and fails that request: for a CLI that kept its tools, a call is never the way to an answer |
 | `toolMode` | `off` | how this CLI answers a request that offers tools: `off` (it is passed by, as before toolMode existed), `emulate` (EMULATE: the model writes its calls as JSON, keysmith hands them to the client — see [agy and tool requests: EMULATE](#agy-and-tool-requests-emulate)), `mcp` (the MCP bridge: the CLI calls the request's tools over MCP and waits while the client runs each one — see [agy and tool requests: the MCP bridge](#agy-and-tool-requests-the-mcp-bridge); agy, opencode, codex and qoder have a bridge driver) or `auto` (the bridge where it can, EMULATE otherwise and when the bridge fails before any call). The `agy`, `opencode`, `codex` and `qoder` profiles ship `auto` (see [opencode, codex, qoder and kiro](#opencode-codex-qoder-and-kiro-tool-requests)); `claude` and `kiro` say `off`. A load error on an `unsafeTools` entry, on an entry without a `cwd` (a tool engine runs the CLI only in an empty workspace keysmith owns, never the gateway's own directory; every built-in profile has one) and on an HTTP adapter. `keysmith set <id> toolMode <mode>` fills in the templates below from the entry's built-in profile when it lacks them |
@@ -254,7 +254,7 @@ yield `done` (a stream with no terminator is a client that hangs forever).
 | Parser | Shape | Verified against |
 |---|---|---|
 | `cmd-ndjson` | `{"type":"event","event":{"type":"text_delta",…}}` then one `{"type":"result",…}`; `tool_queued`/`tool_running` are one `tool` event per call | Command Code 1.66.0 (live); the tool events from the 1.81.0 bundle |
-| `opencode-ndjson` | a `text` line is one text part, **whole** (1.19.3 prints it once, when the part ends); the parser forwards per part id: a new part whole (two with no call between them are two paragraphs), a part printed again only for what it grew; `tool_use` is one `tool` event per `callID`; an `error` line's reason is `error.data.message` (with its `statusCode`) | opencode 1.18.27; the text lines from the 1.19.3 bundle |
+| `opencode-ndjson` | a `text` line is one text part, **whole** (1.19.3 prints it once, when the part ends; the step/text/step_finish format was re-measured on 1.19.5); the parser forwards per part id: a new part whole (two with no call between them are two paragraphs), a part printed again only for what it grew; `tool_use` is one `tool` event per `callID`; an `error` line's reason is `error.data.message` (with its `statusCode`) | opencode 1.18.27; the text lines from the 1.19.3 bundle, format re-measured on 1.19.5 |
 | `claude-stream-json` | `assistant` message objects (each text block forwarded whole, a block sent again only for what it grew), then `result` with usage/session/`is_error`; a `tool_use` block is one `tool` event per id (qoder's lazy `mcp_call` as the tool it names). The `result` usage is the run's (`scope: 'run'`); on the MCP bridge each assistant message's own usage is reported too, once per message id | Claude Code 2.1.261, 2.1.303 (the usage lines, against a stub Messages endpoint); qodercli 1.1.59 (`-o stream-json`, live) |
 | `codex-json` | `codex exec --json`: `agent_message` items are text (two with no call between them are two paragraphs), `reasoning` items reasoning, an `mcp_tool_call` a `tool` event named `mcp__<server>__<tool>` as it starts, any other item that acts (`command_execution`, `file_change`, `web_search`, a type never seen) a `tool` event named by its type; `turn.completed` the run's usage (`cached_input_tokens` and `reasoning_output_tokens` with it), `turn.failed` the error. A top-level `error` line is a failure only when the turn does not complete after it: codex prints a stream error it retries that way too (`Reconnecting... 1/5 (stream disconnected …)`), then turn.completed and exit 0. The MCP bridge's codex parser | codex 0.163.0 (live) |
 | `codex-json-final` | `codex exec --json` read as a text run: the last agent message only (what plain `codex exec` prints on stdout; a preamble message before it is left out), and `turn.completed`'s usage, which plain stdout does not carry. The `codex` profile's text and EMULATE parser (a codex entry attached before it, parser `raw`, reports no counts: `keysmith upgrade codex --take args,emulateArgs,parser,bridge --apply`). The argv and the parser go together: a codex entry whose text argv has `--json` under `raw` (every answer the JSONL stream) or lacks it under `codex-json-final` (every answer empty) does not load, and says which fields to take | codex 0.163.0 (live, 2026-11-03, gpt-6-astra) |
@@ -525,8 +525,8 @@ session's MCP config file). The session's files are in `.keysmith-bridge/` in th
   other than `<server>_*` resolves to `"deny"` for all patterns and refuses the session otherwise.
   `opencode debug config` and `opencode debug agent` from inside the bridge scratch directory show
   the inline agent and top-level permission allowing `<server>_*` alone, with every built-in tool
-  denied (`read` kept only as a denied schema placeholder for opencode 1.19.3 and caught by the
-  bridge tripwire if ever called). `--pure` loads no plugin. The
+  denied (`read` kept only as a denied schema placeholder, verified on opencode 1.19.3; the
+  permission surface was re-measured on 1.19.5, and caught by the bridge tripwire if ever called). `--pure` loads no plugin. The
   model sees `ks<rid6>_<tool>`. opencode runs a step's calls at once and reports each only when it
   finished, so the calls that come within 600 ms of each other go out in one answer; its `invalid`
   tool (its answer to a call of a tool it does not have) runs nothing and is not the tripwire's.
@@ -704,7 +704,8 @@ permission check and `tool_running`, so usually before the call runs, but not gu
 
 opencode's default `build` agent starts from `"*": "allow"` — bash, edit, write, read, glob,
 grep, task, webfetch, todowrite and skill run without asking — and `--auto` only approves the
-few rules left at "ask". The `opencode` profile (verified against opencode 1.19.3) drops
+few rules left at "ask". The `opencode` profile (verified against opencode 1.19.3; format and
+permissions re-measured on 1.19.5) drops
 `--auto` and sets
 `permission: {"*": "deny", "external_directory": {"*": "deny", "~/.local/share/opencode/tool-output/*": "deny"}, "read": {"*": "deny", "": "deny"}}`
 in both files `workspaceFiles` keeps in its workspace:
@@ -715,7 +716,8 @@ in both files `workspaceFiles` keeps in its workspace:
   (for every agent, because opencode answers an `--agent` it cannot find with a warning and its
   default agent) and under `agent["keysmith-text"]`.
 
-In opencode 1.19.3 `tools` is deprecated (merged into `permission`), and `Permission.disabled`
+In opencode 1.19.3 (an internal detail; only the format and permission behaviour were re-measured
+on 1.19.5) `tools` is deprecated (merged into `permission`), and `Permission.disabled`
 strips a tool from the outbound `tools` list iff its last matching permission rule has
 `pattern === "*"` and `action === "deny"`. When `read` is stripped, `opencode.ai`'s free-tier
 models (`opencode/*`) respond with a 429 `FreeUsageLimitError` (`Retry-After` ~24h) that
@@ -725,7 +727,8 @@ free-tier client check provided no tool call can ever execute, ending `read`'s r
 other built-in tool.
 
 Honest safety model: opencode's permission rule is the **only** thing that prevents a tool from
-executing. In opencode 1.19.3 (`ReadTool.execute` and `Agent.state`), a `read` call on a path
+executing. In opencode 1.19.3 (`ReadTool.execute` and `Agent.state`; these internals were verified
+on 1.19.3 and only the format and permission behaviour were re-measured on 1.19.5), a `read` call on a path
 outside the working directory first checks `permission: "external_directory"` against
 `<parentDir>/*` (`Agent.state` appends `external_directory: {"~/.local/share/opencode/tool-output/*": "allow"}`
 unless that pattern is explicitly set to `"deny"` when opencode uses its default
@@ -754,7 +757,7 @@ the gateway event loop and caching it briefly keyed on `(account, org, tokenExpi
 the preflight keyed by `opencode` version, SHA-256 hashes of all config files read plus active-org
 config, and relevant env, re-run whenever any changes) and refuses the run before model execution
 (naming the offending source and key) when `opencode --version` is unknown/unprobed or differs from
-`verifiedVersion` (`"1.19.3"`) unless the owner sets `allowUnverifiedVersion: true`
+`verifiedVersion` (`"1.19.5"`) unless the owner sets `allowUnverifiedVersion: true`
 (`keysmith set <id> allowUnverifiedVersion true`), or unless every tool permission for
 `keysmith-text` (`read`, `external_directory`, `edit`, `bash`, `webfetch`, `mcp`, `task`, and any
 tool present; or on the MCP bridge, every tool permission other than `<server>_*`) resolves to
@@ -780,7 +783,7 @@ directory and forced `stopAtToolCall: "always"` apply to keysmith-owned opencode
 (`_ownsOpencodeWorkspace`: any opencode adapter that sets both `cwd` and `workspaceFiles` without
 `unsafeTools: true`); user opencode adapters without `cwd`, with their own project `cwd` and no
 `workspaceFiles`, or with `unsafeTools: true` run in their configured `cwd` and keep their
-configured `stopAtToolCall`. `verifiedVersion: "1.19.3"` warns in `keysmith doctor`, at startup,
+configured `stopAtToolCall`. `verifiedVersion: "1.19.5"` warns in `keysmith doctor`, at startup,
 and in `adapter.probe()`, and refuses keysmith-owned `opencode` runs unless
 `allowUnverifiedVersion: true` (`keysmith set <id> allowUnverifiedVersion true`) is set, when the
 installed opencode version is unknown or differs from the verified version; `checkWorkspaceFiles()`

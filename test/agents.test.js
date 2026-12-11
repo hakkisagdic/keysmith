@@ -244,8 +244,8 @@ test('opencode: the tool-less agent and a deny-all opencode.json travel with the
   assert.deepEqual(config.mcp, {});
   assert.deepEqual(config.plugin, []);
   assert.equal(p.stopAtToolCall, 'always');
-  assert.equal(p.verifiedVersion, '1.19.3');
-  assert.match(p.provenance, /^opencode 1\.19\.3\b/);
+  assert.equal(p.verifiedVersion, '1.19.5');
+  assert.match(p.provenance, /^opencode 1\.19\.5\b/);
   assert.match(p.provenance, /owner decision/i);
   assert.match(p.provenance, /DeniedError/);
   assert.match(p.provenance, /external_directory/);
@@ -563,7 +563,7 @@ function opencodeStub(dir) {
 const path = require('path');
 const argv = process.argv.slice(2);
 if (argv.includes('--version')) {
-  process.stdout.write('1.19.3\\n');
+  process.stdout.write('1.19.5\\n');
   process.exit(0);
 }
 const readOr = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return null; } };
@@ -1497,7 +1497,7 @@ test('a change saved while a gateway runs says it needs a restart, and keysmith 
   assert.doesNotMatch(quiet.all, /still serves the config/, 'no gateway running, nothing to restart');
 });
 
-test('opencode adapter and keysmith doctor warn when the installed opencode version differs from verifiedVersion (1.19.3), including in probe and startup', async () => {
+test('opencode adapter and keysmith doctor warn when the installed opencode version differs from verifiedVersion (1.19.5), including in probe and startup', async () => {
   const dir = tmp('opencode-version');
   const makeOc = (name, ver, countFile = null) =>
     nodeStub(
@@ -1514,7 +1514,7 @@ process.stdout.write('opencode/deepseek-v4.1-flash-free\\n');`,
     );
   const countMatchFile = path.join(dir, 'version-calls-match.txt');
   const countMismatchFile = path.join(dir, 'version-calls-mismatch.txt');
-  const binMatch = makeOc('opencode-match', '1.19.3', countMatchFile);
+  const binMatch = makeOc('opencode-match', '1.19.5', countMatchFile);
   const binMismatch = makeOc('opencode-mismatch', '1.18.27', countMismatchFile);
 
   // verifiedVersion takes precedence over any version numbers in free-text provenance.
@@ -1524,18 +1524,18 @@ process.stdout.write('opencode/deepseek-v4.1-flash-free\\n');`,
     cwd: path.join(dir, 'ws-custom-prov'),
     provenance: 'tested after foo 0.1.0 and bar 2.0.0 on opencode',
   });
-  assert.equal(customProv.verifiedVersion, '1.19.3');
-  assert.deepEqual(await customProv.checkVersion(), { installed: '1.19.3', expected: '1.19.3', warning: null });
+  assert.equal(customProv.verifiedVersion, '1.19.5');
+  assert.deepEqual(await customProv.checkVersion(), { installed: '1.19.5', expected: '1.19.5', warning: null });
 
   const oldAdapter = new CliAdapter('oc', { ...OPENCODE, bin: binMismatch, cwd: path.join(dir, 'ws-old') });
   const ver = await oldAdapter.checkVersion();
   assert.equal(ver.installed, '1.18.27');
-  assert.equal(ver.expected, '1.19.3');
-  assert.match(ver.warning || '', /1\.18\.27 !== verified 1\.19\.3.*keysmith upgrade oc --take workspaceFiles/);
+  assert.equal(ver.expected, '1.19.5');
+  assert.match(ver.warning || '', /1\.18\.27 !== verified 1\.19\.5.*keysmith upgrade oc --take workspaceFiles/);
 
   // Adapter probe (`probe()`) and Gateway startup (`checkAdapters()`) / `listModels()` also surface the version warning.
   const probed = await oldAdapter.probe();
-  assert.ok(probed.warnings.some((w) => /1\.18\.27 !== verified 1\.19\.3/.test(w)));
+  assert.ok(probed.warnings.some((w) => /1\.18\.27 !== verified 1\.19\.5/.test(w)));
 
   const logs = [];
   const gw = new Gateway(
@@ -1550,7 +1550,7 @@ process.stdout.write('opencode/deepseek-v4.1-flash-free\\n');`,
   await gw.listModels({ refresh: true });
   await gw.listModels({ refresh: true });
   await gw.checkAdapters();
-  assert.ok(logs.some((m) => /adapter "oc":.*1\.18\.27 !== verified 1\.19\.3/.test(m)), `expected listModels probe warning in logs, got: ${logs.join('\n')}`);
+  assert.ok(logs.some((m) => /adapter "oc":.*1\.18\.27 !== verified 1\.19\.5/.test(m)), `expected listModels probe warning in logs, got: ${logs.join('\n')}`);
   assert.ok(!logs.some((m) => /adapter "oc2":.*!==/.test(m)));
 
   // `--version` is cached per binary path for the process lifetime: spawned only once per binary across all checks/refreshes.
@@ -1566,7 +1566,7 @@ process.stdout.write('opencode/deepseek-v4.1-flash-free\\n');`,
   sb.write(cfg);
   const doc = sb.run('doctor');
   assert.equal(doc.status, 0, doc.all);
-  assert.match(doc.stdout, /!\s+oc\s+version warning\s+.*1\.18\.27 !== verified 1\.19\.3/);
+  assert.match(doc.stdout, /!\s+oc\s+version warning\s+.*1\.18\.27 !== verified 1\.19\.5/);
   assert.doesNotMatch(doc.stdout, /oc2\s+version warning/);
 });
 
@@ -1685,11 +1685,11 @@ test('opencode preflight: refuses inherited pattern-map allow and managed-config
     (e) =>
       e.status === 502 &&
       /opencode effective permission preflight failed/.test(e.message) &&
-      /sets version = "1\.19\.3 !== verifiedVersion 1\.19\.4/.test(e.message),
+      /sets version = "1\.19\.5 !== verifiedVersion 1\.19\.4/.test(e.message),
   );
   assert.equal(fs.existsSync(recordFile), false, 'opencode was never spawned when verifiedVersion mismatched');
   assert.equal(getOpencodePreflightStats().runs, 4, 'changing opencode version key invalidated the cache and re-ran preflight');
-  a.verifiedVersion = '1.19.3';
+  a.verifiedVersion = '1.19.5';
 
   a.env.XDG_CONFIG_HOME = path.join(dir, 'alt-xdg-config');
   await events(a.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'env change' }] }));
@@ -2223,7 +2223,7 @@ test('opencode preflight agent markdown frontmatter: refuses agent .md files wit
   }
 });
 
-test('opencode preflight version drift: refuses unprobed/unknown and mismatched (1.19.4) versions before spawning, allows 1.19.3, and allows explicit allowUnverifiedVersion override', async () => {
+test('opencode preflight version drift: refuses unprobed/unknown and mismatched (1.19.3) versions before spawning, allows 1.19.5, and allows explicit allowUnverifiedVersion override', async () => {
   const {
     clearOpencodePreflightCache,
     clearOpencodeVersionCache,
@@ -2267,23 +2267,23 @@ line({ type: 'step_finish', sessionID: 'ses_v', part: { type: 'step-finish', rea
   // 1a. Unprobed cache state (`probeVersion: false` before any `--version` check) -> refused.
   clearOpencodeVersionCache();
   clearOpencodePreflightCache();
-  const stub1193 = makeVersionedStub('oc-1193', '1.19.3\n');
-  const ws1193 = path.join(dir, 'ws-1193');
-  const a1193 = new CliAdapter('oc', { ...OPENCODE, bin: stub1193.binPath, cwd: ws1193, env: { ...baseEnv } });
-  a1193._ensureCwd();
+  const stubVerified = makeVersionedStub('oc-verified', '1.19.5\n');
+  const wsVerified = path.join(dir, 'ws-verified');
+  const aVerified = new CliAdapter('oc', { ...OPENCODE, bin: stubVerified.binPath, cwd: wsVerified, env: { ...baseEnv } });
+  aVerified._ensureCwd();
   await assert.rejects(
-    preflightOpencodePermissions(a1193, {
-      runCwd: ws1193,
-      childEnv: a1193._childEnv(ws1193),
+    preflightOpencodePermissions(aVerified, {
+      runCwd: wsVerified,
+      childEnv: aVerified._childEnv(wsVerified),
       mode: 'text',
       probeVersion: false,
     }),
     (e) =>
       e.status === 502 &&
       /opencode effective permission preflight failed/.test(e.message) &&
-      /sets version = "unprobed\/unknown !== verifiedVersion 1\.19\.3/.test(e.message),
+      /sets version = "unprobed\/unknown !== verifiedVersion 1\.19\.5/.test(e.message),
   );
-  assert.equal(fs.existsSync(stub1193.recordFile), false, 'unprobed version refused without running opencode');
+  assert.equal(fs.existsSync(stubVerified.recordFile), false, 'unprobed version refused without running opencode');
 
   // 1b. Unknown/unparseable `--version` output on the real request path -> refused before spawning `opencode run`.
   const stubUnknown = makeVersionedStub('oc-unknown', 'opencode custom-dev-build\n');
@@ -2298,38 +2298,39 @@ line({ type: 'step_finish', sessionID: 'ses_v', part: { type: 'step-finish', rea
     (e) =>
       e.status === 502 &&
       /opencode effective permission preflight failed/.test(e.message) &&
-      /sets version = "unprobed\/unknown !== verifiedVersion 1\.19\.3/.test(e.message),
+      /sets version = "unprobed\/unknown !== verifiedVersion 1\.19\.5/.test(e.message),
   );
   assert.equal(fs.existsSync(stubUnknown.recordFile), false, 'opencode run was never spawned when --version was unknown');
 
-  // 2. Mismatched version 1.19.4 -> refused before spawning `opencode run` (both text and EMULATE).
-  const stub1194 = makeVersionedStub('oc-1194', '1.19.4\n');
-  const a1194 = new CliAdapter('oc', {
+  // 2. Mismatched version 1.19.3 -> refused before spawning `opencode run` (both text and EMULATE).
+  const stubOld = makeVersionedStub('oc-old', '1.19.3\n');
+  const aOld = new CliAdapter('oc', {
     ...OPENCODE,
-    bin: stub1194.binPath,
-    cwd: path.join(dir, 'ws-1194'),
+    bin: stubOld.binPath,
+    cwd: path.join(dir, 'ws-old'),
     env: { ...baseEnv },
     toolMode: 'emulate',
     models: ['opencode/deepseek-v4.1-flash-free'],
   });
-  const verCheck = await a1194.checkVersion();
-  assert.equal(verCheck.installed, '1.19.4');
+  const verCheck = await aOld.checkVersion();
+  assert.equal(verCheck.installed, '1.19.3');
+  assert.match(verCheck.warning || '', /1\.19\.3 !== verified 1\.19\.5/);
   assert.match(verCheck.warning || '', /runs are refused unless `keysmith set oc allowUnverifiedVersion true` is set/);
   await assert.rejects(
-    events(a1194.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'hi' }] })),
+    events(aOld.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'hi' }] })),
     (e) =>
       e.status === 502 &&
       /opencode effective permission preflight failed/.test(e.message) &&
-      /sets version = "1\.19\.4 !== verifiedVersion 1\.19\.3/.test(e.message),
+      /sets version = "1\.19\.3 !== verifiedVersion 1\.19\.5/.test(e.message),
   );
-  assert.equal(fs.existsSync(stub1194.recordFile), false, 'opencode 1.19.4 run was never spawned on text path');
+  assert.equal(fs.existsSync(stubOld.recordFile), false, 'opencode 1.19.3 run was never spawned on text path');
 
   const gwRefuse = new Gateway({
     adapters: {
       oc: {
         ...OPENCODE,
-        bin: stub1194.binPath,
-        cwd: path.join(dir, 'ws-1194-gw'),
+        bin: stubOld.binPath,
+        cwd: path.join(dir, 'ws-old-gw'),
         env: { ...baseEnv },
         toolMode: 'emulate',
         models: ['opencode/deepseek-v4.1-flash-free'],
@@ -2351,23 +2352,23 @@ line({ type: 'step_finish', sessionID: 'ses_v', part: { type: 'step-finish', rea
         },
       }),
     ),
-    (e) => e.status === 502 && /1\.19\.4 !== verifiedVersion 1\.19\.3/.test(e.message),
+    (e) => e.status === 502 && /1\.19\.3 !== verifiedVersion 1\.19\.5/.test(e.message),
   );
-  assert.equal(fs.existsSync(stub1194.recordFile), false, 'opencode 1.19.4 run was never spawned on EMULATE path');
+  assert.equal(fs.existsSync(stubOld.recordFile), false, 'opencode 1.19.3 run was never spawned on EMULATE path');
 
-  // 3. Verified version 1.19.3 -> allowed (auto-probed on first request).
+  // 3. Verified version 1.19.5 -> allowed (auto-probed on first request).
   clearOpencodeVersionCache();
   clearOpencodePreflightCache();
-  const evOk = await events(a1193.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'hi' }] }));
+  const evOk = await events(aVerified.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'hi' }] }));
   assert.equal(textOf(evOk), 'VER_OK');
-  assert.equal(fs.existsSync(stub1193.recordFile), true, 'verified 1.19.3 opencode was allowed to run');
+  assert.equal(fs.existsSync(stubVerified.recordFile), true, 'verified 1.19.5 opencode was allowed to run');
 
   // 4. Explicit owner override (`allowUnverifiedVersion: true`, settable via `keysmith set oc allowUnverifiedVersion true`) -> allowed.
   const sb = sandbox();
   const sbCfg = sb.read();
   sbCfg.adapters.oc = {
     ...OPENCODE,
-    bin: stub1194.binPath,
+    bin: stubOld.binPath,
     cwd: path.join(dir, 'ws-override'),
     env: { ...baseEnv },
     models: ['opencode/deepseek-v4.1-flash-free'],
@@ -2382,7 +2383,7 @@ line({ type: 'step_finish', sessionID: 'ses_v', part: { type: 'step-finish', rea
     aOverride.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'override run' }] }),
   );
   assert.equal(textOf(evOverride), 'VER_OK');
-  assert.equal(fs.existsSync(stub1194.recordFile), true, 'opencode 1.19.4 ran when allowUnverifiedVersion: true was set');
+  assert.equal(fs.existsSync(stubOld.recordFile), true, 'opencode 1.19.3 ran when allowUnverifiedVersion: true was set');
 });
 
 test(
@@ -2693,11 +2694,11 @@ line({ type: 'step_finish', sessionID: 'ses_up', part: { type: 'step-finish', re
   const inplaceBin = path.join(inplaceDir, 'opencode');
   const inplaceProbes = path.join(inplaceDir, 'probes.log');
   const inplaceRunRecord = path.join(inplaceDir, 'run.json');
-  const script1193 = buildScript('1.19.3', inplaceProbes, inplaceRunRecord);
-  const script1194 = buildScript('1.19.4', inplaceProbes, inplaceRunRecord);
-  assert.equal(Buffer.byteLength(script1193), Buffer.byteLength(script1194), '1.19.3 and 1.19.4 scripts have identical byte size');
+  const scriptVerified = buildScript('1.19.5', inplaceProbes, inplaceRunRecord);
+  const scriptUpgraded = buildScript('1.19.4', inplaceProbes, inplaceRunRecord);
+  assert.equal(Buffer.byteLength(scriptVerified), Buffer.byteLength(scriptUpgraded), '1.19.5 and 1.19.4 scripts have identical byte size');
 
-  fs.writeFileSync(inplaceBin, script1193, { mode: 0o755 });
+  fs.writeFileSync(inplaceBin, scriptVerified, { mode: 0o755 });
   fs.utimesSync(inplaceBin, NPM_FIXED_MTIME, NPM_FIXED_MTIME);
   const stBefore = fs.statSync(fs.realpathSync(inplaceBin), { bigint: true });
 
@@ -2718,7 +2719,7 @@ line({ type: 'step_finish', sessionID: 'ses_up', part: { type: 'step-finish', re
 
   // Overwrite in-place (preserving inode) with identical size and restore npm's fixed 1985-10-26 mtime.
   fs.rmSync(inplaceRunRecord, { force: true });
-  fs.writeFileSync(inplaceBin, script1194, { mode: 0o755 });
+  fs.writeFileSync(inplaceBin, scriptUpgraded, { mode: 0o755 });
   fs.utimesSync(inplaceBin, NPM_FIXED_MTIME, NPM_FIXED_MTIME);
   const stAfter = fs.statSync(fs.realpathSync(inplaceBin), { bigint: true });
   assert.equal(stAfter.ino, stBefore.ino, 'in-place overwrite kept the same inode');
@@ -2730,7 +2731,7 @@ line({ type: 'step_finish', sessionID: 'ses_up', part: { type: 'step-finish', re
     (e) =>
       e.status === 502 &&
       /opencode effective permission preflight failed/.test(e.message) &&
-      /1\.19\.4 !== verifiedVersion 1\.19\.3/.test(e.message),
+      /1\.19\.4 !== verifiedVersion 1\.19\.5/.test(e.message),
   );
   assert.equal(countLines(inplaceProbes), 2, 'ctime change invalidated version cache and re-probed --version');
   assert.equal(fs.existsSync(inplaceRunRecord), false, 'opencode 1.19.4 run was never spawned after in-place upgrade');
@@ -2740,14 +2741,14 @@ line({ type: 'step_finish', sessionID: 'ses_up', part: { type: 'step-finish', re
   fs.mkdirSync(symDir, { recursive: true });
   const symProbes = path.join(symDir, 'probes.log');
   const symRunRecord = path.join(symDir, 'run.json');
-  const target1193 = path.join(symDir, 'opencode-1193');
-  const target1194 = path.join(symDir, 'opencode-1194');
-  fs.writeFileSync(target1193, buildScript('1.19.3', symProbes, symRunRecord), { mode: 0o755 });
-  fs.writeFileSync(target1194, buildScript('1.19.4', symProbes, symRunRecord), { mode: 0o755 });
-  fs.utimesSync(target1193, NPM_FIXED_MTIME, NPM_FIXED_MTIME);
-  fs.utimesSync(target1194, NPM_FIXED_MTIME, NPM_FIXED_MTIME);
+  const targetVerified = path.join(symDir, 'opencode-1193');
+  const targetUpgraded = path.join(symDir, 'opencode-1194');
+  fs.writeFileSync(targetVerified, buildScript('1.19.5', symProbes, symRunRecord), { mode: 0o755 });
+  fs.writeFileSync(targetUpgraded, buildScript('1.19.4', symProbes, symRunRecord), { mode: 0o755 });
+  fs.utimesSync(targetVerified, NPM_FIXED_MTIME, NPM_FIXED_MTIME);
+  fs.utimesSync(targetUpgraded, NPM_FIXED_MTIME, NPM_FIXED_MTIME);
   const symLink = path.join(symDir, 'opencode');
-  fs.symlinkSync(target1193, symLink);
+  fs.symlinkSync(targetVerified, symLink);
 
   const aSym = new CliAdapter('oc', {
     ...OPENCODE,
@@ -2760,12 +2761,12 @@ line({ type: 'step_finish', sessionID: 'ses_up', part: { type: 'step-finish', re
 
   fs.rmSync(symRunRecord, { force: true });
   const tmpLink = path.join(symDir, 'opencode.next');
-  fs.symlinkSync(target1194, tmpLink);
+  fs.symlinkSync(targetUpgraded, tmpLink);
   fs.renameSync(tmpLink, symLink);
 
   await assert.rejects(
     events(aSym.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'sym v2' }] })),
-    (e) => e.status === 502 && /1\.19\.4 !== verifiedVersion 1\.19\.3/.test(e.message),
+    (e) => e.status === 502 && /1\.19\.4 !== verifiedVersion 1\.19\.5/.test(e.message),
   );
   assert.equal(fs.existsSync(symRunRecord), false, 'opencode 1.19.4 run was never spawned after symlink retarget');
 
@@ -2776,7 +2777,7 @@ line({ type: 'step_finish', sessionID: 'ses_up', part: { type: 'step-finish', re
   const versionSidecar = path.join(launcherDir, 'platform-version.txt');
   const launcherProbes = path.join(launcherDir, 'probes.log');
   const launcherRunRecord = path.join(launcherDir, 'run.json');
-  fs.writeFileSync(versionSidecar, '1.19.3\n');
+  fs.writeFileSync(versionSidecar, '1.19.5\n');
   const launcherBin = nodeStub(
     launcherDir,
     'opencode',
@@ -2817,14 +2818,14 @@ line({ type: 'step_finish', sessionID: 'ses_l', part: { type: 'step-finish', rea
   aLauncherMiss.env.XDG_CONFIG_HOME = path.join(dir, 'alt-launcher-xdg');
   await assert.rejects(
     events(aLauncherMiss.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'launcher after miss' }] })),
-    (e) => e.status === 502 && /1\.19\.4 !== verifiedVersion 1\.19\.3/.test(e.message),
+    (e) => e.status === 502 && /1\.19\.4 !== verifiedVersion 1\.19\.5/.test(e.message),
   );
   assert.equal(fs.existsSync(launcherRunRecord), false);
 
   // 3b. Short TTL expiry triggers re-probe even with zero config/env changes.
   clearOpencodeVersionCache();
   clearOpencodePreflightCache();
-  fs.writeFileSync(versionSidecar, '1.19.3\n');
+  fs.writeFileSync(versionSidecar, '1.19.5\n');
   const aLauncherTtl = new CliAdapter('oc', {
     ...OPENCODE,
     bin: launcherBin,
@@ -2841,7 +2842,7 @@ line({ type: 'step_finish', sessionID: 'ses_l', part: { type: 'step-finish', rea
 
   await assert.rejects(
     events(aLauncherTtl.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'ttl after' }] })),
-    (e) => e.status === 502 && /1\.19\.4 !== verifiedVersion 1\.19\.3/.test(e.message),
+    (e) => e.status === 502 && /1\.19\.4 !== verifiedVersion 1\.19\.5/.test(e.message),
   );
   assert.equal(fs.existsSync(launcherRunRecord), false, 'TTL expiry re-probed untouched launcher and refused 1.19.4');
 
@@ -2858,7 +2859,7 @@ const argv = process.argv.slice(2);
 if (argv.length === 1 && argv[0] === '--version') {
   fs.appendFileSync(${JSON.stringify(vanishProbes)}, '1\\n');
   try { fs.unlinkSync(${JSON.stringify(vanishLink)}); } catch {}
-  process.stdout.write('1.19.3\\n');
+  process.stdout.write('1.19.5\\n');
   process.exit(0);
 }
 `,
@@ -2870,7 +2871,7 @@ if (argv.length === 1 && argv[0] === '--version') {
     cwd: path.join(dir, 'ws-vanish'),
     env: { ...baseEnv },
   });
-  assert.equal(await aVanish.checkVersion().then((r) => r.installed), '1.19.3');
+  assert.equal(await aVanish.checkVersion().then((r) => r.installed), '1.19.5');
   assert.equal(countLines(vanishProbes), 1);
   // Restore symlink at identical target/stat: because post-probe stat was missing (unlinked), it was NOT cached and re-probes.
   fs.symlinkSync(vanishTarget, vanishLink);
@@ -2889,7 +2890,7 @@ test('opencode version probe: a version read by this preflight is used even when
   const sidecar = path.join(dir, 'platform-version.txt');
   const probes = path.join(dir, 'probes.log');
   const runRecord = path.join(dir, 'run.json');
-  fs.writeFileSync(sidecar, '1.19.3\n');
+  fs.writeFileSync(sidecar, '1.19.5\n');
   const bin = nodeStub(
     dir,
     'opencode',
@@ -2922,7 +2923,7 @@ line({ type: 'step_finish', sessionID: 'ses_f', part: { type: 'step-finish', rea
 
   fs.writeFileSync(sidecar, '1.19.4\n');
   fs.rmSync(runRecord, { force: true });
-  await assert.rejects(ask('after upgrade'), (e) => e.status === 502 && /1\.19\.4 !== verifiedVersion 1\.19\.3/.test(e.message));
+  await assert.rejects(ask('after upgrade'), (e) => e.status === 502 && /1\.19\.4 !== verifiedVersion 1\.19\.5/.test(e.message));
   assert.equal(fs.existsSync(runRecord), false, 'the unverified version still never runs');
 });
 
@@ -2939,7 +2940,7 @@ test('opencode version probe: versionProbeTimeoutMs is how long --version may ta
     `const fs = require('node:fs');
 const argv = process.argv.slice(2);
 if (argv.length === 1 && argv[0] === '--version') {
-  setTimeout(() => { process.stdout.write('1.19.3\\n'); process.exit(0); }, 1500);
+  setTimeout(() => { process.stdout.write('1.19.5\\n'); process.exit(0); }, 1500);
   return;
 }
 fs.writeFileSync(${JSON.stringify(runRecord)}, JSON.stringify({ argv }));
@@ -2960,7 +2961,7 @@ line({ type: 'step_finish', sessionID: 'ses_p', part: { type: 'step-finish', rea
   const ask = (a) => events(a.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'hi' }] }));
   clearOpencodeVersionCache();
   clearOpencodePreflightCache();
-  await assert.rejects(ask(adapter(200)), (e) => e.status === 502 && /unprobed\/unknown !== verifiedVersion 1\.19\.3/.test(e.message));
+  await assert.rejects(ask(adapter(200)), (e) => e.status === 502 && /unprobed\/unknown !== verifiedVersion 1\.19\.5/.test(e.message));
   assert.equal(fs.existsSync(runRecord), false, 'a version not read in time never runs');
   clearOpencodeVersionCache();
   clearOpencodePreflightCache();
@@ -3021,7 +3022,7 @@ fs.writeFileSync(${JSON.stringify(unrecRunRecord)}, JSON.stringify({ argv }));
       (e) =>
         e.status === 502 &&
         /opencode effective permission preflight failed/.test(e.message) &&
-        /unprobed\/unknown !== verifiedVersion 1\.19\.3/.test(e.message),
+        /unprobed\/unknown !== verifiedVersion 1\.19\.5/.test(e.message),
     );
   }
   assert.equal(countLines(unrecProbes), 1, 'unrecognised --version probe was spawned only once within brief negative TTL');
@@ -3031,7 +3032,7 @@ fs.writeFileSync(${JSON.stringify(unrecRunRecord)}, JSON.stringify({ argv }));
   await new Promise((r) => setTimeout(r, 110));
   await assert.rejects(
     events(aUnrec.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'after neg ttl' }] })),
-    (e) => e.status === 502 && /unprobed\/unknown !== verifiedVersion 1\.19\.3/.test(e.message),
+    (e) => e.status === 502 && /unprobed\/unknown !== verifiedVersion 1\.19\.5/.test(e.message),
   );
   assert.equal(countLines(unrecProbes), 2, 'expired negative TTL allowed a fresh --version probe');
 
@@ -3065,7 +3066,7 @@ fs.writeFileSync(${JSON.stringify(failRunRecord)}, JSON.stringify({ argv }));
   for (let i = 0; i < 2; i++) {
     await assert.rejects(
       events(aFail.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: `fail ${i}` }] })),
-      (e) => e.status === 502 && /unprobed\/unknown !== verifiedVersion 1\.19\.3/.test(e.message),
+      (e) => e.status === 502 && /unprobed\/unknown !== verifiedVersion 1\.19\.5/.test(e.message),
     );
   }
   assert.equal(countLines(failProbes), 1, 'failed --version probe was spawned only once across repeated requests');
@@ -3079,7 +3080,7 @@ fs.writeFileSync(${JSON.stringify(failRunRecord)}, JSON.stringify({ argv }));
 const argv = process.argv.slice(2);
 if (argv.length === 1 && argv[0] === '--version') {
   fs.appendFileSync(${JSON.stringify(failProbes)}, '1\\n');
-  process.stdout.write('1.19.3\\n');
+  process.stdout.write('1.19.5\\n');
   process.exit(0);
 }
 fs.writeFileSync(${JSON.stringify(failRunRecord)}, JSON.stringify({ argv }));

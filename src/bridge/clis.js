@@ -159,7 +159,7 @@ function fileDriver({ id, parser, parserOpts = {}, usageAtEnd = false, prefix, h
   };
 }
 
-/** The tools allowed in the session: `<server>_*` (opencode's names for an MCP server's tools), with `read` kept only as a denied schema placeholder (`{'*': 'deny', '': 'deny'}`) and `external_directory` explicitly denied (`{'*': 'deny', '~/.local/share/opencode/tool-output/*': 'deny'}`) for opencode 1.19.3 (owner decision 2026-11-06) and caught by the bridge tripwire if ever called. */
+/** The tools allowed in the session: `<server>_*` (opencode's names for an MCP server's tools), with `read` kept only as a denied schema placeholder (`{'*': 'deny', '': 'deny'}`) and `external_directory` explicitly denied (`{'*': 'deny', '~/.local/share/opencode/tool-output/*': 'deny'}`) for opencode 1.19.3 (owner decision 2026-11-06; the permission surface was re-measured on 1.19.5) and caught by the bridge tripwire if ever called. */
 function opencodePermission(session) {
   const allow = `${session.server}_*`;
   return {

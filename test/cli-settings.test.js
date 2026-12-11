@@ -368,7 +368,7 @@ test('keysmith upgrade: an opencode entry left over from 1.18.27 keeps old prove
   fs.writeFileSync(
     bin,
     `#!/usr/bin/env node
-if (process.argv.includes('--version')) { process.stdout.write('1.19.3\\n'); process.exit(0); }
+if (process.argv.includes('--version')) { process.stdout.write('1.19.5\\n'); process.exit(0); }
 process.stdout.write('opencode/deepseek-v4.1-flash-free\\n');
 `,
     { mode: 0o755 },
@@ -418,7 +418,7 @@ process.stdout.write('opencode/deepseek-v4.1-flash-free\\n');
   oc = read().adapters.oc;
   assert.deepEqual(oc.workspaceFiles, CLI_PROFILES.opencode.workspaceFiles);
   assert.equal(oc.provenance, CLI_PROFILES.opencode.provenance);
-  assert.equal(oc.verifiedVersion, '1.19.3');
+  assert.equal(oc.verifiedVersion, '1.19.5');
 
   const docAfter = run('doctor');
   assert.equal(docAfter.status, 0, docAfter.all);
@@ -445,7 +445,7 @@ test('opencode: workspaceFilesCustom acknowledges customised workspaceFiles, sil
     bin,
     `#!/usr/bin/env node
 const argv = process.argv.slice(2);
-if (argv.includes('--version')) { process.stdout.write('1.19.3\\n'); process.exit(0); }
+if (argv.includes('--version')) { process.stdout.write('1.19.5\\n'); process.exit(0); }
 process.stdout.write('opencode/deepseek-v4.1-flash-free\\n');
 `,
     { mode: 0o755 },
@@ -484,7 +484,7 @@ process.stdout.write('opencode/deepseek-v4.1-flash-free\\n');
   const oc = read().adapters.oc;
   assert.equal(oc.workspaceFiles['opencode.json'], customConfig);
   assert.equal(oc.provenance, CLI_PROFILES.opencode.provenance);
-  assert.equal(oc.verifiedVersion, '1.19.3');
+  assert.equal(oc.verifiedVersion, '1.19.5');
 
   const docAfter = run('doctor');
   assert.equal(docAfter.status, 0, docAfter.all);

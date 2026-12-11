@@ -54,7 +54,7 @@ test('with KEYSMITH_DATA and HOME in temp folder, add writes workspaces under $K
   fs.writeFileSync(
     ocBin,
     `#!/usr/bin/env node
-if (process.argv.includes('--version')) { process.stdout.write('1.19.3\\n'); process.exit(0); }
+if (process.argv.includes('--version')) { process.stdout.write('1.19.5\\n'); process.exit(0); }
 process.stdout.write('opencode/deepseek-v4.1-flash-free\\n');
 `,
     { mode: 0o755 },

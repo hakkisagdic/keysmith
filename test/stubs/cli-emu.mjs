@@ -24,7 +24,7 @@ import fs from 'node:fs';
 
 const argv = process.argv.slice(2);
 if (argv.length === 1 && argv[0] === '--version') {
-  process.stdout.write(`${process.env.STUB_VERSION || '1.19.3'}\n`);
+  process.stdout.write(`${process.env.STUB_VERSION || '1.19.5'}\n`);
   process.exit(0);
 }
 const prompt = argv.at(-1) ?? '';
