@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { boundaryStatus, originOk, cookieValue, csrfOk, uiSessions, sessionCookie, UI_COOKIE } from './auth.js';
 import { statusJson, sourcesJson } from './screens-read.js';
 import { keysJson, createKeyWriter, KEY_BODY_LIMIT, KEYS_CSS, KEYS_JS } from './screens-keys.js';
-import { usageJson, logJson, logCsvResponse, USAGE_CSS, USAGE_JS } from './screens-usage.js';
+import { usageJson, logJson, logCsvResponse, createSpendWriter, USAGE_CSS, USAGE_JS } from './screens-usage.js';
 
 const CSS = `
 :root{color-scheme:light dark;--bg:#f6f7fb;--fg:#1a1f2e;--mut:#5b6478;--card:#fff;--line:#d9deea;--bad:#b3261e;--ok:#12703a;--acc:#4452d6}
@@ -93,6 +93,7 @@ export function createUiHandler(ctx) {
   const sessionOf = (req) => sessions.get(cookieValue(req, UI_COOKIE), ctx.keys(), (exp) => ctx.isExpired(exp, ctx.now()));
 
   const keyWriter = createKeyWriter(ctx);
+  const spendWriter = createSpendWriter(ctx);
 
   async function readBody(req, limit = 4096) {
     let body = '';
@@ -139,7 +140,8 @@ export function createUiHandler(ctx) {
         sessions.drop(session.token);
         return sendJson(res, 200, { ok: true }, { 'set-cookie': sessionCookie('', 0) });
       }
-      if (keyWriter.handles(route)) {
+      const writer = keyWriter.handles(route) ? keyWriter : spendWriter.handles(route) ? spendWriter : null;
+      if (writer) {
         if (!/^application\/json(\s*;|$)/i.test(req.headers['content-type'] || '')) return sendJson(res, 415, { error: 'content-type must be application/json' });
         const raw = await readBody(req, KEY_BODY_LIMIT);
         if (raw === null) return sendJson(res, 413, { error: 'request too large' });
@@ -151,12 +153,13 @@ export function createUiHandler(ctx) {
           body = JSON.parse(raw);
         } catch {}
         if (!body || typeof body !== 'object' || Array.isArray(body)) return sendJson(res, 400, { error: 'JSON object expected' });
-        const r = keyWriter.run(route, body, fresh);
+        const r = writer.run(route, body, fresh);
         return sendJson(res, r.status, r.payload);
       }
       return sendJson(res, 404, { error: 'not found' });
     }
     if (req.method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' });
+    if (spendWriter.handles(route)) return sendJson(res, 405, { error: 'method not allowed' }, { allow: 'POST' });
 
     if (route === '/ui') return send(res, 200, HTML_HEADERS, shellPage());
     if (route === '/ui/api/session') return sendJson(res, 200, { csrf: session.csrf, fp: session.entry.fp, label: session.entry.label });
@@ -171,7 +174,7 @@ export function createUiHandler(ctx) {
     }
     if (route === '/ui/api/usage') {
       return sendJson(res, 200, usageJson({
-        usage: ctx.usage, cfg: ctx.cfg, keys: ctx.keys(), gateway: ctx.gateway, now: ctx.now, params: queryParams(req),
+        usage: ctx.usage, cfg: ctx.cfg, keys: ctx.keys(), gateway: ctx.gateway, now: ctx.now, params: queryParams(req), canWrite: !!ctx.configFile?.(),
       }));
     }
     if (route === '/ui/api/log' || route === '/ui/api/log.csv') {
