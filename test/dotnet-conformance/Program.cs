@@ -21,12 +21,8 @@ var messages = new List<ChatMessage> { new UserChatMessage("Reply with one short
 var plain = await client.CompleteChatAsync(messages);
 Print("not streamed", plain.Value.Usage);
 
-var options = new ChatCompletionOptions
-{
-    StreamOptions = new ChatStreamOptions { IncludeUsage = true },
-};
 ChatTokenUsage? streamedUsage = null;
-await foreach (var update in client.CompleteChatStreamingAsync(messages, options))
+await foreach (var update in client.CompleteChatStreamingAsync(messages))
 {
     if (update.Usage is not null) streamedUsage = update.Usage;
 }
