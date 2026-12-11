@@ -95,14 +95,21 @@ export function createKeyWriter(ctx) {
   function audit(file, kind, fp) {
     try {
       const line = JSON.stringify({ schema: 'arsenal-kayit/1', ts: new Date(ctx.now()).toISOString(), kind, fp });
-      fs.appendFileSync(path.join(path.dirname(file), AUDIT_FILE), `${line}\n`, { mode: 0o600 });
+      const C = fs.constants;
+      const fd = fs.openSync(path.join(path.dirname(file), AUDIT_FILE), C.O_WRONLY | C.O_APPEND | C.O_CREAT | C.O_NOFOLLOW, 0o600);
+      try {
+        fs.fchmodSync(fd, 0o600);
+        fs.writeSync(fd, `${line}\n`);
+      } finally {
+        fs.closeSync(fd);
+      }
       return true;
     } catch {
       return false;
     }
   }
 
-  function scopeChanges(body, selfFp, fp) {
+  function scopeChanges(body) {
     const c = {};
     for (const f of ['allow', 'deny']) {
       if (!own(body, f)) continue;
@@ -119,10 +126,7 @@ export function createKeyWriter(ctx) {
     if (own(body, 'expires')) {
       const v = expiry(body.expires);
       if (v === null) c.noExpires = true;
-      else {
-        c.expires = v;
-        if (fp === selfFp && isKeyExpired(v, ctx.now())) throw new KeyAdminError('bu oturumun kendi anahtarının bitişi geçmişe alınamaz');
-      }
+      else c.expires = v;
     }
     return c;
   }
@@ -145,8 +149,16 @@ export function createKeyWriter(ctx) {
     }
     const fp = fpOf(body);
     if (route === '/ui/api/keys/scope') {
-      const changes = scopeChanges(body, selfFp, fp);
-      return { kind: 'key.scope', fp, fn: (doc) => scopeKey(doc, fp, changes) };
+      const changes = scopeChanges(body);
+      return {
+        kind: 'key.scope',
+        fp,
+        fn: (doc) => {
+          findKey(doc, fp);
+          if (changes.expires && isKeyExpired(changes.expires, ctx.now())) guardAdmin(doc, fp, selfFp, 'süresi geçmişe alınamaz');
+          return scopeKey(doc, fp, changes);
+        },
+      };
     }
     if (route === '/ui/api/keys/disable') {
       if (typeof body.disabled !== 'boolean') throw new BadRequest('disabled: true ya da false bekleniyor');

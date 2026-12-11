@@ -135,14 +135,18 @@ export function createUiHandler(ctx) {
         return sendJson(res, 200, { ok: true }, { 'set-cookie': sessionCookie('', 0) });
       }
       if (keyWriter.handles(route)) {
+        if (!/^application\/json(\s*;|$)/i.test(req.headers['content-type'] || '')) return sendJson(res, 415, { error: 'content-type must be application/json' });
         const raw = await readBody(req, KEY_BODY_LIMIT);
         if (raw === null) return sendJson(res, 413, { error: 'request too large' });
+        const fresh = sessionOf(req);
+        if (!fresh) return sendJson(res, 401, { error: 'login required' });
+        if (!csrfOk(fresh, req.headers['x-csrf-token'])) return sendJson(res, 403, { error: 'csrf token missing or wrong' });
         let body = null;
         try {
           body = JSON.parse(raw);
         } catch {}
         if (!body || typeof body !== 'object' || Array.isArray(body)) return sendJson(res, 400, { error: 'JSON object expected' });
-        const r = keyWriter.run(route, body, session);
+        const r = keyWriter.run(route, body, fresh);
         return sendJson(res, r.status, r.payload);
       }
       return sendJson(res, 404, { error: 'not found' });

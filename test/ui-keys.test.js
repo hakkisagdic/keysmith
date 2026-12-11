@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -248,4 +249,119 @@ test('without a config file the panel lists but does not write', async (t) => {
   assert.equal((await p.req('GET', '/ui/api/keys', { headers: { cookie } })).json().canWrite, false);
   const r = await p.req('POST', '/ui/api/keys', { headers: { cookie, 'x-csrf-token': csrf, origin: p.origin, 'content-type': 'application/json' }, body: '{"label":"a"}' });
   assert.equal(r.status, 409);
+});
+
+// Opens a write, sends the headers, runs `between`, then finishes the body.
+function slowWrite(p, route, body, between, cookie = p.cookie, csrf = p.csrf) {
+  return new Promise((resolve, reject) => {
+    const r = http.request({
+      host: '127.0.0.1', port: p.port, method: 'POST', path: route,
+      headers: { host: `127.0.0.1:${p.port}`, cookie, 'x-csrf-token': csrf, origin: p.origin, 'content-type': 'application/json' },
+    }, (res) => {
+      let text = '';
+      res.on('data', (c) => (text += c));
+      res.on('end', () => resolve({ status: res.statusCode, text }));
+    });
+    r.on('error', reject);
+    r.flushHeaders();
+    new Promise((ok) => setTimeout(ok, 100)).then(between).then(() => r.end(JSON.stringify(body)), reject);
+  });
+}
+
+test('S1: a session logged out while its body is still arriving writes nothing', async (t) => {
+  const p = await panel(t);
+  const before = fs.readFileSync(p.file, 'utf8');
+  const r = await slowWrite(p, '/ui/api/keys', { label: 'gec' }, () => p.post('/ui/api/logout', {}));
+  assert.equal(r.status, 401);
+  assert.equal(fs.readFileSync(p.file, 'utf8'), before);
+});
+
+test('S1b: an admin disabled while its body is still arriving writes nothing', async (t) => {
+  const doc = base();
+  doc.auth.keys.push({ key: ADMIN2, label: 'yonetici2', admin: true });
+  const p = await panel(t, doc);
+  const second = await p.login(ADMIN2);
+  const csrf2 = (await p.req('GET', '/ui/api/session', { headers: { cookie: second.cookie } })).json().csrf;
+  const fp2 = (await p.list()).keys.find((k) => k.label === 'yonetici2').fp;
+  const r = await slowWrite(p, '/ui/api/keys/scope', { fp: fp2, perDay: 3 }, async () => {
+    const d = await p.req('POST', '/ui/api/keys/disable', {
+      headers: { cookie: second.cookie, 'x-csrf-token': csrf2, origin: p.origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ fp: (await p.list()).keys.find((k) => k.label === 'yonetici').fp, disabled: true }),
+    });
+    assert.equal(d.status, 200);
+  });
+  assert.equal(r.status, 401);
+  assert.equal(p.disk().auth.keys.find((k) => k.label === 'yonetici2').perDay, undefined);
+});
+
+test('S2: a past expiry cannot take the last admin; a revoked admin cannot expire the other', async (t) => {
+  const doc = base();
+  doc.auth.keys.push({ key: ADMIN2, label: 'yonetici2', admin: true });
+  const p = await panel(t, doc);
+  const keys = (await p.list()).keys;
+  const a = keys.find((k) => k.label === 'yonetici').fp;
+  const b = keys.find((k) => k.label === 'yonetici2').fp;
+  const second = await p.login(ADMIN2);
+  const csrf2 = (await p.req('GET', '/ui/api/session', { headers: { cookie: second.cookie } })).json().csrf;
+  // B's request is in flight while A revokes B; the body then finishes.
+  const r = await slowWrite(p, '/ui/api/keys/scope', { fp: a, expires: '2000-01-01' }, async () => {
+    assert.equal((await p.post('/ui/api/keys/revoke', { fp: b, confirm: true, confirmFp: b })).status, 200);
+  }, second.cookie, csrf2);
+  assert.equal(r.status, 401);
+  assert.equal(p.disk().auth.keys.find((k) => k.label === 'yonetici').expires, undefined);
+  assert.equal((await p.list()).keys.find((k) => k.fp === a).expired, false);
+  // The last active admin (this session's own key) cannot be expired either.
+  const own = await p.post('/ui/api/keys/scope', { fp: a, expires: '2000-01-01' });
+  assert.equal(own.status, 400);
+  assert.equal(p.disk().auth.keys.find((k) => k.label === 'yonetici').expires, undefined);
+  // A plain key may be expired.
+  const plain = (await p.list()).keys.find((k) => k.label === 'siradan').fp;
+  assert.equal((await p.post('/ui/api/keys/scope', { fp: plain, expires: '2000-01-01' })).status, 200);
+});
+
+test('S2b: guardAdmin checks the disk document so a past expiry cannot take the last active admin', async (t) => {
+  const doc = base();
+  doc.auth.keys.push({ key: ADMIN2, label: 'yonetici2', admin: true });
+  const p = await panel(t, doc);
+  const keys = (await p.list()).keys;
+  const a = keys.find((k) => k.label === 'yonetici').fp;
+  const b = keys.find((k) => k.label === 'yonetici2').fp;
+  const second = await p.login(ADMIN2);
+  const csrf2 = (await p.req('GET', '/ui/api/session', { headers: { cookie: second.cookie } })).json().csrf;
+  let before;
+  // Simulate an external CLI revoke of B while B's request body is in flight so sessionOf still sees B while applyKeyChange reads A as the sole active admin.
+  const r = await slowWrite(p, '/ui/api/keys/scope', { fp: a, expires: '2000-01-01' }, () => {
+    fs.writeFileSync(p.file, JSON.stringify(revokeKey(p.disk(), b).doc, null, 2));
+    before = fs.readFileSync(p.file, 'utf8');
+  }, second.cookie, csrf2);
+  assert.equal(r.status, 400);
+  assert.match(JSON.parse(r.text).error, /son etkin yönetici/);
+  assert.equal(fs.readFileSync(p.file, 'utf8'), before);
+});
+
+test('S3: a symlinked audit file is not followed; an existing audit file becomes 0600', async (t) => {
+  const p = await panel(t);
+  const target = path.join(p.dir, 'target.txt');
+  fs.writeFileSync(target, 'untouched');
+  const audit = path.join(p.dir, 'ui-audit.jsonl');
+  fs.symlinkSync(target, audit);
+  const r = await p.post('/ui/api/keys', { label: 'bir' });
+  assert.equal(r.status, 200);
+  assert.equal(r.json().audited, false);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'untouched');
+  fs.unlinkSync(audit);
+  fs.writeFileSync(audit, '', { mode: 0o644 });
+  fs.chmodSync(audit, 0o644);
+  assert.equal((await p.post('/ui/api/keys', { label: 'iki' })).json().audited, true);
+  assert.equal(fs.statSync(audit).mode & 0o777, 0o600);
+});
+
+test('S4: a key write that is not application/json is 415 and changes nothing', async (t) => {
+  const p = await panel(t);
+  const before = fs.readFileSync(p.file, 'utf8');
+  const r = await p.post('/ui/api/keys', { label: 'x' }, { headers: { 'content-type': 'text/plain' } });
+  assert.equal(r.status, 415);
+  assert.equal(fs.readFileSync(p.file, 'utf8'), before);
+  assert.equal((await p.post('/ui/api/keys', { label: 'y' }, { headers: { 'content-type': 'application/json; charset=utf-8' } })).status, 200);
+  assert.notEqual(fs.readFileSync(p.file, 'utf8'), before);
 });
