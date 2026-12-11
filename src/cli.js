@@ -1420,6 +1420,7 @@ async function liveBreakers(cfg, port) {
 
 async function cmdUi(flags) {
   if (flags._.length > 0) fail('usage: keysmith ui [--open] [--json]');
+  const { configExists, loadConfig } = await import('./config.js');
   let configuredPort = 8787;
   if (configExists()) {
     try {
@@ -1469,7 +1470,8 @@ async function probeGatewayHealthz(port) {
   }
 }
 
-function openBrowser(url) {
+async function openBrowser(url) {
+  const { spawn } = await import('node:child_process');
   const override = process.env.KEYSMITH_OPEN_BIN;
   const [cmd, args] = override
     ? [override, [url]]
