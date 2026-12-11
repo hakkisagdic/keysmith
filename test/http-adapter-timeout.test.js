@@ -4,6 +4,23 @@ import http from 'node:http';
 import { HttpAdapter } from '../src/http-adapter.js';
 import { LlmError } from '../src/util.js';
 
+// A loaded machine can stall this process for a few hundred milliseconds between timers.
+// Every time in this file is multiplied by a factor the gate sets (FAB_TEST_SLOW, then
+// FAB_TIMEOUT_SCALE), never below 1, so the margins grow with the machine (FAB-4125).
+function readScale() {
+  for (const name of ['FAB_TEST_SLOW', 'FAB_TIMEOUT_SCALE']) {
+    const raw = process.env[name];
+    if (raw === undefined || raw === '') continue;
+    const value = Number(raw);
+    if (Number.isFinite(value)) return Math.max(1, value);
+  }
+  return 1;
+}
+
+const SCALE = readScale();
+const scaled = (value) => Math.round(value * SCALE);
+const msRe = (value) => new RegExp(`${scaled(value)}ms`);
+
 function sseChunk(text) {
   return `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: text } }] })}\n\n`;
 }
@@ -101,9 +118,9 @@ test('a. streamed response active past timeoutMs succeeds when gaps stay below s
     ({ res, after }) => {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.write(sseChunk('c0'));
-      const total = 13;
+      const total = 17;
       for (let i = 1; i < total; i++) {
-        after(i * 50, () => {
+        after(scaled(i * 100), () => {
           res.write(sseChunk(`c${i}`));
           if (i === total - 1) {
             res.end('data: [DONE]\n\n');
@@ -115,13 +132,14 @@ test('a. streamed response active past timeoutMs succeeds when gaps stay below s
       const adapter = new HttpAdapter('slow-active', {
         baseUrl,
         apiKey: false,
-        timeoutMs: 200,
+        timeoutMs: scaled(1_000),
+        streamIdleMs: scaled(1_000),
         models: ['m'],
       });
       const deltas = await collectDeltas(adapter);
       assert.deepEqual(
         deltas,
-        Array.from({ length: 13 }, (_, i) => `c${i}`),
+        Array.from({ length: 17 }, (_, i) => `c${i}`),
       );
       assert.equal(getRequests(), 1);
     },
@@ -133,15 +151,15 @@ test('b. stream that goes silent past streamIdleMs after first chunk fails with 
     ({ res, after }) => {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.write(sseChunk('first'));
-      // Stay open without further chunks past streamIdleMs (120ms)
-      after(5_000, () => res.end('data: [DONE]\n\n'));
+      // Stay open without further chunks well past streamIdleMs (200ms)
+      after(scaled(5_000), () => res.end('data: [DONE]\n\n'));
     },
     async ({ baseUrl, getRequests }) => {
       const adapter = new HttpAdapter('idle-drop', {
         baseUrl,
         apiKey: false,
-        timeoutMs: 500,
-        streamIdleMs: 120,
+        timeoutMs: scaled(1_000),
+        streamIdleMs: scaled(200),
         timeoutRetries: 1,
         models: ['m'],
       });
@@ -160,7 +178,7 @@ test('b. stream that goes silent past streamIdleMs after first chunk fails with 
           e.status === 504 &&
           e.retriable === true &&
           /idle/i.test(e.message) &&
-          /120ms/.test(e.message),
+          msRe(200).test(e.message),
       );
       assert.deepEqual(seen, ['first']);
       assert.equal(getRequests(), 1);
@@ -174,7 +192,7 @@ test('c. first attempt silent before any event retries once and succeeds on seco
     ({ res, attempt, after }) => {
       if (attempt === 1) {
         // Never sends headers or body on first attempt
-        after(5_000, () => res.end());
+        after(scaled(5_000), () => res.end());
         return;
       }
       res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -185,7 +203,7 @@ test('c. first attempt silent before any event retries once and succeeds on seco
       const adapter = new HttpAdapter('retry-once', {
         baseUrl,
         apiKey: false,
-        timeoutMs: 150,
+        timeoutMs: scaled(1_000),
         timeoutRetries: 1,
         models: ['m'],
       });
@@ -213,13 +231,13 @@ test('d. both attempts silent (headers with keepalive only, then no headers) fai
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         res.write(': keepalive\n\n');
       }
-      after(5_000, () => res.end());
+      after(scaled(5_000), () => res.end());
     },
     async ({ baseUrl, getRequests }) => {
       const adapter = new HttpAdapter('both-silent', {
         baseUrl,
         apiKey: false,
-        timeoutMs: 120,
+        timeoutMs: scaled(300),
         timeoutRetries: 1,
         models: ['m'],
       });
@@ -230,7 +248,7 @@ test('d. both attempts silent (headers with keepalive only, then no headers) fai
           e.status === 504 &&
           e.retriable === true &&
           /budget/i.test(e.message) &&
-          /120ms/.test(e.message),
+          msRe(300).test(e.message),
       );
       assert.equal(getRequests(), 2);
     },
@@ -240,13 +258,13 @@ test('d. both attempts silent (headers with keepalive only, then no headers) fai
 test('e. timeoutRetries: 0 disables retry on silent upstream and fails with 504 after 1 request', async () => {
   await withSlowServer(
     ({ after, res }) => {
-      after(5_000, () => res.end());
+      after(scaled(5_000), () => res.end());
     },
     async ({ baseUrl, getRequests }) => {
       const adapter = new HttpAdapter('no-retry', {
         baseUrl,
         apiKey: false,
-        timeoutMs: 120,
+        timeoutMs: scaled(300),
         timeoutRetries: 0,
         models: ['m'],
       });
@@ -257,7 +275,7 @@ test('e. timeoutRetries: 0 disables retry on silent upstream and fails with 504 
           e.status === 504 &&
           e.retriable === true &&
           /budget/i.test(e.message) &&
-          /120ms/.test(e.message),
+          msRe(300).test(e.message),
       );
       assert.equal(getRequests(), 1);
     },
@@ -270,19 +288,19 @@ test('f. continuous stream exceeding streamMaxMs fails with 504 max and does not
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.write(sseChunk('t0'));
       for (let i = 1; i < 30; i++) {
-        after(i * 40, () => {
+        after(scaled(i * 100), () => {
           res.write(sseChunk(`t${i}`));
         });
       }
-      after(5_000, () => res.end('data: [DONE]\n\n'));
+      after(scaled(5_000), () => res.end('data: [DONE]\n\n'));
     },
     async ({ baseUrl, getRequests }) => {
       const adapter = new HttpAdapter('max-cap', {
         baseUrl,
         apiKey: false,
-        timeoutMs: 200,
-        streamIdleMs: 200,
-        streamMaxMs: 320,
+        timeoutMs: scaled(1_000),
+        streamIdleMs: scaled(1_000),
+        streamMaxMs: scaled(600),
         timeoutRetries: 1,
         models: ['m'],
       });
@@ -301,7 +319,7 @@ test('f. continuous stream exceeding streamMaxMs fails with 504 max and does not
           e.status === 504 &&
           e.retriable === true &&
           /max/i.test(e.message) &&
-          /320ms/.test(e.message),
+          msRe(600).test(e.message),
       );
       assert.ok(seen.length >= 1, 'expected at least one chunk before streamMaxMs');
       assert.equal(getRequests(), 1);
@@ -312,7 +330,7 @@ test('f. continuous stream exceeding streamMaxMs fails with 504 max and does not
 test('g. non-streamed JSON response longer than timeoutMs fails with 504', async () => {
   await withSlowServer(
     ({ res, after }) => {
-      after(400, () => {
+      after(scaled(800), () => {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ choices: [{ message: { content: 'too late' } }] }));
       });
@@ -321,7 +339,7 @@ test('g. non-streamed JSON response longer than timeoutMs fails with 504', async
       const adapter = new HttpAdapter('non-stream', {
         baseUrl,
         apiKey: false,
-        timeoutMs: 120,
+        timeoutMs: scaled(200),
         timeoutRetries: 0,
         models: ['m'],
       });
@@ -331,7 +349,7 @@ test('g. non-streamed JSON response longer than timeoutMs fails with 504', async
           e instanceof LlmError &&
           e.status === 504 &&
           e.retriable === true &&
-          /120ms/.test(e.message),
+          msRe(200).test(e.message),
       );
       assert.equal(getRequests(), 1);
     },
@@ -342,10 +360,10 @@ test('h. option defaults, invalid option fallback warnings, and no retry on clie
   const defaults = new HttpAdapter('defaults', {
     baseUrl: 'http://127.0.0.1:9/v1',
     apiKey: false,
-    timeoutMs: 45_000,
+    timeoutMs: scaled(45_000),
     models: ['m'],
   });
-  assert.equal(defaults.streamIdleMs, 45_000);
+  assert.equal(defaults.streamIdleMs, scaled(45_000));
   assert.equal(defaults.streamMaxMs, 1_800_000);
   assert.equal(defaults.timeoutRetries, 1);
 
@@ -354,14 +372,14 @@ test('h. option defaults, invalid option fallback warnings, and no retry on clie
       new HttpAdapter('bad-opts', {
         baseUrl: 'http://127.0.0.1:9/v1',
         apiKey: false,
-        timeoutMs: 30_000,
+        timeoutMs: scaled(30_000),
         streamIdleMs: 0,
         streamMaxMs: -1,
         timeoutRetries: 1.5,
         models: ['m'],
       }),
   );
-  assert.equal(bad.streamIdleMs, 30_000);
+  assert.equal(bad.streamIdleMs, scaled(30_000));
   assert.equal(bad.streamMaxMs, 1_800_000);
   assert.equal(bad.timeoutRetries, 1);
   assert.match(stderr, /streamIdleMs/);
@@ -373,28 +391,28 @@ test('h. option defaults, invalid option fallback warnings, and no retry on clie
       new HttpAdapter('bad-str', {
         baseUrl: 'http://127.0.0.1:9/v1',
         apiKey: false,
-        timeoutMs: 25_000,
+        timeoutMs: scaled(25_000),
         streamIdleMs: 'fast',
         models: ['m'],
       }),
   );
-  assert.equal(badStr.streamIdleMs, 25_000);
+  assert.equal(badStr.streamIdleMs, scaled(25_000));
   assert.match(strStderr, /streamIdleMs/);
 
   await withSlowServer(
     ({ after, res }) => {
-      after(5_000, () => res.end());
+      after(scaled(5_000), () => res.end());
     },
     async ({ baseUrl, getRequests }) => {
       const adapter = new HttpAdapter('abort-check', {
         baseUrl,
         apiKey: false,
-        timeoutMs: 2_000,
+        timeoutMs: scaled(4_000),
         timeoutRetries: 1,
         models: ['m'],
       });
       const ctrl = new AbortController();
-      setTimeout(() => ctrl.abort(), 50).unref?.();
+      setTimeout(() => ctrl.abort(), scaled(100)).unref?.();
       await assert.rejects(
         collectDeltas(adapter, { signal: ctrl.signal }),
         (e) => e instanceof LlmError && e.status === 502 && /client disconnected/.test(e.message),
@@ -409,10 +427,10 @@ test('i. keepalive SSE comments after first event reset streamIdleMs until final
     ({ res, after }) => {
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       res.write(sseChunk('start'));
-      for (let i = 1; i <= 5; i++) {
-        after(i * 50, () => res.write(': keepalive\n\n'));
+      for (let i = 1; i <= 15; i++) {
+        after(scaled(i * 100), () => res.write(': keepalive\n\n'));
       }
-      after(300, () => {
+      after(scaled(1_600), () => {
         res.write(sseChunk('-end'));
         res.end('data: [DONE]\n\n');
       });
@@ -421,9 +439,9 @@ test('i. keepalive SSE comments after first event reset streamIdleMs until final
       const adapter = new HttpAdapter('keepalive-stream', {
         baseUrl,
         apiKey: false,
-        timeoutMs: 120,
-        streamIdleMs: 120,
-        streamMaxMs: 2_000,
+        timeoutMs: scaled(1_000),
+        streamIdleMs: scaled(400),
+        streamMaxMs: scaled(8_000),
         models: ['m'],
       });
       const deltas = await collectDeltas(adapter);
