@@ -12,8 +12,8 @@
   },
   "scripts": {
     "test": "node --test",
-    "test:timing": "node scripts/test-timing.mjs",
-    "test:timing:report": "node scripts/test-timing-report.mjs",
+    "test:timing": "node scripts/timing.mjs",
+    "test:timing:report": "node scripts/timing-report.mjs",
     "start": "node src/cli.js serve"
   },
   "keywords": [

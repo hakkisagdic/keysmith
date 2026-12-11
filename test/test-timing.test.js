@@ -85,13 +85,13 @@ test('timing fixtures stay inert under plain node --test', () => {
   assert.equal(res.status, 0);
 });
 
-test('test-timing wrapper appends JSONL runs and propagates exit codes', (t) => {
+test('timing wrapper appends JSONL runs and propagates exit codes', (t) => {
   const tmpDir = makeTempDir(t);
   const outFile = path.join(tmpDir, 'runs.jsonl');
 
   const run1 = spawnSync(
     process.execPath,
-    ['scripts/test-timing.mjs', 'test/fixtures/timing/pass.fixture.mjs'],
+    ['scripts/timing.mjs', 'test/fixtures/timing/pass.fixture.mjs'],
     {
       cwd: ROOT,
       env: childEnv({ KEYSMITH_TIMING_FIXTURE: '1', TEST_TIMING_OUTPUT: outFile }),
@@ -102,7 +102,7 @@ test('test-timing wrapper appends JSONL runs and propagates exit codes', (t) => 
 
   const run2 = spawnSync(
     process.execPath,
-    ['scripts/test-timing.mjs', 'test/fixtures/timing/fail.fixture.mjs'],
+    ['scripts/timing.mjs', 'test/fixtures/timing/fail.fixture.mjs'],
     {
       cwd: ROOT,
       env: childEnv({ KEYSMITH_TIMING_FIXTURE: '1', TEST_TIMING_OUTPUT: outFile }),
@@ -127,10 +127,10 @@ test('test-timing wrapper appends JSONL runs and propagates exit codes', (t) => 
   );
 });
 
-test('test-timing-report lists slowest and flaky file on same commit from two-runs.jsonl', () => {
+test('timing-report lists slowest and flaky file on same commit from two-runs.jsonl', () => {
   const res = spawnSync(
     process.execPath,
-    ['scripts/test-timing-report.mjs', 'test/fixtures/timing/two-runs.jsonl'],
+    ['scripts/timing-report.mjs', 'test/fixtures/timing/two-runs.jsonl'],
     { cwd: ROOT, encoding: 'utf8' },
   );
 
@@ -153,7 +153,7 @@ test('test-timing-report lists slowest and flaky file on same commit from two-ru
   assert.equal(flakyLines[0].includes('test/steady-example.test.js'), false);
 });
 
-test('test-timing-report caps slowest at 10, computes medians, and flags only same-commit flakes', (t) => {
+test('timing-report caps slowest at 10, computes medians, and flags only same-commit flakes', (t) => {
   const tmpDir = makeTempDir(t);
   const jsonlPath = path.join(tmpDir, 'multi.jsonl');
 
@@ -217,7 +217,7 @@ test('test-timing-report caps slowest at 10, computes medians, and flags only sa
 
   const res = spawnSync(
     process.execPath,
-    ['scripts/test-timing-report.mjs', jsonlPath],
+    ['scripts/timing-report.mjs', jsonlPath],
     { cwd: ROOT, encoding: 'utf8' },
   );
 
@@ -239,4 +239,13 @@ test('test-timing-report caps slowest at 10, computes medians, and flags only sa
     false,
     'fail/pass across different commits is not flaky',
   );
+});
+
+test('scripts helpers are not picked up as test files by node --test discovery', () => {
+  const nodeTestFilePattern = /^(?:test-.+|[^-]+[._-]test|test)\.(?:js|mjs|cjs)$/;
+  const discovered = fs
+    .readdirSync(path.join(ROOT, 'scripts'))
+    .filter((name) => nodeTestFilePattern.test(name));
+
+  assert.deepEqual(discovered, []);
 });
