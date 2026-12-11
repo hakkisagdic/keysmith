@@ -82,6 +82,9 @@ function confirmGate(doc, introduced, allowExplicit, spec) {
     const id = legAdapter(leg);
     const entry = own(doc.adapters, id) ? doc.adapters[id] : null;
     if (!entry || typeof entry !== 'object') continue;
+    // A leg the CLI refuses outright (unsafe tools, a decision adapter) is answered with that
+    // refusal, not with a confirm prompt: confirming could not make it valid.
+    if (entry.unsafeTools || autoApproveFlag(entry) || kindOf(entry) === 'decision') continue;
     if (entry.explicitOnly && !allow) {
       if (spec.confirm === true) allow = true;
       else if (!reason) reason = `${leg}: ${explicitOnlyMessage(id)}`;

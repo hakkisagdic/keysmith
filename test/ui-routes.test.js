@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { startPanel } from './ui-helpers.js';
+import { runCli } from './run-cli.js';
 
 const ADMIN = 'ks_admin_routes_key_0001';
 
@@ -27,6 +28,7 @@ function baseDoc(base) {
       paid: { baseUrl: base, models: ['m1'], costBasis: 'metered' },
       exp: { baseUrl: base, models: ['m1'], explicitOnly: true },
       tools: { baseUrl: base, models: ['m1'], unsafeTools: true },
+      'kilo-gateway': { baseUrl: base, models: ['m1'], costBasis: 'metered', reportsCost: true, explicitOnly: true },
     },
     aliases: { ucuz: ['free/m1', 'paid/m1'], bozuk: ['yok/m1'] },
     aliasPolicy: { ucuz: { allowExplicitOnly: true } },
@@ -72,6 +74,46 @@ async function panel(t) {
   return { ...p, dir, file, cookie, csrf, post, routes, disk, hits: c.hits };
 }
 
+function cliEnv(p, t) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-uiroutes-cli-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const data = path.join(home, 'data');
+  fs.mkdirSync(data, { recursive: true, mode: 0o700 });
+  const env = { ...process.env, HOME: home, KEYSMITH_CONFIG: p.file, KEYSMITH_DATA: data };
+  for (const k of ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'KEYSMITH_VERBOSE']) delete env[k];
+  return env;
+}
+
+test('K1: a leg added in the panel appears in the same order in `keysmith alias`', async (t) => {
+  const p = await panel(t);
+  assert.equal((await p.post('/ui/api/routes/alias', { name: 'cheap-public', legs: ['free/m1'] })).status, 200);
+  assert.equal((await p.post('/ui/api/routes/alias', { name: 'cheap-public', append: 'free/m2' })).status, 200);
+  const env = cliEnv(p, t);
+
+  const listed = await runCli(['alias'], { env });
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.ok(listed.stdout.includes('cheap-public free/m1  →  free/m2'), listed.stdout);
+
+  const shown = await runCli(['alias', 'cheap-public'], { env });
+  assert.equal(shown.status, 0, shown.stderr);
+  assert.equal(shown.stdout.trim(), 'cheap-public free/m1  →  free/m2');
+  assert.deepEqual(p.disk().aliases['cheap-public'], ['free/m1', 'free/m2']);
+});
+
+test('K2: adding kilo-gateway without confirm is refused with the CLI\'s own reason, and nothing is written', async (t) => {
+  const p = await panel(t);
+  const before = fs.readFileSync(p.file, 'utf8');
+  const refused = await p.post('/ui/api/routes/alias', { name: 'kiloali', legs: ['kilo-gateway/m1'] });
+  assert.equal(refused.status, 409);
+  assert.equal(refused.json().needsConfirm, true);
+  assert.equal(fs.readFileSync(p.file, 'utf8'), before, 'a refused write leaves the file alone');
+
+  const env = cliEnv(p, t);
+  const cli = await runCli(['alias', 'kiloali', 'kilo-gateway/m1'], { env });
+  assert.notEqual(cli.status, 0);
+  assert.equal(refused.json().error, cli.stderr.replace(/^keysmith: /, '').trim());
+});
+
 test('R1: the routes screen lists saved chains, tiers, states and paid/explicit marks without calling an adapter', async (t) => {
   const p = await panel(t);
   const before = p.hits();
@@ -116,7 +158,8 @@ test('R2: an alias write takes a backup, saves the chain and policy, and GET sho
 
   const clear = await p.post('/ui/api/routes/alias', { name: 'yeni', noAllowExplicitOnly: true, noLocalOnly: true });
   assert.equal(clear.status, 200);
-  assert.equal(p.disk().aliasPolicy, undefined);
+  assert.equal(p.disk().aliasPolicy.yeni, undefined, 'the cleared policy entry is gone');
+  assert.deepEqual(p.disk().aliasPolicy.ucuz, { allowExplicitOnly: true }, 'another alias keeps its policy');
 });
 
 test('R3: paid and explicit-only legs need confirm, unsafeTools is always refused, and --force saves a missing adapter', async (t) => {
@@ -157,7 +200,9 @@ test('R4: delete removes the chain and its policy; a bad leg is refused like the
 
   assert.equal((await p.post('/ui/api/routes/alias', { name: 'bozuk2', legs: ['free/m1', 'free/m1'] })).status, 400);
   assert.equal((await p.post('/ui/api/routes/alias', { name: 'bozuk2', legs: [] })).status, 400);
-  assert.equal((await p.post('/ui/api/routes/alias', { name: 'x', append: 'free/m1' })).status, 400);
+  const appended = await p.post('/ui/api/routes/alias', { name: 'x', append: 'free/m1' });
+  assert.equal(appended.status, 200, 'append creates an alias, as `keysmith alias` does');
+  assert.deepEqual(p.disk().aliases.x, ['free/m1']);
   assert.equal((await p.post('/ui/api/routes/alias', { name: 'ucuz', drop: 'paid/m1' })).status, 200);
   assert.deepEqual(p.disk().aliases.ucuz, ['free/m1']);
 });
@@ -168,10 +213,17 @@ test('R5: explain is a dry run — rules label without the classifier, no upstre
 
   const rule = await p.post('/ui/api/routes/explain', { target: 'akilli', prompt: 'kısa' });
   assert.equal(rule.status, 200);
-  assert.equal(rule.json().explanation.label, 'simple');
-  assert.equal(rule.json().explanation.reason, 'rule:kisa');
-  assert.equal(rule.json().explanation.dryRun, true);
-  assert.deepEqual(rule.json().explanation.candidates, ['free/m1']);
+  const shown = rule.json().explanation;
+  assert.equal(shown.label, 'simple');
+  assert.equal(shown.reason, 'rule:kisa');
+  assert.equal(shown.dryRun, true);
+  // K3: a rule-labelled prompt reaches the same target as `keysmith route explain` (the same
+  // explainRoute call without the panel's offline flag); only a no-rule prompt may differ.
+  const cli = await p.gateway.explainRoute('akilli', 'kısa');
+  assert.equal(shown.chosen, cli.chosen);
+  assert.equal(shown.label, cli.label);
+  assert.equal(shown.reason, cli.reason);
+  assert.equal(shown.candidates[0], cli.candidates[0]);
 
   const dry = await p.post('/ui/api/routes/explain', { target: 'akilli', prompt: 'x'.repeat(300) });
   assert.equal(dry.status, 200);
@@ -183,11 +235,13 @@ test('R5: explain is a dry run — rules label without the classifier, no upstre
   const alias = await p.post('/ui/api/routes/explain', { target: 'ucuz', prompt: 'merhaba' });
   assert.equal(alias.status, 200);
   assert.equal(alias.json().explanation.kind, 'alias');
-  assert.deepEqual(alias.json().explanation.skipped, ['paid/m1 (adapter "paid" is disabled)']);
+  assert.equal(alias.json().explanation.chosen, 'free/m1');
+  assert.deepEqual(alias.json().explanation.candidates, ['free/m1', 'paid/m1']);
+  assert.deepEqual(alias.json().explanation.skipped, []);
 
   assert.equal(p.hits(), before, 'the dry run never reached an adapter');
   const usage = (await p.req('GET', '/ui/api/usage', { headers: { cookie: p.cookie } })).json();
-  assert.equal(usage.requests, 0);
+  assert.equal(usage.totals.requests, 0, 'the dry run wrote no usage row');
 });
 
 test('R6: the route POSTs need CSRF, Origin and JSON, and GET is not a write', async (t) => {

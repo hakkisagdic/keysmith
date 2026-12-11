@@ -163,7 +163,7 @@ export function createUiHandler(ctx) {
       return sendJson(res, 404, { error: 'not found' });
     }
     if (req.method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' });
-    if (spendWriter.handles(route)) return sendJson(res, 405, { error: 'method not allowed' }, { allow: 'POST' });
+    if (spendWriter.handles(route) || routeWriter.handles(route)) return sendJson(res, 405, { error: 'method not allowed' }, { allow: 'POST' });
 
     if (route === '/ui') return send(res, 200, HTML_HEADERS, shellPage());
     if (route === '/ui/api/session') return sendJson(res, 200, { csrf: session.csrf, fp: session.entry.fp, label: session.entry.label });

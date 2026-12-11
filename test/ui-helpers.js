@@ -11,7 +11,8 @@ export async function startPanel(t, { keys, adapters = {}, configFile = null, al
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-ui-'));
   const cfg = { host: '127.0.0.1', port: 0, auth: { enabled: true, keys }, limits: {}, adapters, aliases, virtualModels, aliasPolicy };
   if (configFile) cfg._path = configFile;
-  const server = createServer(new Gateway(cfg, { log: () => {} }), cfg, { usage: new UsageLog(usageFile || path.join(dir, 'usage.jsonl')), log: () => {} });
+  const gateway = new Gateway(cfg, { log: () => {} });
+  const server = createServer(gateway, cfg, { usage: new UsageLog(usageFile || path.join(dir, 'usage.jsonl')), log: () => {} });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   t.after(() => {
     server.close();
@@ -35,5 +36,5 @@ export async function startPanel(t, { keys, adapters = {}, configFile = null, al
     const cookie = (res.headers['set-cookie'] || [])[0]?.split(';')[0] || null;
     return { res, cookie };
   };
-  return { port, req, login, origin: `http://127.0.0.1:${port}` };
+  return { port, req, login, origin: `http://127.0.0.1:${port}`, gateway };
 }
