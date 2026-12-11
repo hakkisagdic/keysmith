@@ -10,6 +10,10 @@ import { fileURLToPath } from 'node:url';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 
+// Slow CI machines may need more wall clock; a bare fixed short timeout falsely fails there.
+const TIMEOUT_SCALE = Number(process.env.FAB_TIMEOUT_SCALE ?? process.env.FAB_TEST_SLOW ?? 1) || 1;
+const scaleMs = (ms) => Math.round(ms * TIMEOUT_SCALE);
+
 function makeSandbox(prefix = 'ks-ui-cmd-') {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const config = path.join(home, '.config', 'keysmith', 'config.json');
@@ -27,7 +31,7 @@ function makeSandbox(prefix = 'ks-ui-cmd-') {
   };
 }
 
-function runCli(env, args, extraEnv = {}) {
+function runCli(env, args, extraEnv = {}, timeoutMs = scaleMs(15_000)) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [CLI, ...args], {
       env: { ...env, ...extraEnv },
@@ -38,7 +42,7 @@ function runCli(env, args, extraEnv = {}) {
     const timer = setTimeout(() => {
       child.kill('SIGTERM');
       reject(new Error(`CLI timed out: keysmith ${args.join(' ')}`));
-    }, 15_000);
+    }, timeoutMs);
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stdout.on('data', (d) => { stdout += d; });
@@ -379,6 +383,62 @@ test('keysmith ui --open warns and exits 1 when the launcher fails (FAB-196)', a
     assert.equal(res.status, 1, res.all);
     assert.match(res.stderr, /\/usr\/bin\/false/);
     assert.ok(res.stderr.includes(url), res.stderr);
+  } finally {
+    await stub.close();
+    sb.cleanup();
+  }
+});
+
+test('keysmith ui maps a localhost gateway to a localhost URL (FAB-3973)', async (t) => {
+  let stub;
+  try {
+    stub = await startHealthzStubOn('localhost');
+  } catch {
+    t.skip('localhost cannot be bound on this machine');
+    return;
+  }
+  const sb = makeSandbox('ks-ui-localhost-');
+  try {
+    fs.writeFileSync(sb.config, JSON.stringify({ host: 'localhost', port: stub.port }), { mode: 0o600 });
+    fs.writeFileSync(
+      path.join(sb.data, 'keysmith.pid'),
+      JSON.stringify({ pid: process.pid, port: stub.port, at: new Date().toISOString() }),
+      { mode: 0o600 },
+    );
+    const res = await runCli(sb.env, ['ui', '--json']);
+    assert.equal(res.status, 0, res.all);
+    assert.deepEqual(JSON.parse(res.stdout), { url: `http://localhost:${stub.port}/ui`, running: true });
+  } finally {
+    await stub.close();
+    sb.cleanup();
+  }
+});
+
+test('keysmith ui --open exits 0 when the launcher is still running after 5 s (FAB-3973)', { timeout: scaleMs(20_000) }, async () => {
+  const sb = makeSandbox('ks-ui-slow-open-');
+  const stub = await startHealthzStub();
+  const sleepMs = scaleMs(8000);
+  try {
+    fs.writeFileSync(
+      path.join(sb.data, 'keysmith.pid'),
+      JSON.stringify({ pid: process.pid, port: stub.port }),
+      { mode: 0o600 },
+    );
+    // A launcher that stays alive past the command's 5 s "still running" branch, then
+    // exits on its own so the test leaves no process behind.
+    const slowLauncher = path.join(sb.home, 'slow-launcher.mjs');
+    fs.writeFileSync(
+      slowLauncher,
+      `#!${process.execPath}\nsetTimeout(() => process.exit(0), ${sleepMs});\n`,
+      { mode: 0o755 },
+    );
+
+    const started = Date.now();
+    const res = await runCli(sb.env, ['ui', '--open'], { KEYSMITH_OPEN_BIN: slowLauncher }, scaleMs(6000));
+    const elapsed = Date.now() - started;
+    assert.equal(res.status, 0, res.all);
+    assert.ok(elapsed >= 4500, `should wait for the 5 s still-running branch, exited after ${elapsed} ms`);
+    assert.ok(elapsed < scaleMs(6000), `should not hang waiting for the launcher, exited after ${elapsed} ms`);
   } finally {
     await stub.close();
     sb.cleanup();
