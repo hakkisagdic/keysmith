@@ -11,7 +11,15 @@ import { fileURLToPath } from 'node:url';
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 
 // Slow CI machines may need more wall clock; a bare fixed short timeout falsely fails there.
-const TIMEOUT_SCALE = Number(process.env.FAB_TIMEOUT_SCALE ?? process.env.FAB_TEST_SLOW ?? 1) || 1;
+// Same reading as the factory's other suites (ctxman test/helpers/load-scale.js, archon land.py): FAB_TEST_SLOW is a
+// numeric factor and wins, then FAB_TIMEOUT_SCALE (gate-run.zsh exports it); an empty or non-numeric value is skipped
+// rather than shadowing the other, and the factor is never below 1.
+function scaleFrom(raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+const TIMEOUT_SCALE = Math.max(1, scaleFrom(process.env.FAB_TEST_SLOW) ?? scaleFrom(process.env.FAB_TIMEOUT_SCALE) ?? 1);
 const scaleMs = (ms) => Math.round(ms * TIMEOUT_SCALE);
 
 function makeSandbox(prefix = 'ks-ui-cmd-') {
