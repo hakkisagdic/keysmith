@@ -1,10 +1,17 @@
 // Usage, spend-cap and request-log screens (/ui/api/usage, /ui/api/log, /ui/api/log.csv) plus the
 // spend-cap write path (/ui/api/spend, /ui/api/spend/clear). Numbers and metadata only: usage rows
 // never carry prompt or completion bodies, and logRow() projects an explicit 10-column allow-list.
-import fs from 'node:fs';
 import { TAIL_RING_MAX, RECENT_STATUSES, entryFilter, fmtUsd, parseFilterNumber } from '../usage.js';
 import { effectiveCostBasis } from './screens-read.js';
 import { applySpendChange, clearSpend, recordSpendChange, setSpend, SpendAdminError } from '../spend-admin.js';
+
+/** A raise or a first cap without `confirm: true`: answered as 409 so the file is left untouched. */
+class SpendConfirmError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'SpendConfirmError';
+  }
+}
 
 export const PAGE_SIZE = 100;
 
@@ -398,29 +405,33 @@ export function createSpendWriter(ctx) {
       const file = ctx.configFile?.();
       if (!file) return { status: 409, payload: { error: 'yapılandırma dosyası yok: panel harcama tavanı yazamaz' } };
       const source = typeof body?.source === 'string' ? body.source : '';
-      let doc;
-      try {
-        doc = JSON.parse(fs.readFileSync(file, 'utf8'));
-      } catch {
-        return { status: 500, payload: { error: 'yapılandırma dosyası okunamadı' } };
-      }
       try {
         if (route === '/ui/api/spend/clear') {
-          const dry = clearSpend(doc, source);
-          if (!dry.result.removed) return { status: 200, payload: { ok: true, source, usd: null, was: dry.result.was ?? null, removed: false, warnings: [] } };
-          if (body?.confirm !== true) return { status: 409, payload: { error: `${source} tavanını kaldırmak için onay gerekir (confirm: true)` } };
-          const r = applySpendChange(file, (d) => clearSpend(d, source), { backup: true, signal: () => ctx.reloadKeys?.() });
+          let removed = false;
+          let was = null;
+          const r = applySpendChange(file, (d) => {
+            const res = clearSpend(d, source);
+            was = res.result.was ?? null;
+            removed = !!res.result.removed;
+            if (removed && body?.confirm !== true) throw new SpendConfirmError(`${source} tavanını kaldırmak için onay gerekir (confirm: true)`);
+            return res;
+          }, { backup: true, signal: () => ctx.reloadKeys?.() });
+          if (!removed) return { status: 200, payload: { ok: true, source, usd: null, was, removed: false, warnings: [] } };
           const warnings = writeWarnings(r);
           const recorded = record('spend.clear', source, null, warnings);
-          return { status: 200, payload: { ok: true, source, usd: null, was: r.result.was ?? null, removed: true, backup: !!r.backup, recorded, reloaded: r.signalled, warnings } };
+          return { status: 200, payload: { ok: true, source, usd: null, was, removed: true, backup: !!r.backup, recorded, reloaded: r.signalled, warnings } };
         }
-        const dry = setSpend(doc, source, body?.usd);
-        const was = dry.result.was;
-        const usd = dry.result.usd;
-        if ((was == null || usd > was) && body?.confirm !== true) {
-          return { status: 409, payload: { error: `${source} tavanını ${was == null ? 'koymak' : 'yükseltmek'} için onay gerekir (confirm: true)` } };
-        }
-        const r = applySpendChange(file, (d) => setSpend(d, source, body.usd), { backup: true, signal: () => ctx.reloadKeys?.() });
+        let usd = null;
+        let was = null;
+        const r = applySpendChange(file, (d) => {
+          const res = setSpend(d, source, body?.usd);
+          was = res.result.was;
+          usd = res.result.usd;
+          if ((was == null || usd > was) && body?.confirm !== true) {
+            throw new SpendConfirmError(`${source} tavanını ${was == null ? 'koymak' : 'yükseltmek'} için onay gerekir (confirm: true)`);
+          }
+          return res;
+        }, { backup: true, signal: () => ctx.reloadKeys?.() });
         const warnings = writeWarnings(r);
         const month = monthSpendOf(ctx.usage, r.doc, source);
         if (month.error) warnings.push(`bu ayın harcaması okunamadı (${month.error})`);
@@ -428,6 +439,7 @@ export function createSpendWriter(ctx) {
         const recorded = record('spend.set', source, usd, warnings);
         return { status: 200, payload: { ok: true, source, usd, was, cap: usd, backup: !!r.backup, recorded, reloaded: r.signalled, warnings } };
       } catch (e) {
+        if (e instanceof SpendConfirmError) return { status: 409, payload: { error: e.message } };
         if (e instanceof SpendAdminError) return { status: 400, payload: { error: e.message } };
         return { status: 500, payload: { error: 'yapılandırma dosyası okunamadı ya da yazılamadı' } };
       }

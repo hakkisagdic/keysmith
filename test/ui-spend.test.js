@@ -83,6 +83,24 @@ test('K2: the panel sets a cap to 5 through the CLI path: list shows 5, a backup
   assert.equal(rows[0].cost_usd, 5);
 });
 
+test('K5b: a first cap needs confirm; without it nothing is written or recorded', async (t) => {
+  const dataDir = useDataDir(t);
+  const p = await panel(t);
+  const before = fs.readFileSync(p.file, 'utf8');
+
+  const refused = await p.post('/ui/api/spend', { source: 'kilo-gateway', usd: 5 });
+  assert.equal(refused.status, 409, refused.text);
+  assert.ok(refused.json().error);
+  assert.equal(fs.readFileSync(p.file, 'utf8'), before, 'the config on disk is unchanged');
+  assert.deepEqual(adminRows(dataDir), [], 'no admin.jsonl row');
+  assert.ok(!fs.readdirSync(p.dir).some((f) => f.startsWith('config.json.bak-')), 'no backup on a refused first cap');
+
+  const ok = await p.post('/ui/api/spend', { source: 'kilo-gateway', usd: 5, confirm: true });
+  assert.equal(ok.status, 200, ok.text);
+  assert.deepEqual(listSpend(p.disk()), [{ source: 'kilo-gateway', usd: 5 }]);
+  assert.equal(adminRows(dataDir).length, 1);
+});
+
 test('K5: raising needs confirm; lowering is free; clearing needs confirm', async (t) => {
   const doc = base();
   doc.limits = { spend: { adapters: { 'kilo-gateway': 5 } } };
