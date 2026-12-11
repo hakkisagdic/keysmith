@@ -4077,7 +4077,9 @@ export function formatUsageTable(report, { spend = [], daily = [], limits = null
       const reqText = d.perDay != null ? `${d.requests} / ${d.perDay} requests${ref}` : `${d.requests} requests${ref}`;
       const tokText = d.tokensPerDay != null ? `${d.tokens} / ${d.tokensPerDay} tokens` : '';
       const flags = [d.disabled && 'disabled', d.expired && 'expired'].filter(Boolean);
-      const status = flags.length ? flags.join(', ') : d.state === 'out' ? 'CAPPED' : d.state === 'near' ? 'near' : 'ok';
+      // A row without `state` (an older sidecar, a fixture) reads the way it did before: `exceeded`.
+      const state = d.state ?? (d.exceeded ? 'out' : 'ok');
+      const status = flags.length ? flags.join(', ') : state === 'out' ? 'CAPPED' : state === 'near' ? 'near' : 'ok';
       const extra = [
         d.perMinute != null ? `${d.perMinute}/min` : '',
         d.expires ? (d.expired ? `(${d.expires})` : `expires ${d.expires}`) : '',

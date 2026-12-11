@@ -619,7 +619,7 @@ test('check 7: usage CLI & HTTP record cache "hit", numeric similarity, cost 0; 
   assert.equal(gw.usage._spendState?.reservedByAdapter?.size || 0, 0, 'semantic hit reserves no spend');
 
   const overCap = await gw.call(key, chat('Totally different question', { temperature: 0 }));
-  assert.equal(overCap.status, 429);
+  assert.equal(overCap.status, 402);
   assert.equal(gw.hits.up, 1);
 
   // Separate rig with no perDay proves limits.spend alone stays untouched by semantic hit and blocks the next miss.

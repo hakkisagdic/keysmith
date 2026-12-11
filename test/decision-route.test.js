@@ -295,7 +295,7 @@ test('K4: scope enforcement, perDay/perMinute metering, unscoped access, and mul
       chat: { kind: 'http', wire: 'openai', baseUrl: `${chatUp.baseUrl}/v1`, apiKey: false, models: ['m1'] },
     },
     aliases: {},
-  });
+  }, { now: () => new Date(2026, 9, 20, 12, 0, 0).getTime() }); // noon local: midnight is hours away
 
   for (const deniedKey of [allowChatOnlyKey, denyOllayaKey]) {
     const rDec = await fetch(`${gw.baseUrl}/v1/decisions`, {
@@ -330,7 +330,7 @@ test('K4: scope enforcement, perDay/perMinute metering, unscoped access, and mul
   });
   assert.equal(rAllowed.status, 200);
 
-  // perDay: 1 -> 1st succeeds, 2nd gets 429
+  // perDay: 1 -> 1st succeeds, 2nd gets 402 (no retry-after: midnight is hours away)
   const d1 = await fetch(`${gw.baseUrl}/v1/decisions`, {
     method: 'POST',
     headers: { authorization: `Bearer ${cappedDayKey}`, 'content-type': 'application/json' },
@@ -342,8 +342,8 @@ test('K4: scope enforcement, perDay/perMinute metering, unscoped access, and mul
     headers: { authorization: `Bearer ${cappedDayKey}`, 'content-type': 'application/json' },
     body: JSON.stringify({ model: 'laya-1', questions: [{ text: 'q' }] }),
   });
-  assert.equal(d2.status, 429);
-  assert.ok(Number(d2.headers.get('retry-after')) > 0);
+  assert.equal(d2.status, 402);
+  assert.equal(d2.headers.get('retry-after'), null, 'a daily cap hours from midnight: 402 with no retry-after');
 
   // perMinute: 1 -> 1st succeeds, 2nd gets 429
   const m1 = await fetch(`${gw.baseUrl}/v1/systemone`, {

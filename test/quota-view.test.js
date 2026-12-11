@@ -18,7 +18,7 @@ import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
 import { createMcpServer, createToolRegistry, loadBuiltInTools } from '../src/mcp.js';
 import { QuotaHint, cleanRow, keyflipUrl, providerOf, quotaReport, readKeyflip, sourceVerdict } from '../src/quota-view.js';
-import { UsageLog } from '../src/usage.js';
+import { UsageLog, formatUsageTable } from '../src/usage.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const NOW = Date.parse('2026-12-02T08:00:00Z');
@@ -462,4 +462,14 @@ test('the status page shows a Kota section to an unscoped viewer, keyflipd up or
       await new Promise((r) => { server.closeAllConnections?.(); server.close(r); });
     }
   }
+});
+
+test('keysmith usage daily caps: a row with no state (an older sidecar) still reads CAPPED when exceeded; state near/out read as before', () => {
+  const day = '2026-12-11';
+  const row = (over) => ({ day, fp: 'f00dfeedcafe', label: 'ada', requests: 5, perDay: 5, tokens: 0, ...over });
+  const lineOf = (d) => formatUsageTable({ rows: [], totals: {} }, { daily: [d] }).split('\n').find((l) => l.includes('(ada)'));
+  assert.match(lineOf(row({ exceeded: true })), /5 \/ 5 requests {2}CAPPED/, 'no state, exceeded: CAPPED, as before state existed');
+  assert.match(lineOf(row({ exceeded: false, requests: 4 })), /4 \/ 5 requests {2}ok/, 'no state, not exceeded: ok');
+  assert.match(lineOf(row({ state: 'near', requests: 4 })), /4 \/ 5 requests {2}near/);
+  assert.match(lineOf(row({ state: 'out', exceeded: true })), /CAPPED/);
 });

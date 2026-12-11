@@ -1082,12 +1082,16 @@ keysmith key list                              # … deny: claude-api · 300 req
   both naming its label (or saying it has none), the count and the cap — never the key or its
   fingerprint. The same numbers appear as `state: "ok" | "near" | "out"` in `keysmith usage` and
   `/v1/keysmith/usage`.
-- Over the cap, every face answers **429** (`rate_limit_error`). If the wait to the next local
-  midnight is longer than `limits.fastRefusalSeconds` (default 300 s) the refusal carries **no**
-  `retry-after`. opencode 1.19.5 then makes a handful of quick attempts (9 requests over 144 s in
-  the 11 Dec 2026 measurement) and exits with the daily-cap error in about 2.5 minutes, rather
-  than sleeping until midnight; the kit sees that text and ends the job as a quota stop. A
-  shorter wait — the last minutes of the day — still carries the header. The message names the cap and when it resets, never the key. The day's first refusal
+- Over the cap, if the wait to the next local midnight is longer than
+  `limits.fastRefusalSeconds` (default 300 s), every face answers **402**
+  (`quota_exceeded_error`) with **no** `retry-after`. Neither the ai-sdk (it retries 408, 409,
+  429 and 5xx) nor opencode 1.19.5 (it also retries any error whose text says "rate limit",
+  "try again" or carries 429/500/502/503/504/524) tries it again, so a coder fails the call at
+  once with the daily-cap text and the landing kit ends the job as a quota stop. A 401 or 403
+  would make the kit hold the key as a bad one, which is why the answer is neither. A 429 with
+  no header was not enough: opencode then made 9 requests over 144 s (11 Dec 2026). A shorter
+  wait — the last minutes of the day — stays a **429** (`rate_limit_error`) with the header.
+  The message names the cap and when it resets, never the key. The day's first refusal
   writes one usage row (`"status": "limited"`) and a gateway log line; the refusals after it are
   counted on the status page and write nothing, so a client that keeps asking does not fill the
   disk.
@@ -1119,10 +1123,10 @@ keysmith key usage fp:3f9a0c12 --json                    # one line: how much of
   reports both, otherwise an estimate of one token per 4 bytes (`bytesIn + bytesOut`, at least 1),
   marked `tokensEstimated`. Cache hits cost 0. Refusals count nothing.
 - The same 80 %/cap warning lines are written for tokens. Once the day's tokens reach the cap,
-  the next request is refused with **429** before its body is read and before any leg is chosen;
-  as with `perDay`, a wait longer than `limits.fastRefusalSeconds` (default 300 s) is sent without
-  a `retry-after`, so opencode ends with the daily-cap error in about 2.5 minutes instead of
-  waiting hours, and the first refusal of the day writes one usage row
+  the next request is refused before its body is read and before any leg is chosen; as with
+  `perDay`, a wait longer than `limits.fastRefusalSeconds` (default 300 s) is a **402** with no
+  `retry-after`, so opencode ends with the daily-cap error at once instead of waiting hours, a
+  shorter one a **429** with the header, and the first refusal of the day writes one usage row
   (`"status": "limited"`, `"limit": "tokens"`). Tokens are known only after the answer, so a
   request that is already running may overshoot the cap by its own size, and requests running at
   the same time all pass. The estimate over-counts tool-heavy JSON, which is the safe direction.
@@ -1162,7 +1166,7 @@ keysmith key list                               # … 30 requests/minute · para
   routes), then `usdPerMonth` (**429** `rate_limit_error` with `retry-after` in seconds until the
   UTC calendar month turns and `"this key's monthly budget of $N is spent (resets YYYY-MM-01T00:00:00Z)"`),
   then `perMinute` (**429** `rate_limit_error` with `retry-after` in whole seconds from
-  1 to 60), then `tokensPerDay` and `perDay` (**429** up to local midnight). A refused request counts
+  1 to 60), then `tokensPerDay` and `perDay` (**402** `quota_exceeded_error` with no `retry-after` while local midnight is more than `limits.fastRefusalSeconds` away, **429** with it in the last minutes). A refused request counts
   toward no daily or per-minute limit, and messages name only the key's own limit, never the key or other keys' totals.
 - **Monthly USD budget (`usdPerMonth`):** sums metered USD spent by this key across every adapter and
   credential account it reaches in the current UTC calendar month, seeded once from the month's
@@ -1576,8 +1580,13 @@ an unreadable or invalid one is logged once and ignored.
 ```
 
 Only `reach.keysmith` (the adapter id), `limits` and `models[].tier` are read; unknown fields
-are ignored. Over a limit the request is refused with a `429` and a `retry-after` of the time
-until the minute, UTC day or UTC month window opens again, and nothing is sent upstream. After
+are ignored. Over a limit nothing is sent upstream. The adapter's refusal is a `429` with a
+`retry-after` of the time until the minute, local day or month window opens again, so an alias
+moves on to its next leg. What the client gets: a wait up to `limits.fastRefusalSeconds`
+(default 300 s, a per-minute limit) stays that `429`; a longer one (a day or month limit) is a
+**402** (`quota_exceeded_error`) with no `retry-after`, which no client retries, and the text
+`<adapter>: local limit reached (<limit>); resets at 00:00 local` (a date before the time when
+the reset is more than a day away). The same applies when every leg of an alias is refused. After
 an upstream `429` the adapter cools down for that response's `retry-after`, or 60 s without
 one, and requests in that time get a local `429`. Counters live in memory (the month's tokens
 are seeded from the usage file at start). A usage row gets `source` and `tier` when the

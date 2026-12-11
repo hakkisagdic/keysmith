@@ -2,10 +2,10 @@
  * Daily request caps (`perDay` on a key entry): one gateway in front of a stub upstream, with a
  * clock the test moves. A capped key gets its N requests a local day — every face, adapter and
  * alias, failures included, an alias that fails over counted once — and warns once at 80 % and
- * once at the cap by label, never by key; past it a 429 names the cap and, because local
- * midnight is hours away, carries no retry-after so real opencode stops after its measured
- * retry calendar (~144 s) instead of sleeping for hours. A wait short enough to keep (under
- * `limits.fastRefusalSeconds`) still gets the header. The count survives a restart (it is
+ * once at the cap by label, never by key; past it the refusal names the cap and, because local
+ * midnight is hours away, is a 402 with no retry-after whose text neither the ai-sdk nor
+ * opencode retries (test/opencode-retry.js), so a coder fails now instead of sleeping for hours.
+ * A wait short enough to keep (under `limits.fastRefusalSeconds`) stays a 429 with the header. The count survives a restart (it is
  * rebuilt from usage.jsonl) and starts again at midnight.
  */
 import { test } from 'node:test';
@@ -18,11 +18,14 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Gateway } from '../src/gateway.js';
-import { createServer } from '../src/server.js';
+import { createServer, finalRefusal } from '../src/server.js';
+import { catalogueLimitError } from '../src/catalogue.js';
+import { LlmError } from '../src/util.js';
 import { UsageLog } from '../src/usage.js';
 import { fingerprint, redactKey } from '../src/redact.js';
 import { describePerDay, parseKeys, targetDecision } from '../src/keys.js';
 import { DailyQuota, dayOf, nextMidnight, overCapMessage } from '../src/quota.js';
+import { KIT_AUTH, KIT_QUOTA, opencodeRetries } from './opencode-retry.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const mint = () => 'ks_' + crypto.randomBytes(24).toString('base64url');
@@ -125,16 +128,25 @@ const FACES = [
 ];
 
 /**
- * A 429 of the cap: a reason that names the cap and no key. `retryAfter` is the header when the
- * wait is short enough to keep it; `null` means a daily-cap wait past the fast-refusal limit,
- * which is sent without one so a retrying client fails now instead of idling to midnight.
+ * The cap's refusal: a reason that names the cap and no key. `retryAfter` is the header of a wait
+ * short enough to keep (a 429); `null` means a daily-cap wait past the fast-refusal limit, which
+ * is a 402 with no header and a text no client retries, so it fails now instead of idling to midnight.
  */
 function assertOverCap(r, { perDay, retryAfter, keys, label }, where) {
-  assert.equal(r.status, 429, `${where}: ${r.text}`);
-  if (retryAfter == null) assert.equal(r.headers.get('retry-after'), null, `${where}: no retry-after over the fast-refusal limit`);
-  else assert.equal(r.headers.get('retry-after'), String(retryAfter), `${where}: retry-after runs to local midnight`);
   const err = r.json().error;
-  assert.equal(err.type, 'rate_limit_error', where);
+  if (retryAfter == null) {
+    assert.equal(r.status, 402, `${where}: ${r.text}`);
+    assert.equal(r.headers.get('retry-after'), null, `${where}: no retry-after over the fast-refusal limit`);
+    assert.equal(err.type, 'quota_exceeded_error', where);
+    assert.equal(opencodeRetries(r.status, r.text), false, `${where}: neither the ai-sdk nor opencode retries it: ${r.text}`);
+    assert.doesNotMatch(err.message, /retry-after/, `${where}: no seconds count, there is no header to quote`);
+  } else {
+    assert.equal(r.status, 429, `${where}: ${r.text}`);
+    assert.equal(r.headers.get('retry-after'), String(retryAfter), `${where}: retry-after runs to local midnight`);
+    assert.equal(err.type, 'rate_limit_error', where);
+  }
+  assert.match(err.message, KIT_QUOTA, `${where}: the kit ends the job "quota"`);
+  assert.doesNotMatch(r.text, KIT_AUTH, `${where}: it does not read as a bad key`);
   assert.match(err.message, new RegExp(`daily cap of ${perDay} request`), `${where}: the reason names the cap`);
   assert.match(err.message, /resets at local midnight/, where);
   for (const k of keys) {
@@ -144,26 +156,9 @@ function assertOverCap(r, { perDay, retryAfter, keys, label }, where) {
   if (label) assert.ok(!r.text.includes(label), `${where}: nor by its label`);
 }
 
-const RETRYABLE = new Set([408, 409, 429, 500, 502, 503, 504]);
-/**
- * Measured on 11 Dec 2026 against real opencode 1.19.5 with a fake 429 server and the kit's
- * opencode settings: without a retry-after opencode made 9 requests at 0, 2, 3, 5, 6, 10, 83, 103
- * and 140 s, then gave up at 144 s. This is that record, not a retry policy written here. With a
- * retry-after opencode waits the header out, so `retry-after: 10800` parks it for hours (the same
- * run was still waiting at 150 s and was stopped by hand).
- */
-const OPENCODE_1_19_5_TOTAL_MS = 144_000;
-
-function opencodeEndMs(r) {
-  if (!RETRYABLE.has(r.status)) return 0;
-  const ra = r.headers.get('retry-after');
-  if (ra != null) return Math.max(0, Number(ra)) * 1000;
-  return OPENCODE_1_19_5_TOTAL_MS;
-}
-
 /* ------------------------------------------------------------------------- tests */
 
-test('a capped key gets its N requests a day on every face — then a 429 on every face, and the upstream hears nothing more', async (t) => {
+test('a capped key gets its N requests a day on every face — then a refusal on every face, and the upstream hears nothing more', async (t) => {
   const upRoot = await upstreamServer(t);
   const dir = tmp(t);
   const CAPPED = mint();
@@ -228,15 +223,16 @@ test('a key warns once at 80 % and once at its daily cap without naming it, repo
   assert.match(out[0], /"ada" is at its daily cap: 5 of 5 requests used/);
   assert.doesNotMatch(out[0], /reached its daily cap/);
   const full = await report();
+  // Known gap: `fp` and `key: fp:…` are main's own fields of this report (read by the CLI and the
+  // status page; a separate item). Every field this item added carries neither the key nor its fp.
+  const { fp: _fp, key: _key, ...added } = full;
+  assert.ok(!JSON.stringify(added).includes(fp) && !JSON.stringify(added).includes(KEY), JSON.stringify(added));
   assert.equal(full.state, 'out');
   assert.equal(full.requests, 5);
 
   const refused = await chat();
   assertOverCap(refused, { perDay: 5, retryAfter: null, keys: [KEY], label: 'ada' }, 'the sixth');
   assert.match(refused.text, /daily cap of 5 requests/);
-  assert.ok(opencodeEndMs(refused) < 180_000, 'real opencode 1.19.5 ends in 144 s, under the 3-minute bound, not at midnight');
-  const oldHeader = { status: 429, headers: new Headers({ 'retry-after': '10800' }) };
-  assert.ok(opencodeEndMs(oldHeader) > 3_600_000, 'the old retry-after would have parked it for hours');
   // Still one line each: the refusals do not warn again.
   assert.equal(gw.log.filter((l) => /80% of its daily cap/.test(l)).length, 1);
   assert.equal(gw.log.filter((l) => /is at its daily cap/.test(l)).length, 1);
@@ -469,4 +465,103 @@ test('keysmith key scope fp:<hex> --per-day N caps a key, key list shows it, --n
   assert.equal(sb.run('key', 'scope', `fp:${fpMain}`, '--per-day=0').status, 0);
   assert.deepEqual(sb.read().auth.keys[0], { key: MAIN, perDay: 0 });
   for (const k of [MAIN, ADA]) assertNoKey(sb.outputs.join('\n'), k, 'every key command');
+});
+
+/* ------------------------------------------- a source's local limit (catalogue.js) */
+
+/** A gateway over two sources of the same model, `tr1` and `tr2`, each with its own catalogue limits. */
+async function catalogued(t, { limits1, limits2 = {}, clock }) {
+  const upRoot = await upstreamServer(t);
+  const dir = tmp(t);
+  const KEY = mint();
+  const models = [{ id: 'm', tier: 'free' }];
+  const catalogue = path.join(dir, 'catalogue.json');
+  fs.writeFileSync(catalogue, JSON.stringify({ version: 1, sources: [
+    { id: 'tr1-src', reach: { keysmith: 'tr1' }, limits: limits1, models },
+    { id: 'tr2-src', reach: { keysmith: 'tr2' }, limits: limits2, models },
+  ] }));
+  const cfg = {
+    auth: { enabled: true, keys: [KEY] },
+    catalogue,
+    adapters: {
+      tr1: { kind: 'http', wire: 'openai', baseUrl: `${upRoot}/up/v1`, apiKey: false, models: ['m'] },
+      tr2: { kind: 'http', wire: 'openai', baseUrl: `${upRoot}/up/v1`, apiKey: false, models: ['m'] },
+    },
+    aliases: { 'deepseek-free': ['tr1/m', 'tr2/m'] },
+  };
+  const now = () => clock.t;
+  const usage = new UsageLog(path.join(dir, 'usage.jsonl'), { now });
+  const log = [];
+  const server = createServer(new Gateway(cfg, { usage, now }), cfg, { usage, log: (m) => log.push(m), now });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const chat = async (model) => {
+    const res = await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' }, body: JSON.stringify({ model, ...say('hi') }) });
+    const text = await res.text();
+    return { status: res.status, text, headers: res.headers, json: () => JSON.parse(text) };
+  };
+  return { chat, log, KEY };
+}
+
+/** A source's day limit, hours from its reset: a 402 naming the source, the limit and the local reset time. */
+function assertLocalLimit(r, { source, why, resets }, where) {
+  assert.equal(r.status, 402, `${where}: ${r.text}`);
+  assert.equal(r.headers.get('retry-after'), null, `${where}: no retry-after for a wait of hours`);
+  const err = r.json().error;
+  assert.equal(err.type, 'quota_exceeded_error', where);
+  assert.equal(err.message, `keysmith: ${source}: local limit reached (${why}); resets at ${resets}`, where);
+  assert.match(err.message, KIT_QUOTA, `${where}: the kit ends the job "quota"`);
+  assert.doesNotMatch(r.text, KIT_AUTH, `${where}: it does not read as a bad key`);
+  assert.equal(opencodeRetries(r.status, r.text), false, `${where}: neither the ai-sdk nor opencode retries it: ${r.text}`);
+}
+
+test("a source at its local day limit: a model pinned to it is refused at once (402, the source, the limit, the local reset); an alias falls through to its next source", async (t) => {
+  const clock = { t: at(2026, 12, 11, 22, 14, 0) };
+  const gw = await catalogued(t, { limits1: { requestsPerDay: 1 }, clock });
+  assert.equal((await gw.chat('tr1/m')).status, 200, 'the day limit lets its one request in');
+  assertLocalLimit(await gw.chat('tr1/m'), { source: 'tr1', why: '1 requests per day', resets: '00:00 local' }, 'pinned to tr1');
+  const viaAlias = await gw.chat('deepseek-free');
+  assert.equal(viaAlias.status, 200, `the alias moves on to tr2: ${viaAlias.text}`);
+  assert.equal(viaAlias.json().choices[0].message.content, 'up answer');
+  assert.ok(!gw.log.join('\n').includes(gw.KEY), 'the log never carries the key');
+});
+
+test('every source of an alias at its local day limit: the alias is refused the same way, by its last source', async (t) => {
+  const clock = { t: at(2026, 12, 11, 22, 14, 0) };
+  const gw = await catalogued(t, { limits1: { requestsPerDay: 1 }, limits2: { tokensPerDay: 1 }, clock });
+  assert.equal((await gw.chat('tr1/m')).status, 200);
+  assert.equal((await gw.chat('tr2/m')).status, 200, 'its 4 tokens fill tr2 past 1 a day');
+  assertLocalLimit(await gw.chat('deepseek-free'), { source: 'tr2', why: '1 tokens per day', resets: '00:00 local' }, 'both legs refused');
+});
+
+test("a source's per-minute limit keeps its 429 and short retry-after; so does a day limit within fastRefusalSeconds of midnight", async (t) => {
+  const clock = { t: at(2026, 12, 11, 23, 58, 0) };
+  const gw = await catalogued(t, { limits1: { requestsPerMinute: 1 }, limits2: { requestsPerDay: 1 }, clock });
+  assert.equal((await gw.chat('tr1/m')).status, 200);
+  const minute = await gw.chat('tr1/m');
+  assert.equal(minute.status, 429, minute.text);
+  assert.ok(Number(minute.headers.get('retry-after')) >= 1 && Number(minute.headers.get('retry-after')) <= 60, minute.headers.get('retry-after'));
+  assert.match(minute.json().error.message, /tr1: local limit reached \(1 requests per minute\); retry in \d+ s/);
+  assert.equal((await gw.chat('tr2/m')).status, 200);
+  const day = await gw.chat('tr2/m');
+  assert.equal(day.status, 429, `two minutes to midnight is under 300 s: ${day.text}`);
+  assert.equal(day.headers.get('retry-after'), '120');
+});
+
+test('finalRefusal: only a daily cap or a local limit past fastRefusalSeconds changes; a reset days away gives its date', () => {
+  const t = at(2026, 12, 11, 22, 0, 0);
+  const local = catalogueLimitError('tr', { retryAfter: 3 * 86400 + 7200, why: '9 tokens per month' });
+  const out = finalRefusal(local, { fastRefusalSeconds: 300, now: t });
+  assert.equal(out.status, 402);
+  assert.equal(out.retryAfter, undefined);
+  assert.equal(out.message, 'tr: local limit reached (9 tokens per month); resets at 2026-12-15 00:00 local');
+  assert.equal(local.status, 429, 'the adapter error itself stays a 429 (alias fallthrough reads it)');
+  assert.equal(finalRefusal(catalogueLimitError('tr', { retryAfter: 299, why: 'x' }), { fastRefusalSeconds: 300, now: t }).status, 429);
+  const upstream429 = new LlmError('upstream says wait', { status: 429 });
+  upstream429.retryAfter = '86400';
+  assert.equal(finalRefusal(upstream429, { now: t }), upstream429, "an upstream's own 429 is passed on as it is");
+  const cap = new LlmError(overCapMessage({ perDay: 5, retryAfter: 7200 }), { status: 429 });
+  Object.assign(cap, { retryAfter: 7200, dailyCap: true });
+  assert.equal(finalRefusal(cap, { now: t }).message, "this key's daily cap of 5 requests is used up for today; it resets at local midnight, in 2 h");
 });

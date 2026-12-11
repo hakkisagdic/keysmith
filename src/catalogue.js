@@ -113,7 +113,7 @@ export class CatalogueLimiter {
     const t = this.now();
     const s = this._st(adapterId);
     if (s.cooldownUntil > t) {
-      return { ok: false, retryAfter: Math.max(1, Math.ceil((s.cooldownUntil - t) / 1000)), why: 'cooling down after an upstream 429' };
+      return { ok: false, retryAfter: Math.max(1, Math.ceil((s.cooldownUntil - t) / 1000)), why: 'cooling down after the upstream refused' }; // no "429" in the text: opencode retries on it
     }
     if (!entry) return { ok: true };
     const { requestsPerMinute: rpm, requestsPerDay: rpd, tokensPerDay: tpd, tokensPerMonth: tpm } = entry.limits;
@@ -194,6 +194,9 @@ export function catalogueLimitError(adapterId, d) {
     status: 429, type: 'rate_limit_error', provider: adapterId, retriable: true,
   });
   err.retryAfter = String(d.retryAfter);
+  // Kept a 429 here so an alias falls through to its next leg (isFallthroughError). Only the
+  // answer the client finally gets turns a long wait into a refusal it does not retry (server.js).
+  err.localLimit = { adapterId, why: d.why };
   return err;
 }
 

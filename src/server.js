@@ -57,6 +57,46 @@ const STREAM_HOLD_MS = 10_000;
 // retry-after is sent, so a retrying client fails the call now instead of sleeping on it.
 // `limits.fastRefusalSeconds` overrides it; the per-minute limit's 1..60 s always stays.
 const FAST_REFUSAL_SECONDS = 300;
+// The answer to a refusal whose wait is longer than that. Not 429 or 408/409/5xx (the ai-sdk's
+// APICallError.isRetryable, the Anthropic and OpenAI SDKs retry those), and not 401/403 (the
+// landing kit reads those as a bad key and holds it): 402, which no client retries. opencode
+// 1.19.5 (session/retry.ts) also retries a non-retryable status whose text says "rate limit",
+// "try again", "too many requests" or carries 429/500/502/503/504/524: the type and text avoid those.
+const LONG_REFUSAL_STATUS = 402;
+const LONG_REFUSAL_TYPE = 'quota_exceeded_error';
+
+/** `00:00 local` for a reset within a day of `t`, else `2027-01-01 03:00 local`. */
+function localResetText(resetMs, t) {
+  const d = new Date(resetMs);
+  const p = (n) => String(n).padStart(2, '0');
+  const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+  return resetMs - t <= 24 * 3600_000 ? `${hm} local` : `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${hm} local`;
+}
+
+/**
+ * The error the client is answered with. A key's daily cap (`dailyCap`) or a source's local limit
+ * (`localLimit`, catalogue.js) that would make the client wait longer than `fastRefusalSeconds`
+ * becomes a 402 with no retry-after, so opencode and the SDKs fail the call now instead of
+ * sleeping until the reset. Its text keeps "daily cap" or "local limit reached" (the landing kit's
+ * quota pattern) and says when the limit opens. A shorter wait, and every other error, is
+ * returned as it is. The adapter's own error stays a 429 for alias failover; this runs only on
+ * the answer.
+ */
+export function finalRefusal(e, { fastRefusalSeconds = FAST_REFUSAL_SECONDS, now = Date.now() } = {}) {
+  if (!(e instanceof LlmError) || e.status !== 429 || !(e.dailyCap || e.localLimit)) return e;
+  const wait = Number(e.retryAfter);
+  if (!Number.isFinite(wait) || wait <= fastRefusalSeconds) return e;
+  // No seconds count in the text: opencode retries any error whose text matches /429|500|502|503|504|524/
+  // (session/retry.ts), and a wait such as 15002 s would. There is no retry-after to quote either.
+  const message = e.localLimit
+    ? `${e.localLimit.adapterId}: local limit reached (${e.localLimit.why}); resets at ${localResetText(now + wait * 1000, now)}`
+    : e.message.replace(/ \(retry-after: \d+ s\)$/, '');
+  const out = new LlmError(message, { status: LONG_REFUSAL_STATUS, type: LONG_REFUSAL_TYPE, provider: e.provider ?? null });
+  for (const [k, v] of Object.entries(e)) {
+    if (!['name', 'status', 'type', 'provider', 'retriable', 'retryAfter', 'code'].includes(k)) out[k] = v;
+  }
+  return out;
+}
 const UHP_DEFAULT_VERSION = '2026-10-19';
 const UHP_VERSIONS = ['2026-10-19', '2026-09-28', '2026-09-12', '2026-08-11'];
 /**
@@ -818,7 +858,10 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       if ((route === '/v1/systemone' || route === '/v1/decisions') && req.method === 'POST') return await handleDecision(req, res, gateway, { usage: stamped, scope, route });
       if (route === '/v1/keysmith/decision/models' && req.method === 'GET') return await handleDecisionModels(req, res, gateway, { scope, url });
       return json(res, 404, errorBody(`no route for ${req.method}`, faceName === 'messages' ? 'not_found_error' : 'invalid_request_error', 404, null, faceName));
-    } catch (e) {
+    } catch (thrown) {
+      // A wait of hours (a daily cap, a source's local day or month limit) is answered so the
+      // client fails the call now instead of sleeping on it; a short wait stays a 429.
+      const e = finalRefusal(thrown, { fastRefusalSeconds, now: now() });
       const status = e instanceof LlmError ? e.status : 500;
       if (status >= 500) log(`${route} crashed: ${e.stack || e.message}`);
       // The client gets the error the way a log line does: an upstream message can quote
@@ -1067,8 +1110,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
         recordLimitedRow(stamped, route, req, message, 'rate_limit_error', 429, 'tokens');
       }
       const e = new LlmError(message, { status: 429, type: 'rate_limit_error' });
-      // Hours to local midnight is not something a retrying client should sleep on: no retry-after.
-      if (tk.retryAfter <= fastRefusalSeconds) e.retryAfter = tk.retryAfter;
+      e.retryAfter = tk.retryAfter;
+      e.dailyCap = true; // finalRefusal: hours to midnight is answered so the client stops now
       throw e;
     }
     const d = quota.admit(who.fp, who.perDay ?? null);
@@ -1092,9 +1135,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       extraRefusal: !d.first,
     });
     const e = new LlmError(message, { status: 429, type: 'rate_limit_error' });
-    // Past `fastRefusalSeconds` (a daily cap waits until midnight) omit retry-after: the client
-    // must fail now, not idle until the reset. A short wait still gets the header.
-    if (d.retryAfter <= fastRefusalSeconds) e.retryAfter = d.retryAfter;
+    e.retryAfter = d.retryAfter;
+    e.dailyCap = true; // finalRefusal: hours to midnight is answered so the client stops now
     throw e;
   }
 

@@ -1008,7 +1008,7 @@ test('daily cap and limits.spend: DailyQuota seeds across monthly files at local
       headers: authAda,
       body: JSON.stringify({ model: 'claude-api/claude-sonnet-5-5', messages: [{ role: 'user', content: 'r3' }] }),
     });
-    assert.equal(req3.status, 429);
+    assert.equal(req3.status, 402);
     const err3 = await req3.json();
     assert.match(err3.error.message, /daily cap of 2 requests is used up/);
 
@@ -1758,7 +1758,7 @@ test('inclusive --until on -01 dates, CSV formula neutralisation, 135k distinct 
       headers: authAda,
       body: JSON.stringify({ model: 'oai/gpt-5', messages: [{ role: 'user', content: 'over-1' }] }),
     });
-    assert.equal(rRef1.status, 429);
+    assert.equal(rRef1.status, 402);
 
     const rows = e2eUsage.readAll();
     const embRow = rows.find((r) => r.model === 'oai/text-embedding-3-small');
@@ -2235,7 +2235,7 @@ test('Round 4 New 6 & New 10: 50 daily-cap refusals match across /status, /v1/ke
         headers: { authorization: `Bearer ${KEY_ADA}`, 'content-type': 'application/json' },
         body: JSON.stringify({ model: 'x/y', messages: [{ role: 'user', content: 'hi' }] }),
       });
-      assert.equal(rRef.status, 429);
+      assert.equal(rRef.status, 402);
     }
 
     // Only 1 row was written to usage.jsonl, yet /status, /v1/keysmith/usage, and `keysmith usage` CLI all report requests: 1, refused: 50!
@@ -2791,7 +2791,7 @@ test('Round 5 New 4: ?tail answers from the 2,000-row in-memory ring with 0 file
     assert.equal((await fetch(`${base}/v1/keysmith/usage?tail=10`, { headers: capHeaders })).status, 200);
     assert.equal((await fetch(`${base}/v1/keysmith/usage?tail=10`, { headers: capHeaders })).status, 200);
     const thirdCap = await fetch(`${base}/v1/keysmith/usage?tail=10`, { headers: capHeaders });
-    assert.equal(thirdCap.status, 429);
+    assert.equal(thirdCap.status, 402);
   } finally {
     await new Promise((r) => srv.close(r));
   }
@@ -2902,7 +2902,7 @@ test('Round 5 New 6 & Round 4 New 6: /v1/keysmith/usage?by=key reports identical
         headers: { authorization: `Bearer ${KEY_ADA}`, 'content-type': 'application/json' },
         body: JSON.stringify({ model: 'oai/gpt-5-mini', messages: [{ role: 'user', content: 'hi' }] }),
       });
-      assert.equal(rRef.status, 429);
+      assert.equal(rRef.status, 402);
     }
 
     const res = await (await fetch(`${base}/v1/keysmith/usage?by=key`, {
@@ -3251,11 +3251,11 @@ test('Round 6 (2d & 2e): every refusal (including refused reads of /v1/keysmith/
     assert.equal(after4.groups.find((g) => g.key === adaFp).failures, 4);
     assert.equal(after4.daily.find((d) => d.key === adaFp).requests, 4);
 
-    // Now ada is at her perDay=4 cap. Trigger 9 daily-cap refusals (429) at 2026-10-20T01:00:00Z, including on /v1/keysmith/usage
+    // Now ada is at her perDay=4 cap. Trigger 9 daily-cap refusals (402) at 2026-10-20T01:00:00Z, including on /v1/keysmith/usage
     for (let i = 0; i < 8; i++) {
-      assert.equal((await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: adaH, body: JSON.stringify({ model: 'oai/gpt-5-mini', messages: [{ role: 'user', content: 'hi' }] }) })).status, 429);
+      assert.equal((await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: adaH, body: JSON.stringify({ model: 'oai/gpt-5-mini', messages: [{ role: 'user', content: 'hi' }] }) })).status, 402);
     }
-    assert.equal((await fetch(`${base}/v1/keysmith/usage`, { headers: { authorization: `Bearer ${KEY_ADA}` } })).status, 429);
+    assert.equal((await fetch(`${base}/v1/keysmith/usage`, { headers: { authorization: `Bearer ${KEY_ADA}` } })).status, 402);
 
     // 2e: ?by=day includes all 9 refusals in the 2026-10-20 group (both fromDays: true and CLI fromDays: false)
     const byDayNow = await (await fetch(`${base}/v1/keysmith/usage?by=day`, { headers: bobH })).json();
