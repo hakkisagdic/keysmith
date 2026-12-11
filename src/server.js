@@ -353,13 +353,16 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
   if (structuredResolved.error) log(`structuredOutput: ${structuredResolved.error}`);
   const startedAt = Date.now();
   const pages = pageSessions(now);
-  // The management panel under /ui (src/ui/): loopback only, admin keys only, read-only here.
+  // The management panel under /ui (src/ui/): loopback only, admin keys only.
   const handleUi = createUiHandler({
     gateway, cfg, usage, now, startedAt, responseCache,
     authOn: () => authOn,
     keys: () => keys,
     matchKey,
     isExpired: isKeyExpired,
+    configFile: () => cfgFile,
+    reloadKeys: () => reloadKeys(true),
+    quotaToday: (fp) => quota.today(fp),
   });
   const responseStore = createResponseStore({ now });
   const idempotencyStore = createIdempotencyStore({ now });

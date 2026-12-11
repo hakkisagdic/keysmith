@@ -7,9 +7,10 @@ import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
 
-export async function startPanel(t, { keys, adapters = {} }) {
+export async function startPanel(t, { keys, adapters = {}, configFile = null, aliases = {} }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-ui-'));
-  const cfg = { host: '127.0.0.1', port: 0, auth: { enabled: true, keys }, limits: {}, adapters, aliases: {} };
+  const cfg = { host: '127.0.0.1', port: 0, auth: { enabled: true, keys }, limits: {}, adapters, aliases };
+  if (configFile) cfg._path = configFile;
   const server = createServer(new Gateway(cfg, { log: () => {} }), cfg, { usage: new UsageLog(path.join(dir, 'usage.jsonl')), log: () => {} });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   t.after(() => {
