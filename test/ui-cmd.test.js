@@ -290,3 +290,97 @@ test('keysmith ui --help/-h and unexpected positional arguments', async () => {
     sb.cleanup();
   }
 });
+
+async function startHealthzStubOn(host) {
+  const server = http.createServer((req, res) => {
+    res.writeHead(req.url === '/healthz' ? 200 : 404, { 'content-type': 'application/json' });
+    res.end(req.url === '/healthz' ? JSON.stringify({ ok: true }) : '');
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, host, resolve);
+  });
+  return { port: server.address().port, close: () => new Promise((resolve) => server.close(resolve)) };
+}
+
+test('keysmith ui uses [::1] when the gateway listens on ::1 (FAB-196)', async (t) => {
+  let stub;
+  try {
+    stub = await startHealthzStubOn('::1');
+  } catch {
+    t.skip('::1 cannot be bound on this machine');
+    return;
+  }
+  const sb = makeSandbox();
+  try {
+    fs.writeFileSync(sb.config, JSON.stringify({ host: '::1', port: stub.port }), { mode: 0o600 });
+    fs.writeFileSync(
+      path.join(sb.data, 'keysmith.pid'),
+      JSON.stringify({ pid: process.pid, port: stub.port, at: new Date().toISOString() }),
+      { mode: 0o600 },
+    );
+    const res = await runCli(sb.env, ['ui', '--json']);
+    assert.equal(res.status, 0, res.all);
+    assert.deepEqual(JSON.parse(res.stdout), { url: `http://[::1]:${stub.port}/ui`, running: true });
+  } finally {
+    await stub.close();
+    sb.cleanup();
+  }
+});
+
+test('keysmith ui exits 2 and opens nothing for a non-loopback host (FAB-196)', async () => {
+  const sb = makeSandbox();
+  const stub = await startHealthzStub();
+  try {
+    fs.writeFileSync(sb.config, JSON.stringify({ host: '192.168.1.20', port: stub.port }), { mode: 0o600 });
+    fs.writeFileSync(
+      path.join(sb.data, 'keysmith.pid'),
+      JSON.stringify({ pid: process.pid, port: stub.port }),
+      { mode: 0o600 },
+    );
+    const opener = writeOpenerStub(sb.home);
+    const openerOut = path.join(sb.home, 'opened-url.txt');
+    const res = await runCli(sb.env, ['ui', '--open'], { KEYSMITH_OPEN_BIN: opener, OPENER_OUT: openerOut });
+    assert.equal(res.status, 2, res.all);
+    assert.equal(res.stdout, '');
+    assert.match(res.stderr, /loopback/);
+    assert.match(res.stderr, /192\.168\.1\.20/);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(fs.existsSync(openerOut), false);
+  } finally {
+    await stub.close();
+    sb.cleanup();
+  }
+});
+
+test('keysmith ui rejects an unknown flag with the usage line (FAB-196)', async () => {
+  const sb = makeSandbox();
+  try {
+    const res = await runCli(sb.env, ['ui', '--opne']);
+    assert.equal(res.status, 1, res.all);
+    assert.equal(res.stdout, '');
+    assert.equal(res.stderr.trim(), 'usage: keysmith ui [--open] [--json]');
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('keysmith ui --open warns and exits 1 when the launcher fails (FAB-196)', async () => {
+  const sb = makeSandbox();
+  const stub = await startHealthzStub();
+  try {
+    fs.writeFileSync(
+      path.join(sb.data, 'keysmith.pid'),
+      JSON.stringify({ pid: process.pid, port: stub.port }),
+      { mode: 0o600 },
+    );
+    const url = `http://127.0.0.1:${stub.port}/ui`;
+    const res = await runCli(sb.env, ['ui', '--open'], { KEYSMITH_OPEN_BIN: '/usr/bin/false' });
+    assert.equal(res.status, 1, res.all);
+    assert.match(res.stderr, /\/usr\/bin\/false/);
+    assert.ok(res.stderr.includes(url), res.stderr);
+  } finally {
+    await stub.close();
+    sb.cleanup();
+  }
+});

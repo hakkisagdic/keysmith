@@ -1419,20 +1419,32 @@ async function liveBreakers(cfg, port) {
 }
 
 async function cmdUi(flags) {
-  if (flags._.length > 0) fail('usage: keysmith ui [--open] [--json]');
+  const unknown = Object.keys(flags).filter((k) => k !== '_' && k !== 'open' && k !== 'json');
+  if (flags._.length > 0 || unknown.length > 0) {
+    process.stderr.write('usage: keysmith ui [--open] [--json]\n');
+    process.exit(1);
+  }
   const { configExists, loadConfig } = await import('./config.js');
   let configuredPort = 8787;
+  let configuredHost = '';
   if (configExists()) {
     try {
       const cfg = loadConfig({ mint: false });
       if (Number.isInteger(cfg?.port) && cfg.port > 0 && cfg.port <= 65535) configuredPort = cfg.port;
+      if (typeof cfg?.host === 'string') configuredHost = cfg.host.trim();
     } catch {}
+  }
+  // The panel answers loopback Host names only (src/ui/auth.js), so the URL host follows the bind host.
+  const urlHost = { '': '127.0.0.1', '0.0.0.0': '127.0.0.1', '127.0.0.1': '127.0.0.1', localhost: 'localhost', '::1': '[::1]', '::': '[::1]' }[configuredHost];
+  if (!urlHost) {
+    process.stderr.write(`keysmith: the panel is served only to loopback clients and this gateway listens on ${configuredHost}, so it cannot be opened from here\n`);
+    process.exit(2);
   }
   const rec = readPid();
   const pidAlive = Boolean(rec && Number.isInteger(rec.pid) && rec.pid > 0 && alive(rec.pid));
   const port = pidAlive && Number.isInteger(rec.port) && rec.port > 0 && rec.port <= 65535 ? rec.port : configuredPort;
-  const url = `http://127.0.0.1:${port}/ui`;
-  const running = pidAlive ? await probeGatewayHealthz(port) : false;
+  const url = `http://${urlHost}:${port}/ui`;
+  const running = pidAlive ? await probeGatewayHealthz(urlHost, port) : false;
 
   if (!running) {
     if (flags.json) {
@@ -1450,15 +1462,15 @@ async function cmdUi(flags) {
     try {
       await openBrowser(url);
     } catch (e) {
-      warn(`keysmith: could not open browser (${e.message}) — open ${url} manually`);
+      warn(`keysmith: could not open the browser with ${e.launcher ?? 'the launcher'} (${e.message}) — open ${url} by hand`);
       process.exit(1);
     }
   }
 }
 
-async function probeGatewayHealthz(port) {
+async function probeGatewayHealthz(host, port) {
   try {
-    const r = await fetch(`http://127.0.0.1:${port}/healthz`, {
+    const r = await fetch(`http://${host}:${port}/healthz`, {
       headers: { accept: 'application/json' },
       signal: AbortSignal.timeout(2000),
     });
@@ -1482,10 +1494,19 @@ async function openBrowser(url) {
         : ['xdg-open', [url]];
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { detached: true, stdio: 'ignore' });
-    child.once('error', reject);
-    child.once('spawn', () => {
+    const finish = (err) => {
+      clearTimeout(timer);
+      if (err) reject(Object.assign(err, { launcher: cmd }));
+      else resolve();
+    };
+    // A launcher that is still running after 5 s is taken as started.
+    const timer = setTimeout(() => {
       child.unref();
-      resolve();
+      finish();
+    }, 5000);
+    child.once('error', finish);
+    child.once('exit', (code, signal) => {
+      finish(code === 0 ? null : new Error(code === null ? `killed by ${signal}` : `exit code ${code}`));
     });
   });
 }
