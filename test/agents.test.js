@@ -410,6 +410,73 @@ test('kiro adapter: Kiro\'s refusal reaches the client as an error, and a run pa
   // Ordered by outcome, not by the clock: the 504 "timeout after" is the kill at the deadline; the stub's own end is 20 s away and would not reject.
 });
 
+/** The shape kiro-cli 2.37.1 writes when it upgrades keysmith's agent on first run. */
+function kiroUpgraded(agent) {
+  return `${JSON.stringify(
+    {
+      ...agent,
+      hooks: [],
+      permissions: { rules: [{ capability: 'fs_read', match: ['./**'], effect: 'allow' }] },
+      kiroUpgrade: {
+        revision: 2,
+        fingerprint: `sha256:${'a'.repeat(64)}`,
+        source: `sha256:${'b'.repeat(64)}`,
+      },
+    },
+    null,
+    2,
+  )}\n`;
+}
+
+const KIRO_AGENT_REL = '.kiro/agents/keysmith-text.json';
+
+test('kiro agent upgrade: an upgraded tool-less file is left unchanged (content and mtime)', () => {
+  const dir = tmp('kiro-upgrade');
+  const ws = path.join(dir, 'ws');
+  const file = path.join(ws, KIRO_AGENT_REL);
+  const upgraded = kiroUpgraded(JSON.parse(CLI_PROFILES.kiro.workspaceFiles[KIRO_AGENT_REL]));
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, upgraded, { mode: 0o600 });
+  const past = new Date('2025-01-02T03:04:05Z');
+  fs.utimesSync(file, past, past);
+  const before = fs.statSync(file);
+  new CliAdapter('kiro', { ...CLI_PROFILES.kiro, cwd: ws })._ensureCwd();
+  assert.equal(fs.readFileSync(file, 'utf8'), upgraded, 'the upgraded content is kept');
+  assert.equal(fs.statSync(file).mtimeMs, before.mtimeMs, 'no rewrite, so the mtime is unchanged');
+});
+
+test('kiro agent upgrade: a file that grants a tool, an MCP server or a resource is rewritten', () => {
+  const base = JSON.parse(CLI_PROFILES.kiro.workspaceFiles[KIRO_AGENT_REL]);
+  const expected = CLI_PROFILES.kiro.workspaceFiles[KIRO_AGENT_REL];
+  const cases = [
+    ['a different name', (a) => { a.name = 'someone-else'; }],
+    ['a different prompt', (a) => { a.prompt = 'You may run commands.'; }],
+    ['a tool', (a) => { a.tools = ['shell']; }],
+    ['an allowed tool', (a) => { a.allowedTools = ['shell']; }],
+    ['an MCP server', (a) => { a.mcpServers = { local: { command: 'npx' } }; }],
+    ['includeMcpJson', (a) => { a.includeMcpJson = true; }],
+    ['a resource', (a) => { a.resources = ['file://./steering.md']; }],
+  ];
+  for (const [i, [name, mutate]] of cases.entries()) {
+    const dir = tmp(`kiro-upgrade-${i}`);
+    const ws = path.join(dir, 'ws');
+    const file = path.join(ws, KIRO_AGENT_REL);
+    const agent = structuredClone(base);
+    mutate(agent);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, kiroUpgraded(agent), { mode: 0o600 });
+    new CliAdapter('kiro', { ...CLI_PROFILES.kiro, cwd: ws })._ensureCwd();
+    assert.equal(fs.readFileSync(file, 'utf8'), expected, `${name}: rewritten to the tool-less agent`);
+  }
+});
+
+test('kiro agent upgrade: a missing agent file is written as before', () => {
+  const dir = tmp('kiro-missing');
+  const ws = path.join(dir, 'ws');
+  new CliAdapter('kiro', { ...CLI_PROFILES.kiro, cwd: ws })._ensureCwd();
+  assert.equal(fs.readFileSync(path.join(ws, KIRO_AGENT_REL), 'utf8'), CLI_PROFILES.kiro.workspaceFiles[KIRO_AGENT_REL]);
+});
+
 /** A warp-shaped stub: records argv; `tool` in the prompt calls run_command before any text. */
 function warpStub(dir) {
   const record = path.join(dir, 'warp-argv.json');

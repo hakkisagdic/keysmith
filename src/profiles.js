@@ -97,7 +97,10 @@ const AGY_TOOL_DENIAL_RETRY =
  * (yours in ~/.kiro/steering included) and `hooks: {}` runs nothing. `--trust-tools=` on the
  * command line trusts no tool on top of that, so anything left would be refused, not run.
  * Kiro, like agy, answers an agent name it cannot set with a warning and its default agent
- * — so the file is rewritten whenever it drifts (`workspaceFiles`).
+ * — so the file is rewritten whenever it drifts (`workspaceFiles`). kiro-cli 2.37.1 upgrades
+ * this old format in place on its first run (`hooks` becomes an array, `permissions` and a
+ * `kiroUpgrade` fingerprint are added); `_ensureCwd` accepts that upgrade as long as it keeps
+ * the same name and prompt and still grants no tool, MCP server or resource.
  */
 const KIRO_TEXT_AGENT_NAME = 'keysmith-text';
 const KIRO_TEXT_AGENT = `${JSON.stringify(

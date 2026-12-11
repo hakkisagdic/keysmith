@@ -663,6 +663,7 @@ export class CliAdapter {
         current = readFileSync(file, 'utf8');
       } catch {}
       if (current === content) continue;
+      if (current != null && isKiroAgentUpgrade(rel, content, current)) continue;
       // A missing agent file is not an error to agy: it falls back to its full harness and
       // tools without a word. So a file that cannot be written fails the request instead.
       try {
@@ -1289,6 +1290,45 @@ function checkBridge(id, bridge) {
   }
   if (bridge.mcpCacheDir != null && (typeof bridge.mcpCacheDir !== 'string' || !bridge.mcpCacheDir)) throw new Error(`adapter "${id}": bridge.mcpCacheDir must be a path`);
   return bridge;
+}
+
+/**
+ * kiro-cli 2.37.1 upgrades an old-format agent in place on its first run (keeping the original
+ * as `keysmith-text.json.bak.N`): `hooks` becomes an array, a `permissions` block and a
+ * `kiroUpgrade` fingerprint appear, and its `fs_read` rule for `./**` is inert while `tools`
+ * stays empty. Writing keysmith's copy back would make every request upgrade the file again,
+ * and a second request can start on the file while it is being rewritten. So a file that is
+ * this upgrade of keysmith's own tool-less agent is left alone. Anything that names a tool,
+ * an MCP server or a resource still differs from the tool-less agent and is rewritten.
+ */
+function isKiroAgentUpgrade(rel, expectedContent, currentContent) {
+  if (!/^\.kiro\/agents\/[^/]+\.json$/.test(rel)) return false;
+  let expected;
+  let current;
+  try {
+    expected = JSON.parse(expectedContent);
+    current = JSON.parse(currentContent);
+  } catch {
+    return false;
+  }
+  if (!isPlainObject(expected) || !isPlainObject(current)) return false;
+  if (typeof expected.name !== 'string' || !expected.name || path.basename(rel) !== `${expected.name}.json`) return false;
+  // Only a tool-less kiro agent has this stable shape to accept.
+  if (!(Array.isArray(expected.tools) && expected.tools.length === 0)) return false;
+  if (!(isPlainObject(expected.mcpServers) && Object.keys(expected.mcpServers).length === 0)) return false;
+  if (expected.includeMcpJson !== false) return false;
+  if (!(Array.isArray(expected.resources) && expected.resources.length === 0)) return false;
+  if (!(Array.isArray(expected.allowedTools) && expected.allowedTools.length === 0)) return false;
+  // The upgrade keeps the agent itself: same name and prompt, and nothing that grants a tool,
+  // an MCP server or a resource. `allowedTools` may be absent in a newer format; if present it
+  // must name no tool.
+  if (current.name !== expected.name || current.prompt !== expected.prompt) return false;
+  if (!(Array.isArray(current.tools) && current.tools.length === 0)) return false;
+  if (!(isPlainObject(current.mcpServers) && Object.keys(current.mcpServers).length === 0)) return false;
+  if (current.includeMcpJson !== false) return false;
+  if (!(Array.isArray(current.resources) && current.resources.length === 0)) return false;
+  if (current.allowedTools != null && !(Array.isArray(current.allowedTools) && current.allowedTools.length === 0)) return false;
+  return true;
 }
 
 function checkWorkspaceFiles(id, files, ownsCwd) {
