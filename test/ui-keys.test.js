@@ -294,6 +294,34 @@ test('S1b: an admin disabled while its body is still arriving writes nothing', a
   assert.equal(p.disk().auth.keys.find((k) => k.label === 'yonetici2').perDay, undefined);
 });
 
+const auditLines = (p) => (fs.existsSync(path.join(p.dir, 'ui-audit.jsonl')) ? fs.readFileSync(path.join(p.dir, 'ui-audit.jsonl'), 'utf8').trim().split('\n').filter(Boolean) : []);
+
+test('S5: the session key removed on disk while the body arrives writes nothing and issues no secret', async (t) => {
+  const p = await panel(t);
+  const auditBefore = auditLines(p).length;
+  const r = await slowWrite(p, '/ui/api/keys', { label: 'gec' }, () => {
+    const d = p.disk();
+    d.auth.keys = d.auth.keys.filter((k) => k.label !== 'yonetici');
+    fs.writeFileSync(p.file, JSON.stringify(d, null, 2), { mode: 0o600 });
+  });
+  assert.equal(r.status, 401);
+  assert.ok(!r.text.includes('secret'));
+  assert.ok(!p.disk().auth.keys.some((k) => k.label === 'gec'));
+  assert.equal(auditLines(p).length, auditBefore);
+});
+
+test('S5b: the session key disabled on disk while the body arrives cannot revoke another key', async (t) => {
+  const p = await panel(t);
+  const plain = (await p.list()).keys.find((k) => k.label === 'siradan').fp;
+  const r = await slowWrite(p, '/ui/api/keys/revoke', { fp: plain, confirm: true, confirmFp: plain }, () => {
+    const d = p.disk();
+    d.auth.keys.find((k) => k.label === 'yonetici').disabled = true;
+    fs.writeFileSync(p.file, JSON.stringify(d, null, 2), { mode: 0o600 });
+  });
+  assert.equal(r.status, 401);
+  assert.ok(p.disk().auth.keys.some((k) => k.label === 'siradan'));
+});
+
 test('S2: a past expiry cannot take the last admin; a revoked admin cannot expire the other', async (t) => {
   const doc = base();
   doc.auth.keys.push({ key: ADMIN2, label: 'yonetici2', admin: true });
@@ -334,8 +362,8 @@ test('S2b: guardAdmin checks the disk document so a past expiry cannot take the 
     fs.writeFileSync(p.file, JSON.stringify(revokeKey(p.disk(), b).doc, null, 2));
     before = fs.readFileSync(p.file, 'utf8');
   }, second.cookie, csrf2);
-  assert.equal(r.status, 400);
-  assert.match(JSON.parse(r.text).error, /son etkin yönetici/);
+  // B's own key is gone on disk, so the locked-document check refuses B before guardAdmin is reached.
+  assert.equal(r.status, 401);
   assert.equal(fs.readFileSync(p.file, 'utf8'), before);
 });
 

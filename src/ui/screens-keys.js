@@ -13,6 +13,7 @@ const FP_RE = /^[0-9a-f]{8}$/;
 const MAX_PATTERNS = 50;
 
 class BadRequest extends Error {}
+class SessionGone extends Error {}
 
 const patternTexts = (list) => (Array.isArray(list) ? list.map((p) => p.text) : []);
 
@@ -81,6 +82,11 @@ export function createKeyWriter(ctx) {
   const ROUTES = new Set(['/ui/api/keys', '/ui/api/keys/scope', '/ui/api/keys/disable', '/ui/api/keys/revoke']);
 
   const activeAdmins = (doc) => parseKeys(doc.auth?.keys).entries.filter((e) => e.admin && !e.disabled && !isKeyExpired(e.expires, ctx.now()));
+
+  /** The acting admin key must still be active on the document the change is applied to. */
+  function requireActiveSelf(doc, selfFp) {
+    if (!activeAdmins(doc).some((e) => e.fp === selfFp)) throw new SessionGone('session key is no longer an active admin key');
+  }
 
   /** A panel session never takes its own key away, and the last working admin key stays. */
   function guardAdmin(doc, fp, selfFp, what) {
@@ -191,8 +197,9 @@ export function createKeyWriter(ctx) {
       const file = ctx.configFile?.();
       if (!file) return { status: 409, payload: { error: 'yapılandırma dosyası yok: panel anahtarları yazamaz' } };
       try {
-        const p = plan(route, body, session.entry.fp);
-        const r = applyKeyChange(file, p.fn, { backup: true, signal: () => ctx.reloadKeys() });
+        const selfFp = session.entry.fp;
+        const p = plan(route, body, selfFp);
+        const r = applyKeyChange(file, (doc) => { requireActiveSelf(doc, selfFp); return p.fn(doc); }, { backup: true, signal: () => ctx.reloadKeys() });
         const fp = p.fp || r.result.fp;
         const audited = audit(file, p.kind, fp);
         const payload = { ok: true, fp, reloaded: r.signalled, audited, warnings: r.warnings.map((w) => w.message) };
@@ -200,6 +207,7 @@ export function createKeyWriter(ctx) {
         if (p.kind === 'key.revoke') payload.removed = r.result.removed.length;
         return { status: 200, payload };
       } catch (e) {
+        if (e instanceof SessionGone) return { status: 401, payload: { error: 'login required' } };
         if (e instanceof BadRequest || e instanceof KeyAdminError) return { status: 400, payload: { error: e.message } };
         return { status: 500, payload: { error: 'yapılandırma dosyası okunamadı ya da yazılamadı' } };
       }
