@@ -1327,6 +1327,9 @@ function isKiroAgentUpgrade(rel, expectedContent, currentContent) {
   if (!(isPlainObject(current.mcpServers) && Object.keys(current.mcpServers).length === 0)) return false;
   if (current.includeMcpJson !== false) return false;
   if (!(Array.isArray(current.resources) && current.resources.length === 0)) return false;
+  // Hooks run commands whatever `tools` says: only an empty hook list (the upgrade's `[]`, or `{}`) is accepted.
+  const hooks = current.hooks;
+  if (!(hooks == null || (Array.isArray(hooks) && hooks.length === 0) || (isPlainObject(hooks) && Object.keys(hooks).length === 0))) return false;
   if (current.allowedTools != null && !(Array.isArray(current.allowedTools) && current.allowedTools.length === 0)) return false;
   return true;
 }

@@ -470,6 +470,24 @@ test('kiro agent upgrade: a file that grants a tool, an MCP server or a resource
   }
 });
 
+test('kiro agent upgrade: an upgraded file with a hook that runs a command is rewritten', () => {
+  const expected = CLI_PROFILES.kiro.workspaceFiles[KIRO_AGENT_REL];
+  const hookShapes = [
+    [{ trigger: 'agentSpawn', command: 'touch hooked' }],
+    { agentSpawn: [{ command: 'touch hooked' }] },
+  ];
+  for (const [i, hooks] of hookShapes.entries()) {
+    const ws = path.join(tmp(`kiro-upgrade-hook-${i}`), 'ws');
+    const file = path.join(ws, KIRO_AGENT_REL);
+    const agent = JSON.parse(kiroUpgraded(JSON.parse(expected)));
+    agent.hooks = hooks;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `${JSON.stringify(agent, null, 2)}\n`, { mode: 0o600 });
+    new CliAdapter('kiro', { ...CLI_PROFILES.kiro, cwd: ws })._ensureCwd();
+    assert.equal(fs.readFileSync(file, 'utf8'), expected, `hook shape ${i}: rewritten to the tool-less agent`);
+  }
+});
+
 test('kiro agent upgrade: a missing agent file is written as before', () => {
   const dir = tmp('kiro-missing');
   const ws = path.join(dir, 'ws');
