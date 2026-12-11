@@ -249,3 +249,26 @@ test('scripts helpers are not picked up as test files by node --test discovery',
 
   assert.deepEqual(discovered, []);
 });
+
+test('timing-report skips malformed JSONL lines with a line-number warning', (t) => {
+  const tmpDir = makeTempDir(t);
+  const jsonlPath = path.join(tmpDir, 'broken.jsonl');
+  const valid = {
+    at: '2026-12-07T01:00:00.000Z',
+    commit: 'aaa1111',
+    node: 'v22.0.0',
+    files: { 'test/valid.test.js': { ms: 42, pass: 1, fail: 0 } },
+  };
+  fs.writeFileSync(jsonlPath, `${JSON.stringify(valid)}\n{broken\n`, 'utf8');
+
+  const res = spawnSync(
+    process.execPath,
+    ['scripts/timing-report.mjs', jsonlPath],
+    { cwd: ROOT, encoding: 'utf8' },
+  );
+
+  assert.equal(res.status, 0, 'a malformed line must not abort the report');
+  assert.match(res.stdout, /test\/valid\.test\.js/);
+  assert.match(res.stderr, /line 2/);
+  assert.match(res.stderr, /skip/i);
+});

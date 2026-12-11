@@ -109,12 +109,17 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     process.exit(1);
   }
 
-  const rawLines = fs
-    .readFileSync(inputPath, 'utf8')
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean);
+  const rawLines = fs.readFileSync(inputPath, 'utf8').split('\n');
 
-  const runs = rawLines.map((line) => JSON.parse(line));
+  const runs = [];
+  for (const [index, line] of rawLines.entries()) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      runs.push(JSON.parse(trimmed));
+    } catch (error) {
+      process.stderr.write(`skipping malformed timing line ${index + 1}: ${error.message}\n`);
+    }
+  }
   process.stdout.write(formatReport(analyzeRuns(runs)));
 }
