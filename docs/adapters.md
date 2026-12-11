@@ -254,7 +254,7 @@ yield `done` (a stream with no terminator is a client that hangs forever).
 | Parser | Shape | Verified against |
 |---|---|---|
 | `cmd-ndjson` | `{"type":"event","event":{"type":"text_delta",…}}` then one `{"type":"result",…}`; `tool_queued`/`tool_running` are one `tool` event per call | Command Code 1.66.0 (live); the tool events from the 1.81.0 bundle |
-| `opencode-ndjson` | a `text` line is one text part, **whole** (1.19.3 prints it once, when the part ends; the step/text/step_finish format was re-measured on 1.19.5); the parser forwards per part id: a new part whole (two with no call between them are two paragraphs), a part printed again only for what it grew; `tool_use` is one `tool` event per `callID`; an `error` line's reason is `error.data.message` (with its `statusCode`) | opencode 1.18.27; the text lines from the 1.19.3 bundle, format re-measured on 1.19.5 |
+| `opencode-ndjson` | a `text` line is one text part, **whole** (1.19.3 prints it once, when the part ends; the step/text/step_finish format was verified live on 1.19.5: event format); the parser forwards per part id: a new part whole (two with no call between them are two paragraphs), a part printed again only for what it grew; `tool_use` is one `tool` event per `callID`; an `error` line's reason is `error.data.message` (with its `statusCode`) | opencode 1.18.27; the text lines from the 1.19.3 bundle, format verified live on 1.19.5: event format |
 | `claude-stream-json` | `assistant` message objects (each text block forwarded whole, a block sent again only for what it grew), then `result` with usage/session/`is_error`; a `tool_use` block is one `tool` event per id (qoder's lazy `mcp_call` as the tool it names). The `result` usage is the run's (`scope: 'run'`); on the MCP bridge each assistant message's own usage is reported too, once per message id | Claude Code 2.1.261, 2.1.303 (the usage lines, against a stub Messages endpoint); qodercli 1.1.59 (`-o stream-json`, live) |
 | `codex-json` | `codex exec --json`: `agent_message` items are text (two with no call between them are two paragraphs), `reasoning` items reasoning, an `mcp_tool_call` a `tool` event named `mcp__<server>__<tool>` as it starts, any other item that acts (`command_execution`, `file_change`, `web_search`, a type never seen) a `tool` event named by its type; `turn.completed` the run's usage (`cached_input_tokens` and `reasoning_output_tokens` with it), `turn.failed` the error. A top-level `error` line is a failure only when the turn does not complete after it: codex prints a stream error it retries that way too (`Reconnecting... 1/5 (stream disconnected …)`), then turn.completed and exit 0. The MCP bridge's codex parser | codex 0.163.0 (live) |
 | `codex-json-final` | `codex exec --json` read as a text run: the last agent message only (what plain `codex exec` prints on stdout; a preamble message before it is left out), and `turn.completed`'s usage, which plain stdout does not carry. The `codex` profile's text and EMULATE parser (a codex entry attached before it, parser `raw`, reports no counts: `keysmith upgrade codex --take args,emulateArgs,parser,bridge --apply`). The argv and the parser go together: a codex entry whose text argv has `--json` under `raw` (every answer the JSONL stream) or lacks it under `codex-json-final` (every answer empty) does not load, and says which fields to take | codex 0.163.0 (live, 2026-11-03, gpt-6-astra) |
@@ -525,8 +525,10 @@ session's MCP config file). The session's files are in `.keysmith-bridge/` in th
   other than `<server>_*` resolves to `"deny"` for all patterns and refuses the session otherwise.
   `opencode debug config` and `opencode debug agent` from inside the bridge scratch directory show
   the inline agent and top-level permission allowing `<server>_*` alone, with every built-in tool
-  denied (`read` kept only as a denied schema placeholder, verified on opencode 1.19.3; the
-  permission surface was re-measured on 1.19.5, and caught by the bridge tripwire if ever called). `--pure` loads no plugin. The
+  denied (`read` kept only as a denied schema placeholder; the bridge ruleset is carried over
+  from the 1.19.3 verification, not re-measured on 1.19.5. The workspace permission rules were
+  verified live on 1.19.5: tool denial). A call is caught by the bridge tripwire if it is ever
+  made. `--pure` loads no plugin. The
   model sees `ks<rid6>_<tool>`. opencode runs a step's calls at once and reports each only when it
   finished, so the calls that come within 600 ms of each other go out in one answer; its `invalid`
   tool (its answer to a call of a tool it does not have) runs nothing and is not the tripwire's.
@@ -704,8 +706,8 @@ permission check and `tool_running`, so usually before the call runs, but not gu
 
 opencode's default `build` agent starts from `"*": "allow"` — bash, edit, write, read, glob,
 grep, task, webfetch, todowrite and skill run without asking — and `--auto` only approves the
-few rules left at "ask". The `opencode` profile (verified against opencode 1.19.3; format and
-permissions re-measured on 1.19.5) drops
+few rules left at "ask". The `opencode` profile (verified against opencode 1.19.3; verified live
+on 1.19.5: event format, tool denial) drops
 `--auto` and sets
 `permission: {"*": "deny", "external_directory": {"*": "deny", "~/.local/share/opencode/tool-output/*": "deny"}, "read": {"*": "deny", "": "deny"}}`
 in both files `workspaceFiles` keeps in its workspace:
@@ -716,8 +718,9 @@ in both files `workspaceFiles` keeps in its workspace:
   (for every agent, because opencode answers an `--agent` it cannot find with a warning and its
   default agent) and under `agent["keysmith-text"]`.
 
-In opencode 1.19.3 (an internal detail; only the format and permission behaviour were re-measured
-on 1.19.5) `tools` is deprecated (merged into `permission`), and `Permission.disabled`
+In opencode 1.19.3 (an internal detail; carried over from the 1.19.3 verification, not
+re-measured on 1.19.5 — only the event format and tool denial were verified live on 1.19.5)
+`tools` is deprecated (merged into `permission`), and `Permission.disabled`
 strips a tool from the outbound `tools` list iff its last matching permission rule has
 `pattern === "*"` and `action === "deny"`. When `read` is stripped, `opencode.ai`'s free-tier
 models (`opencode/*`) respond with a 429 `FreeUsageLimitError` (`Retry-After` ~24h) that
@@ -728,7 +731,8 @@ other built-in tool.
 
 Honest safety model: opencode's permission rule is the **only** thing that prevents a tool from
 executing. In opencode 1.19.3 (`ReadTool.execute` and `Agent.state`; these internals were verified
-on 1.19.3 and only the format and permission behaviour were re-measured on 1.19.5), a `read` call on a path
+on 1.19.3 — carried over from the 1.19.3 verification, not re-measured on 1.19.5; only the event
+format and tool denial were verified live on 1.19.5), a `read` call on a path
 outside the working directory first checks `permission: "external_directory"` against
 `<parentDir>/*` (`Agent.state` appends `external_directory: {"~/.local/share/opencode/tool-output/*": "allow"}`
 unless that pattern is explicitly set to `"deny"` when opencode uses its default

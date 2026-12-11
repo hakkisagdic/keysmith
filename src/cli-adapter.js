@@ -2018,7 +2018,7 @@ function loadDatabaseSync() {
 }
 
 // Verified against opencode 1.19.3 AccountRepo + embedded Drizzle migrations + live sqlite_master,
-// and re-checked on 1.19.5 (same columns):
+// and verified live on 1.19.5: db schema (same columns):
 // `account` (id, email, url, access_token, refresh_token, token_expiry, time_created, time_updated)
 // and `account_state` (id, active_account_id, active_org_id; active singleton row id = 1).
 const OPENCODE_DB_ACCOUNT_STATE_COLUMNS = ['id', 'active_account_id', 'active_org_id'];
@@ -2494,7 +2494,8 @@ function inspectManagedSourceViolations(
 
 /**
  * Resolve opencode's effective configuration and agent permission ruleset for `(runCwd, childEnv)`,
- * verified on 1.19.3 and re-measured on 1.19.5, tracking the exact config source and key path for every setting and computing the SHA-256 hash of every
+ * verified on 1.19.3 (config-source resolution carried over from the 1.19.3 verification; not
+ * re-measured on 1.19.5), tracking the exact config source and key path for every setting and computing the SHA-256 hash of every
  * config source read (and active Console org state/config via a narrow SQLite query on `opencode.db`).
  */
 export function resolveOpencodeEffectiveConfig(

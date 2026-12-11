@@ -2654,7 +2654,7 @@ test(
   }
 });
 
-test('opencode version cache invalidation: detects in-place upgrade with identical size and fixed npm mtime, symlink retargeting, and launcher upgrades via TTL or preflight miss', async () => {
+test('opencode version cache invalidation: detects in-place replacement with identical size and fixed npm mtime, symlink retargeting, and launcher version changes via TTL or preflight miss', async () => {
   const { clearOpencodePreflightCache, clearOpencodeVersionCache } = await import('../src/cli-adapter.js');
 
   const dir = tmp('opencode-version-stat-invalidation');
@@ -2686,7 +2686,7 @@ line({ type: 'step_finish', sessionID: 'ses_up', part: { type: 'step-finish', re
 
   const countLines = (f) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).length : 0);
 
-  // 1. In-place upgrade with identical byte size and identical npm fixed mtime (only ctime changes) -> detected and refused.
+  // 1. In-place replacement (verified 1.19.5 overwritten by older 1.19.4) with identical byte size and identical npm fixed mtime (only ctime changes) -> detected and refused.
   clearOpencodeVersionCache();
   clearOpencodePreflightCache();
   const inplaceDir = path.join(dir, 'inplace');
@@ -2695,8 +2695,8 @@ line({ type: 'step_finish', sessionID: 'ses_up', part: { type: 'step-finish', re
   const inplaceProbes = path.join(inplaceDir, 'probes.log');
   const inplaceRunRecord = path.join(inplaceDir, 'run.json');
   const scriptVerified = buildScript('1.19.5', inplaceProbes, inplaceRunRecord);
-  const scriptUpgraded = buildScript('1.19.4', inplaceProbes, inplaceRunRecord);
-  assert.equal(Buffer.byteLength(scriptVerified), Buffer.byteLength(scriptUpgraded), '1.19.5 and 1.19.4 scripts have identical byte size');
+  const scriptMismatch = buildScript('1.19.4', inplaceProbes, inplaceRunRecord);
+  assert.equal(Buffer.byteLength(scriptVerified), Buffer.byteLength(scriptMismatch), '1.19.5 and 1.19.4 scripts have identical byte size');
 
   fs.writeFileSync(inplaceBin, scriptVerified, { mode: 0o755 });
   fs.utimesSync(inplaceBin, NPM_FIXED_MTIME, NPM_FIXED_MTIME);
@@ -2712,14 +2712,14 @@ line({ type: 'step_finish', sessionID: 'ses_up', part: { type: 'step-finish', re
   assert.equal(textOf(ev1), 'UP_OK');
   assert.equal(countLines(inplaceProbes), 1);
 
-  // Cached hit before upgrade does not respawn `--version`.
+  // Cached hit before the replacement does not respawn `--version`.
   const ev2 = await events(aInplace.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'cached before upgrade' }] }));
   assert.equal(textOf(ev2), 'UP_OK');
   assert.equal(countLines(inplaceProbes), 1, 'cached version avoided re-spawning --version while binary was unchanged');
 
   // Overwrite in-place (preserving inode) with identical size and restore npm's fixed 1985-10-26 mtime.
   fs.rmSync(inplaceRunRecord, { force: true });
-  fs.writeFileSync(inplaceBin, scriptUpgraded, { mode: 0o755 });
+  fs.writeFileSync(inplaceBin, scriptMismatch, { mode: 0o755 });
   fs.utimesSync(inplaceBin, NPM_FIXED_MTIME, NPM_FIXED_MTIME);
   const stAfter = fs.statSync(fs.realpathSync(inplaceBin), { bigint: true });
   assert.equal(stAfter.ino, stBefore.ino, 'in-place overwrite kept the same inode');
@@ -2727,26 +2727,26 @@ line({ type: 'step_finish', sessionID: 'ses_up', part: { type: 'step-finish', re
   assert.equal(stAfter.mtimeNs, stBefore.mtimeNs, 'in-place overwrite kept npm fixed 1985-10-26 mtime');
 
   await assert.rejects(
-    events(aInplace.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'after in-place upgrade' }] })),
+    events(aInplace.complete({ model: 'opencode/deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'after in-place replacement' }] })),
     (e) =>
       e.status === 502 &&
       /opencode effective permission preflight failed/.test(e.message) &&
       /1\.19\.4 !== verifiedVersion 1\.19\.5/.test(e.message),
   );
   assert.equal(countLines(inplaceProbes), 2, 'ctime change invalidated version cache and re-probed --version');
-  assert.equal(fs.existsSync(inplaceRunRecord), false, 'opencode 1.19.4 run was never spawned after in-place upgrade');
+  assert.equal(fs.existsSync(inplaceRunRecord), false, 'opencode 1.19.4 run was never spawned after in-place replacement');
 
   // 2. Symlink retargeting to a pre-existing binary with identical size and fixed 1985-10-26 mtime -> detected via realpathSync + ino and refused.
   const symDir = path.join(dir, 'sym');
   fs.mkdirSync(symDir, { recursive: true });
   const symProbes = path.join(symDir, 'probes.log');
   const symRunRecord = path.join(symDir, 'run.json');
-  const targetVerified = path.join(symDir, 'opencode-1193');
-  const targetUpgraded = path.join(symDir, 'opencode-1194');
+  const targetVerified = path.join(symDir, 'opencode-1195');
+  const targetMismatch = path.join(symDir, 'opencode-1194');
   fs.writeFileSync(targetVerified, buildScript('1.19.5', symProbes, symRunRecord), { mode: 0o755 });
-  fs.writeFileSync(targetUpgraded, buildScript('1.19.4', symProbes, symRunRecord), { mode: 0o755 });
+  fs.writeFileSync(targetMismatch, buildScript('1.19.4', symProbes, symRunRecord), { mode: 0o755 });
   fs.utimesSync(targetVerified, NPM_FIXED_MTIME, NPM_FIXED_MTIME);
-  fs.utimesSync(targetUpgraded, NPM_FIXED_MTIME, NPM_FIXED_MTIME);
+  fs.utimesSync(targetMismatch, NPM_FIXED_MTIME, NPM_FIXED_MTIME);
   const symLink = path.join(symDir, 'opencode');
   fs.symlinkSync(targetVerified, symLink);
 
@@ -2761,7 +2761,7 @@ line({ type: 'step_finish', sessionID: 'ses_up', part: { type: 'step-finish', re
 
   fs.rmSync(symRunRecord, { force: true });
   const tmpLink = path.join(symDir, 'opencode.next');
-  fs.symlinkSync(targetUpgraded, tmpLink);
+  fs.symlinkSync(targetMismatch, tmpLink);
   fs.renameSync(tmpLink, symLink);
 
   await assert.rejects(
