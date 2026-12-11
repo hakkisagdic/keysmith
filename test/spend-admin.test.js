@@ -247,3 +247,56 @@ test('spend list with extra arguments exits 2 with the usage text', async () => 
   assert.equal(res.status, 2);
   assert.match(res.stderr, /usage: keysmith spend list/);
 });
+
+test('a padded key is the same cap the gateway reads: list, set and clear keep one cap at that key', async () => {
+  write(baseDoc({ adapters: { ' other ': 5 } }));
+  assert.match((await cli('spend', 'list')).stdout, /^other\s+5\.00 USD/m);
+  const set = await cli('spend', 'set', 'other', '9');
+  assert.equal(set.status, 0, set.stderr);
+  assert.deepEqual(read().limits.spend, { adapters: { ' other ': 9 } });
+  const clr = await cli('spend', 'clear', 'other');
+  assert.equal(clr.status, 0, clr.stderr);
+  assert.match(clr.stdout, /was 9\.00 USD/);
+  assert.deepEqual(read().limits.spend, { adapters: {} });
+  write(baseDoc({ 'adapter: other ': 4 }));
+  assert.equal((await cli('spend', 'set', 'other', '6')).status, 0);
+  assert.deepEqual(read().limits.spend, { 'adapter: other ': 6 });
+});
+
+test('clear on a value the gateway ignores (null) does not crash: record line written, exit 0', async () => {
+  write(baseDoc({ adapters: { other: null } }));
+  const res = await cli('spend', 'clear', 'other');
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /was not a valid cap/);
+  assert.deepEqual(read().limits.spend, { adapters: {} });
+  const lines = fs.readFileSync(path.join(dataDir, 'admin.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].kind, 'spend.clear');
+  assert.equal(lines[0].adapter, 'other');
+});
+
+test('an ignored entry next to a real cap is not a second cap: set acts on the real one and names the ignored path', async () => {
+  write(baseDoc({ adapters: { other: 5 }, other: false }));
+  const res = await cli('spend', 'set', 'other', '8');
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stderr, /limits\.spend\.other is ignored/);
+  assert.deepEqual(read().limits.spend, { adapters: { other: 8 }, other: false });
+  const clr = await cli('spend', 'clear', 'other');
+  assert.equal(clr.status, 0, clr.stderr);
+  assert.match(clr.stderr, /limits\.spend\.other is ignored/);
+  assert.deepEqual(read().limits.spend, { adapters: {}, other: false });
+});
+
+test('set on a window that has not opened says window cap and does not claim spend', async () => {
+  write(baseDoc({ adapters: { other: { usd: 50, since: '2090-01-01', until: '2090-02-01' } } }));
+  fs.writeFileSync(
+    path.join(dataDir, 'usage.jsonl'),
+    `${JSON.stringify({ ts: new Date().toISOString(), adapter: 'other', kind: 'http', model: 'other/m1', status: 'ok', ms: 1, cost: { usd: 5, basis: 'metered' } })}\n`,
+    { mode: 0o600 },
+  );
+  const res = await cli('spend', 'set', 'other', '2');
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /window cap 2\.00 USD \(since 2090-01-01 until 2090-02-01\)/);
+  assert.doesNotMatch(res.stdout, /monthly cap/);
+  assert.doesNotMatch(res.stderr, /already spent/);
+});

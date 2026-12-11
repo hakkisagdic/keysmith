@@ -54,20 +54,43 @@ function checkSource(doc, source) {
 function locate(spend, source) {
   const found = [];
   const nested = ['adapters', 'adapter', 'byAdapter'];
+  const reserved = ['accounts', 'account', 'byAccount'];
+  // Same trimming as parseSpendCaps: a key matches when its trimmed form is the source; the raw key is kept for writing.
   for (const n of nested) {
-    if (isObj(spend[n]) && Object.hasOwn(spend[n], source)) found.push({ holder: spend[n], key: source, path: `limits.spend.${n}.${source}` });
+    if (!isObj(spend[n])) continue;
+    for (const k of Object.keys(spend[n])) {
+      if (k.trim() === source) found.push({ holder: spend[n], key: k, path: `limits.spend.${n}.${k}`, shape: 'nested', via: n });
+    }
   }
-  for (const k of [`adapter:${source}`, source]) {
-    if (Object.hasOwn(spend, k) && !nested.includes(k) && !['accounts', 'account', 'byAccount'].includes(k)) found.push({ holder: spend, key: k, path: `limits.spend.${k}` });
+  for (const k of Object.keys(spend)) {
+    if (nested.includes(k) && isObj(spend[k])) continue;
+    if (reserved.includes(k) && isObj(spend[k])) continue;
+    if (k.startsWith('adapter:') ? k.slice(8).trim() === source : !k.startsWith('account:') && k.trim() === source) {
+      found.push({ holder: spend, key: k, path: `limits.spend.${k}`, shape: 'flat' });
+    }
   }
   return found;
 }
 
-/** The one place of `source`'s cap (or null); a source with several is refused, since the gateway applies all of them. */
+/** True when the reader (parseSpendCaps) yields a cap for this one location. */
+function readsAsCap(at, source) {
+  const one = at.shape === 'nested' ? { [at.via]: { [at.key]: at.holder[at.key] } } : { [at.key]: at.holder[at.key] };
+  return parseSpendCaps(one, { [source]: {} }).some((c) => c.kind === 'adapter' && c.target === source);
+}
+
+/**
+ * The one place of `source`'s cap, plus the ignored entries next to it. A source with several real caps is refused,
+ * since the gateway applies all of them. With none real, `at` is the first ignored entry (or null).
+ */
 function locateOne(spend, source) {
-  const at = locate(spend, source);
-  if (at.length > 1) fail(`${source} has ${at.length} spend caps in the config (${at.map((p) => p.path).join(', ')}): keep one by hand first`);
-  return at[0] ?? null;
+  const all = locate(spend, source);
+  const real = all.filter((p) => readsAsCap(p, source));
+  const ignored = all.filter((p) => !real.includes(p));
+  if (real.length > 1) fail(`${source} has ${real.length} spend caps in the config (${real.map((p) => p.path).join(', ')}): keep one by hand first`);
+  const at = real[0] ?? ignored[0] ?? null;
+  const rest = ignored.filter((p) => p !== at);
+  const warnings = rest.map((p) => ({ stderr: true, message: `! ${p.path} is ignored by the gateway (not a valid cap): remove it by hand` }));
+  return { at, warnings };
 }
 
 /** The adapter caps of `doc`: `[{ source, usd, window? }]`. */
@@ -89,8 +112,7 @@ export function setSpend(doc, source, usd) {
   const next = working(doc);
   const spend = next.limits.spend;
   const was = capOf(doc, source);
-  const at = locateOne(spend, source);
-  const warnings = [];
+  const { at, warnings } = locateOne(spend, source);
   if (at) {
     const cur = at.holder[at.key];
     at.holder[at.key] = isObj(cur) ? { ...cur, usd: amount } : amount;
@@ -110,10 +132,10 @@ export function clearSpend(doc, source) {
   const was = capOf(doc, source);
   const next = structuredClone(doc);
   const spend = next.limits?.spend;
-  const at = isObj(spend) ? locateOne(spend, source) : null;
+  const { at, warnings } = isObj(spend) ? locateOne(spend, source) : { at: null, warnings: [] };
   if (!at) return { doc: next, result: { source, usd: null, was, removed: false }, warnings: [] };
   delete at.holder[at.key];
-  return { doc: next, result: { source, usd: null, was, removed: true }, warnings: [] };
+  return { doc: next, result: { source, usd: null, was, removed: true }, warnings };
 }
 
 /** Read the config file, run `fn(doc)` and write it back: backup first, lock, atomic, 0600. */

@@ -2333,14 +2333,17 @@ async function cmdSpend(flags) {
   for (const w of warnings) warn(w.message);
   if (change.backup) out(`  backup ${rel(change.backup)}`);
   if (sub === 'set') {
-    out(`${source}: monthly cap ${result.usd.toFixed(2)} USD${result.was != null ? ` (was ${result.was.toFixed(2)})` : ''}`);
     const { UsageLog } = await import('./usage.js');
     const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
     const row = new UsageLog(undefined, { pricing: doc?.pricing }).spendSummary(doc?.limits?.spend, { adapters: doc?.adapters }).find((s) => s.kind === 'adapter' && s.target === source);
-    if (row?.error) warn(`! the usage log for this month could not be read: the gateway refuses metered requests to ${source} until it can be read`);
-    else if (row?.exceeded) warn(`! ${source} has already spent ${Number(row.spent).toFixed(2)} USD this month, at or over the new cap: this source stops at once (429 rate_limit_error)`);
+    const win = row?.window && !row.window.invalid ? row.window : null;
+    const label = win ? `window cap ${result.usd.toFixed(2)} USD (since ${win.since} until ${win.until})` : `monthly cap ${result.usd.toFixed(2)} USD`;
+    out(`${source}: ${label}${result.was != null ? ` (was ${result.was.toFixed(2)})` : ''}`);
+    if (row?.windowStatus === 'invalid') warn(`! the window of this cap is not valid (${row.error}): the gateway refuses metered requests to ${source} until it is fixed`);
+    else if (row?.error) warn(`! the usage log for this ${row.windowStatus ? 'window' : 'month'} could not be read: the gateway refuses metered requests to ${source} until it can be read`);
+    else if (row?.windowStatus ? row.windowStatus === 'spent' : row?.exceeded) warn(`! ${source} has already spent ${Number(row.spent).toFixed(2)} USD ${row.windowStatus ? 'in this window' : 'this month'}, at or over the new cap: this source stops at once (429 rate_limit_error)`);
   } else {
-    out(`${source}: spend cap removed (was ${result.was.toFixed(2)} USD) — this source is no longer held to a cap`);
+    out(`${source}: spend cap removed (${result.was != null ? `was ${result.was.toFixed(2)} USD` : 'was not a valid cap'}) — this source is no longer held to a cap`);
   }
   try {
     admin.recordSpendChange({ kind: sub === 'set' ? 'spend.set' : 'spend.clear', source, usd: result.usd });
