@@ -1672,6 +1672,9 @@ Fields people set often:
 ```bash
 keysmith set claude models '["sonnet","opus"]'   # what /v1/models lists for it
 keysmith set claude timeoutMs 600000             # a run may take ten minutes
+keysmith set evren streamIdleMs 60000            # HTTP stream silence timeout after first event (default: timeoutMs)
+keysmith set evren streamMaxMs 1800000           # HTTP stream hard cap even while active (default: 1800000)
+keysmith set evren timeoutRetries 1              # retries on a silent HTTP upstream before first event (default: 1; 0 disables)
 keysmith set claude maxImages 5                  # images per request (20)
 keysmith set claude maxImageBytes 2097152        # the largest image, decoded (5 MB)
 keysmith set ollama media image                  # a local vision model: images go up as image_url

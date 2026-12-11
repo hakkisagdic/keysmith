@@ -27,6 +27,19 @@ const UHP_TOOL_MODES = ['off', 'emulate', 'uhp', 'auto'];
 const SECRET_REF_RE = /^\{(exec|file|env|json|dotenv):\s*\S[\s\S]*\}$/;
 
 /**
+ * An adapter's whole-number option: the default when unset, and the default with one warning
+ * when the value is not a whole number at least `min` (0 for timeoutRetries). Never a throw:
+ * a typo in one timer option must not keep an otherwise working adapter from loading.
+ */
+function intOption(id, name, value, { min = 1, fallback }) {
+  if (value === undefined || value === null) return fallback;
+  if (Number.isInteger(value) && value >= min) return value;
+  const want = min === 0 ? '0 or a positive integer' : 'a positive integer';
+  process.stderr.write(`keysmith: adapter "${id}": ${name} must be ${want} — got ${JSON.stringify(value)}, using ${fallback}\n`);
+  return fallback;
+}
+
+/**
  * Enforce adapter-level isolation policies (`loopbackOnly`, `apiKeyRefOnly`) from the adapter
  * config or its built-in profile by id. Never relies on hostname matching (which would fail
  * if `baseUrl` were repointed to a remote host).
@@ -78,6 +91,12 @@ export class HttpAdapter {
     this.account = credentialAccount(cfg);
     this.headers = cfg.headers || {};
     this.timeoutMs = cfg.timeoutMs ?? 120_000;
+    // A streamed answer is timed by silence after its first event, not by its whole length:
+    // `timeoutMs` stays the budget until that event, then `streamIdleMs` between events, and
+    // `streamMaxMs` is the hard ceiling for one that keeps trickling (FAB-4125).
+    this.streamIdleMs = intOption(id, 'streamIdleMs', cfg.streamIdleMs, { fallback: this.timeoutMs });
+    this.streamMaxMs = intOption(id, 'streamMaxMs', cfg.streamMaxMs, { fallback: 1_800_000 });
+    this.timeoutRetries = intOption(id, 'timeoutRetries', cfg.timeoutRetries, { min: 0, fallback: 1 });
     this.priority = cfg.priority ?? 100;
     this.disabled = !!cfg.disabled;
     this.freeOnly = cfg.freeOnly === true;
@@ -681,18 +700,7 @@ export class HttpAdapter {
     const isUhp = effectiveWire === 'uhp';
     const system = messages.find((m) => m.role === 'system');
     const anthropicMessages = isAnthropic ? anthropicWireMessages(messages.filter((m) => m.role !== 'system'), this.id) : null;
-    const controller = new AbortController();
-    const onAbort = () => controller.abort(new Error('client disconnected'));
-    signal?.addEventListener('abort', onAbort, { once: true });
     const budgetMs = timeoutMs || this.timeoutMs;
-    // The budget's end is a typed timeout (a 504), whether it comes before the upstream's headers
-    // or while its body is read: the reason the abort carries is what a body read throws.
-    let timedOut = false;
-    const timeoutError = () => Object.assign(new Error(`timeout after ${budgetMs}ms`), { name: 'TimeoutError', code: 'ETIMEDOUT' });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort(timeoutError());
-    }, budgetMs);
     // `modelParams` go first, so the fields keysmith builds (model, messages, stream…) win;
     // on the Anthropic wire `max_tokens` is the client's (`max_tokens`, `max_completion_tokens`
     // or `max_output_tokens`), else `modelParams`, else 4096; on the OpenAI wire the client's
@@ -761,67 +769,180 @@ export class HttpAdapter {
           ? '/messages'
           : '/chat/completions';
     const extraHeaders = isTraycer && isAnthropic ? { 'anthropic-version': '2023-06-01' } : {};
-    let res;
-    try {
-      res = await fetch(this.route(endpoint), {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          accept: 'text/event-stream',
-          ...this.authHeaders({ traceparent: trace?.traceparent, tracestate: trace?.tracestate, idempotencyKey }),
-          ...extraHeaders,
-          ...this.headers,
-          ...(withMedia ? this.mediaHeaders : {}),
-        },
-        body: JSON.stringify(isAnthropic && !isTraycer ? this._cached(payload, effectiveModel) : payload),
-        signal: controller.signal,
-      });
-    } catch (e) {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-      const timeout = timedOut || /abort|timeout/i.test(e.message ?? '');
-      throw new LlmError(`${this.id}: ${e.message}`, { status: timeout ? 504 : 502, provider: this.id, retriable: true });
-    }
-    noteRateLimits(this.id, effectiveModel, res.headers, { status: res.status });
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-      if (res.status === 429 && this.limiter) this.limiter.noteUpstream429(this.id, parseFloat(res.headers?.get?.('retry-after')));
-      throw upstreamError(this.id, res, text);
-    }
-    let upstreamId = upstreamIdFromHeaders(res.headers);
-    if (upstreamId) yield { type: 'upstream', upstreamId };
-    try {
-      const events = isUhp
-        ? parseUhpStream(res, { expectTools: !!(tools && tools.length), adapter: this })
-        : isAnthropic
-          ? parseAnthropicStream(res.body)
-          : parseOpenaiStream(res.body, { reportsCost: this.reportsCost });
-      let sawUsage = false;
-      for await (const evt of events) {
-        if (!upstreamId && isUhp && evt.type === 'session' && evt.id) {
-          upstreamId = evt.id;
-          yield { type: 'upstream', upstreamId };
+    const requestHeaders = {
+      'content-type': 'application/json',
+      accept: 'text/event-stream',
+      ...this.authHeaders({ traceparent: trace?.traceparent, tracestate: trace?.tracestate, idempotencyKey }),
+      ...extraHeaders,
+      ...this.headers,
+      ...(withMedia ? this.mediaHeaders : {}),
+    };
+    // The same request on every attempt: the body is built once, before retry can happen.
+    const requestBody = JSON.stringify(isAnthropic && !isTraycer ? this._cached(payload, effectiveModel) : payload);
+
+    // One event passed on is a partial answer the caller has: from then on a timeout is the
+    // answer's end, never a reason to send the request again (FAB-4125).
+    let delivered = false;
+    let clientAborted = false;
+
+    const attempt = async function* () {
+      const controller = new AbortController();
+      const onAbort = () => {
+        clientAborted = true;
+        controller.abort(new Error('client disconnected'));
+      };
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener('abort', onAbort, { once: true });
+
+      // Before the first upstream event the whole request is on `timeoutMs`; after it, a stream
+      // is timed by the silence between events (`streamIdleMs`), with `streamMaxMs` its ceiling.
+      let stage = 'budget';
+      let timedOut = false;
+      let timedOutKind = null;
+      let budgetTimer = null;
+      let idleTimer = null;
+      let maxTimer = null;
+      const limitMs = { budget: budgetMs, idle: this.streamIdleMs, max: this.streamMaxMs };
+      const timeoutError = (kind) => Object.assign(
+        new Error(`timeout after ${limitMs[kind]}ms (${kind} limit)`),
+        { name: 'TimeoutError', code: 'ETIMEDOUT' },
+      );
+      const fire = (kind) => {
+        if (timedOut) return;
+        timedOut = true;
+        timedOutKind = kind;
+        clearTimers();
+        controller.abort(timeoutError(kind));
+      };
+      const armIdle = () => {
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => fire('idle'), this.streamIdleMs);
+        idleTimer.unref?.();
+      };
+      const enterIdle = () => {
+        if (stage !== 'budget') return;
+        stage = 'idle';
+        if (budgetTimer) clearTimeout(budgetTimer);
+        budgetTimer = null;
+        armIdle();
+      };
+      const noteChunk = () => {
+        if (stage === 'idle') armIdle();
+      };
+      const clearTimers = () => {
+        if (budgetTimer) clearTimeout(budgetTimer);
+        if (idleTimer) clearTimeout(idleTimer);
+        if (maxTimer) clearTimeout(maxTimer);
+        budgetTimer = idleTimer = maxTimer = null;
+      };
+      const cleanup = () => {
+        clearTimers();
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const timeoutFailure = () => {
+        const kind = timedOutKind;
+        const err = new LlmError(`${this.id}: ${timeoutError(kind).message}`, { status: 504, provider: this.id, retriable: true });
+        // Silent means no event was handed to the caller, headers or not: that one is retried.
+        if (kind === 'budget' && !delivered && !clientAborted) err.silentBudget = true;
+        return err;
+      };
+
+      budgetTimer = setTimeout(() => fire('budget'), budgetMs);
+      budgetTimer.unref?.();
+      maxTimer = setTimeout(() => fire('max'), this.streamMaxMs);
+      maxTimer.unref?.();
+
+      try {
+        let res;
+        try {
+          res = await fetch(this.route(endpoint), {
+            method: 'POST',
+            headers: requestHeaders,
+            body: requestBody,
+            signal: controller.signal,
+          });
+        } catch (e) {
+          cleanup();
+          if (timedOut) throw timeoutFailure();
+          const timeout = /abort|timeout/i.test(e.message ?? '');
+          throw new LlmError(`${this.id}: ${e.message}`, { status: timeout ? 504 : 502, provider: this.id, retriable: true });
         }
-        if (evt.type === 'usage' || evt.type === 'usage_unknown') sawUsage = true;
-        if (evt.type === 'usage' && this.limiter && evt.usage) this.limiter.noteTokens(this.id, (evt.usage.input || 0) + (evt.usage.output || 0));
-        if (evt.type === 'reasoning' && !includeReasoning) continue;
-        if (evt.type === 'done' && !this.streamUsage && !isUhp && !isAnthropic && !sawUsage) {
-          sawUsage = true;
-          yield { type: 'usage_unknown', reason: `${this.id} has streamUsage false: the streamed answer carries no token counts` };
+        noteRateLimits(this.id, effectiveModel, res.headers, { status: res.status });
+        if (!res.ok) {
+          const text = await res.text().catch(() => '');
+          cleanup();
+          if (res.status === 429 && this.limiter) this.limiter.noteUpstream429(this.id, parseFloat(res.headers?.get?.('retry-after')));
+          throw upstreamError(this.id, res, text);
         }
-        yield evt;
+        // Reset the idle clock on every upstream chunk too, so a comment or a keepalive is
+        // traffic, not silence (a chunk can carry no complete event).
+        const ct = res.headers?.get?.('content-type') || '';
+        const bodyStream = (!isUhp || ct.includes('text/event-stream')) && res.body && typeof res.body.pipeThrough === 'function'
+          ? res.body.pipeThrough(
+              new TransformStream({
+                transform(chunk, out) {
+                  noteChunk();
+                  out.enqueue(chunk);
+                },
+              }),
+            )
+          : res.body;
+        let upstreamId = upstreamIdFromHeaders(res.headers);
+        const events = isUhp
+          ? parseUhpStream({ headers: res.headers, body: bodyStream, json: () => res.json() }, { expectTools: !!(tools && tools.length), adapter: this })
+          : isAnthropic
+            ? parseAnthropicStream(bodyStream)
+            : parseOpenaiStream(bodyStream, { reportsCost: this.reportsCost });
+        let sawUsage = false;
+        let firstEvent = true;
+        for await (const evt of events) {
+          if (firstEvent) {
+            firstEvent = false;
+            // The header's upstream id waits for the first event, so a silent attempt that is
+            // going to be retried never passed one on.
+            if (!upstreamId && isUhp && evt.type === 'session' && evt.id) upstreamId = evt.id;
+            enterIdle();
+            if (upstreamId) yield { type: 'upstream', upstreamId };
+          } else if (!upstreamId && isUhp && evt.type === 'session' && evt.id) {
+            upstreamId = evt.id;
+            yield { type: 'upstream', upstreamId };
+          }
+          if (evt.type === 'usage' || evt.type === 'usage_unknown') sawUsage = true;
+          if (evt.type === 'usage' && this.limiter && evt.usage) this.limiter.noteTokens(this.id, (evt.usage.input || 0) + (evt.usage.output || 0));
+          if (stage === 'idle') armIdle();
+          if (evt.type === 'reasoning' && !includeReasoning) continue;
+          if (evt.type === 'done' && !this.streamUsage && !isUhp && !isAnthropic && !sawUsage) {
+            sawUsage = true;
+            yield { type: 'usage_unknown', reason: `${this.id} has streamUsage false: the streamed answer carries no token counts` };
+          }
+          yield evt;
+        }
+      } catch (e) {
+        // Our own limit ended the body read: a typed 504 that names which limit fired and its
+        // milliseconds, never the raw abort reason a reader happens to see.
+        if (timedOut && !(e instanceof LlmError)) throw timeoutFailure();
+        throw e;
+      } finally {
+        cleanup();
+        controller.abort(new Error('stream drained'));
       }
-    } catch (e) {
-      // An upstream that sent its headers and then went quiet past the budget: keysmith's own
-      // timeout, a 504 that names the adapter — the same as one that never answered at all.
-      if (timedOut && !(e instanceof LlmError)) throw new LlmError(`${this.id}: timeout after ${budgetMs}ms`, { status: 504, provider: this.id, retriable: true });
-      throw e;
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-      controller.abort(new Error('stream drained'));
+    };
+
+    // `timeoutRetries` extra attempts, and only while nothing has reached the caller yet.
+    for (let attemptNo = 0; ; attemptNo++) {
+      try {
+        for await (const evt of attempt.call(this)) {
+          delivered = true;
+          yield evt;
+        }
+        return;
+      } catch (e) {
+        if (e?.silentBudget && !clientAborted && !signal?.aborted && attemptNo < this.timeoutRetries) {
+          process.stderr.write(`keysmith: adapter "${this.id}": upstream silent on attempt ${attemptNo + 1}, retrying (${e.message})\n`);
+          continue;
+        }
+        throw e;
+      }
     }
   }
 }

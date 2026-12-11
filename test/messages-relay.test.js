@@ -262,7 +262,7 @@ test('an HTTP upstream that sends its headers and then goes quiet past the budge
       (async () => {
         for await (const evt of a.complete({ model: 'm', messages: [{ role: 'user', content: 'hi' }] })) void evt;
       })(),
-      (e) => e.status === 504 && /^hangbody: timeout after 300ms$/.test(e.message),
+      (e) => e.status === 504 && /^hangbody: timeout after 300ms \(budget limit\)$/.test(e.message),
     );
     assert.ok(Date.now() - t0 < 3_000);
     const gw = new Gateway({ adapters: { hangbody: { kind: 'http', baseUrl: `${at}/hang/v1`, apiKey: false, timeoutMs: 300, models: ['m'] }, okhttp: { kind: 'http', baseUrl: `${at}/ok/v1`, apiKey: false, models: ['m'] } }, aliases: { both: ['hangbody/m', 'okhttp/m'] } }, { log: () => {} });
