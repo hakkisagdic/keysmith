@@ -4,19 +4,20 @@ import crypto from 'node:crypto';
 import { boundaryStatus, originOk, cookieValue, csrfOk, uiSessions, sessionCookie, UI_COOKIE } from './auth.js';
 import { statusJson, sourcesJson } from './screens-read.js';
 import { keysJson, createKeyWriter, KEY_BODY_LIMIT, KEYS_CSS, KEYS_JS } from './screens-keys.js';
+import { usageJson, logJson, logCsvResponse, USAGE_CSS, USAGE_JS } from './screens-usage.js';
 
 const CSS = `
 :root{color-scheme:light dark;--bg:#f6f7fb;--fg:#1a1f2e;--mut:#5b6478;--card:#fff;--line:#d9deea;--bad:#b3261e;--ok:#12703a;--acc:#4452d6}
 @media (prefers-color-scheme:dark){:root{--bg:#0d1017;--fg:#e6e9f0;--mut:#9aa3b8;--card:#151a26;--line:#2a3247;--bad:#ff8a80;--ok:#6ee7a0;--acc:#9aa8ff}}
 *{box-sizing:border-box}body{margin:0;padding:24px;background:var(--bg);color:var(--fg);font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
 h1{font-size:20px;margin:0 0 4px}h1 span{color:var(--acc)}h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--mut);margin:24px 0 10px}
-nav{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0 0}nav button,button,input{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 12px}
+nav{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0 0}nav button,button,input,select{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 12px}
 nav button[aria-current=true]{border-color:var(--acc);color:var(--acc)}button{cursor:pointer}input{width:min(28em,100%)}
 .grid{display:flex;flex-wrap:wrap;gap:10px}.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 12px;min-width:150px;flex:1 1 150px}
 .card small{display:block;color:var(--mut)}.card b{font-size:18px}.tw{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:13px}
 th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}td.wrap{white-space:normal}
 .bad{color:var(--bad)}.ok{color:var(--ok)}.mut{color:var(--mut)}.badge{display:inline-block;padding:1px 8px;border-radius:99px;font-size:11px;font-weight:700;border:1px solid var(--line)}
-.paid{background:#b3261e;border-color:#b3261e;color:#fff}@media (max-width:480px){body{padding:14px}}${KEYS_CSS}`;
+.paid{background:#b3261e;border-color:#b3261e;color:#fff}@media (max-width:480px){body{padding:14px}}${KEYS_CSS}${USAGE_CSS}`;
 
 const JS = `
 (function(){
@@ -28,6 +29,7 @@ function up(s){var m=Math.floor(s/60);if(m<60)return m+' dk';var h=Math.floor(m/
 function card(l,v,c){var d=el('div','card');d.appendChild(el('small','',l));d.appendChild(el('b',c||'',v));return d}
 function table(h,rows){var w=el('div','tw'),t=el('table'),th=el('thead'),tr=el('tr');h.forEach(function(x){tr.appendChild(el('th','',x))});th.appendChild(tr);t.appendChild(th);var b=el('tbody');rows.forEach(function(r){var q=el('tr');r.forEach(function(c){var d=el('td',c&&c.cls||'');if(c&&c.node)d.appendChild(c.node);else d.textContent=c&&c.t!==undefined?c.t:n(c);q.appendChild(d)});b.appendChild(q)});t.appendChild(b);w.appendChild(t);return w}
 ${KEYS_JS}
+${USAGE_JS}
 function status(d){main.replaceChildren();var g=el('div','grid');
 g.appendChild(card('Çalışma süresi',up(d.uptimeS)));g.appendChild(card('İstek (24 sa)',d.requests24h));g.appendChild(card('Hata (24 sa)',d.failures24h,d.failures24h?'bad':'ok'));
 g.appendChild(card('Token giriş / çıkış',d.tokensIn+' / '+d.tokensOut));
@@ -43,7 +45,8 @@ main.appendChild(table(['kaynak','tür','durum','sağlık','modeller','costBasis
 var name=el('span','',s.id);if(s.paid){name.appendChild(document.createTextNode(' '));name.appendChild(el('span','badge paid','ÜCRETLİ'))}
 var h=s.health.state+(s.health.path?' ('+s.health.path+')':'');
 return[{node:name},s.kind,{t:s.enabled?'açık':'kapalı',cls:s.enabled?'ok':'mut'},{t:h,cls:s.health.state==='ok'?'ok':(s.health.state==='disabled'?'mut':'bad')},{t:s.models.join(', ')||'—',cls:'wrap'},s.costBasis]})));}
-function load(){get('/ui/api/'+view).then(function(d){({status:status,sources:sources,keys:keysView})[view](d)}).catch(function(){})}
+function apiPath(v){return v==='usage'?usageApiPath():v==='log'?logApiPath():'/ui/api/'+v}
+function load(){get(apiPath(view)).then(function(d){({status:status,sources:sources,keys:keysView,usage:usageView,log:logView})[view](d)}).catch(function(){})}
 document.querySelectorAll('nav button[data-v]').forEach(function(b){b.addEventListener('click',function(){view=b.getAttribute('data-v');document.querySelectorAll('nav button[data-v]').forEach(function(x){x.setAttribute('aria-current',String(x===b))});load()})});
 document.getElementById('logout').addEventListener('click',function(){fetch('/ui/api/logout',{method:'POST',credentials:'same-origin',headers:{'x-csrf-token':csrf}}).then(function(){location.reload()})});
 get('/ui/api/session').then(function(s){csrf=s.csrf;document.getElementById('who').textContent=s.label||('fp:'+s.fp);load();setInterval(function(){if(view==='status')load()},10000)});
@@ -53,6 +56,7 @@ const sha = (s) => `'sha256-${crypto.createHash('sha256').update(s).digest('base
 const CSP = `default-src 'self'; script-src ${sha(JS)}; style-src ${sha(CSS)}; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`;
 const HTML_HEADERS = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': CSP, 'x-content-type-options': 'nosniff' };
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
+const CSV_HEADERS = { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': 'attachment; filename="keysmith-istek-gunlugu.csv"', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
 
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 
@@ -60,7 +64,7 @@ function shellPage() {
   return `<!doctype html>
 <html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>keysmith · panel</title><style>${CSS}</style></head>
 <body><h1>key<span>smith</span> panel</h1><div class="mut">yönetici: <span id="who"></span></div>
-<nav><button type="button" data-v="status" aria-current="true">Canlı durum</button><button type="button" data-v="sources" aria-current="false">Kaynaklar</button><button type="button" data-v="keys" aria-current="false">Anahtarlar</button><button type="button" id="logout">Çıkış</button></nav>
+<nav><button type="button" data-v="status" aria-current="true">Canlı durum</button><button type="button" data-v="sources" aria-current="false">Kaynaklar</button><button type="button" data-v="keys" aria-current="false">Anahtarlar</button><button type="button" data-v="usage" aria-current="false">Kullanım</button><button type="button" data-v="log" aria-current="false">İstek günlüğü</button><button type="button" id="logout">Çıkış</button></nav>
 <div id="main"></div><script>${JS}</script></body></html>`;
 }
 
@@ -78,6 +82,7 @@ function send(res, status, headers, body) {
   res.end(body);
 }
 const sendJson = (res, status, payload, extra = {}) => send(res, status, { ...JSON_HEADERS, ...extra }, JSON.stringify(payload));
+const queryParams = (req) => { try { return new URL(req.url || '/', 'http://panel.local').searchParams; } catch { return new URLSearchParams(); } };
 
 /**
  * Build the /ui handler. `ctx` is a bag of getters so a config reload is seen:
@@ -163,6 +168,21 @@ export function createUiHandler(ctx) {
       return sendJson(res, 200, keysJson({
         cfg: ctx.cfg, keys: ctx.keys(), isExpired: ctx.isExpired, now: ctx.now, quotaToday: ctx.quotaToday, selfFp: session.entry.fp, canWrite: !!ctx.configFile?.(),
       }));
+    }
+    if (route === '/ui/api/usage') {
+      return sendJson(res, 200, usageJson({
+        usage: ctx.usage, cfg: ctx.cfg, keys: ctx.keys(), gateway: ctx.gateway, now: ctx.now, params: queryParams(req),
+      }));
+    }
+    if (route === '/ui/api/log' || route === '/ui/api/log.csv') {
+      const params = queryParams(req);
+      if (route === '/ui/api/log.csv' || params.get('format') === 'csv') {
+        const r = logCsvResponse({ usage: ctx.usage, cfg: ctx.cfg, params });
+        if (r.status !== 200) return sendJson(res, r.status, { error: r.error });
+        return send(res, 200, CSV_HEADERS, r.csv);
+      }
+      const r = logJson({ usage: ctx.usage, cfg: ctx.cfg, params });
+      return sendJson(res, r.status, r.payload);
     }
     return sendJson(res, 404, { error: 'not found' });
   };
