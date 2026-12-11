@@ -20,6 +20,7 @@ import { catalogueSettings, discoveredPath, readDiscovered } from './catalogue.j
 import { which } from './cli-adapter.js';
 import { DEFAULTS, jsonErrorWithoutText, loadConfig, resolveSecret } from './config.js';
 import { checkAdapter, kindOf } from './gateway.js';
+import { parseKeys } from './keys.js';
 import { DEFAULT_HEALTH_TIMEOUT_MS, probeHttpHealth } from './http-adapter.js';
 import { computePendingFreeChanges } from './mcp-reload.js';
 import { registerTool } from './mcp.js';
@@ -866,6 +867,10 @@ async function handleUsage(args, ctx) {
         }
       : null;
 
+    // Per-key daily caps from the config and the gateway's daily sidecar, when it has run today:
+    // `requests`, `cap`, the tokens and a `state` of `ok`, `near` (80 %) or `out` (at the cap).
+    const daily = usage.dailySummary(parseKeys(cfg?.auth?.keys).entries, { now: ctx?.now ?? null });
+
     return scrubOutput({
       ok: true,
       since: stats.since,
@@ -879,6 +884,7 @@ async function handleUsage(args, ctx) {
         listUsd: stats.listUsd,
       },
       sources,
+      ...(daily.length ? { daily } : {}),
       limits,
       ...(readErrors.length ? { readErrors } : {}),
     });
@@ -1025,7 +1031,7 @@ const READ_TOOLS = [
   },
   {
     name: 'keysmith_usage',
-    description: 'Report per-source requests, token counts, spend, remaining headroom to limits.spend caps, and recorded upstream rate limits.',
+    description: 'Report per-source requests, token counts, spend, remaining headroom to limits.spend caps, recorded upstream rate limits, and per-key daily caps with their ok/near/out state.',
     inputSchema: {
       type: 'object',
       properties: {

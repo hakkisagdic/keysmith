@@ -53,6 +53,10 @@ export function hasTunnelConfigured(cfg) {
 
 const MAX_BODY = 32 * 1024 * 1024;
 const STREAM_HOLD_MS = 10_000;
+// A daily-cap refusal waits until local midnight (hours away): past this many seconds no
+// retry-after is sent, so a retrying client fails the call now instead of sleeping on it.
+// `limits.fastRefusalSeconds` overrides it; the per-minute limit's 1..60 s always stays.
+const FAST_REFUSAL_SECONDS = 300;
 const UHP_DEFAULT_VERSION = '2026-10-19';
 const UHP_VERSIONS = ['2026-10-19', '2026-09-28', '2026-09-12', '2026-08-11'];
 /**
@@ -338,7 +342,14 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
   const quota = new DailyQuota({ now });
   const minute = new MinuteLimiter({ now });
   const refusalGate = new Map(); // `${fp}:${reason}` -> last logged refusal timestamp (ms)
-  if (authOn) quota.seed(usage);
+  if (authOn) {
+    quota.seed(usage);
+    // A restart inside a day already near the cap still says so once.
+    for (const k of keys) {
+      if (k.perDay != null) logCapWarnings(k, 'requests', quota.today(k.fp).requests, k.perDay);
+      if (k.tokensPerDay != null) logCapWarnings(k, 'tokens', quota.tokensToday(k.fp).tokens, k.tokensPerDay);
+    }
+  }
   if (authOn && usage && keys.some((k) => k.usdPerMonth != null)) usage.seedSpend?.({ log });
   // Exact and optional semantic response cache (src/response-cache.js). Off unless cache.enabled is true.
   // A bad value is logged and the cache stays off — same answer doctor prints.
@@ -372,6 +383,9 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
   const holdMs = Number.isFinite(cfg.limits?.streamHoldMs) && cfg.limits.streamHoldMs >= 0 ? cfg.limits.streamHoldMs : STREAM_HOLD_MS;
   // How long an open stream may go without a byte before it gets a keepalive (faces.js); 0: never.
   const keepaliveMs = Number.isFinite(cfg.limits?.streamKeepaliveMs) && cfg.limits.streamKeepaliveMs >= 0 ? cfg.limits.streamKeepaliveMs : KEEPALIVE_MS;
+  // Over this wait a daily-cap refusal carries no retry-after: waiting seconds is fine, waiting
+  // hours is not (a coder sits idle). `limits.fastRefusalSeconds` overrides it.
+  const fastRefusalSeconds = Number.isFinite(cfg?.limits?.fastRefusalSeconds) && cfg.limits.fastRefusalSeconds >= 0 ? cfg.limits.fastRefusalSeconds : FAST_REFUSAL_SECONDS;
   const guardCfg = guardConfig(cfg);
   for (const e of guardCfg.errors) log(`guard.${e.key}: ${e.message}`);
   // One object for the four handlers: secrets, then pii, then injection (guardRequestBody).
@@ -404,6 +418,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
           if (who?.fp && row.status !== 'limited') {
             const r = rowTokens(row);
             quota.addTokens(who.fp, r.tokens, r.estimated);
+            if (who.tokensPerDay != null) logCapWarnings(who, 'tokens', quota.tokensToday(who.fp).tokens, who.tokensPerDay);
           }
         }
       } finally {
@@ -911,6 +926,21 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
     usage?.unnoteDaily?.(fp, now());
   }
 
+  /**
+   * One line when a key first reaches 80 % of a daily cap and one at 100 %, once per key per
+   * local day. It names the label (or says there is none), the count and the cap — never the key
+   * or its fingerprint.
+   */
+  function logCapWarnings(who, kind, used, cap) {
+    if (!who?.fp || cap == null) return;
+    const name = who.label ? `"${who.label}"` : '(unlabelled key)';
+    const noun = kind === 'tokens' ? 'tokens' : 'requests';
+    for (const state of quota.noticeThreshold(who.fp, kind, used, cap)) {
+      if (state === 'near') log(`key ${name} is at 80% of its daily cap: ${used} of ${cap} ${noun} used`);
+      else log(`key ${name} is at its daily cap: ${used} of ${cap} ${noun} used`);
+    }
+  }
+
   function overKeyBudgetMessage(capped) {
     if (capped.error) {
       return `this key's monthly budget of ${fmtUsd(capped.cap)} cannot be checked because the usage log is unreadable (${capped.error}) (resets ${capped.resetAt})`;
@@ -1033,22 +1063,24 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       minute.unadmit(who.fp);
       const message = overTokensMessage(tk);
       if (tk.first) {
-        log(`key fp:${who.fp}${who.label ? ` (${who.label})` : ''} reached its daily cap of ${tk.tokensPerDay} tokens: refused until local midnight`);
+        log(`key ${who.label ? `"${who.label}"` : '(unlabelled key)'} reached its daily cap of ${tk.tokensPerDay} tokens: refused until local midnight`);
         recordLimitedRow(stamped, route, req, message, 'rate_limit_error', 429, 'tokens');
       }
       const e = new LlmError(message, { status: 429, type: 'rate_limit_error' });
-      e.retryAfter = tk.retryAfter;
+      // Hours to local midnight is not something a retrying client should sleep on: no retry-after.
+      if (tk.retryAfter <= fastRefusalSeconds) e.retryAfter = tk.retryAfter;
       throw e;
     }
     const d = quota.admit(who.fp, who.perDay ?? null);
     if (d.ok) {
+      if (who.perDay != null) logCapWarnings(who, 'requests', d.count, who.perDay);
       usage?.noteDaily?.(who.fp, quota.today(who.fp), now(), { label: who.label, route });
       return;
     }
     minute.unadmit(who.fp);
     const message = overCapMessage(d);
     if (d.first) {
-      log(`key fp:${who.fp}${who.label ? ` (${who.label})` : ''} reached its daily cap of ${d.perDay} requests: refused until local midnight`);
+      log(`key ${who.label ? `"${who.label}"` : '(unlabelled key)'} reached its daily cap of ${d.perDay} requests: refused until local midnight`);
       recordLimitedRow(stamped, route, req, message, 'rate_limit_error', 429);
     }
     usage?.noteDaily?.(who.fp, quota.today(who.fp), now(), {
@@ -1060,7 +1092,9 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       extraRefusal: !d.first,
     });
     const e = new LlmError(message, { status: 429, type: 'rate_limit_error' });
-    e.retryAfter = d.retryAfter;
+    // Past `fastRefusalSeconds` (a daily cap waits until midnight) omit retry-after: the client
+    // must fail now, not idle until the reset. A short wait still gets the header.
+    if (d.retryAfter <= fastRefusalSeconds) e.retryAfter = d.retryAfter;
     throw e;
   }
 

@@ -27,6 +27,7 @@ export class DailyQuota {
     this.refused = new Map(); // fp -> requests refused today, over the cap
     this.tokens = new Map(); // fp -> tokens spent today (reported, or estimated from bytes)
     this.estimated = new Set(); // fps with at least one estimated row today
+    this.warned = new Map(); // `${kind}:${fp}` -> { near, out }: cap states already reported today
   }
 
   /** Start again at 0 when the local day changed since the last look. */
@@ -38,7 +39,33 @@ export class DailyQuota {
     this.refused.clear();
     this.tokens.clear();
     this.estimated.clear();
+    this.warned.clear();
     return t;
+  }
+
+  /**
+   * The cap state key `fp` first reached today for `kind` (`requests` or `tokens`) with `used`
+   * of `cap`: `[]`, `['near']` at 80 % or `['out']` at 100 %. Each state is reported at most once
+   * per key per local day, so a key that jumps from under 80 % to over the cap says just `out`.
+   * The caller writes the line, because only it knows the key's label and log sink.
+   */
+  noticeThreshold(fp, kind, used, cap) {
+    this._roll();
+    if (cap == null) return [];
+    const key = `${kind}:${fp}`;
+    const seen = this.warned.get(key) || { near: false, out: false };
+    const reached = [];
+    const state = capState(used, cap);
+    if (state === 'near' && !seen.near) {
+      seen.near = true;
+      reached.push('near');
+    }
+    if (state === 'out' && !seen.out) {
+      seen.out = true;
+      reached.push('out');
+    }
+    this.warned.set(key, seen);
+    return reached;
   }
 
   /**
@@ -125,6 +152,18 @@ export function rowTokens(row) {
   }
   const bytes = (Number.isFinite(row.bytesIn) ? row.bytesIn : 0) + (Number.isFinite(row.bytesOut) ? row.bytesOut : 0);
   return { tokens: Math.max(1, Math.ceil(bytes / 4)), estimated: true };
+}
+
+/**
+ * How much of a daily cap is used: `out` at or over it, `near` at 80 % or more, else `ok`.
+ * No cap (`null`) is always `ok`; `cap: 0` refuses everything, so it is `out` from the start.
+ */
+export function capState(used, cap) {
+  if (cap == null) return 'ok';
+  const n = Number(used) || 0;
+  if (n >= cap) return 'out';
+  if (cap > 0 && n >= Math.ceil(cap * 0.8)) return 'near';
+  return 'ok';
 }
 
 /** The local calendar day of `t` (ms), `2026-10-20`. */

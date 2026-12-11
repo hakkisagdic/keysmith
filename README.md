@@ -1078,11 +1078,18 @@ keysmith key list                              # … deny: claude-api · 300 req
   for. An alias that fails over to its second leg, a CLI asked again, a tool request that walks
   three legs: one request. A request that fails — upstream, or refused by the key's scope — is
   one too. Listing models or routes, and the status page, are not counted.
-- Over the cap, every face answers **429** (`rate_limit_error`) with a `retry-after` in seconds
-  up to the next local midnight, when the count starts again at 0. The message names the cap and
-  when it resets, never the key. The day's first refusal writes one usage row
-  (`"status": "limited"`) and a gateway log line; the refusals after it are counted on the status
-  page and write nothing, so a client that keeps asking does not fill the disk.
+- A key writes one gateway log line when it first reaches 80 % of its cap and one at the cap,
+  both naming its label (or saying it has none), the count and the cap — never the key or its
+  fingerprint. The same numbers appear as `state: "ok" | "near" | "out"` in `keysmith usage` and
+  `/v1/keysmith/usage`.
+- Over the cap, every face answers **429** (`rate_limit_error`). If the wait to the next local
+  midnight is longer than `limits.fastRefusalSeconds` (default 300 s) the refusal carries **no**
+  `retry-after`, so a retrying client (opencode/ai-sdk included) fails the call at once instead
+  of sleeping until midnight; a shorter wait — the last minutes of the day — still carries the
+  header. The message names the cap and when it resets, never the key. The day's first refusal
+  writes one usage row (`"status": "limited"`) and a gateway log line; the refusals after it are
+  counted on the status page and write nothing, so a client that keeps asking does not fill the
+  disk.
 - The count survives a restart: at start it is rebuilt from today's rows in `usage.jsonl` (and
   the previous month's `usage.jsonl.YYYY-MM` when local midnight crosses a UTC month boundary; a
   request writes one row, stamped with its key's fingerprint). A request refused before its body
@@ -1110,20 +1117,22 @@ keysmith key usage fp:3f9a0c12 --json                    # one line: how much of
 - A key's tokens today are the sum over its usage rows: `usage.input + usage.output` when the row
   reports both, otherwise an estimate of one token per 4 bytes (`bytesIn + bytesOut`, at least 1),
   marked `tokensEstimated`. Cache hits cost 0. Refusals count nothing.
-- Once the day's tokens reach the cap, the next request is refused with **429** and a
-  `retry-after` up to local midnight, before its body is read and before any leg is chosen; the
-  first refusal of the day writes one usage row (`"status": "limited"`, `"limit": "tokens"`).
-  Tokens are known only after the answer, so a request that is already running may overshoot the
-  cap by its own size, and requests running at the same time all pass. The estimate over-counts
-  tool-heavy JSON, which is the safe direction.
+- The same 80 %/cap warning lines are written for tokens. Once the day's tokens reach the cap,
+  the next request is refused with **429** before its body is read and before any leg is chosen;
+  as with `perDay`, a wait longer than `limits.fastRefusalSeconds` (default 300 s) is sent without
+  a `retry-after` so the client fails now, and the first refusal of the day writes one usage row
+  (`"status": "limited"`, `"limit": "tokens"`). Tokens are known only after the answer, so a
+  request that is already running may overshoot the cap by its own size, and requests running at
+  the same time all pass. The estimate over-counts tool-heavy JSON, which is the safe direction.
 - The count is rebuilt from `usage.jsonl` at start, and starts again at 0 at local midnight. Like
   `perDay` it fails closed (`"1000"`, `-1`, `1.5`, or two entries with different caps leave the key
   reaching nothing) and a change is picked up automatically by the running gateway on the next
   request (and via `SIGHUP`), with no restart.
 - `keysmith key usage fp:<8 hex> --json` reads `usage.jsonl` itself (the gateway need not run) and
   prints one line: `{"fp","label","requests","perDay","tokens","tokensEstimated","tokensPerDay","refused","resets_at"}`.
-  An unknown fingerprint exits 2. `/v1/keysmith/usage` lists `tokens`, `tokensEstimated` and
-  `tokensPerDay` per key.
+  An unknown fingerprint exits 2. `/v1/keysmith/usage` lists `tokens`, `tokensEstimated`,
+  `tokensPerDay` and the combined daily `state` (`ok`, `near` at 80 %, `out` at a cap) per key;
+  `keysmith usage` and the status page show the same state.
 
 ### Per-minute limit, parallel cap, monthly USD budget, expiry and disable switch
 
