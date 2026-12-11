@@ -3,7 +3,9 @@
  * `retry-after`, and opencode 1.19.5 stops on its own with the daily-cap text instead of waiting
  * until midnight. Opt in with KEYSMITH_OPENCODE_E2E=1 (needs opencode on PATH); skipped otherwise,
  * so the normal gate stays fast. The gateway is a real keysmith on 127.0.0.1, the key is a
- * perDay 0 test key in a temp config, and every opencode directory is under the temp root.
+ * perDay 0 test key in a temp config, and opencode runs the landing kit's own call inside a
+ * git-initialised temp cwd (HOME and PWD are left alone, as the kit leaves them; the XDG dirs,
+ * cwd and config are the only temp state).
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,7 +14,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
@@ -40,6 +42,19 @@ const SKIP =
 // Marked FAKE on purpose: the key only ever exists in this temp config; opencode reads it from a file.
 const KEY = 'ks_FAKE-EXAMPLE-' + crypto.randomBytes(12).toString('base64url');
 const BOUND_MS = 180_000;
+
+// The landing kit's opencode environment: no inherited OPENCODE_* leaks in, and no network work
+// around the model call (autoupdate, models fetch, LSP download, plugins, external skills).
+const OPENCODE_KEEP = new Set([
+  'OPENCODE_CONFIG',
+  'OPENCODE_DISABLE_PROJECT_CONFIG',
+  'OPENCODE_DISABLE_CLAUDE_CODE',
+  'OPENCODE_DISABLE_EXTERNAL_SKILLS',
+  'OPENCODE_DISABLE_MODELS_FETCH',
+  'OPENCODE_DISABLE_AUTOUPDATE',
+  'OPENCODE_DISABLE_LSP_DOWNLOAD',
+  'OPENCODE_DISABLE_DEFAULT_PLUGINS',
+]);
 
 function run(cmd, args, { cwd, env, timeoutMs }) {
   return new Promise((resolve) => {
@@ -77,6 +92,10 @@ test(
         return [name, dir];
       }),
     );
+    // The landing kit runs opencode inside a git worktree; opencode looks for one from cwd.
+    const cwd = path.join(root, 'repo');
+    fs.mkdirSync(cwd, { recursive: true });
+    execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'ignore' });
 
     // An upstream that is never asked: at perDay 0 the refusal happens before any leg is chosen.
     const upstream = http.createServer((req, res) => {
@@ -98,6 +117,9 @@ test(
     };
     const usage = new UsageLog(path.join(xdg.data, 'usage.jsonl'), { now });
     const server = createServer(new Gateway(cfg), cfg, { usage, log: () => {}, now });
+    // Every opencode attempt lands here: keep its wall-clock arrival for the failure message.
+    const requestAt = [];
+    server.on('request', () => requestAt.push(Date.now()));
     await new Promise((r) => server.listen(0, '127.0.0.1', r));
     t.after(() => new Promise((r) => server.close(r)));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -126,38 +148,52 @@ test(
             npm: '@ai-sdk/openai-compatible',
             name: 'keysmith e2e',
             options: { baseURL: `${base}/v1`, apiKey: `{file:${keyFile}}` },
-            models: { m: { name: 'up/m' } },
+            models: { m: { name: 'up/m', limit: { context: 131072, output: 16384 } } },
           },
         },
         model: 'keysmith/m',
+        small_model: 'keysmith/m',
       }) + '\n',
     );
 
+    // HOME and PWD stay the process's own (the kit does not isolate them); the XDG dirs and the
+    // config are the only temp state. No CI=1 either: the kit does not set it.
     const env = {
       ...process.env,
-      HOME: root,
-      PWD: root,
       XDG_CONFIG_HOME: xdg.config,
       XDG_DATA_HOME: xdg.data,
       XDG_CACHE_HOME: xdg.cache,
       XDG_STATE_HOME: xdg.state,
       OPENCODE_CONFIG: configFile,
       OPENCODE_DISABLE_PROJECT_CONFIG: '1',
-      CI: '1',
+      OPENCODE_DISABLE_CLAUDE_CODE: '1',
+      OPENCODE_DISABLE_EXTERNAL_SKILLS: '1',
+      OPENCODE_DISABLE_MODELS_FETCH: '1',
+      OPENCODE_DISABLE_AUTOUPDATE: '1',
+      OPENCODE_DISABLE_LSP_DOWNLOAD: '1',
+      OPENCODE_DISABLE_DEFAULT_PLUGINS: '1',
     };
     for (const k of Object.keys(env)) {
-      if (k.startsWith('OPENCODE_') && k !== 'OPENCODE_CONFIG' && k !== 'OPENCODE_DISABLE_PROJECT_CONFIG') delete env[k];
+      if (k.startsWith('OPENCODE_') && !OPENCODE_KEEP.has(k)) delete env[k];
     }
 
+    requestAt.length = 0;
     const started = Date.now();
-    const out = await run(OPENCODE, ['run', '--model', 'keysmith/m', 'hi'], { cwd: root, env, timeoutMs: BOUND_MS });
+    const out = await run(OPENCODE, ['run', '--pure', '--format', 'json', '-m', 'keysmith/m', 'hi'], {
+      cwd,
+      env,
+      timeoutMs: BOUND_MS,
+    });
     const elapsed = Date.now() - started;
     const combined = out.stdout + out.stderr;
+    const times = requestAt.map((t) => `${((t - started) / 1000).toFixed(1)}s`).join(', ') || 'none';
+    const detail = `requests at [${times}] over ${(elapsed / 1000).toFixed(1)}s; opencode tail: ${combined.slice(-1500)}`;
+    t.diagnostic(`opencode rc=${out.code} signal=${out.signal || 'none'} ${requestAt.length} requests at [${times}] in ${(elapsed / 1000).toFixed(1)}s`);
 
-    assert.equal(out.timedOut, false, `opencode was still running after ${BOUND_MS} ms`);
-    assert.notEqual(out.code, 0, `opencode should fail, not answer the request: ${combined.slice(-1500)}`);
-    assert.match(combined, /daily cap/i, `the daily-cap text reached opencode's output: ${combined.slice(-1500)}`);
-    assert.ok(elapsed < BOUND_MS, `opencode ended in ${elapsed} ms, under ${BOUND_MS / 1000} s`);
+    assert.equal(out.timedOut, false, `opencode was still running after ${BOUND_MS} ms — ${detail}`);
+    assert.notEqual(out.code, 0, `opencode should fail, not answer the request: ${detail}`);
+    assert.match(combined, /daily cap/i, `the daily-cap text reached opencode's output: ${detail}`);
+    assert.ok(elapsed < BOUND_MS, `opencode ended in ${elapsed} ms, under ${BOUND_MS / 1000} s — ${detail}`);
     assert.ok(!combined.includes(KEY), 'opencode output never carries the key');
   },
 );
