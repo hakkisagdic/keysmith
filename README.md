@@ -765,7 +765,7 @@ Claude Code 2.1.303, live on `haiku` at effort low through a keysmith gateway:
 | `/v1/chat/completions`, not streamed | call `get_weather`, then the answer | 6.1 s, 3.5 s | 4290 / 0 / 32, then 4396 / 4288 / 51 |
 | `/v1/messages`, streamed | call, then the answer | 3.5 s, 3.2 s | 4288 / 0 / 32, then 4393 / 4286 / 50 |
 | `/v1/responses`, streamed (`claude/haiku-low`) | call, then the answer | 3.2 s, 2.5 s | 4292 / 0 / 32, then 4399 / 4290 / 52 |
-| `/v1/chat/completions`, two tools in one step | `get_weather`, `get_time` (no model step: null, with the reason), the answer | 3.8 s, 0.02 s, 1.8 s | 4313 / 0 / 32, then null, then 4559 / 4311 / 121 |
+| `/v1/chat/completions`, two tools in one step | `get_weather`, `get_time` (no model step: 0, with the reason), the answer | 3.8 s, 0.02 s, 1.8 s | 4313 / 0 / 32, then 0 / 0 / 0, then 4559 / 4311 / 121 |
 
 Claude Code's own prompt here is about 4.3k tokens, and it is cached after the first turn. A
 waiting session is about 230 MB of Claude Code and 50 MB of shim.

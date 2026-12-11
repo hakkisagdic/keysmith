@@ -20,6 +20,7 @@
 
 ### Fixed
 
+- Chat completions: a run with no token counts now reports 0 (with `keysmith_usage: unknown` and the reason) instead of null, which the OpenAI .NET SDK rejects.
 - Hold a leg's `usage` and `usage_unknown` events in `Gateway._leg` (`src/gateway.js`) until the leg commits to answering, carry failed-leg usage via `failed_legs` before `done` in `Gateway._failover`, and consume `failed_legs` across all streamed and non-streamed faces in `src/server.js` so a failed leg's token counts stay on `failedLegs` / the usage row without leaking onto the wire or masking an answering leg's `usageReason`.
 - Live-reload `limits.spend` (via `reloadSpendLimits`, keeping the previous caps and logging why when a cap or window fails validation) and one-way adapter disabling (`reloadDisabledAdapters` for `adapters.<id>.disabled: true`, while re-enabling still requires a restart) on the next request in `src/server.js`, and list both in `staleConfig` (`src/cli.js`) and `README.md`.
 - Register a Keychain key's value for redaction where `src/source.js` reads it (`keysmith_source_add`, `keysmith source add`), so a provider answer that quotes the key back stays redacted even when the earlier redaction read in `src/mcp-write.js` failed or timed out.

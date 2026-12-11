@@ -31,6 +31,7 @@ import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
 import { CLI_PROFILES } from '../src/profiles.js';
+import { openaiUsage } from '../src/protocols.js';
 import { waitFor } from './wait-for.js';
 import { HANG_GUARD_MS } from './run-cli.js';
 
@@ -47,6 +48,17 @@ async function load(name) {
 }
 /** The installed version of a client package (read from node_modules: not every package exports its package.json). */
 const version = (name) => JSON.parse(fs.readFileSync(fileURLToPath(new URL(`../node_modules/${name}/package.json`, import.meta.url)), 'utf8')).version;
+
+test('openaiUsage: unknown usage writes every count 0 (the OpenAI .NET SDK requires numbers) and keeps the marker and reason', () => {
+  const u = openaiUsage({ unknown: 'x' });
+  assert.deepEqual(
+    [u.prompt_tokens, u.completion_tokens, u.total_tokens, u.prompt_tokens_details.cached_tokens, u.completion_tokens_details.reasoning_tokens],
+    [0, 0, 0, 0, 0],
+  );
+  assert.equal(u.keysmith_usage, 'unknown');
+  assert.equal(u.reason, 'x');
+});
+
 
 let dir, server, base, gateway, usageLog;
 const mods = {};
@@ -352,7 +364,7 @@ for (const pkg of ['openai', 'openbot-openai']) {
     const label = () => `openai@${version(pkg)}`;
 
     for (const stream of [true, false]) {
-      test(`chat, ${stream ? 'streamed' : 'not streamed'}: the tool turn with no tokens yet (null counts, the marker, the reason), then the answer with the run's usage`, async () => {
+      test(`chat, ${stream ? 'streamed' : 'not streamed'}: the tool turn with no tokens yet (0 counts, the marker, the reason), then the answer with the run's usage`, async () => {
         const c = client();
         const ask = async (messages) => {
           const body = { model: 'cx/m', tools: TOOLS, messages };
@@ -366,8 +378,9 @@ for (const pkg of ['openai', 'openbot-openai']) {
         const msg = first.choices[0].message;
         assert.equal(first.choices[0].finish_reason, 'tool_calls', label());
         assert.deepEqual(msg.tool_calls.map((t) => [t.function.name, JSON.parse(t.function.arguments)]), [['get_weather', { city: 'Ankara' }]], label());
-        // Every count of the chat face is nullish in the AI SDK's parsers: null stays null.
-        assert.deepEqual([first.usage.prompt_tokens, first.usage.completion_tokens, first.usage.total_tokens], [null, null, null], label());
+        // Every count of the chat face is 0: the official OpenAI .NET SDK requires a number
+        // where null fails it, and the AI SDK's chat parsers take a number too (src/protocols.js, the rule).
+        assert.deepEqual([first.usage.prompt_tokens, first.usage.completion_tokens, first.usage.total_tokens], [0, 0, 0], label());
         assert.equal(first.usage.keysmith_usage, 'unknown', label());
         assert.match(first.usage.reason, CODEX_GAP, label());
         history.push({ role: 'assistant', content: msg.content, tool_calls: msg.tool_calls.map((t) => ({ id: t.id, type: 'function', function: t.function })) });

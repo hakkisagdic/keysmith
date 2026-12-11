@@ -2865,7 +2865,8 @@ function failedMarks(failed, usage) {
 
 /**
  * What a face writes for usage: the counts; `{ unknown: reason }` when the CLI that answered reported
- * none and said why (a `usage_unknown` event) — null counts and that reason on the wire, never a 0;
+ * none and said why (a `usage_unknown` event) — the face's rule writes 0 where a client requires a
+ * number and null where it takes null (src/protocols.js, usageUnknown);
  * null when nothing was said either way (an upstream that sent no usage: the zeros of before).
  */
 function faceUsage(u, reason) {

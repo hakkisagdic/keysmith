@@ -279,11 +279,15 @@ the Vercel AI SDK's (`@ai-sdk/anthropic`, `@ai-sdk/openai`, `@ai-sdk/openai-comp
 check every chunk against a schema and end the run on one that fails it (CopilotKit's OpenBot
 stopped at its first tool turn on a null `output_tokens`), and Codex CLI's, which reads a
 Responses usage into integers (0.163.0: `failed to parse ResponseCompleted: invalid type: null,
-expected i64`). The official `anthropic` and `openai` SDKs read usage without checking it.
+expected i64`). The official `anthropic` and `openai` SDKs read usage without checking it; the
+official OpenAI .NET SDK (OpenAI 2.x, also under Azure.AI.OpenAI 2.1.0 and
+Microsoft.Extensions.AI.OpenAI 10.3) requires every chat count to be a number and fails on null
+(`The requested operation requires an element of type 'Number', but the target element has type
+'Null'`).
 
 | Face | 0 (a number is required) | null |
 |---|---|---|
-| `/v1/chat/completions` | — | `prompt_tokens`, `completion_tokens`, `total_tokens`, `cached_tokens`, `reasoning_tokens` |
+| `/v1/chat/completions` | `prompt_tokens`, `completion_tokens`, `total_tokens`, `cached_tokens`, `reasoning_tokens` | — |
 | `/v1/messages`, a whole Message (not streamed) | `input_tokens`, `output_tokens` | `cache_creation_input_tokens`, `cache_read_input_tokens` |
 | `/v1/messages`, `message_delta` (streamed) | `output_tokens` | `input_tokens` (message_start said 0), the cache's two counts |
 | `/v1/responses`, a Response and `response.completed` | `input_tokens`, `output_tokens`, `total_tokens`, `cached_tokens`, `reasoning_tokens` | — |

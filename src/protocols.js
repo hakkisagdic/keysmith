@@ -80,8 +80,11 @@ export function openaiResult({ id, model, created, text, usage, finishReason = '
  * and the object says so: `keysmith_usage: "unknown"`, and the reason in `reason`. Per face
  * (test/wire-conformance.test.js runs the SDKs' parsers):
  *
- *   /v1/chat/completions  every count null: nullish in the chunk and body schemas of
- *                         @ai-sdk/openai (chat) and @ai-sdk/openai-compatible
+ *   /v1/chat/completions  every count 0: the official OpenAI .NET SDK (OpenAI 2.x, and under
+ *                         Azure.AI.OpenAI 2.1.0 / Microsoft.Extensions.AI.OpenAI 10.3) reads
+ *                         them as numbers and fails on null ("requires an element of type
+ *                         'Number'"); the AI SDK's chat parsers (@ai-sdk/openai,
+ *                         @ai-sdk/openai-compatible) take a number too
  *   /v1/messages          output_tokens 0 (a number in message_delta and in a Message); input_tokens
  *                         0 in a whole Message, null in message_delta (nullish there; message_start
  *                         said 0); the cache's two counts null
@@ -102,7 +105,7 @@ const unknownMarks = (reason) => ({ keysmith_usage: USAGE_UNKNOWN, reason });
 
 export function openaiUsage(u) {
   const unknown = usageUnknown(u);
-  if (unknown) return { prompt_tokens: null, completion_tokens: null, total_tokens: null, prompt_tokens_details: { cached_tokens: null }, completion_tokens_details: { reasoning_tokens: null }, ...unknownMarks(unknown) };
+  if (unknown) return { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, prompt_tokens_details: { cached_tokens: 0 }, completion_tokens_details: { reasoning_tokens: 0 }, ...unknownMarks(unknown) };
   const input = u?.input || 0;
   const output = u?.output || 0;
   return {

@@ -260,7 +260,7 @@ test('a CLI that reports no tokens: on every face, streamed or not, the marker a
   // The wire rule (src/protocols.js, usageUnknown): what the AI SDK's schemas require, field by field
   // (test/wire-conformance.test.js runs them). message_delta is the streamed Messages answer's usage.
   const expected = {
-    chat: { prompt_tokens: null, completion_tokens: null, total_tokens: null, cached: null },
+    chat: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cached: 0 },
     messages: { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: null, cache_read_input_tokens: null },
     messagesStream: { input_tokens: null, output_tokens: 0, cache_creation_input_tokens: null, cache_read_input_tokens: null },
     // Codex CLI reads every Responses count into an integer, the details' ones included.
@@ -351,7 +351,7 @@ test('EMULATE through a CLI that reports no tokens: the answer says so the same 
   assert.equal(r.status, 200, r.text);
   const body = JSON.parse(r.text);
   assert.equal(body.choices[0].message.content, 'emulated');
-  assert.equal(body.usage.prompt_tokens, null);
+  assert.equal(body.usage.prompt_tokens, 0);
   assert.equal(body.usage.keysmith_usage, 'unknown');
   assert.match(body.usage.reason, /parser raw/);
   assert.equal(lastRow().toolMode, 'emulate');

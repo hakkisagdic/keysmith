@@ -4184,17 +4184,17 @@ test('Round 7 (2c & 3a): unknown token counts log usage: null and cost: {usd: nu
   const tools = [{ type: 'function', function: { name: 'noop', parameters: { type: 'object', properties: {} } } }];
 
   try {
-    // 1) Raw CLI via /v1/chat/completions -> client gets null where chat SDKs accept null (11350b4), log gets usage: null and cost: { usd: null, basis: 'unpriced', reason }
+    // 1) Raw CLI via /v1/chat/completions -> client gets 0 in every count (the OpenAI .NET SDK requires numbers), log gets usage: null and cost: { usd: null, basis: 'unpriced', reason }
     const rChatUnk = await (await fetch(`${base}/v1/chat/completions`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ model: 'raw-cli/claude-sonnet-5-5', stream: false, messages: [{ role: 'user', content: 'hi' }] }),
     })).json();
-    assert.equal(rChatUnk.usage.prompt_tokens, null);
-    assert.equal(rChatUnk.usage.completion_tokens, null);
-    assert.equal(rChatUnk.usage.total_tokens, null);
-    assert.deepEqual(rChatUnk.usage.prompt_tokens_details, { cached_tokens: null });
-    assert.deepEqual(rChatUnk.usage.completion_tokens_details, { reasoning_tokens: null });
+    assert.equal(rChatUnk.usage.prompt_tokens, 0);
+    assert.equal(rChatUnk.usage.completion_tokens, 0);
+    assert.equal(rChatUnk.usage.total_tokens, 0);
+    assert.deepEqual(rChatUnk.usage.prompt_tokens_details, { cached_tokens: 0 });
+    assert.deepEqual(rChatUnk.usage.completion_tokens_details, { reasoning_tokens: 0 });
     assert.equal(rChatUnk.usage.keysmith_usage, 'unknown');
     assert.match(rChatUnk.usage.reason, /raw/);
 

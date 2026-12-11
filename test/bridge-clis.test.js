@@ -487,13 +487,13 @@ test('codex: the preamble, then the call shown before it is sent; the result bac
   assert.ok(rowsOf('cx/m').at(-1).usage?.input > 0, 'the run\'s usage from turn.completed');
 });
 
-test('codex: the answer that hands a call out has no count of its own (codex reports at the run\'s end): null with the reason, never 0; the answer that ends the session carries the whole run', async () => {
+test('codex: the answer that hands a call out has no count of its own (codex reports at the run\'s end): 0 with the reason, never a count; the answer that ends the session carries the whole run', async () => {
   const t = tag();
   const c = conversation('cx/m', `Usage ${t}`);
   const a1 = await c.ask();
   assert.equal(a1.r.status, 200, a1.r.text);
   const u1 = JSON.parse(a1.r.text).usage;
-  assert.deepEqual([u1.prompt_tokens, u1.completion_tokens, u1.total_tokens], [null, null, null]);
+  assert.deepEqual([u1.prompt_tokens, u1.completion_tokens, u1.total_tokens], [0, 0, 0]);
   assert.match(u1.reason, /^cx reports a run's tokens once, when the run ends/);
   const row1 = rowsOf('cx/m').at(-1);
   assert.equal(row1.usage, null);
@@ -661,7 +661,7 @@ test('claude: each answer reports its own share of the run — the step that mad
   const second = await d.ask();
   assert.deepEqual(second.calls.map((x) => x.args.city), ['Izmir'], 'Claude Code runs a step\'s calls one after the other: one per answer');
   const su = JSON.parse(second.r.text).usage;
-  assert.equal(su.prompt_tokens, null);
+  assert.equal(su.prompt_tokens, 0);
   assert.match(su.reason, /no model step of cc reported tokens in this turn/);
   d.results();
   assert.equal((await d.ask()).text, 'Ankara RESULT for Ankara; Izmir RESULT for Izmir');
