@@ -16,6 +16,9 @@ usage.jsonl
 data/
 .tmp/
 
+# Tester UI evidence, not product files
+.shots/
+
 # Editors / OS
 .DS_Store
 .idea/
