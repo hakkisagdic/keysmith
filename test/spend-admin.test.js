@@ -1,0 +1,200 @@
+/**
+ * `keysmith spend list|set|clear`: the monthly USD cap of a source, written to the config the way
+ * `keysmith key …` writes (backup, atomic, SIGHUP), and read back by `keysmith usage` and the gateway.
+ */
+import { afterEach, beforeEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { Gateway } from '../src/gateway.js';
+import { createServer } from '../src/server.js';
+import { UsageLog } from '../src/usage.js';
+import { clearSpend, listSpend, parseUsd, setSpend, SpendAdminError } from '../src/spend-admin.js';
+import { runCli } from './run-cli.js';
+
+let dir, cfgFile, dataDir, env;
+
+const baseDoc = (spend) => ({
+  auth: { enabled: false },
+  adapters: {
+    'kilo-gateway': { kind: 'http', baseUrl: 'http://127.0.0.1:9/v1', wire: 'openai', apiKey: 'literal-test-k', models: ['m1'] },
+    other: { kind: 'http', baseUrl: 'http://127.0.0.1:9/v1', wire: 'openai', apiKey: 'literal-test-o', models: ['m1'] },
+  },
+  ...(spend ? { limits: { spend } } : {}),
+});
+
+const write = (doc) => fs.writeFileSync(cfgFile, JSON.stringify(doc, null, 2), { mode: 0o600 });
+const read = () => JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+const backups = () => fs.readdirSync(dir).filter((f) => f.startsWith('config.json.bak-'));
+const cli = (...args) => runCli(args, { env });
+
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-spend-admin-'));
+  cfgFile = path.join(dir, 'config.json');
+  dataDir = path.join(dir, 'data');
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  env = { ...process.env, HOME: dir, KEYSMITH_CONFIG: cfgFile, KEYSMITH_DATA: dataDir };
+  for (const k of ['XDG_CONFIG_HOME', 'XDG_DATA_HOME']) delete env[k];
+});
+
+afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+test('pure functions: set, replace in place, keep a window, clear, refuse unknown source and bad amounts', () => {
+  const doc = baseDoc();
+  const set = setSpend(doc, 'kilo-gateway', '10');
+  assert.deepEqual(set.doc.limits.spend, { adapters: { 'kilo-gateway': 10 } });
+  assert.equal(doc.limits, undefined, 'the input is not mutated');
+  assert.equal(set.result.was, null);
+
+  const flat = setSpend(baseDoc({ other: 3, adapters: { 'kilo-gateway': 4 } }), 'other', 8);
+  assert.deepEqual(flat.doc.limits.spend, { other: 8, adapters: { 'kilo-gateway': 4 } }, 'a flat cap stays where it was');
+  assert.equal(flat.result.was, 3);
+
+  const win = setSpend(baseDoc({ adapters: { other: { usd: 2, since: '2026-12-01', until: '2026-12-20' } } }), 'other', 6);
+  assert.deepEqual(win.doc.limits.spend.adapters.other, { usd: 6, since: '2026-12-01', until: '2026-12-20' });
+  assert.deepEqual(listSpend(win.doc), [{ source: 'other', usd: 6, window: { since: '2026-12-01', until: '2026-12-20' } }]);
+
+  const cleared = clearSpend(set.doc, 'kilo-gateway');
+  assert.deepEqual(listSpend(cleared.doc), []);
+  assert.equal(cleared.result.removed, true);
+  assert.equal(clearSpend(doc, 'other').result.removed, false);
+
+  assert.throws(() => setSpend(doc, 'yok-boyle', 5), (e) => e instanceof SpendAdminError && /unknown source "yok-boyle"/.test(e.message));
+  assert.throws(() => clearSpend(doc, 'yok-boyle'), SpendAdminError);
+  for (const bad of ['-1', 'abc', '', 'NaN', 'Infinity', '1e3', '5 ', '--5', '1,5']) {
+    if (bad === '5 ') assert.equal(parseUsd(bad), 5);
+    else assert.throws(() => parseUsd(bad), SpendAdminError, bad);
+  }
+  assert.equal(setSpend(doc, 'other', 0).warnings.length, 1, 'a cap of 0 says what it does');
+});
+
+test('K1: spend set writes the cap; usage shows it; list shows it; a backup is made', async () => {
+  write(baseDoc());
+  const res = await cli('spend', 'set', 'kilo-gateway', '10');
+  assert.equal(res.status, 0, res.stderr + res.stdout);
+  assert.deepEqual(read().limits.spend, { adapters: { 'kilo-gateway': 10 } });
+  assert.equal(backups().length, 1, 'one config backup');
+  assert.equal(fs.statSync(cfgFile).mode & 0o777, 0o600);
+  assert.equal(fs.existsSync(`${cfgFile}.lock`), false, 'no lock left');
+
+  const list = await cli('spend', 'list');
+  assert.equal(list.status, 0, list.stderr);
+  assert.match(list.stdout, /^kilo-gateway\s+10\.00 USD\s+per month$/m);
+
+  const usage = await cli('usage');
+  assert.equal(usage.status, 0, usage.stderr);
+  assert.match(usage.stdout, /adapter kilo-gateway\s+\$0\.00 \/ \$10\.00/);
+});
+
+test('record line: spend.set and spend.clear carry the new cap in cost_usd', async () => {
+  write(baseDoc());
+  assert.equal((await cli('spend', 'set', 'other', '7.5')).status, 0);
+  const cleared = await cli('spend', 'clear', 'other');
+  assert.equal(cleared.status, 0, cleared.stderr);
+  assert.deepEqual(read().limits.spend, { adapters: {} });
+  const rows = fs.readFileSync(path.join(dataDir, 'admin.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(rows.map((r) => [r.kind, r.adapter, r.cost_usd]), [['spend.set', 'other', 7.5], ['spend.clear', 'other', null]]);
+  assert.ok(Number.isFinite(Date.parse(rows[0].ts)));
+  assert.equal(fs.existsSync(path.join(dataDir, 'usage.jsonl')), false, 'admin lines stay out of the request log');
+});
+
+test('K3: unknown source, negative or non-numeric amount exit 2 and leave the file as it was', async () => {
+  write(baseDoc({ adapters: { other: 3 } }));
+  const before = fs.readFileSync(cfgFile, 'utf8');
+  for (const args of [
+    ['spend', 'set', 'yok-boyle', '5'],
+    ['spend', 'set', 'other', '-1'],
+    ['spend', 'set', 'other', 'abc'],
+    ['spend', 'set', 'other'],
+    ['spend', 'clear', 'yok-boyle'],
+    ['spend', 'nope'],
+  ]) {
+    const res = await cli(...args);
+    assert.equal(res.status, 2, `${args.join(' ')}: ${res.stderr}`);
+    assert.equal(fs.readFileSync(cfgFile, 'utf8'), before, args.join(' '));
+  }
+  assert.equal(backups().length, 0);
+  assert.equal(fs.existsSync(`${cfgFile}.lock`), false);
+  assert.equal(fs.existsSync(path.join(dataDir, 'admin.jsonl')), false);
+});
+
+test('lowering a cap to or under this month\'s spend warns that the source stops at once', async () => {
+  write(baseDoc({ adapters: { other: 50 } }));
+  fs.writeFileSync(
+    path.join(dataDir, 'usage.jsonl'),
+    `${JSON.stringify({ ts: new Date().toISOString(), adapter: 'other', kind: 'http', model: 'other/m1', status: 'ok', ms: 1, cost: { usd: 5, basis: 'metered' } })}\n`,
+    { mode: 0o600 },
+  );
+  const res = await cli('spend', 'set', 'other', '2');
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stderr, /this source stops at once/);
+  assert.match(res.stdout, /was 50\.00/);
+  const calm = await cli('spend', 'set', 'other', '20');
+  assert.equal(calm.status, 0, calm.stderr);
+  assert.doesNotMatch(calm.stderr, /stops at once/);
+});
+
+test('clear removes the cap, backs up, and tells a source with no cap that nothing changed', async () => {
+  write(baseDoc({ adapters: { other: 3 } }));
+  const res = await cli('spend', 'clear', 'other');
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /spend cap removed \(was 3\.00 USD\)/);
+  assert.equal(backups().length, 1);
+  const again = await cli('spend', 'clear', 'other');
+  assert.equal(again.status, 0);
+  assert.match(again.stdout, /no spend cap — nothing changed/);
+  assert.equal(backups().length, 1);
+  assert.match((await cli('spend', 'list')).stdout, /no spend caps/);
+});
+
+test('K4: a source lowered under this month\'s spend is refused with 429, Retry-After and no model call', async () => {
+  let upstreamCalls = 0;
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      upstreamCalls++;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'c1', object: 'chat.completion', model: 'm1', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } }));
+    });
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${upstream.address().port}/v1`;
+  const nowMs = Date.parse('2026-12-08T12:00:00Z');
+  const doc = baseDoc({ adapters: { 'kilo-gateway': 50 } });
+  doc.adapters['kilo-gateway'].baseUrl = baseUrl;
+  write(doc);
+  const usageFile = path.join(dataDir, 'usage.jsonl');
+  fs.writeFileSync(usageFile, `${JSON.stringify({ ts: '2026-12-08T10:00:00.000Z', adapter: 'kilo-gateway', kind: 'http', model: 'kilo-gateway/m1', status: 'ok', ms: 1, cost: { usd: 5, basis: 'metered' } })}\n`, { mode: 0o600 });
+  const cfg = { ...read(), _path: cfgFile };
+  const usage = new UsageLog(usageFile, { now: () => nowMs });
+  const gateway = new Gateway(cfg, { usage, now: () => nowMs, log: () => {} });
+  const server = createServer(gateway, cfg, { usage, now: () => nowMs, log: () => {} });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const chat = () => fetch(`http://127.0.0.1:${server.address().port}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'kilo-gateway/m1', messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  try {
+    const open = await chat();
+    assert.equal(open.status, 200);
+    assert.equal(upstreamCalls, 1);
+
+    const res = await cli('spend', 'set', 'kilo-gateway', '3');
+    assert.equal(res.status, 0, res.stderr);
+    const t = new Date(Date.now() + 5000);
+    fs.utimesSync(cfgFile, t, t);
+
+    const refused = await chat();
+    const body = await refused.json();
+    assert.equal(refused.status, 429);
+    assert.equal(body.error.type, 'rate_limit_error');
+    assert.ok(Number(refused.headers.get('retry-after')) > 0, `retry-after: ${refused.headers.get('retry-after')}`);
+    assert.equal(upstreamCalls, 1, 'the model was not called');
+  } finally {
+    await new Promise((r) => server.close(r));
+    await new Promise((r) => upstream.close(r));
+  }
+});

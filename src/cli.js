@@ -85,6 +85,9 @@ function helpText() {
   keysmith key revoke fp:<8 hex>     revoke by the fingerprint list/logs print (never the key itself: argv is public)
                                      auth.keys changes (add, scope, caps, revoke) reload automatically on the next request
                                      (and send SIGHUP); no gateway restart is needed
+  keysmith spend list|set <source> <usd>|clear <source>
+                                     the monthly metered USD cap of a source (limits.spend): a dated config backup first,
+                                     0600, SIGHUP to the running gateway; an unknown source or a bad amount exits 2
   keysmith scrub-logs [file…]        redact keys left in the logs, their rotated copies and any file named; counts only
   keysmith mcp [--register]          stdio MCP server; --register adds keysmith to installed MCP clients
 
@@ -209,6 +212,8 @@ export async function main(argv) {
         return await cmdBatch(flags);
       case 'key':
         return await cmdKey(flags);
+      case 'spend':
+        return await cmdSpend(flags);
       case 'scrub-logs':
         return await cmdScrubLogs(flags);
       case 'mcp': {
@@ -2276,6 +2281,71 @@ async function cmdUsage(flags) {
       out(`  unpriced: ${entriesFilter.unpriced} left out`);
     }
   }
+}
+
+/* ------------------------------------------------------------------------ spend */
+
+const SPEND_USAGE = [
+  'usage: keysmith spend list',
+  '       keysmith spend set <source> <usd>',
+  '       keysmith spend clear <source>',
+  '  source: an adapter id from the config; usd: the monthly metered cap, 0 or more',
+].join('\n');
+
+/** `keysmith spend list|set|clear`: the monthly USD cap of a source, written the way `key` writes (backup, lock, atomic, SIGHUP). */
+async function cmdSpend(flags) {
+  const sub = flags._[0] || 'list';
+  if (!['list', 'set', 'clear'].includes(sub)) fail(SPEND_USAGE, 2);
+  const [{ configExists }, admin] = await Promise.all([import('./config.js'), import('./spend-admin.js')]);
+  if (!configExists()) fail(`no config at ${rel(configPath())} — run \`keysmith init\`, or \`keysmith add <profile>\``);
+  const file = configPath();
+  const { SpendAdminError, listSpend } = admin;
+  const bad = (e) => {
+    if (e instanceof SpendAdminError) return fail(e.message, 2);
+    if (e?.name === 'KeyAdminError') return fail(e.message);
+    throw e;
+  };
+  if (sub === 'list') {
+    let doc;
+    try {
+      doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch (e) {
+      return fail(`${rel(file)}: ${e.message}`);
+    }
+    const caps = listSpend(doc);
+    if (!caps.length) return out('(no spend caps)');
+    const w = maxLen(caps, (c) => c.source.length);
+    for (const c of caps) out(`${c.source.padEnd(w)}  ${c.usd.toFixed(2)} USD${c.window ? (c.window.invalid ? '  (invalid window)' : `  total ${c.window.since} … ${c.window.until}`) : '  per month'}`);
+    return;
+  }
+  const source = flags._[1];
+  if (!source || flags._.length !== (sub === 'set' ? 3 : 2)) fail(SPEND_USAGE, 2);
+  let change;
+  try {
+    if (sub === 'set') admin.parseUsd(flags._[2]);
+    else if (!admin.clearSpend(JSON.parse(fs.readFileSync(file, 'utf8')), source).result.removed) return out(`${source} has no spend cap — nothing changed`);
+    change = admin.applySpendChange(file, (doc) => (sub === 'set' ? admin.setSpend(doc, source, flags._[2]) : admin.clearSpend(doc, source)));
+  } catch (e) {
+    return bad(e);
+  }
+  const { result, warnings } = change;
+  for (const w of warnings) warn(w.message);
+  if (change.backup) out(`  backup ${rel(change.backup)}`);
+  if (sub === 'set') {
+    out(`${source}: monthly cap ${result.usd.toFixed(2)} USD${result.was != null ? ` (was ${result.was.toFixed(2)})` : ''}`);
+    const { UsageLog } = await import('./usage.js');
+    const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const row = new UsageLog(undefined, { pricing: doc?.pricing }).spendSummary(doc?.limits?.spend, { adapters: doc?.adapters }).find((s) => s.kind === 'adapter' && s.target === source);
+    if (row?.exceeded) warn(`! ${source} has already spent ${Number(row.spent).toFixed(2)} USD this month, at or over the new cap: this source stops at once (429 rate_limit_error)`);
+  } else {
+    out(`${source}: spend cap removed (was ${result.was.toFixed(2)} USD) — this source is no longer held to a cap`);
+  }
+  try {
+    admin.recordSpendChange({ kind: sub === 'set' ? 'spend.set' : 'spend.clear', source, usd: result.usd });
+  } catch (e) {
+    warn(`! the change is saved, but its record line was not written: ${e.code || e.message}`);
+  }
+  if (!(await signalRunningGateway())) return noteLiveReload('the new cap');
 }
 
 /* --------------------------------------------------------------------------- key */
