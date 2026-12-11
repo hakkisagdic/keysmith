@@ -389,14 +389,9 @@ test('keysmith ui --open warns and exits 1 when the launcher fails (FAB-196)', a
   }
 });
 
-test('keysmith ui maps a localhost gateway to a localhost URL (FAB-3973)', async (t) => {
-  let stub;
-  try {
-    stub = await startHealthzStubOn('localhost');
-  } catch {
-    t.skip('localhost cannot be bound on this machine');
-    return;
-  }
+test('keysmith ui maps a localhost gateway to a localhost URL (FAB-3973)', async () => {
+  // Binding localhost is part of what is tested: a machine that cannot do it fails here instead of skipping.
+  const stub = await startHealthzStubOn('localhost');
   const sb = makeSandbox('ks-ui-localhost-');
   try {
     fs.writeFileSync(sb.config, JSON.stringify({ host: 'localhost', port: stub.port }), { mode: 0o600 });
