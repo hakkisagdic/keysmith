@@ -867,15 +867,7 @@ async function handleUsage(args, ctx) {
         }
       : null;
 
-    // Per-key daily caps from the config and the gateway's daily sidecar, when it has run today:
-    // `requests`, `cap`, the tokens and a `state` of `ok`, `near` (80 %) or `out` (at the cap).
-    // The MCP report names a key by its label only: the fingerprint (`fp`/`key: fp:…`) the
-    // sidecar carries stays out of a report a client reads. The UsageLog already holds the
-    // injected clock, so `dailySummary` uses it and does not need `ctx.now` (which is a function).
-    const daily = usage.dailySummary(parseKeys(cfg?.auth?.keys).entries).map(({ fp, key, label, ...rest }) => ({
-      ...rest,
-      label: typeof label === 'string' && label ? label : '(unlabelled key)',
-    }));
+    const daily = dailyByLabel(usage, cfg);
 
     return scrubOutput({
       ok: true,
@@ -944,6 +936,20 @@ async function handleApproved(args, ctx) {
  * source's own numbers (src/quota-view.js). keyflipd not answering is an answer: `keyflip.ok` false
  * and its reason, with keysmith's own numbers.
  */
+/**
+ * Per-key daily caps from the config and the gateway's daily sidecar, when it has run today:
+ * `requests`, `cap`, the tokens and a `state` of `ok`, `near` (80 %) or `out` (at the cap),
+ * for keysmith_usage and keysmith_quota alike. A key is named by its label only: the fingerprint
+ * (`fp`/`key: fp:…`) the sidecar carries stays out of a report a client reads. The UsageLog holds
+ * the injected clock, so `dailySummary` uses it.
+ */
+function dailyByLabel(usage, cfg) {
+  return usage.dailySummary(parseKeys(cfg?.auth?.keys).entries).map(({ fp, key, label, ...rest }) => ({
+    ...rest,
+    label: typeof label === 'string' && label ? label : '(unlabelled key)',
+  }));
+}
+
 async function handleQuota(args, ctx) {
   return await withScopedEnv(ctx, async () => {
     const cfgRes = readConfigSafe(ctx.configFile);
@@ -978,7 +984,8 @@ async function handleQuota(args, ctx) {
       credits: readCreditState(path.join(ctx.dataDir, 'credit-guard.json')),
       now: now(),
     });
-    return scrubOutput({ ok: true, ...report, ...(readErrors.length ? { readErrors } : {}) });
+    const daily = dailyByLabel(usage, cfg);
+    return scrubOutput({ ok: true, ...report, ...(daily.length ? { daily } : {}), ...(readErrors.length ? { readErrors } : {}) });
   });
 }
 
@@ -1063,7 +1070,7 @@ const READ_TOOLS = [
   {
     name: 'keysmith_quota',
     description:
-      "Read-only: keyflip's provider usage panel (keyflipd's /v1/usage rows per provider x account x pool, and /v1/pace) next to each keysmith source's requests, errors and tokens over the last hours, its recorded x-ratelimit headers and Kiro credits, and whether routing.respectQuota would pass it by. When keyflipd does not answer: keysmith's own numbers and the reason.",
+      "Read-only: keyflip's provider usage panel (keyflipd's /v1/usage rows per provider x account x pool, and /v1/pace) next to each keysmith source's requests, errors and tokens over the last hours, its recorded x-ratelimit headers and Kiro credits, whether routing.respectQuota would pass it by, and per-key daily caps by label with their ok/near/out state. When keyflipd does not answer: keysmith's own numbers and the reason.",
     inputSchema: {
       type: 'object',
       properties: {

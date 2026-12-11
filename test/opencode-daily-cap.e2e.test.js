@@ -1,11 +1,22 @@
 /**
- * FAB-4781 acceptance 2 against the real client: a key at its daily cap answers 429 with no
- * `retry-after`, and opencode 1.19.5 stops on its own with the daily-cap text instead of waiting
- * until midnight. Opt in with KEYSMITH_OPENCODE_E2E=1 (needs opencode on PATH); skipped otherwise,
- * so the normal gate stays fast. The gateway is a real keysmith on 127.0.0.1, the key is a
- * perDay 0 test key in a temp config, and opencode runs the landing kit's own call inside a
- * git-initialised temp cwd (HOME and PWD are left alone, as the kit leaves them; the XDG dirs,
- * cwd and config are the only temp state).
+ * FAB-4781 acceptance 2, end to end against a client that retries the way opencode 1.19.5 does
+ * (test/opencode-retry.js): a 429 with retry-after is slept on in full; a retryable answer with no
+ * retry-after is tried again after a short backoff, at most 5 times; any other answer ends the run
+ * at once, its text on stderr and rc 1. The client also starts a helper process at launch, the way
+ * opencode starts its own, and it ignores SIGTERM (so does the helper): the worst case for the
+ * landing kit's TERM -> KILL chain.
+ *
+ * Three runs, each against a server on 127.0.0.1 that this test opens and closes:
+ *   (a) a key at its daily cap (perDay 0) on a real keysmith: the client ends at once with the
+ *       daily-cap text, after one request;
+ *   (b) a model pinned to a source whose local day limit is used up (catalogue.js): the same, with
+ *       the source, the limit and the local reset time in the text;
+ *   (c) the old answer, a 429 with `retry-after: 3600`: the client sleeps, and the kit's chain
+ *       (SIGTERM to the process group at the job's limit, SIGKILL 5 s later; landing-kit
+ *       lib/kit_child.zsh, KIT_CHILD_GRACE=5) ends the client and its helper.
+ * No real opencode and no network beyond 127.0.0.1. Real opencode, measured by hand on 11 Dec 2026,
+ * is the evidence in the work item: 429 without retry-after ended after 9 requests in 144 s (109 s
+ * on a warm cache, 182 s on a cold one); 429 with retry-after 10800 waited until stopped.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,186 +25,188 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
+import { KIT_QUOTA } from './opencode-retry.js';
 
-function onPath(bin) {
-  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
-    if (!dir) continue;
-    const candidate = path.join(dir, bin);
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      return candidate;
-    } catch {}
-  }
-  return null;
-}
+// Marked FAKE on purpose: these keys only ever exist in this temp config and a temp file.
+const CAPPED = 'ks_FAKE-EXAMPLE-' + crypto.randomBytes(12).toString('base64url');
+const FREE = 'ks_FAKE-EXAMPLE-' + crypto.randomBytes(12).toString('base64url');
+const BOUND_MS = 180_000; // the admin's bound: the client fails within 3 minutes with a clear error
+const KIT_LIMIT_MS = 3_000; // the job's limit in run (c), short so the gate stays fast
+const KIT_CHILD_GRACE_MS = 5_000;
 
-const OPENCODE = onPath('opencode');
-const SKIP =
-  process.env.KEYSMITH_OPENCODE_E2E !== '1'
-    ? 'set KEYSMITH_OPENCODE_E2E=1 to run the real opencode check'
-    : OPENCODE
-      ? false
-      : 'opencode is not on PATH';
-
-// Marked FAKE on purpose: the key only ever exists in this temp config; opencode reads it from a file.
-const KEY = 'ks_FAKE-EXAMPLE-' + crypto.randomBytes(12).toString('base64url');
-const BOUND_MS = 180_000;
-
-// The landing kit's opencode environment: no inherited OPENCODE_* leaks in, and no network work
-// around the model call (autoupdate, models fetch, LSP download, plugins, external skills).
-const OPENCODE_KEEP = new Set([
-  'OPENCODE_CONFIG',
-  'OPENCODE_DISABLE_PROJECT_CONFIG',
-  'OPENCODE_DISABLE_CLAUDE_CODE',
-  'OPENCODE_DISABLE_EXTERNAL_SKILLS',
-  'OPENCODE_DISABLE_MODELS_FETCH',
-  'OPENCODE_DISABLE_AUTOUPDATE',
-  'OPENCODE_DISABLE_LSP_DOWNLOAD',
-  'OPENCODE_DISABLE_DEFAULT_PLUGINS',
-]);
-
-function run(cmd, args, { cwd, env, timeoutMs }) {
-  return new Promise((resolve) => {
-    const child = spawn(cmd, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    child.stdout.on('data', (c) => (stdout += c));
-    child.stderr.on('data', (c) => (stderr += c));
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGTERM');
-    }, timeoutMs);
-    const hardStop = setTimeout(() => child.kill('SIGKILL'), timeoutMs + 5_000);
-    const done = (code, signal) => {
-      clearTimeout(timer);
-      clearTimeout(hardStop);
-      resolve({ code, signal, timedOut, stdout, stderr });
-    };
-    child.on('close', done);
-    child.on('error', (e) => done(-1, null, e.message));
-  });
-}
-
-test(
-  'real opencode ends within 3 minutes with the daily-cap text on a capped key (no retry-after)',
-  { skip: SKIP, timeout: BOUND_MS + 60_000 },
-  async (t) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-opencode-e2e-'));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const xdg = Object.fromEntries(
-      ['config', 'data', 'cache', 'state'].map((name) => {
-        const dir = path.join(root, `xdg-${name}`);
-        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-        return [name, dir];
-      }),
-    );
-    // The landing kit runs opencode inside a git worktree; opencode looks for one from cwd.
-    const cwd = path.join(root, 'repo');
-    fs.mkdirSync(cwd, { recursive: true });
-    execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'ignore' });
-
-    // An upstream that is never asked: at perDay 0 the refusal happens before any leg is chosen.
-    const upstream = http.createServer((req, res) => {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ id: 'x', object: 'chat.completion', model: 'm', choices: [{ index: 0, message: { role: 'assistant', content: 'should not be reached' }, finish_reason: 'stop' }] }));
-    });
-    await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
-    t.after(() => new Promise((r) => upstream.close(r)));
-
-    // 18:00 local: the wait to midnight is hours, past the 300 s fast-refusal limit.
-    const now = () => new Date(2026, 11, 11, 18, 0, 0).getTime();
-    const cfg = {
-      auth: { enabled: true, keys: [{ key: KEY, label: 'e2e', perDay: 0 }] },
-      limits: { fastRefusalSeconds: 300 },
-      adapters: {
-        up: { kind: 'http', wire: 'openai', baseUrl: `http://127.0.0.1:${upstream.address().port}/up/v1`, apiKey: false, models: ['m'] },
-      },
-      aliases: {},
-    };
-    const usage = new UsageLog(path.join(xdg.data, 'usage.jsonl'), { now });
-    const server = createServer(new Gateway(cfg), cfg, { usage, log: () => {}, now });
-    // Every opencode attempt lands here: keep its wall-clock arrival for the failure message.
-    const requestAt = [];
-    server.on('request', () => requestAt.push(Date.now()));
-    await new Promise((r) => server.listen(0, '127.0.0.1', r));
-    t.after(() => new Promise((r) => server.close(r)));
-    const base = `http://127.0.0.1:${server.address().port}`;
-
-    // The answer the test depends on: 429, daily-cap body, no retry-after.
-    const probe = await fetch(`${base}/v1/chat/completions`, {
+const RETRY_RULES = new URL('./opencode-retry.js', import.meta.url).href;
+const CLIENT = `
+import fs from 'node:fs';
+import { spawn } from 'node:child_process';
+import { opencodeRetries } from ${JSON.stringify(RETRY_RULES)};
+const [base, keyFile, model] = process.argv.slice(2);
+// A helper started at launch, in the client's own process group, deaf to SIGTERM like the client.
+const helper = spawn('/bin/sh', ['-c', 'trap "" TERM; exec sleep 600'], { stdio: 'ignore' });
+process.on('SIGTERM', () => {});
+process.stdout.write('helper ' + helper.pid + '\\n');
+const end = (rc, text) => { helper.kill('SIGKILL'); if (text) process.stderr.write(text + '\\n'); process.exit(rc); };
+const key = fs.readFileSync(keyFile, 'utf8').trim();
+for (let attempt = 1; ; attempt++) {
+  let res, text;
+  try {
+    res = await fetch(base + '/v1/chat/completions', {
       method: 'POST',
-      headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ model: 'up/m', messages: [{ role: 'user', content: 'hi' }] }),
+      headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' },
+      body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }] }),
     });
-    assert.equal(probe.status, 429);
-    assert.equal(probe.headers.get('retry-after'), null, 'hours to midnight: no retry-after');
-    assert.match(await probe.text(), /daily cap/);
+    text = await res.text();
+  } catch (e) { end(1, 'Error: ' + e.message); }
+  if (res.ok) { process.stdout.write(text + '\\n'); end(0); }
+  if (!opencodeRetries(res.status, text) || attempt > 5) end(1, 'Error: ' + res.status + ' ' + text);
+  const ra = res.headers.get('retry-after');
+  await new Promise((r) => setTimeout(r, ra != null ? Number(ra) * 1000 : 50 * 2 ** (attempt - 1)));
+}
+`;
 
-    const keyFile = path.join(root, 'opencode-key');
-    fs.writeFileSync(keyFile, KEY, { mode: 0o600 });
-    const configFile = path.join(root, 'opencode.json');
-    fs.writeFileSync(
-      configFile,
-      JSON.stringify({
-        $schema: 'https://opencode.ai/config.json',
-        autoupdate: false,
-        share: 'disabled',
-        provider: {
-          keysmith: {
-            npm: '@ai-sdk/openai-compatible',
-            name: 'keysmith e2e',
-            options: { baseURL: `${base}/v1`, apiKey: `{file:${keyFile}}` },
-            models: { m: { name: 'up/m', limit: { context: 131072, output: 16384 } } },
-          },
-        },
-        model: 'keysmith/m',
-        small_model: 'keysmith/m',
-      }) + '\n',
-    );
+function tmpRoot(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-oc-e2e-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const client = path.join(root, 'opencode-like.mjs');
+  fs.writeFileSync(client, CLIENT);
+  return { root, client };
+}
 
-    // HOME and PWD stay the process's own (the kit does not isolate them); the XDG dirs and the
-    // config are the only temp state. No CI=1 either: the kit does not set it.
-    const env = {
-      ...process.env,
-      XDG_CONFIG_HOME: xdg.config,
-      XDG_DATA_HOME: xdg.data,
-      XDG_CACHE_HOME: xdg.cache,
-      XDG_STATE_HOME: xdg.state,
-      OPENCODE_CONFIG: configFile,
-      OPENCODE_DISABLE_PROJECT_CONFIG: '1',
-      OPENCODE_DISABLE_CLAUDE_CODE: '1',
-      OPENCODE_DISABLE_EXTERNAL_SKILLS: '1',
-      OPENCODE_DISABLE_MODELS_FETCH: '1',
-      OPENCODE_DISABLE_AUTOUPDATE: '1',
-      OPENCODE_DISABLE_LSP_DOWNLOAD: '1',
-      OPENCODE_DISABLE_DEFAULT_PLUGINS: '1',
-    };
-    for (const k of Object.keys(env)) {
-      if (k.startsWith('OPENCODE_') && !OPENCODE_KEEP.has(k)) delete env[k];
-    }
+async function listen(t, server) {
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  return `http://127.0.0.1:${server.address().port}`;
+}
 
-    requestAt.length = 0;
-    const started = Date.now();
-    const out = await run(OPENCODE, ['run', '--pure', '--format', 'json', '-m', 'keysmith/m', 'hi'], {
-      cwd,
-      env,
-      timeoutMs: BOUND_MS,
+/** Starts the client in its own process group (as the kit does); `done` resolves on its exit. */
+function startClient({ client, root }, base, key, model) {
+  const keyFile = path.join(root, `key-${crypto.randomBytes(4).toString('hex')}`);
+  fs.writeFileSync(keyFile, key, { mode: 0o600 });
+  const started = Date.now();
+  const child = spawn(process.execPath, [client, base, keyFile, model], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (c) => (stdout += c));
+  child.stderr.on('data', (c) => (stderr += c));
+  const helperPid = new Promise((resolve) => {
+    const look = () => { const m = /helper (\d+)/.exec(stdout); if (m) { child.stdout.off('data', look); resolve(Number(m[1])); } };
+    child.stdout.on('data', look);
+  });
+  const done = new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal, ms: Date.now() - started, stdout, stderr })));
+  return { child, done, helperPid, started };
+}
+
+const gone = (pid) => {
+  try { process.kill(pid, 0); return false; } catch (e) { return e.code === 'ESRCH'; }
+};
+// macOS: a group whose only member left is an unreaped leader answers EPERM; that group is over.
+const groupGone = (pgid) => {
+  try { process.kill(-pgid, 0); return false; } catch (e) { return e.code === 'ESRCH' || e.code === 'EPERM'; }
+};
+async function until(cond, deadline) {
+  while (!cond()) {
+    if (Date.now() > deadline) return false;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return true;
+}
+
+/** A real keysmith: CAPPED at perDay 0, FREE uncapped; source tr1 has one request a day and has used it. */
+async function keysmith(t, root) {
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'x', object: 'chat.completion', model: 'm', choices: [{ index: 0, message: { role: 'assistant', content: 'up answer' }, finish_reason: 'stop' }], usage: { prompt_tokens: 2, completion_tokens: 2 } }));
     });
-    const elapsed = Date.now() - started;
-    const combined = out.stdout + out.stderr;
-    const times = requestAt.map((t) => `${((t - started) / 1000).toFixed(1)}s`).join(', ') || 'none';
-    const detail = `requests at [${times}] over ${(elapsed / 1000).toFixed(1)}s; opencode tail: ${combined.slice(-1500)}`;
-    t.diagnostic(`opencode rc=${out.code} signal=${out.signal || 'none'} ${requestAt.length} requests at [${times}] in ${(elapsed / 1000).toFixed(1)}s`);
+  });
+  const upBase = await listen(t, upstream);
+  const catalogue = path.join(root, 'catalogue.json');
+  fs.writeFileSync(catalogue, JSON.stringify({ version: 1, sources: [{ id: 'tr1-src', reach: { keysmith: 'tr1' }, limits: { requestsPerDay: 1 }, models: [{ id: 'm', tier: 'free' }] }] }));
+  // 18:00 local: the day's reset is hours away, far past the 300 s fast-refusal limit.
+  const now = () => new Date(2026, 11, 11, 18, 0, 0).getTime();
+  const cfg = {
+    auth: { enabled: true, keys: [{ key: CAPPED, label: 'e2e', perDay: 0 }, FREE] },
+    limits: { fastRefusalSeconds: 300 },
+    catalogue,
+    adapters: {
+      up: { kind: 'http', wire: 'openai', baseUrl: `${upBase}/v1`, apiKey: false, models: ['m'] },
+      tr1: { kind: 'http', wire: 'openai', baseUrl: `${upBase}/v1`, apiKey: false, models: ['m'] },
+    },
+    aliases: {},
+  };
+  const usage = new UsageLog(path.join(root, 'usage.jsonl'), { now });
+  const server = createServer(new Gateway(cfg, { usage, now }), cfg, { usage, log: () => {}, now });
+  const requests = [];
+  server.on('request', (req) => requests.push(req.url));
+  const base = await listen(t, server);
+  const first = await fetch(`${base}/v1/chat/completions`, { method: 'POST', headers: { authorization: `Bearer ${FREE}`, 'content-type': 'application/json' }, body: JSON.stringify({ model: 'tr1/m', messages: [{ role: 'user', content: 'hi' }] }) });
+  assert.equal(first.status, 200, 'tr1 spends its one request of the day');
+  await first.text();
+  requests.length = 0;
+  return { base, requests };
+}
 
-    assert.equal(out.timedOut, false, `opencode was still running after ${BOUND_MS} ms — ${detail}`);
-    assert.notEqual(out.code, 0, `opencode should fail, not answer the request: ${detail}`);
-    assert.match(combined, /daily cap/i, `the daily-cap text reached opencode's output: ${detail}`);
-    assert.ok(elapsed < BOUND_MS, `opencode ended in ${elapsed} ms, under ${BOUND_MS / 1000} s — ${detail}`);
-    assert.ok(!combined.includes(KEY), 'opencode output never carries the key');
-  },
-);
+/** The client ended by itself, fast, with rc != 0, the given text and after one request; its helper went with it. */
+async function assertEndsAtOnce(t, run, requests, text, where) {
+  const out = await run.done;
+  const helper = await run.helperPid;
+  t.diagnostic(`${where}: rc=${out.code} after ${requests.length} request(s) in ${out.ms} ms`);
+  assert.equal(out.signal, null, `${where}: it ended by itself`);
+  assert.notEqual(out.code, 0, `${where}: rc != 0`);
+  assert.ok(out.ms < BOUND_MS, `${where}: ${out.ms} ms, under ${BOUND_MS / 1000} s`);
+  assert.ok(out.ms < 10_000, `${where}: in practice seconds, not the retry calendar: ${out.ms} ms`);
+  assert.equal(requests.length, 1, `${where}: one request, no retry: ${requests.join(', ')}`);
+  assert.match(out.stderr, text, `${where}: ${out.stderr}`);
+  assert.match(out.stderr, KIT_QUOTA, `${where}: the kit's quota pattern sees it`);
+  assert.match(out.stderr, /^Error: 402 /m, `${where}: the 402 answer reached the client`);
+  assert.ok(!out.stderr.includes(CAPPED) && !out.stderr.includes(FREE), `${where}: no key in the client's output`);
+  assert.ok(await until(() => gone(helper), Date.now() + 2_000), `${where}: the helper ${helper} is gone`);
+}
+
+test('an opencode-like client ends at once with a clear error at a daily cap and at a local limit; one stuck on retry-after is ended by the kit chain', { timeout: 30_000 }, async (t) => {
+  const dir = tmpRoot(t);
+  const ks = await keysmith(t, dir.root);
+
+  // (a) the key's daily cap
+  await assertEndsAtOnce(t, startClient(dir, ks.base, CAPPED, 'up/m'), ks.requests,
+    /this key's daily cap of 0 requests is used up for today; it resets at local midnight, in 6 h/, '(a) daily cap');
+
+  // (b) the source's local day limit, on a model pinned to that source
+  ks.requests.length = 0;
+  await assertEndsAtOnce(t, startClient(dir, ks.base, FREE, 'tr1/m'), ks.requests,
+    /tr1: local limit reached \(1 requests per day\); resets at 00:00 local/, '(b) local limit');
+
+  // (c) the answer before this item: 429 with a retry-after of an hour
+  let oldHits = 0;
+  const old = http.createServer((req, res) => {
+    oldHits++;
+    req.resume();
+    res.writeHead(429, { 'content-type': 'application/json', 'retry-after': '3600' });
+    res.end(JSON.stringify({ error: { message: "keysmith: this key's daily cap of 8000 requests is used up for today", type: 'rate_limit_error' } }));
+  });
+  const oldBase = await listen(t, old);
+  const run = startClient(dir, oldBase, CAPPED, 'up/m');
+  const helper = await run.helperPid;
+  const pgid = run.child.pid;
+  t.after(() => { try { process.kill(-pgid, 'SIGKILL'); } catch {} });
+  const exited = await Promise.race([run.done.then(() => true), new Promise((r) => setTimeout(() => r(false), KIT_LIMIT_MS))]);
+  assert.equal(exited, false, '(c) the client is still asleep on retry-after at the job limit');
+  assert.equal(oldHits, 1, '(c) one request, then the hour-long sleep');
+  // The kit's chain at the limit: TERM to the group, KILL to the group after the grace.
+  const termAt = Date.now();
+  process.kill(-pgid, 'SIGTERM');
+  await new Promise((r) => setTimeout(r, KIT_CHILD_GRACE_MS));
+  assert.equal(gone(helper), false, '(c) both ignore SIGTERM: only the KILL ends them (the worst case)');
+  try { process.kill(-pgid, 'SIGKILL'); } catch (e) { if (e.code !== 'ESRCH') throw e; }
+  const deadline = run.started + KIT_LIMIT_MS + 10_000;
+  const out = await run.done;
+  assert.equal(out.signal, 'SIGKILL', '(c) the client was ended by the KILL');
+  assert.ok(await until(() => gone(helper) && groupGone(pgid), deadline), '(c) client and helper gone within the limit + 10 s');
+  const endMs = Date.now() - run.started;
+  t.diagnostic(`(c) retry-after 3600: asleep at ${KIT_LIMIT_MS} ms, TERM at ${termAt - run.started} ms, group gone at ${endMs} ms`);
+  assert.ok(endMs <= KIT_LIMIT_MS + 10_000, `(c) ${endMs} ms`);
+});

@@ -1,5 +1,5 @@
 /**
- * FAB-4781: the `daily` block this item added to the keysmith_usage MCP report names each key by
+ * FAB-4781: the `daily` block this item added to the keysmith_usage and keysmith_quota MCP reports names each key by
  * its label only. The shared UsageLog.dailySummary still carries `fp` and `key: "fp:…"` for the
  * CLI and the status page, so the MCP tool maps them out; a key with no label shows
  * `(unlabelled key)`. Nothing here talks to a real gateway or a real config: HOME is a temp folder.
@@ -28,7 +28,7 @@ const KEY = 'ks_FAKE-EXAMPLE-' + crypto.randomBytes(12).toString('base64url');
 const UNLABELLED = 'ks_FAKE-EXAMPLE-' + crypto.randomBytes(12).toString('base64url');
 const NOW = new Date(2026, 11, 11, 12, 0, 0).getTime();
 
-test('keysmith_usage daily names keys by label and never by fingerprint', async () => {
+for (const tool of ['keysmith_usage', 'keysmith_quota']) test(`${tool} daily names keys by label and never by fingerprint`, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-mcp-daily-'));
   cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
   const dataDir = path.join(root, 'data');
@@ -52,8 +52,10 @@ test('keysmith_usage daily names keys by label and never by fingerprint', async 
   const reg = createToolRegistry();
   await loadBuiltInTools(reg);
   const replies = [];
-  const server = createMcpServer({ registry: reg, configFile, dataDir, send: (m) => replies.push(m), context: { now: () => NOW } });
-  await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'keysmith_usage', arguments: {} } });
+  // keyflipd is never asked: its fetch fails, and keysmith_quota reports its own numbers.
+  const noKeyflipd = async () => { throw new Error('no keyflipd in this test'); };
+  const server = createMcpServer({ registry: reg, configFile, dataDir, send: (m) => replies.push(m), context: { now: () => NOW, fetch: noKeyflipd } });
+  await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: tool, arguments: {} } });
 
   const body = replies.find((m) => m.id === 1).result.structuredContent;
   assert.equal(body.ok, true, JSON.stringify(body));

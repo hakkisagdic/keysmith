@@ -527,7 +527,7 @@ test('a cache hit counts as one request against perDay, and the request over the
   assert.equal(hit.cache, 'hit');
   assert.equal(gw.hits.up, 1);
   const over = await gw.call(key, body);
-  assert.equal(over.status, 429, over.text);
+  assert.equal(over.status, 402, over.text);
   assert.equal(over.cache, null);
   assert.equal(gw.hits.up, 1, 'over the cap is refused before the cache and before the upstream');
 });

@@ -17,6 +17,7 @@ import { UsageLog } from '../src/usage.js';
 import { fingerprint } from '../src/redact.js';
 import { parseKeys } from '../src/keys.js';
 import { DailyQuota, rowTokens } from '../src/quota.js';
+import { opencodeRetries } from './opencode-retry.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const mint = () => 'ks_' + crypto.randomBytes(24).toString('base64url');
@@ -198,7 +199,7 @@ function upstream(req, res) {
   });
 }
 
-test('K7: a key over its token cap is refused 429 before the upstream is hit; cache hits stay free', async (t) => {
+test('K7: a key over its token cap is refused (402, no retry-after) before the upstream is hit; cache hits stay free', async (t) => {
   const up = http.createServer(upstream);
   await new Promise((r) => up.listen(0, '127.0.0.1', r));
   t.after(() => new Promise((r) => up.close(r)));
@@ -245,9 +246,12 @@ test('K7: a key over its token cap is refused 429 before the upstream is hit; ca
   // The cap is checked first, before the body is read or the cache is asked: even a new body is refused.
   const hitsBefore = upstreamHits;
   const refused = await call(KEY, say('three'));
-  assert.equal(refused.status, 429, refused.text);
+  // Hours to midnight: a 402 with no retry-after, which no client retries, so it fails now.
+  assert.equal(refused.status, 402, refused.text);
   assert.equal(upstreamHits, hitsBefore, 'refused before the upstream');
   assert.equal(refused.headers.get('retry-after'), null, 'hours to midnight: no retry-after, so the client fails now');
+  assert.equal(JSON.parse(refused.text).error.type, 'quota_exceeded_error');
+  assert.equal(opencodeRetries(refused.status, refused.text), false, refused.text);
   assert.match(JSON.parse(refused.text).error.message, /daily cap of 100 tokens/);
   assert.ok(!refused.text.includes(KEY) && !refused.text.includes(fp) && !refused.text.includes('capped'));
   const warned = logs.filter((l) => /is at its daily cap: 120 of 100 tokens used/.test(l));

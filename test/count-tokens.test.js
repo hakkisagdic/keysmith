@@ -368,7 +368,7 @@ test('secret guard: blocks secrets in block mode and masks secrets in mask mode'
   }
 });
 
-test('per-key perMinute and perDay limits count count_tokens requests and refuse with 429 on 3rd request', async () => {
+test('per-key perMinute and perDay limits count count_tokens requests and refuse the 3rd request (429 per minute, 402 a day)', async () => {
   seen1.length = 0;
   for (const key of [MINUTE_KEY, DAY_KEY]) {
     for (let i = 0; i < 2; i++) {
@@ -377,9 +377,13 @@ test('per-key perMinute and perDay limits count count_tokens requests and refuse
     }
     const callsBefore = seen1.length;
     const refused = await postCount({ model: 'claude1/sonnet', messages: [{ role: 'user', content: 'hi' }] }, { key });
-    assert.equal(refused.status, 429, refused.text);
+    // The per-minute limit waits seconds: 429. The daily cap waits until local midnight: past
+    // fastRefusalSeconds (300 s, so every time but the day's last 5 minutes) a 402 no client retries.
+    const midnight = new Date(); midnight.setHours(24, 0, 0, 0);
+    const long = key === DAY_KEY && midnight.getTime() - Date.now() > 300_000;
+    assert.equal(refused.status, long ? 402 : 429, refused.text);
     assert.equal(refused.json?.type, 'error');
-    assert.equal(refused.json?.error?.type, 'rate_limit_error');
+    assert.equal(refused.json?.error?.type, long ? 'quota_exceeded_error' : 'rate_limit_error');
     assert.equal(seen1.length, callsBefore, 'rate-limited request must not reach stub');
   }
 });
