@@ -1084,9 +1084,10 @@ keysmith key list                              # … deny: claude-api · 300 req
   `/v1/keysmith/usage`.
 - Over the cap, every face answers **429** (`rate_limit_error`). If the wait to the next local
   midnight is longer than `limits.fastRefusalSeconds` (default 300 s) the refusal carries **no**
-  `retry-after`, so a retrying client (opencode/ai-sdk included) fails the call at once instead
-  of sleeping until midnight; a shorter wait — the last minutes of the day — still carries the
-  header. The message names the cap and when it resets, never the key. The day's first refusal
+  `retry-after`. opencode 1.19.5 then makes a handful of quick attempts (9 requests over 144 s in
+  the 11 Dec 2026 measurement) and exits with the daily-cap error in about 2.5 minutes, rather
+  than sleeping until midnight; the kit sees that text and ends the job as a quota stop. A
+  shorter wait — the last minutes of the day — still carries the header. The message names the cap and when it resets, never the key. The day's first refusal
   writes one usage row (`"status": "limited"`) and a gateway log line; the refusals after it are
   counted on the status page and write nothing, so a client that keeps asking does not fill the
   disk.
@@ -1120,7 +1121,8 @@ keysmith key usage fp:3f9a0c12 --json                    # one line: how much of
 - The same 80 %/cap warning lines are written for tokens. Once the day's tokens reach the cap,
   the next request is refused with **429** before its body is read and before any leg is chosen;
   as with `perDay`, a wait longer than `limits.fastRefusalSeconds` (default 300 s) is sent without
-  a `retry-after` so the client fails now, and the first refusal of the day writes one usage row
+  a `retry-after`, so opencode ends with the daily-cap error in about 2.5 minutes instead of
+  waiting hours, and the first refusal of the day writes one usage row
   (`"status": "limited"`, `"limit": "tokens"`). Tokens are known only after the answer, so a
   request that is already running may overshoot the cap by its own size, and requests running at
   the same time all pass. The estimate over-counts tool-heavy JSON, which is the safe direction.
