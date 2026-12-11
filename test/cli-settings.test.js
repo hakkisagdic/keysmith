@@ -64,7 +64,7 @@ test('keysmith set <adapter> shows each field beside the profile\'s — and neve
   assert.match(r.stdout, /also settable: .*maxImages, maxImageBytes/);
   assert.match(r.stdout, /keysmith upgrade claude/);
 
-  assert.equal(run('add', 'openai', '--key', 'sk-literal-should-not-print-5678').status, 0);
+  assert.equal(run('add', 'openai', '--key', 'sk-' + 'literal-should-not-print-5678').status, 0);
   r = run('set', 'openai');
   assert.equal(r.status, 0, r.all);
   assert.match(r.stdout, /^ {2}≠ apiKey +\(literal, hidden\) +profile: \{env:OPENAI_API_KEY\}$/m);

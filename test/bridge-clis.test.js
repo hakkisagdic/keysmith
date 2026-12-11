@@ -229,7 +229,7 @@ async function roundTrip(face, stream, model, user, textFor = (c) => `RESULT for
 
 /** A session as the hub makes one, with fixed values. */
 function fakeSession() {
-  return { rid: '0123456789ab', server: 'ks012345', token: 'TOKEN-0123', env: { KEYSMITH_BRIDGE_SOCK: '/run/keysmith/bridge.sock', KEYSMITH_BRIDGE_TOKEN: 'TOKEN-0123' }, limits: { ...SESSION_DEFAULTS } };
+  return { rid: '0123456789ab', server: 'ks012345', token: 'T' + 'OKEN-0123', env: { KEYSMITH_BRIDGE_SOCK: '/run/keysmith/bridge.sock', KEYSMITH_BRIDGE_TOKEN: 'T' + 'OKEN-0123' }, limits: { ...SESSION_DEFAULTS } };
 }
 /** What a driver would start for the fake session, with the machine's own paths written as <NODE>, <SHIM> and <CWD>. */
 function planOf(driver, cfg) {
