@@ -6,7 +6,7 @@ import { dataDir } from './config.js';
 import { CLAUDE_PRICING, PRICE_SOURCE } from './prices.js';
 import { FILE_MODE, ensurePrivateDir, openPrivateLog } from './logfiles.js';
 import { fingerprint, redactSecrets } from './redact.js';
-import { dayOf, nextMidnight, rowTokens, startOfDay } from './quota.js';
+import { capState, dayOf, nextMidnight, rowTokens, startOfDay } from './quota.js';
 import { formatRateLimitLines } from './ratelimits.js';
 
 /**
@@ -2979,6 +2979,11 @@ export class UsageLog {
       const requests = Math.max(state.counts.get(c.fp) || 0, qToday?.requests || 0);
       const refused = Math.max(state.refused.get(c.fp) || 0, qToday?.refused || 0);
       const hasCap = c.perDay != null;
+      const tokens = c.tokensPerDay != null ? Math.max(state.tokens.get(c.fp) || 0, qTokens?.tokens || 0) : null;
+      const requestState = capState(requests, c.perDay);
+      const tokenState = capState(tokens, c.tokensPerDay);
+      // The worse of the two caps: the usage report says `near` from 80 % and `out` at the cap.
+      const capNow = requestState === 'out' || tokenState === 'out' ? 'out' : requestState === 'near' || tokenState === 'near' ? 'near' : 'ok';
       return {
         key: `fp:${c.fp}`,
         fp: c.fp,
@@ -2989,11 +2994,13 @@ export class UsageLog {
         remaining: hasCap ? Math.max(0, c.perDay - requests) : null,
         refused,
         exceeded: hasCap ? requests >= c.perDay : false,
+        state: capNow,
         ...(c.tokensPerDay != null
           ? {
-              tokens: Math.max(state.tokens.get(c.fp) || 0, qTokens?.tokens || 0),
+              tokens,
               tokensEstimated: state.tokensEstimated.has(c.fp) || Boolean(qTokens?.tokensEstimated),
               tokensPerDay: c.tokensPerDay,
+              tokensState: tokenState,
             }
           : {}),
         ...(c.perMinute != null ? { perMinute: c.perMinute } : {}),
@@ -4068,13 +4075,14 @@ export function formatUsageTable(report, { spend = [], daily = [], limits = null
     for (const d of daily) {
       const ref = d.refused ? ` (${d.refused} refused)` : '';
       const reqText = d.perDay != null ? `${d.requests} / ${d.perDay} requests${ref}` : `${d.requests} requests${ref}`;
+      const tokText = d.tokensPerDay != null ? `${d.tokens} / ${d.tokensPerDay} tokens` : '';
       const flags = [d.disabled && 'disabled', d.expired && 'expired'].filter(Boolean);
-      const status = flags.length ? flags.join(', ') : d.exceeded ? 'CAPPED' : 'ok';
+      const status = flags.length ? flags.join(', ') : d.state === 'out' ? 'CAPPED' : d.state === 'near' ? 'near' : 'ok';
       const extra = [
         d.perMinute != null ? `${d.perMinute}/min` : '',
         d.expires ? (d.expired ? `(${d.expires})` : `expires ${d.expires}`) : '',
       ].filter(Boolean).join(' · ');
-      lines.push(`  ${labelOf(d).padEnd(w)}  ${reqText}  ${status}${extra ? ` · ${extra}` : ''}`);
+      lines.push(`  ${labelOf(d).padEnd(w)}  ${[reqText, tokText].filter(Boolean).join(' · ')}  ${status}${extra ? ` · ${extra}` : ''}`);
     }
   }
   const limitLines = formatRateLimitLines(limits);

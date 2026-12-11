@@ -215,8 +215,9 @@ test('K7: a key over its token cap is refused 429 before the upstream is hit; ca
     adapters: { up: { kind: 'http', wire: 'openai', baseUrl: `http://127.0.0.1:${up.address().port}/up/v1`, apiKey: false, models: ['m'] } },
     aliases: {},
   };
+  const logs = [];
   const usage = new UsageLog(path.join(tmp(), 'usage.jsonl'), { now });
-  const server = createServer(new Gateway(cfg), cfg, { usage, log: () => {}, now });
+  const server = createServer(new Gateway(cfg), cfg, { usage, log: (m) => logs.push(m), now });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   t.after(() => new Promise((r) => server.close(r)));
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -246,9 +247,13 @@ test('K7: a key over its token cap is refused 429 before the upstream is hit; ca
   const refused = await call(KEY, say('three'));
   assert.equal(refused.status, 429, refused.text);
   assert.equal(upstreamHits, hitsBefore, 'refused before the upstream');
-  assert.equal(Number(refused.headers.get('retry-after')), 10 * 3600);
+  assert.equal(refused.headers.get('retry-after'), null, 'hours to midnight: no retry-after, so the client fails now');
   assert.match(JSON.parse(refused.text).error.message, /daily cap of 100 tokens/);
   assert.ok(!refused.text.includes(KEY) && !refused.text.includes(fp) && !refused.text.includes('capped'));
+  const warned = logs.filter((l) => /is at its daily cap: 120 of 100 tokens used/.test(l));
+  assert.equal(warned.length, 1, 'the answer that crossed the cap warned once');
+  assert.match(warned[0], /"capped"/);
+  assert.ok(!warned[0].includes(KEY) && !warned[0].includes(fp), 'the warning names the label, never the key or its fingerprint');
   await call(KEY, say('three'));
   const limited = fs.readFileSync(usage.file, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((r) => r.status === 'limited');
   assert.equal(limited.length, 1, 'one limited row per day');

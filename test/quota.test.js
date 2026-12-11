@@ -1,9 +1,11 @@
 /**
  * Daily request caps (`perDay` on a key entry): one gateway in front of a stub upstream, with a
  * clock the test moves. A capped key gets its N requests a local day — every face, adapter and
- * alias, failures included, an alias that fails over counted once — then a 429 with a
- * retry-after to local midnight that names the cap and never the key; the count survives a
- * restart (it is rebuilt from usage.jsonl) and starts again at midnight. Nothing spends a token.
+ * alias, failures included, an alias that fails over counted once — and warns once at 80 % and
+ * once at the cap by label, never by key; past it a 429 names the cap and, because local
+ * midnight is hours away, carries no retry-after so a retrying client fails at once. A wait
+ * short enough to keep (under `limits.fastRefusalSeconds`) still gets the header. The count
+ * survives a restart (it is rebuilt from usage.jsonl) and starts again at midnight.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -121,10 +123,15 @@ const FACES = [
   ['an alias', '/v1/chat/completions', { model: 'flaky', ...say('hi') }],
 ];
 
-/** A 429 of the cap: retry-after to the next local midnight, a reason that names the cap, no key. */
+/**
+ * A 429 of the cap: a reason that names the cap and no key. `retryAfter` is the header when the
+ * wait is short enough to keep it; `null` means a daily-cap wait past the fast-refusal limit,
+ * which is sent without one so a retrying client fails now instead of idling to midnight.
+ */
 function assertOverCap(r, { perDay, retryAfter, keys, label }, where) {
   assert.equal(r.status, 429, `${where}: ${r.text}`);
-  assert.equal(r.headers.get('retry-after'), String(retryAfter), `${where}: retry-after runs to local midnight`);
+  if (retryAfter == null) assert.equal(r.headers.get('retry-after'), null, `${where}: no retry-after over the fast-refusal limit`);
+  else assert.equal(r.headers.get('retry-after'), String(retryAfter), `${where}: retry-after runs to local midnight`);
   const err = r.json().error;
   assert.equal(err.type, 'rate_limit_error', where);
   assert.match(err.message, new RegExp(`daily cap of ${perDay} request`), `${where}: the reason names the cap`);
@@ -134,6 +141,21 @@ function assertOverCap(r, { perDay, retryAfter, keys, label }, where) {
     assert.ok(!r.text.includes(fingerprint(k)), `${where}: the refusal does not name the key, not even by fingerprint`);
   }
   if (label) assert.ok(!r.text.includes(label), `${where}: nor by its label`);
+}
+
+const RETRYABLE = new Set([408, 409, 429, 500, 502, 503, 504]);
+/**
+ * How long a retrying client (ai-sdk/opencode shape: retry on 429, honour `retry-after`, else
+ * exponential backoff) would wait in total. A `retry-after` is waited out; without one it retries
+ * twice and fails. A daily cap without the header is therefore under a minute, not hours.
+ */
+function retryWaitMs(r, maxRetries = 2) {
+  if (!RETRYABLE.has(r.status)) return 0;
+  const ra = r.headers.get('retry-after');
+  if (ra != null) return Math.max(0, Number(ra)) * 1000;
+  let ms = 0;
+  for (let attempt = 1; attempt <= maxRetries; attempt++) ms += 2 ** attempt * 1000;
+  return ms;
 }
 
 /* ------------------------------------------------------------------------- tests */
@@ -152,11 +174,11 @@ test('a capped key gets its N requests a day on every face — then a 429 on eve
     assert.equal(r.status, 200, `${where}: ${r.text}`);
   }
   const heard = { ...hits };
-  for (const [where, route, body] of FACES) assertOverCap(await gw.call(CAPPED, route, body), { perDay, retryAfter: 3600, keys: [CAPPED, FREE], label: 'ada' }, where);
+  for (const [where, route, body] of FACES) assertOverCap(await gw.call(CAPPED, route, body), { perDay, retryAfter: null, keys: [CAPPED, FREE], label: 'ada' }, where);
   // Over the cap is over the cap however the key comes: by `?api_key=` too.
   const res = await fetch(`${gw.base}/v1/chat/completions?api_key=${encodeURIComponent(CAPPED)}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'up/m', ...say('hi') }) });
   const text = await res.text();
-  assertOverCap({ status: res.status, text, headers: res.headers, json: () => JSON.parse(text) }, { perDay, retryAfter: 3600, keys: [CAPPED, FREE], label: 'ada' }, 'by ?api_key=');
+  assertOverCap({ status: res.status, text, headers: res.headers, json: () => JSON.parse(text) }, { perDay, retryAfter: null, keys: [CAPPED, FREE], label: 'ada' }, 'by ?api_key=');
   assert.deepEqual(hits, heard, 'no refused request reached the upstream');
 
   // An uncapped key is untouched by the other key's cap.
@@ -170,6 +192,56 @@ test('a capped key gets its N requests a day on every face — then a 429 on eve
   assert.equal(rows.filter((e) => e.key === `fp:${fingerprint(CAPPED)}` && e.status !== 'limited').length, perDay, 'one row per request let in');
   assert.equal(gw.log.filter((l) => /reached its daily cap/.test(l)).length, 1);
   for (const k of [CAPPED, FREE]) assertNoKey(fs.readFileSync(gw.usageFile, 'utf8') + gw.log.join('\n'), k, 'usage.jsonl and the log');
+});
+
+test('a key warns once at 80 % and once at its daily cap without naming it, reports near/out, and the refusal carries no retry-after', async (t) => {
+  const upRoot = await upstreamServer(t);
+  const dir = tmp(t);
+  const MAIN = mint();
+  const KEY = mint();
+  const fp = fingerprint(KEY);
+  const clock = { t: at(2026, 10, 20, 10, 0, 0) };
+  const gw = await gateway(t, { keys: [MAIN, { key: KEY, label: 'ada', perDay: 5 }], dir, clock, upRoot });
+  const chat = () => gw.call(KEY, '/v1/chat/completions', { model: 'up/m', ...say('hi') });
+  const report = async () => {
+    const r = await gw.call(MAIN, '/v1/keysmith/usage');
+    assert.equal(r.status, 200, r.text);
+    return r.json().daily.find((d) => d.fp === fp);
+  };
+
+  for (let i = 1; i <= 3; i++) assert.equal((await chat()).status, 200, `request ${i}`);
+  assert.equal(gw.log.filter((l) => /daily cap/.test(l)).length, 0, 'under 80 %: quiet');
+  assert.equal((await report()).state, 'ok');
+
+  assert.equal((await chat()).status, 200, 'the fourth: 80 %');
+  const near = gw.log.filter((l) => /80% of its daily cap/.test(l));
+  assert.equal(near.length, 1, 'one 80 % line');
+  assert.match(near[0], /"ada" is at 80% of its daily cap: 4 of 5 requests used/);
+  assert.equal((await report()).state, 'near');
+
+  assert.equal((await chat()).status, 200, 'the fifth: the cap');
+  const out = gw.log.filter((l) => /is at its daily cap/.test(l));
+  assert.equal(out.length, 1, 'one cap line, and it is not the refusal line');
+  assert.match(out[0], /"ada" is at its daily cap: 5 of 5 requests used/);
+  assert.doesNotMatch(out[0], /reached its daily cap/);
+  const full = await report();
+  assert.equal(full.state, 'out');
+  assert.equal(full.requests, 5);
+
+  const refused = await chat();
+  assertOverCap(refused, { perDay: 5, retryAfter: null, keys: [KEY], label: 'ada' }, 'the sixth');
+  assert.match(refused.text, /daily cap of 5 requests/);
+  assert.ok(retryWaitMs(refused) < 60_000, 'a client fails within a minute, not at midnight');
+  const oldHeader = { status: 429, headers: new Headers({ 'retry-after': '3600' }) };
+  assert.ok(retryWaitMs(oldHeader) > 60_000, 'the old header would have parked it for an hour');
+  // Still one line each: the refusals do not warn again.
+  assert.equal(gw.log.filter((l) => /80% of its daily cap/.test(l)).length, 1);
+  assert.equal(gw.log.filter((l) => /is at its daily cap/.test(l)).length, 1);
+  for (const line of gw.log.filter((l) => /daily cap/.test(l))) {
+    assert.ok(!line.includes(KEY), line);
+    assert.ok(!line.includes(fp), line);
+  }
+  for (const k of [KEY, MAIN]) assertNoKey(fs.readFileSync(gw.usageFile, 'utf8'), k, 'usage.jsonl');
 });
 
 test('the cap counts client requests: an alias that fails over is one, a request that fails is one, a refused scope is one', async (t) => {
@@ -191,10 +263,10 @@ test('the cap counts client requests: an alias that fails over is one, a request
   // 3 used: the alias (two legs) was one. One more fits, then the cap.
   assert.equal((await gw.call(KEY, '/v1/chat/completions', { model: 'up/m', stream: true, ...say('hi') })).status, 200);
   const over = await gw.call(KEY, '/v1/chat/completions', { model: 'up/m', ...say('hi') });
-  assertOverCap(over, { perDay: 4, retryAfter: 12 * 3600, keys: [KEY] }, 'the fifth');
+  assertOverCap(over, { perDay: 4, retryAfter: null, keys: [KEY] }, 'the fifth');
   // Listing models is not a request to a model: neither counted nor refused; /v1/keysmith/usage is metered.
   assert.equal((await gw.call(KEY, '/v1/models')).status, 200);
-  assertOverCap(await gw.call(KEY, '/v1/keysmith/usage'), { perDay: 4, retryAfter: 12 * 3600, keys: [KEY] }, '/v1/keysmith/usage');
+  assertOverCap(await gw.call(KEY, '/v1/keysmith/usage'), { perDay: 4, retryAfter: null, keys: [KEY] }, '/v1/keysmith/usage');
 });
 
 test('a restart does not hand a capped key a fresh day: the count is rebuilt from usage.jsonl', async (t) => {
@@ -211,13 +283,13 @@ test('a restart does not hand a capped key a fresh day: the count is rebuilt fro
   clock.t += 60_000;
   const second = await gateway(t, { keys, dir, clock, upRoot });
   assert.equal((await second.call(KEY, '/v1/messages', { model: 'up/m', max_tokens: 8, ...say('3') })).status, 200, 'two of three were used before the restart');
-  assertOverCap(await second.call(KEY, '/v1/chat/completions', { model: 'up/m', ...say('4') }), { perDay: 3, retryAfter: 89 * 60, keys: [KEY], label: 'ada' }, 'after a restart');
+  assertOverCap(await second.call(KEY, '/v1/chat/completions', { model: 'up/m', ...say('4') }), { perDay: 3, retryAfter: null, keys: [KEY], label: 'ada' }, 'after a restart');
   await second.close();
 
   // A third start, still that day: the refusal row is not a request, so the count is still 3.
   clock.t += 60_000;
   const third = await gateway(t, { keys, dir, clock, upRoot });
-  assertOverCap(await third.call(KEY, '/v1/chat/completions', { model: 'up/m', ...say('5') }), { perDay: 3, retryAfter: 88 * 60, keys: [KEY] }, 'after a second restart');
+  assertOverCap(await third.call(KEY, '/v1/chat/completions', { model: 'up/m', ...say('5') }), { perDay: 3, retryAfter: null, keys: [KEY] }, 'after a second restart');
 });
 
 test('at local midnight the count starts again — and a restart after midnight does not count yesterday', async (t) => {
@@ -242,7 +314,7 @@ test('at local midnight the count starts again — and a restart after midnight 
   clock.t = at(2026, 10, 21, 0, 10, 0);
   const again = await gateway(t, { keys, dir, clock, upRoot });
   assert.equal((await again.call(KEY, '/v1/chat/completions', { model: 'up/m', ...say('hi') })).status, 200, "today's second");
-  assertOverCap(await again.call(KEY, '/v1/chat/completions', { model: 'up/m', ...say('hi') }), { perDay: 2, retryAfter: 23 * 3600 + 50 * 60, keys: [KEY] }, "today's third");
+  assertOverCap(await again.call(KEY, '/v1/chat/completions', { model: 'up/m', ...say('hi') }), { perDay: 2, retryAfter: null, keys: [KEY] }, "today's third");
 });
 
 test("the status page shows each key's requests today against its cap, and a capped key its own", async (t) => {
