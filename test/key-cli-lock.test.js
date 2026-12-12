@@ -5,15 +5,15 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { runCli } from './run-cli.js';
 import { entryFp } from '../src/keys.js';
 
-// Built at run time so the test source holds no secret-looking literal.
-const mint = () => ['ks', '_', crypto.randomBytes(24).toString('base64url')].join('');
+const KEY_A = 'FAKE-cli-lock-a';
+const KEY_B = 'FAKE-cli-lock-b';
+const KEY_EXTRA = 'FAKE-cli-lock-extra';
 
 function sandbox(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-key-lock-'));
@@ -23,7 +23,7 @@ function sandbox(t) {
   fs.writeFileSync(config, JSON.stringify({
     host: '127.0.0.1',
     port: 0,
-    auth: { enabled: true, keys: [{ key: mint(), label: 'a' }, { key: mint(), label: 'b' }] },
+    auth: { enabled: true, keys: [{ key: KEY_A, label: 'a' }, { key: KEY_B, label: 'b' }] },
     adapters: {},
     aliases: {},
   }, null, 2), { mode: 0o600 });
@@ -42,7 +42,7 @@ test('a CLI revoke waits for the config lock and keeps a change another writer m
   const sb = sandbox(t);
   const keys = sb.read().auth.keys;
   const fpB = entryFp(keys[1]);
-  const extra = mint();
+  const extra = KEY_EXTRA;
   fs.writeFileSync(sb.lock(), '', { mode: 0o600 });
 
   const pending = runCli(['key', 'revoke', `fp:${fpB}`], { env: sb.env });
@@ -71,4 +71,45 @@ test('a CLI revoke reports the held lock and changes nothing when it cannot take
   assert.match(r.stderr, /config\.json\.lock is held by another writer — try again/);
   assert.deepEqual(fs.readFileSync(sb.config), before, 'nothing was written without the lock');
   assert.equal(fs.existsSync(sb.lock()), true, 'the other writer\'s lock was left alone');
+});
+
+test('a CLI key add writes nothing while the lock is held and keeps a change another writer made while it waited', async (t) => {
+  const sb = sandbox(t);
+  const before = fs.readFileSync(sb.config);
+  fs.writeFileSync(sb.lock(), '', { mode: 0o600 });
+
+  const pending = runCli(['key', 'add', 'gecici'], { env: sb.env });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.deepEqual(fs.readFileSync(sb.config), before, 'no key was written while the lock was held');
+  const d = sb.read();
+  d.auth.keys.push({ key: KEY_EXTRA, label: 'd' });
+  fs.writeFileSync(sb.config, JSON.stringify(d, null, 2), { mode: 0o600 });
+  fs.unlinkSync(sb.lock());
+
+  const r = await pending;
+  assert.equal(r.status, 0, r.stderr);
+  const after = sb.read().auth.keys;
+  assert.ok(after.some((e) => e.label === 'gecici'), 'the added key is there');
+  assert.ok(after.some((e) => entryFp(e) === entryFp({ key: KEY_EXTRA })), 'the key written while the CLI waited survived');
+});
+
+test('a CLI key scope writes nothing while the lock is held and keeps a change another writer made while it waited', async (t) => {
+  const sb = sandbox(t);
+  const fpB = entryFp(sb.read().auth.keys[1]);
+  const before = fs.readFileSync(sb.config);
+  fs.writeFileSync(sb.lock(), '', { mode: 0o600 });
+
+  const pending = runCli(['key', 'scope', `fp:${fpB}`, '--disable'], { env: sb.env });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.deepEqual(fs.readFileSync(sb.config), before, 'the scope was not written while the lock was held');
+  const d = sb.read();
+  d.auth.keys.push({ key: KEY_EXTRA, label: 'd' });
+  fs.writeFileSync(sb.config, JSON.stringify(d, null, 2), { mode: 0o600 });
+  fs.unlinkSync(sb.lock());
+
+  const r = await pending;
+  assert.equal(r.status, 0, r.stderr);
+  const after = sb.read().auth.keys;
+  assert.equal(after.find((e) => entryFp(e) === fpB).disabled, true, 'the key is disabled');
+  assert.ok(after.some((e) => entryFp(e) === entryFp({ key: KEY_EXTRA })), 'the key written while the CLI waited survived');
 });
