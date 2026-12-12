@@ -2300,6 +2300,7 @@ const SPEND_USAGE = [
 async function cmdSpend(flags) {
   const sub = flags._[0] || 'list';
   if (!['list', 'set', 'clear'].includes(sub)) fail(SPEND_USAGE, 2);
+  if (sub !== 'set' && (flags.entry !== undefined || flags.since !== undefined || flags.until !== undefined)) fail(SPEND_USAGE, 2);
   const [{ configExists }, admin] = await Promise.all([import('./config.js'), import('./spend-admin.js')]);
   if (!configExists()) fail(`no config at ${rel(configPath())} — run \`keysmith init\`, or \`keysmith add <profile>\``);
   const file = configPath();
@@ -2325,7 +2326,6 @@ async function cmdSpend(flags) {
   }
   const source = flags._[1];
   if (!source || flags._.length !== (sub === 'set' ? 3 : 2)) fail(SPEND_USAGE, 2);
-  if (sub !== 'set' && flags.entry !== undefined) fail(SPEND_USAGE, 2);
   let change;
   let rowsOf = null;
   try {

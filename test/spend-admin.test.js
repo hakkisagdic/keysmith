@@ -258,6 +258,30 @@ test('--entry top changes the flat cap even when the nested one binds', async ()
   assert.match(res.stdout, /; it still binds/);
 });
 
+test('without --entry it changes the flat cap when the flat one has less room', async () => {
+  write(baseDoc({ adapters: { other: 500 }, other: 40 }));
+  const res = await cli('spend', 'set', 'other', '5');
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(read().limits.spend.other, 5, 'the flat cap had less room, so it is the one changed');
+  assert.equal(read().limits.spend.adapters.other, 500, 'the nested cap is untouched');
+  assert.match(res.stdout, /other: monthly cap 5\.00 USD \(was 40\.00\)/);
+  assert.match(res.stdout, /changed limits\.spend\.other/);
+  assert.match(res.stdout, /limits\.spend\.adapters\.other allows 500\.00 more USD/);
+  assert.match(res.stdout, /; it no longer binds/);
+  assert.doesNotMatch(res.stderr, /keysmith_promo_tavan/, 'the promo note is only for the adapters entry');
+});
+
+test('--entry, --since and --until are refused on list and clear', async () => {
+  write(baseDoc({ adapters: { other: 5 } }));
+  const before = fs.readFileSync(cfgFile);
+  for (const args of [['spend', 'list', '--entry', 'top'], ['spend', 'clear', 'other', '--since', '2027-01-01', '--until', '2027-02-01']]) {
+    const res = await cli(...args);
+    assert.equal(res.status, 2, `${args.join(' ')}: ${res.stderr}`);
+    assert.match(res.stderr, /usage: keysmith spend list/);
+  }
+  assert.deepEqual(fs.readFileSync(cfgFile), before);
+});
+
 test('when a cap\'s spend cannot be read, set asks for --entry and exits 2; --entry then changes it', async () => {
   write(baseDoc({ adapters: { other: 100 }, other: 200 }));
   fs.writeFileSync(path.join(dataDir, 'usage.jsonl'), 'this is not json\n', { mode: 0o600 });
