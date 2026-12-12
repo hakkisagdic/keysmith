@@ -199,16 +199,132 @@ test('K4: a source lowered under this month\'s spend is refused with 429, Retry-
   }
 });
 
-test('a source with two caps: set and clear exit 2, name both places and leave the file as it was', async () => {
+test('a source with two caps: set changes the binding one; clear still names both places and leaves the file', async () => {
   write(baseDoc({ adapters: { other: 5 }, other: 10 }));
+  const res = await cli('spend', 'set', 'other', '100');
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(read().limits.spend.adapters.other, 100, 'the nested cap had less room, so it is the one changed');
+  assert.equal(read().limits.spend.other, 10, 'the flat cap is untouched');
+  assert.match(res.stdout, /changed limits\.spend\.adapters\.other/);
+  assert.match(res.stdout, /limits\.spend\.other allows 10\.00 more USD/);
+  assert.match(res.stdout, /; it still binds/);
+
   const before = fs.readFileSync(cfgFile);
-  for (const args of [['spend', 'set', 'other', '100'], ['spend', 'clear', 'other']]) {
-    const res = await cli(...args);
-    assert.equal(res.status, 2, res.stderr);
-    assert.match(res.stderr, /other has 2 spend caps in the config \(limits\.spend\.adapters\.other, limits\.spend\.other\)/);
-    assert.deepEqual(fs.readFileSync(cfgFile), before);
-  }
+  const clear = await cli('spend', 'clear', 'other');
+  assert.equal(clear.status, 2, clear.stderr);
+  assert.match(clear.stderr, /other has 2 spend caps in the config \(limits\.spend\.adapters\.other, limits\.spend\.other\)/);
+  assert.deepEqual(fs.readFileSync(cfgFile), before);
+});
+
+test('two entries, one windowed: set changes the binding cap, keeps its window, and reports the other', async () => {
+  const now = new Date();
+  const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1)).toISOString().slice(0, 10);
+  const until = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 2, 1)).toISOString().slice(0, 10);
+  write(baseDoc({ adapters: { other: { usd: 100, since, until } }, other: 200 }));
+  fs.writeFileSync(
+    path.join(dataDir, 'usage.jsonl'),
+    `${JSON.stringify({ ts: now.toISOString(), adapter: 'other', kind: 'http', model: 'other/m1', status: 'ok', ms: 1, cost: { usd: 95, basis: 'metered' } })}\n`,
+    { mode: 0o600 },
+  );
+  const res = await cli('spend', 'set', 'other', '30');
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(read().limits.spend.adapters.other, { usd: 30, since, until }, 'the binding nested cap changed and kept its window');
+  assert.equal(read().limits.spend.other, 200, 'the other cap is untouched');
+  assert.match(res.stdout, /other: window cap 30\.00 USD \(since .* until .*\) \(was 100\.00\)/);
+  assert.match(res.stdout, /changed limits\.spend\.adapters\.other/);
+  assert.match(res.stdout, /limits\.spend\.other allows 105\.00 more USD/);
+  assert.match(res.stdout, /; it no longer binds/);
+  assert.match(res.stderr, /limits\.spend\.adapters\.other is rewritten by machine-admin's keysmith_promo_tavan\.py/);
+  assert.equal(backups().length, 1);
+});
+
+test('--entry top changes the flat cap even when the nested one binds', async () => {
+  const now = new Date();
+  const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1)).toISOString().slice(0, 10);
+  const until = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 2, 1)).toISOString().slice(0, 10);
+  write(baseDoc({ adapters: { other: { usd: 100, since, until } }, other: 200 }));
+  fs.writeFileSync(
+    path.join(dataDir, 'usage.jsonl'),
+    `${JSON.stringify({ ts: now.toISOString(), adapter: 'other', kind: 'http', model: 'other/m1', status: 'ok', ms: 1, cost: { usd: 95, basis: 'metered' } })}\n`,
+    { mode: 0o600 },
+  );
+  const res = await cli('spend', 'set', 'other', '300', '--entry', 'top');
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(read().limits.spend.other, 300);
+  assert.deepEqual(read().limits.spend.adapters.other, { usd: 100, since, until }, 'the nested cap is untouched');
+  assert.match(res.stdout, /other: monthly cap 300\.00 USD \(was 200\.00\)/);
+  assert.match(res.stdout, /changed limits\.spend\.other/);
+  assert.match(res.stdout, /limits\.spend\.adapters\.other allows 5\.00 more USD/);
+  assert.match(res.stdout, /; it still binds/);
+});
+
+test('when a cap\'s spend cannot be read, set asks for --entry and exits 2; --entry then changes it', async () => {
+  write(baseDoc({ adapters: { other: 100 }, other: 200 }));
+  fs.writeFileSync(path.join(dataDir, 'usage.jsonl'), 'this is not json\n', { mode: 0o600 });
+  const before = fs.readFileSync(cfgFile);
+  const res = await cli('spend', 'set', 'other', '50');
+  assert.equal(res.status, 2, res.stderr);
+  assert.match(res.stderr, /could not be read/);
+  assert.match(res.stderr, /--entry adapters\|top/);
+  assert.deepEqual(fs.readFileSync(cfgFile), before);
   assert.equal(backups().length, 0);
+
+  const forced = await cli('spend', 'set', 'other', '50', '--entry', 'adapters');
+  assert.equal(forced.status, 0, forced.stderr);
+  assert.equal(read().limits.spend.adapters.other, 50);
+  assert.equal(read().limits.spend.other, 200);
+  assert.match(forced.stdout, /limits\.spend\.other: its spend could not be read/);
+});
+
+test('--since/--until replace the window; without them it stays; one alone is refused', async () => {
+  write(baseDoc({ adapters: { other: { usd: 2, since: '2026-12-01', until: '2026-12-20' } } }));
+  const kept = await cli('spend', 'set', 'other', '6');
+  assert.equal(kept.status, 0, kept.stderr);
+  assert.deepEqual(read().limits.spend.adapters.other, { usd: 6, since: '2026-12-01', until: '2026-12-20' });
+
+  const moved = await cli('spend', 'set', 'other', '7', '--since', '2027-01-01', '--until', '2027-02-01');
+  assert.equal(moved.status, 0, moved.stderr);
+  assert.deepEqual(read().limits.spend.adapters.other, { usd: 7, since: '2027-01-01', until: '2027-02-01' });
+
+  const before = fs.readFileSync(cfgFile);
+  const one = await cli('spend', 'set', 'other', '9', '--since', '2027-01-01');
+  assert.equal(one.status, 2, one.stderr);
+  assert.match(one.stderr, /--since and --until go together/);
+  assert.deepEqual(fs.readFileSync(cfgFile), before);
+
+  const bad = await cli('spend', 'set', 'other', '9', '--since', '2027-02-01', '--until', '2027-01-01');
+  assert.equal(bad.status, 2, bad.stderr);
+  assert.deepEqual(fs.readFileSync(cfgFile), before);
+
+  write(baseDoc({ other: 5 }));
+  const plain = await cli('spend', 'set', 'other', '8', '--since', '2027-01-01', '--until', '2027-02-01');
+  assert.equal(plain.status, 0, plain.stderr);
+  assert.deepEqual(read().limits.spend.other, { usd: 8, since: '2027-01-01', until: '2027-02-01' });
+});
+
+test('a two-entry set takes a dated backup and signals a running gateway', async () => {
+  const { spawn } = await import('node:child_process');
+  write(baseDoc({ adapters: { other: 5 }, other: 10 }));
+  // `ps` (the CLI asks it whether the pid is a keysmith serve process) is faked here: the sandbox forbids the real one.
+  const fakeBin = path.join(dir, 'bin');
+  fs.mkdirSync(fakeBin);
+  fs.writeFileSync(path.join(fakeBin, 'ps'), '#!/usr/bin/env node\nprocess.stdout.write("node keysmith serve\\n");\n', { mode: 0o755 });
+  env = { ...env, PATH: `${fakeBin}:${process.env.PATH}` };
+  const child = spawn(process.execPath, ['-e', 'process.on("SIGHUP", () => process.stdout.write("HUP\\n")); setInterval(() => {}, 10000);'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  let hup = 0;
+  child.stdout.setEncoding('utf8').on('data', (d) => { hup += d.split('\n').filter((l) => l === 'HUP').length; });
+  await new Promise((r) => setTimeout(r, 60));
+  fs.writeFileSync(path.join(dataDir, 'keysmith.pid'), JSON.stringify({ pid: child.pid, port: 9, at: new Date().toISOString(), config: cfgFile }));
+  try {
+    const res = await cli('spend', 'set', 'other', '100');
+    assert.equal(res.status, 0, res.stderr);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.ok(hup >= 1, 'the running gateway got SIGHUP');
+    assert.equal(backups().length, 1, 'one dated config backup');
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((r) => child.on('close', r));
+  }
 });
 
 test('spend list marks a source that has two caps', async () => {

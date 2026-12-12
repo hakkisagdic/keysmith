@@ -1472,8 +1472,14 @@ kilo-gateway` removes it. The source is an adapter id from the config; an unknow
 negative amount or one that is not a number exits 2 and leaves the file as it was. A change makes
 a dated `config.json.bak-…` backup (0600) first, writes the file atomically and sends SIGHUP to
 the running gateway, which also picks the file up on the next request. A window on an existing cap
-is kept: `set` changes only its amount. A source whose cap is written in two places of `limits.spend`
-(for example `adapters.openai` and a flat `openai`) makes `set` and `clear` exit 2: reduce it to one by hand first. Lowering a cap to or under the month's spend prints a
+is kept: `set` changes only its amount, unless `--since` and `--until` (UTC days) are given, which
+replace it. A source whose cap is written in two places of `limits.spend` (for example
+`adapters.openai` and a flat `openai`) is not refused: `set` changes the binding one — the entry
+with the least room left now, its cap minus the spend inside its own window — and prints what the
+other entry still allows and whether it still binds; `--entry adapters|top` picks one instead.
+When the spend cannot be read, `set` asks for `--entry` rather than guessing. Writing
+`limits.spend.adapters.<id>` says that machine-admin's `keysmith_promo_tavan.py` rewrites it.
+`clear` still refuses such a source: reduce it to one by hand first. Lowering a cap to or under the month's spend prints a
 warning, because that source then stops at once (HTTP `429` `rate_limit_error` with `retry-after`,
 no model call). Each change appends one line `{ ts, kind: "spend.set" | "spend.clear", adapter,
 cost_usd }` (the new cap; `null` for `clear`) to `admin.jsonl` in the data directory, apart from

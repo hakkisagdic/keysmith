@@ -8,7 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { applyKeyChange, KeyAdminError } from './key-admin.js';
-import { parseSpendCaps } from './usage.js';
+import { parseSpendCaps, parseSpendWindow, roundUsd } from './usage.js';
 import { dataDir } from './paths.js';
 import { openPrivateLog } from './logfiles.js';
 
@@ -72,10 +72,33 @@ function locate(spend, source) {
   return found;
 }
 
+/** The `limits.spend` object holding only entry `e`, for a reader (`usage.spendSummary`). */
+export function spendCfgOf(e) {
+  const raw = Object.hasOwn(e, 'raw') ? e.raw : e.holder?.[e.key];
+  return e.shape === 'nested' ? { [e.via]: { [e.key]: raw } } : { [e.key]: raw };
+}
+
+/** What the reader (parseSpendCaps) makes of this one location: `{ cap, window? }`, or null when it ignores it. */
+function parsedAt(at, source) {
+  if (!at) return null;
+  return parseSpendCaps(spendCfgOf(at), { [source]: {} }).find((c) => c.kind === 'adapter' && c.target === source) ?? null;
+}
+
 /** True when the reader (parseSpendCaps) yields a cap for this one location. */
 function readsAsCap(at, source) {
-  const one = at.shape === 'nested' ? { [at.via]: { [at.key]: at.holder[at.key] } } : { [at.key]: at.holder[at.key] };
-  return parseSpendCaps(one, { [source]: {} }).some((c) => c.kind === 'adapter' && c.target === source);
+  return parsedAt(at, source) != null;
+}
+
+/** The real and ignored places of `source`'s cap. */
+function classify(spend, source) {
+  const all = locate(spend, source);
+  const real = all.filter((p) => readsAsCap(p, source));
+  const ignored = all.filter((p) => !real.includes(p));
+  return { all, real, ignored };
+}
+
+function ignoredWarnings(ignored) {
+  return ignored.map((p) => ({ stderr: true, message: `! ${p.path} is ignored by the gateway (not a valid cap): remove it by hand` }));
 }
 
 /**
@@ -83,14 +106,51 @@ function readsAsCap(at, source) {
  * since the gateway applies all of them. With none real, `at` is the first ignored entry (or null).
  */
 function locateOne(spend, source) {
-  const all = locate(spend, source);
-  const real = all.filter((p) => readsAsCap(p, source));
-  const ignored = all.filter((p) => !real.includes(p));
+  const { real, ignored } = classify(spend, source);
   if (real.length > 1) fail(`${source} has ${real.length} spend caps in the config (${real.map((p) => p.path).join(', ')}): keep one by hand first`);
   const at = real[0] ?? ignored[0] ?? null;
-  const rest = ignored.filter((p) => p !== at);
-  const warnings = rest.map((p) => ({ stderr: true, message: `! ${p.path} is ignored by the gateway (not a valid cap): remove it by hand` }));
-  return { at, warnings };
+  return { at, warnings: ignoredWarnings(ignored.filter((p) => p !== at)) };
+}
+
+/**
+ * Every real cap of `source`, in config order: `[{ path, shape, via, key, raw, cap, window? }]`. `raw` is the value
+ * as written, so a reader can be handed just this one entry (`spendCfgOf`).
+ */
+export function spendEntries(doc, source) {
+  const spend = doc?.limits?.spend;
+  if (!isObj(spend)) return [];
+  return classify(spend, source).real.map((p) => {
+    const c = parsedAt(p, source);
+    return { path: p.path, shape: p.shape, via: p.via ?? null, key: p.key, raw: p.holder[p.key], cap: c.cap, window: c.window ?? null };
+  });
+}
+
+const ENTRY_SHAPES = { adapters: 'nested', top: 'flat' };
+
+/**
+ * The entry `set` writes: the one `--entry` names (`adapters` = the nested holder, `top` = the flat key), or else the
+ * binding one — the least room left now (cap minus its own window's spend). Without a spend reading the binding one
+ * cannot be known, so `--entry` is asked for rather than guessed.
+ */
+function chooseEntry(real, source, { entry = null, spend = null } = {}) {
+  if (entry != null) {
+    const shape = ENTRY_SHAPES[entry];
+    if (!shape) fail(`--entry takes adapters or top, not "${entry}"`);
+    const label = entry === 'adapters' ? 'limits.spend.adapters' : 'a top-level limits.spend';
+    const matches = real.filter((p) => p.shape === shape);
+    if (!matches.length) fail(`${source} has ${label} entry (found ${real.map((p) => p.path).join(', ') || 'none'})`);
+    if (matches.length > 1) fail(`${source} has ${matches.length} ${entry} spend caps (${matches.map((p) => p.path).join(', ')}): keep one by hand first`);
+    return matches[0];
+  }
+  if (real.length <= 1) return real[0] ?? null;
+  if (!(spend instanceof Map)) fail(`${source} has ${real.length} spend caps in the config (${real.map((p) => p.path).join(', ')}): choose one with --entry adapters|top`);
+  const rooms = real.map((p) => {
+    const s = spend.get(p.path);
+    if (!s || s.spent == null) fail(`the spend of ${p.path} could not be read${s?.error ? ` (${s.error})` : ''}: pass --entry adapters|top to choose which cap to change`);
+    return { at: p, room: parsedAt(p, source).cap - s.spent };
+  });
+  rooms.sort((a, b) => a.room - b.room || (a.at.path < b.at.path ? -1 : a.at.path > b.at.path ? 1 : 0));
+  return rooms[0].at;
 }
 
 /** The adapter caps of `doc`: `[{ source, usd, window? }]`. */
@@ -105,25 +165,74 @@ export function capOf(doc, source) {
   return listSpend(doc).find((c) => c.source === source)?.usd ?? null;
 }
 
-/** Set `source`'s monthly cap to `usd` (a window, when it has one, is kept). */
-export function setSpend(doc, source, usd) {
+/**
+ * Set `source`'s cap to `usd`. A window it has is kept unless `since` and `until` (UTC days) are given. With several
+ * real caps the binding one is changed, or the one `--entry` (`adapters` | `top`) names; `spend` is a
+ * `Map<path, { spent, error? }>` from the caller, so the choice is not guessed when the log cannot be read.
+ */
+export function setSpend(doc, source, usd, { entry = null, spend = null, since, until } = {}) {
   checkSource(doc, source);
   const amount = parseUsd(usd);
+  const hasWindow = since !== undefined || until !== undefined;
+  let win = null;
+  if (hasWindow) {
+    if (since === undefined || until === undefined) fail('--since and --until go together: a window takes both UTC days (YYYY-MM-DD)');
+    win = parseSpendWindow(since, until);
+    if (win.invalid) fail(win.invalid);
+  }
   const next = working(doc);
-  const spend = next.limits.spend;
-  const was = capOf(doc, source);
-  const { at, warnings } = locateOne(spend, source);
+  const spendCfg = next.limits.spend;
+  const { real, ignored } = classify(spendCfg, source);
+  const warnings = ignoredWarnings(ignored);
+  const at = chooseEntry(real, source, { entry, spend }) ?? ignored[0] ?? null;
+  const was = parsedAt(at, source)?.cap ?? null;
   if (at) {
     const cur = at.holder[at.key];
-    at.holder[at.key] = isObj(cur) ? { ...cur, usd: amount } : amount;
-    if (isObj(cur)) for (const k of ['cap', 'limit']) delete at.holder[at.key][k];
+    if (isObj(cur) || win) {
+      const nextVal = isObj(cur) ? { ...cur } : {};
+      for (const k of ['cap', 'limit']) delete nextVal[k];
+      nextVal.usd = amount;
+      if (win) {
+        nextVal.since = win.since;
+        nextVal.until = win.until;
+      }
+      at.holder[at.key] = nextVal;
+    } else {
+      at.holder[at.key] = amount;
+    }
   } else {
-    if (spend.adapters == null) spend.adapters = {};
-    if (!isObj(spend.adapters)) fail('limits.spend.adapters in the config is not an object — fix it by hand first');
-    spend.adapters[source] = amount;
+    if (spendCfg.adapters == null) spendCfg.adapters = {};
+    if (!isObj(spendCfg.adapters)) fail('limits.spend.adapters in the config is not an object — fix it by hand first');
+    spendCfg.adapters[source] = win ? { usd: amount, since: win.since, until: win.until } : amount;
   }
+  const changed = at ? { path: at.path, shape: at.shape, via: at.via ?? null } : { path: `limits.spend.adapters.${source}`, shape: 'nested', via: 'adapters' };
+  if (real.length > 1 && changed.path.startsWith('limits.spend.adapters.')) {
+    warnings.push({ stderr: true, message: `! ${changed.path} is rewritten by machine-admin's keysmith_promo_tavan.py: a change here may be replaced by the next promo sync` });
+  }
+  const after = at ? parsedAt(at, source) : null;
+  const window = after?.window
+    ? after.window.invalid
+      ? { invalid: after.window.invalid }
+      : { since: after.window.since, until: after.window.until }
+    : win
+      ? { since: win.since, until: win.until }
+      : null;
+  const others = real.filter((p) => p !== at).map((p) => {
+    const c = parsedAt(p, source);
+    const s = spend instanceof Map ? spend.get(p.path) : null;
+    const spent = s && s.spent != null ? s.spent : null;
+    return {
+      path: p.path,
+      shape: p.shape,
+      via: p.via ?? null,
+      cap: c?.cap ?? null,
+      spent,
+      room: spent == null || c == null ? null : roundUsd(Math.max(0, c.cap - spent)),
+      error: s?.error ?? null,
+    };
+  });
   if (amount === 0) warnings.push({ stderr: true, message: `! cap 0: every metered request to ${source} is refused (429) until the cap is raised or cleared` });
-  return { doc: next, result: { source, usd: amount, was }, warnings };
+  return { doc: next, result: { source, usd: amount, was, path: changed.path, entry: { shape: changed.shape, via: changed.via }, window, others }, warnings };
 }
 
 /** Remove `source`'s cap. No cap there: the document comes back unchanged and `result.removed` is false. */

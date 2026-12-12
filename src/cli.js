@@ -86,8 +86,10 @@ function helpText() {
                                      auth.keys changes (add, scope, caps, revoke) reload automatically on the next request
                                      (and send SIGHUP); no gateway restart is needed
   keysmith spend list|set <source> <usd>|clear <source>
-                                     the monthly metered USD cap of a source (limits.spend): a dated config backup first,
-                                     0600, SIGHUP to the running gateway; an unknown source or a bad amount exits 2
+                                     the metered USD cap of a source (limits.spend): a dated config backup first,
+                                     0600, SIGHUP to the running gateway; an unknown source or a bad amount exits 2.
+                                     With two caps set changes the binding one (or --entry adapters|top);
+                                     --since/--until replace its window
   keysmith scrub-logs [file…]        redact keys left in the logs, their rotated copies and any file named; counts only
   keysmith mcp [--register]          stdio MCP server; --register adds keysmith to installed MCP clients
 
@@ -2287,9 +2289,11 @@ async function cmdUsage(flags) {
 
 const SPEND_USAGE = [
   'usage: keysmith spend list',
-  '       keysmith spend set <source> <usd>',
+  '       keysmith spend set <source> <usd> [--entry adapters|top] [--since YYYY-MM-DD --until YYYY-MM-DD]',
   '       keysmith spend clear <source>',
-  '  source: an adapter id from the config; usd: the monthly metered cap, 0 or more',
+  '  source: an adapter id from the config; usd: the metered cap, 0 or more',
+  '  --entry: which cap to write when the source has two; by default the binding one (least room left)',
+  '  --since/--until: replace the cap\'s window; without them an existing window is kept',
 ].join('\n');
 
 /** `keysmith spend list|set|clear`: the monthly USD cap of a source, written the way `key` writes (backup, lock, atomic, SIGHUP). */
@@ -2321,11 +2325,29 @@ async function cmdSpend(flags) {
   }
   const source = flags._[1];
   if (!source || flags._.length !== (sub === 'set' ? 3 : 2)) fail(SPEND_USAGE, 2);
+  if (sub !== 'set' && flags.entry !== undefined) fail(SPEND_USAGE, 2);
   let change;
+  let rowsOf = null;
   try {
-    if (sub === 'set') admin.parseUsd(flags._[2]);
-    else if (!admin.clearSpend(JSON.parse(fs.readFileSync(file, 'utf8')), source).result.removed) return out(`${source} has no spend cap — nothing changed`);
-    change = admin.applySpendChange(file, (doc) => (sub === 'set' ? admin.setSpend(doc, source, flags._[2]) : admin.clearSpend(doc, source)));
+    if (sub === 'set') {
+      admin.parseUsd(flags._[2]);
+      const { UsageLog } = await import('./usage.js');
+      rowsOf = (doc) => {
+        const usage = new UsageLog(undefined, { pricing: doc?.pricing });
+        const rows = new Map();
+        for (const e of admin.spendEntries(doc, source)) {
+          const row = usage.spendSummary(admin.spendCfgOf(e), { adapters: doc?.adapters }).find((r) => r.kind === 'adapter' && r.target === source);
+          rows.set(e.path, row ?? null);
+        }
+        return rows;
+      };
+    } else if (!admin.clearSpend(JSON.parse(fs.readFileSync(file, 'utf8')), source).result.removed) return out(`${source} has no spend cap — nothing changed`);
+    change = admin.applySpendChange(file, (doc) => {
+      if (sub !== 'set') return admin.clearSpend(doc, source);
+      const spend = new Map();
+      for (const [path, row] of rowsOf(doc)) spend.set(path, { spent: row?.spent ?? null, error: row?.error ?? null });
+      return admin.setSpend(doc, source, flags._[2], { entry: flags.entry, spend, since: flags.since, until: flags.until });
+    });
   } catch (e) {
     return bad(e);
   }
@@ -2333,16 +2355,23 @@ async function cmdSpend(flags) {
   for (const w of warnings) warn(w.message);
   if (change.backup) out(`  backup ${rel(change.backup)}`);
   if (sub === 'set') {
-    const { UsageLog } = await import('./usage.js');
-    const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
-    const row = new UsageLog(undefined, { pricing: doc?.pricing }).spendSummary(doc?.limits?.spend, { adapters: doc?.adapters }).find((s) => s.kind === 'adapter' && s.target === source);
-    const win = row?.window;
+    const row = rowsOf(change.doc).get(result.path) ?? null;
+    const win = result.window;
     const label = !win
       ? `monthly cap ${result.usd.toFixed(2)} USD`
       : win.invalid
         ? `window cap ${result.usd.toFixed(2)} USD (invalid window)`
         : `window cap ${result.usd.toFixed(2)} USD (since ${win.since} until ${win.until})`;
-    out(`${source}: ${label}${result.was != null ? ` (was ${result.was.toFixed(2)})` : ''}`);
+    out(`${source}: ${label}${result.was != null ? ` (was ${result.was.toFixed(2)})` : ''}${result.others.length ? ` — changed ${result.path}` : ''}`);
+    const changedRoom = row?.spent != null ? row.remaining : null;
+    for (const o of result.others) {
+      if (o.room == null) {
+        out(`  ${o.path}: its spend could not be read${o.error ? ` (${o.error})` : ''}: the entry still applies, binding unknown`);
+        continue;
+      }
+      const binds = changedRoom == null ? null : o.room <= changedRoom;
+      out(`  ${o.path} allows ${o.room.toFixed(2)} more USD (cap ${o.cap.toFixed(2)}, spent ${o.spent.toFixed(2)})${binds == null ? '; binding unknown' : binds ? '; it still binds' : '; it no longer binds'}`);
+    }
     if (row?.windowStatus === 'invalid') warn(`! the window of this cap is not valid (${row.error}): the gateway refuses metered requests to ${source} until it is fixed`);
     else if (row?.error) warn(`! the usage log for this ${row.windowStatus ? 'window' : 'month'} could not be read: the gateway refuses metered requests to ${source} until it can be read`);
     else if (row?.windowStatus ? row.windowStatus === 'spent' : row?.exceeded) warn(`! ${source} has already spent ${Number(row.spent).toFixed(2)} USD ${row.windowStatus ? 'in this window' : 'this month'}, at or over the new cap: this source stops at once (429 rate_limit_error)`);
