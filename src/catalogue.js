@@ -133,7 +133,7 @@ export class CatalogueLimiter {
       const used = this._monthTokens(adapterId, s, t);
       if (used >= tpm) {
         const reset = Date.parse(nextMonthStartUtc(utcMonth(t)));
-        return { ok: false, retryAfter: Math.max(1, Math.ceil((reset - t) / 1000)), why: `${tpm} tokens per month` };
+        return { ok: false, retryAfter: Math.max(1, Math.ceil((reset - t) / 1000)), why: 'tokens per month', limit: `${tpm} tokens/month` };
       }
     }
     s.minute.push(t);

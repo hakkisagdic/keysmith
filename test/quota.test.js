@@ -19,7 +19,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Gateway } from '../src/gateway.js';
 import { createServer, errorBody, finalRefusal } from '../src/server.js';
-import { catalogueLimitError } from '../src/catalogue.js';
+import { CatalogueLimiter, catalogueLimitError } from '../src/catalogue.js';
 import { LlmError } from '../src/util.js';
 import { UsageLog } from '../src/usage.js';
 import { fingerprint, redactKey } from '../src/redact.js';
@@ -556,11 +556,12 @@ test("a source's per-minute limit keeps its 429 and short retry-after; so does a
 
 test('finalRefusal: only a daily cap or a local limit past fastRefusalSeconds changes; a reset days away gives its date', () => {
   const t = at(2026, 12, 11, 22, 0, 0);
-  const local = catalogueLimitError('tr', { retryAfter: 3 * 86400 + 7200, why: '9 tokens per month' });
+  const local = catalogueLimitError('tr', { retryAfter: 3 * 86400 + 7200, why: 'tokens per month', limit: '9 tokens/month' });
   const out = finalRefusal(local, { fastRefusalSeconds: 300, now: t });
   assert.equal(out.status, 402);
   assert.equal(out.retryAfter, undefined);
-  assert.equal(out.message, 'tr: local limit reached (9 tokens per month); resets at 2026-12-15 00:00 local');
+  assert.equal(out.message, 'tr: local limit reached (tokens per month); resets at 2026-12-15 00:00 local');
+  assert.equal(out.limitHeader, '9 tokens/month');
   assert.equal(local.status, 429, 'the adapter error itself stays a 429 (alias fallthrough reads it)');
   assert.equal(finalRefusal(catalogueLimitError('tr', { retryAfter: 299, why: 'x' }), { fastRefusalSeconds: 300, now: t }).status, 429);
   const upstream429 = new LlmError('upstream says wait', { status: 429 });
@@ -600,6 +601,27 @@ function dailyRefusal(kind, n, now, retryAfter = 43200) {
 }
 
 const bodyOf = (e) => JSON.stringify(errorBody(e.message, e.type, e.status, e.provider ?? null, null, null));
+
+test("a source's day and month limits, refused by the real limiter, keep their number out of the body (FAB-4781)", () => {
+  const now = at(2026, 12, 11, 12, 0, 0);
+  for (const n of LIMIT_VALUES) {
+    for (const [field, unit] of [['requestsPerDay', 'requests/day'], ['tokensPerDay', 'tokens/day'], ['tokensPerMonth', 'tokens/month']]) {
+      const limiter = new CatalogueLimiter({
+        catalogue: { get: () => new Map([['tr1', { limits: { [field]: n } }]]) },
+        now: () => now, seedMonthTokens: () => (field === 'tokensPerMonth' ? n : 0), seedDayTokens: () => (field === 'tokensPerDay' ? n : 0),
+      });
+      if (field === 'requestsPerDay') { assert.equal(limiter.admit('tr1').ok, true); limiter.state.get('tr1').dayCount = n; }
+      const d = limiter.admit('tr1');
+      assert.equal(d.ok, false, `${field} ${n}`);
+      const out = finalRefusal(catalogueLimitError('tr1', d), { now });
+      const body = bodyOf(out);
+      assert.equal(out.status, 402, `${field} ${n}: ${body}`);
+      assert.equal(out.limitHeader, `${n} ${unit}`, `${field} ${n}`);
+      assert.ok(!body.includes(String(n)), `${field} ${n}: the cap number is in the body: ${body}`);
+      assert.equal(opencodeRetries(402, body), false, `${field} ${n}: the body must not look retryable: ${body}`);
+    }
+  }
+});
 
 test('no daily-limit body carries the cap number, for every cap value and every refusal path; the number rides in x-keysmith-limit', () => {
   const now = at(2026, 12, 11, 12, 0, 0);

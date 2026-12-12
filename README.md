@@ -1587,9 +1587,9 @@ are ignored. Over a limit nothing is sent upstream. The adapter's refusal is a `
 moves on to its next leg. What the client gets: a wait up to `limits.fastRefusalSeconds`
 (default 300 s, a per-minute limit) stays that `429`; a longer one (a day or month limit) is a
 **402** (`quota_exceeded_error`) with no `retry-after`, which no client retries, and the text
-`<adapter>: local limit reached (requests per day | tokens per day); resets at 00:00 local`
+`<adapter>: local limit reached (requests per day | tokens per day | tokens per month); resets at 00:00 local`
 (a date before the time when the reset is more than a day away), and the cap's number in
-`x-keysmith-limit` (`5000 requests/day`, `429000 tokens/day`), never in the body. The same applies
+`x-keysmith-limit` (`5000 requests/day`, `429000 tokens/day`, `9000000 tokens/month`), never in the body. The same applies
 when every leg of an alias is refused. After
 an upstream `429` the adapter cools down for that response's `retry-after`, or 60 s without
 one, and requests in that time get a local `429`. Counters live in memory (the month's tokens
