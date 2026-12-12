@@ -173,12 +173,12 @@ test('an opencode-like client ends at once with a clear error at a daily cap and
 
   // (a) the key's daily cap
   await assertEndsAtOnce(t, startClient(dir, ks.base, CAPPED, 'up/m'), ks.requests,
-    /this key's daily cap of 0 requests is used up for today; it resets at local midnight, in 6 h/, '(a) daily cap');
+    /this key's daily cap on requests is used up for today; it resets at local midnight, in 6 h/, '(a) daily cap');
 
   // (b) the source's local day limit, on a model pinned to that source
   ks.requests.length = 0;
   await assertEndsAtOnce(t, startClient(dir, ks.base, FREE, 'tr1/m'), ks.requests,
-    /tr1: local limit reached \(1 requests per day\); resets at 00:00 local/, '(b) local limit');
+    /tr1: local limit reached \(requests per day\); resets at 00:00 local/, '(b) local limit');
 
   // (c) the answer before this item: 429 with a retry-after of an hour
   let oldHits = 0;

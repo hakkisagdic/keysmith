@@ -1010,7 +1010,7 @@ test('daily cap and limits.spend: DailyQuota seeds across monthly files at local
     });
     assert.equal(req3.status, 402);
     const err3 = await req3.json();
-    assert.match(err3.error.message, /daily cap of 2 requests is used up/);
+    assert.match(err3.error.message, /daily cap on requests is used up/);
 
     // Verify the usage log holds 3 lines: 1 ok, 1 spend-cap refusal, 1 daily-cap refusal, each with its own reason
     const lines = uLog.readAll();
@@ -1019,7 +1019,7 @@ test('daily cap and limits.spend: DailyQuota seeds across monthly files at local
     assert.equal(lines[1].status, 'error');
     assert.match(lines[1].error, /spend cap reached for adapter "claude-api"/);
     assert.equal(lines[2].status, 'limited');
-    assert.match(lines[2].error, /daily cap of 2 requests is used up/);
+    assert.match(lines[2].error, /daily cap on requests is used up/);
 
     // Verify GET /v1/keysmith/usage includes both `spend` and `daily`
     const usageResp = await (await fetch(`${base}/v1/keysmith/usage`, { headers: authOwner })).json();
