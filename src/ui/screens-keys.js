@@ -94,6 +94,11 @@ export function createKeyWriter(ctx) {
     if (fp === selfFp) throw new KeyAdminError(`bu oturumun kendi anahtarı ${what}`);
     if (target?.admin) {
       const live = activeAdmins(doc);
+      // From the panel this branch is defence in depth, not a reachable last-admin check:
+      // requireActiveSelf (above) has already refused a request whose own key is not an active
+      // admin, so the actor is another active admin and the target cannot be the only one. Kept
+      // so a future caller that applies a change without a session still cannot drop the last
+      // admin (FAB-3958).
       if (live.length === 1 && live[0].fp === fp) throw new KeyAdminError(`son etkin yönetici anahtarı ${what}`);
     }
   }

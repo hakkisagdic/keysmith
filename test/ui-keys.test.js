@@ -5,8 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { startPanel } from './ui-helpers.js';
-import { loadConfig, saveConfig } from '../src/config.js';
-import { revokeKey } from '../src/key-admin.js';
+import { applyKeyChange, revokeKey } from '../src/key-admin.js';
 
 const ADMIN = 'ks_admin_test_key_0001';
 const ADMIN2 = 'ks_admin_test_key_0002';
@@ -83,9 +82,8 @@ test('K4: a panel revoke and `key revoke` leave an identical auth.keys', async (
   fs.writeFileSync(cliFile, JSON.stringify(doc, null, 2), { mode: 0o600 });
   const fp = 'aaaaaaaa';
   assert.equal((await p.post('/ui/api/keys/revoke', { fp, confirm: true, confirmFp: fp })).status, 200);
-  // What src/cli.js does for `keysmith key revoke fp:…` (without signalling a gateway).
-  const cfg = loadConfig({ path: cliFile, mint: false });
-  saveConfig(revokeKey(cfg, fp).doc);
+  // What src/cli.js does for `keysmith key revoke fp:…`: the panel's locked write (without signalling a gateway).
+  applyKeyChange(cliFile, (doc) => revokeKey(doc, fp), { backup: true });
   assert.deepEqual(p.disk().auth.keys, JSON.parse(fs.readFileSync(cliFile, 'utf8')).auth.keys);
   assert.equal(p.disk().auth.keys.length, 2);
 });
@@ -347,7 +345,7 @@ test('S2: a past expiry cannot take the last admin; a revoked admin cannot expir
   assert.equal((await p.post('/ui/api/keys/scope', { fp: plain, expires: '2000-01-01' })).status, 200);
 });
 
-test('S2b: guardAdmin checks the disk document so a past expiry cannot take the last active admin', async (t) => {
+test('S2b: requireActiveSelf refuses a session key revoked on disk while its request is in flight, and the file stays', async (t) => {
   const doc = base();
   doc.auth.keys.push({ key: ADMIN2, label: 'yonetici2', admin: true });
   const p = await panel(t, doc);
@@ -357,12 +355,14 @@ test('S2b: guardAdmin checks the disk document so a past expiry cannot take the 
   const second = await p.login(ADMIN2);
   const csrf2 = (await p.req('GET', '/ui/api/session', { headers: { cookie: second.cookie } })).json().csrf;
   let before;
-  // Simulate an external CLI revoke of B while B's request body is in flight so sessionOf still sees B while applyKeyChange reads A as the sole active admin.
+  // An external writer revokes B on disk while B's request body is in flight: the session was
+  // checked when it logged in, so B is still the session here. applyKeyChange then reads the
+  // document without B, and requireActiveSelf refuses the write because B is no longer an active
+  // admin. The document on disk is not rewritten.
   const r = await slowWrite(p, '/ui/api/keys/scope', { fp: a, expires: '2000-01-01' }, () => {
     fs.writeFileSync(p.file, JSON.stringify(revokeKey(p.disk(), b).doc, null, 2));
     before = fs.readFileSync(p.file, 'utf8');
   }, second.cookie, csrf2);
-  // B's own key is gone on disk, so the locked-document check refuses B before guardAdmin is reached.
   assert.equal(r.status, 401);
   assert.equal(fs.readFileSync(p.file, 'utf8'), before);
 });

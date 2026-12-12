@@ -2370,6 +2370,11 @@ const KEY_USAGE = [
   '  comma-separated, or the flag repeated. Quote a glob, or the shell expands it.',
 ].join('\n');
 
+/** `key revoke` found nothing under the lock: say so and write nothing. */
+class NoKeyMatch extends Error {}
+/** A `--out` file could not be written; the config write has not happened. */
+class KeyFileError extends Error {}
+
 async function cmdKey(flags) {
   const sub = flags._[0] || 'list';
   // Key subcommands never auto-mint a hidden unscoped key when auth.keys is empty (L5).
@@ -2389,14 +2394,28 @@ async function cmdKey(flags) {
     const m = String(flags._[1] ?? '').match(/^(?:fp:)?([0-9a-fA-F]{8})$/);
     if (!m) fail('usage: keysmith key revoke fp:<8 hex>\n  the fingerprint `keysmith key list` prints next to each key; the key itself is never taken on the command line');
     const fp = m[1].toLowerCase();
-    const [{ saveConfig }, { revokeKey }, { entryFp, keyOf }] = await Promise.all([
-      import('./config.js'),
+    const [{ applyKeyChange, revokeKey, KeyAdminError }, { entryFp, keyOf }] = await Promise.all([
       import('./key-admin.js'),
       import('./keys.js'),
     ]);
-    const { doc: next, result: { removed: revoked } } = revokeKey(cfg, fp);
-    if (!revoked.length) return out(`no key matched fp:${fp} — this would have removed nothing`);
-    saveConfig(next);
+    const file = cfg._path || configPath();
+    let result;
+    try {
+      // Under the panel's lock, on the document read there: a revoke that arrives while the
+      // panel is writing waits, then removes the key from the document the panel just wrote.
+      result = applyKeyChange(file, (doc) => {
+        const r = revokeKey(doc, fp);
+        if (!r.result.removed.length) throw new NoKeyMatch();
+        return r;
+      }, { backup: true });
+    } catch (e) {
+      if (e instanceof NoKeyMatch) return out(`no key matched fp:${fp} — this would have removed nothing`);
+      if (e instanceof KeyAdminError) return fail(e.message);
+      if (e?.code) return fail(`could not write ${rel(file)} (${e.code}) — no key was revoked`);
+      throw e;
+    }
+    const next = result.doc;
+    const revoked = result.result.removed;
     const signalled = await signalRunningGateway();
     const dispRevoked = (x) => (keyOf(x) ? redactKey(keyOf(x)) : `fp:${entryFp(x)} [hashed]`);
     out(`revoked ${revoked.length} key(s): ${revoked.map((x) => `${dispRevoked(x)}${x?.label ? ` (${x.label})` : ''}`).join(', ')}; ${next.auth.keys.length} left`);
@@ -2449,7 +2468,8 @@ async function keyAdd(cfg, flags) {
   if (flags.noUsdPerMonth) fail('--no-usd-per-month is for `keysmith key scope` — a new key has no monthly budget unless --usd-per-month N is given');
   const label = flags._[1] ?? flags.label;
   if (flags._.length > 2) fail(`key add takes one label, got ${flags._.length - 1} words — a list of patterns is comma-separated or a repeated flag: --allow agy,alias:argon\n${KEY_USAGE}`);
-  const [{ expand, saveConfig }, { addKey, KeyAdminError }, { authEnabled, expiresOf, usdPerMonthOf }] = await Promise.all([
+  if (flags.out === true || flags.out === '') fail('--out takes a file path, e.g. --out ~/.config/<agent>/keysmith.key');
+  const [{ expand }, { addKey, applyKeyChange, KeyAdminError }, { authEnabled, expiresOf, usdPerMonthOf }] = await Promise.all([
     import('./config.js'),
     import('./key-admin.js'),
     import('./keys.js'),
@@ -2465,31 +2485,33 @@ async function keyAdd(cfg, flags) {
   checkKeyLimitFlags(flags, { perMinute, parallel, usdPerMonth, expires });
   const disabled = flags.disable ? true : undefined;
   const useHash = !!flags.hash;
-  let added;
-  try {
-    added = addKey(cfg, { label, allow, deny, perDay, tokensPerDay, perMinute, parallel, usdPerMonth, expires, hash: useHash, disabled, admin: flags.admin ? true : undefined, allowUnknown: !!flags.allowUnknown, force: !!flags.force });
-  } catch (e) {
-    if (e instanceof KeyAdminError) return fail(e.message);
-    throw e;
-  }
-  for (const w of added.warnings) if (w.stderr) warn(w.message);
-  if (flags.out === true || flags.out === '') fail('--out takes a file path, e.g. --out ~/.config/<agent>/keysmith.key');
-  const { secret: key, entry } = added.result;
-  const next = added.doc;
-  // The file first: a key that could not be handed over is not added either.
   const outFile = flags.out ? path.resolve(expand(String(flags.out))) : null;
-  // `--force` has already truncated an existing file. Unlink would throw away the key
-  // that still works; restore() writes those bytes back (or removes a file this add created).
-  const restoreOut = outFile ? writeKeyFile(outFile, key, { force: !!flags.force }).restore : null;
-  registerSecrets([key]);
+  const file = cfg._path || configPath();
+  let added;
+  let restoreOut = null;
   try {
-    saveConfig(next);
+    // Under the panel's lock, on the document read there: the label and scope are checked
+    // against what is on disk now, and a panel write in flight cannot be overwritten.
+    added = applyKeyChange(file, (doc) => {
+      const a = addKey(doc, { label, allow, deny, perDay, tokensPerDay, perMinute, parallel, usdPerMonth, expires, hash: useHash, disabled, admin: flags.admin ? true : undefined, allowUnknown: !!flags.allowUnknown, force: !!flags.force });
+      // The file first: a key that could not be handed over is not added either. `--force` has
+      // already truncated an existing file; restore() puts those bytes back (or removes a file
+      // this add created) when the config write below fails.
+      if (outFile) restoreOut = writeKeyFile(outFile, a.result.secret, { force: !!flags.force }).restore;
+      return a;
+    }, { backup: true });
   } catch (e) {
     if (restoreOut) {
       try { restoreOut(); } catch { /* report the save error, not a second failure */ }
     }
+    if (e instanceof KeyFileError || e instanceof KeyAdminError) return fail(e.message);
+    if (e?.code) return fail(`could not write ${rel(file)} (${e.code}) — the key was not added`);
     throw e;
   }
+  const { secret: key } = added.result;
+  const next = added.doc;
+  for (const w of added.warnings) if (w.stderr) warn(w.message);
+  registerSecrets([key]);
   const signalled = await signalRunningGateway();
   showKeys([key], { reveal: flags.reveal, quiet: !!outFile, note: useHash ? 'shown once — only its SHA-256 keyHash is stored in config.json' : '' });
   if (added.result.describe) out(added.result.describe);
@@ -2513,18 +2535,10 @@ async function keyScope(cfg, flags) {
   const m = String(flags._[1] ?? '').match(/^(?:fp:)?([0-9a-fA-F]{8})$/);
   if (!m || flags._.length > 2) fail(`${KEY_USAGE}\n  the fingerprint is what \`keysmith key list\` prints; the key itself is never taken on the command line`);
   const fp = m[1].toLowerCase();
-  const [{ saveConfig }, { describeKey, findKey, KeyAdminError, scopeKey }, { authEnabled, expiresOf, parseKeys, usdPerMonthOf }] = await Promise.all([
-    import('./config.js'),
+  const [{ applyKeyChange, describeKey, findKey, KeyAdminError, scopeKey }, { authEnabled, expiresOf, parseKeys, usdPerMonthOf }] = await Promise.all([
     import('./key-admin.js'),
     import('./keys.js'),
   ]);
-  let cur;
-  try {
-    cur = cfg.auth.keys[findKey(cfg, fp)];
-  } catch (e) {
-    if (e instanceof KeyAdminError) return fail(e.message);
-    throw e;
-  }
   const allow = listFlag(flags, 'allow');
   const deny = listFlag(flags, 'deny');
   const label = flags.label;
@@ -2558,6 +2572,13 @@ async function keyScope(cfg, flags) {
     flags.disable ||
     flags.enable;
   if (!changing) {
+    let cur;
+    try {
+      cur = cfg.auth.keys[findKey(cfg, fp)];
+    } catch (e) {
+      if (e instanceof KeyAdminError) return fail(e.message);
+      throw e;
+    }
     const e = parseKeys([cur]).entries[0];
     let monthSpend;
     if (e?.usdPerMonth != null) {
@@ -2566,22 +2587,25 @@ async function keyScope(cfg, flags) {
     }
     return out(`fp:${fp}  ${e?.label || '-'}  ${e ? describeKey(e, monthSpend !== undefined ? { monthSpend } : undefined) : 'unreadable entry'}`);
   }
+  const file = cfg._path || configPath();
   let changed;
   try {
-    changed = scopeKey(cfg, fp, {
+    // Under the panel's lock, on the document read there: a scope narrows the key as it is on
+    // disk now, and a panel write in flight is not overwritten by a stale copy.
+    changed = applyKeyChange(file, (doc) => scopeKey(doc, fp, {
       label, noLabel: !!flags.noLabel, allow, deny, noAllow: !!flags.noAllow, noDeny: !!flags.noDeny, clear: !!flags.clear,
       perDay, noPerDay: !!flags.noPerDay, tokensPerDay, noTokensPerDay: !!flags.noTokensPerDay,
       perMinute, noPerMinute: !!flags.noPerMinute, parallel, noParallel: !!flags.noParallel,
       usdPerMonth, noUsdPerMonth: !!flags.noUsdPerMonth, expires, noExpires: !!flags.noExpires,
       disable: !!flags.disable, enable: !!flags.enable, allowUnknown: !!flags.allowUnknown, force: !!flags.force,
-    });
+    }), { backup: true });
   } catch (e) {
     if (e instanceof KeyAdminError) return fail(e.message);
+    if (e?.code) return fail(`could not write ${rel(file)} (${e.code}) — the scope was not changed`);
     throw e;
   }
   for (const w of changed.warnings) if (w.stderr) warn(w.message);
   const next = changed.doc;
-  saveConfig(next);
   const signalled = await signalRunningGateway();
   out(changed.result.describe);
   for (const line of changed.result.lines) out(line);
@@ -2820,7 +2844,7 @@ function writeKeyFile(file, key, { force = false } = {}) {
     try {
       prior = fs.readFileSync(file);
     } catch (e) {
-      if (e.code !== 'ENOENT') fail(`--out ${rel(file)}: ${e.code || 'cannot be written'} — no key was added`);
+      if (e.code !== 'ENOENT') throw new KeyFileError(`--out ${rel(file)}: ${e.code || 'cannot be written'} — no key was added`);
     }
   }
   const restore = () => {
@@ -2842,8 +2866,8 @@ function writeKeyFile(file, key, { force = false } = {}) {
   try {
     fd = fs.openSync(file, force ? 'w' : 'wx', 0o600);
   } catch (e) {
-    if (e.code === 'EEXIST') fail(`--out ${rel(file)} exists: not overwritten, and no key was added (--force replaces it)`);
-    fail(`--out ${rel(file)}: ${e.code || 'cannot be written'} — no key was added`);
+    if (e.code === 'EEXIST') throw new KeyFileError(`--out ${rel(file)} exists: not overwritten, and no key was added (--force replaces it)`);
+    throw new KeyFileError(`--out ${rel(file)}: ${e.code || 'cannot be written'} — no key was added`);
   }
   try {
     fs.fchmodSync(fd, 0o600);
@@ -2852,7 +2876,7 @@ function writeKeyFile(file, key, { force = false } = {}) {
     try { fs.closeSync(fd); } catch { /* the write error is the one to report */ }
     fd = null;
     try { restore(); } catch { /* still report the write error */ }
-    fail(`--out ${rel(file)}: ${e.code || 'cannot be written'} — no key was added`);
+    throw new KeyFileError(`--out ${rel(file)}: ${e.code || 'cannot be written'} — no key was added`);
   } finally {
     if (fd != null) fs.closeSync(fd);
   }

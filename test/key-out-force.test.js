@@ -3,7 +3,8 @@
  * the previous key file must still be there, byte for byte. A file this add created
  * (no --force, or --force and nothing was there) is removed. The key is never printed.
  *
- * A config directory at mode 0500 makes saveConfig fail. Root ignores that mode, so
+ * A config directory at mode 0500 makes the locked write fail (the config lock cannot even be
+ * created). Root ignores that mode, so
  * those tests are skipped when process.getuid() === 0. The key file lives in its own
  * temp directory: sealing the config directory must not make --out unwritable.
  */
