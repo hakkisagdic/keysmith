@@ -65,12 +65,65 @@ const FAST_REFUSAL_SECONDS = 300;
 const LONG_REFUSAL_STATUS = 402;
 const LONG_REFUSAL_TYPE = 'quota_exceeded_error';
 
+// opencode 1.19.5 (packages/opencode/src/session/retry.ts) retries any error whose body or
+// message matches one of these patterns, even when status is 402. Any identifier, reason, or
+// wait/reset string entering a 402 body is checked against them before leaving keysmith.
+const CLIENT_RETRYABLE_TEXT = [
+  /429|500|502|503|504|524/i,
+  /rate increased too quickly|rate limit|rate-limit|rate_limit|too many requests/i,
+  /overloaded|service unavailable|service_unavailable|service-unavailable|internal error|internal_error|internal server error|server error|server_error|server-error|provider returned error|provider_returned_error|provider-returned-error/i,
+  /terminated|fetch failed|failed to fetch|network[-_\s]error|upstream connect|connection error|connection refused|connection lost|socket connection was closed|socket hang up|reset before headers|getaddrinfo|enotfound|eai_again|econnrefused|econnreset|etimedout/i,
+  /^timeout$|\b(?:request|response|connection|network|stream|read) (?:timeout|timed out|time out)\b/i,
+  /try your request again|retry your request|resource exhausted|resource_exhausted/i,
+  /\btry again (?:later|in\b)|\b(?:currently|temporarily) at capacity\b/i,
+];
+
+export function matchesClientRetryText(text) {
+  const s = String(text ?? '');
+  return CLIENT_RETRYABLE_TEXT.some((p) => p.test(s));
+}
+
+function isSafe402Message(msg) {
+  return !matchesClientRetryText(msg) && !matchesClientRetryText(`keysmith: ${msg}`);
+}
+
 /** `00:00 local` for a reset within a day of `t`, else `2027-01-01 03:00 local`. */
 function localResetText(resetMs, t) {
+  if (!Number.isFinite(resetMs) || !Number.isFinite(t)) return 'the next window';
   const d = new Date(resetMs);
+  if (!Number.isFinite(d.getTime())) return 'the next window';
   const p = (n) => String(n).padStart(2, '0');
   const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
-  return resetMs - t <= 24 * 3600_000 ? `${hm} local` : `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${hm} local`;
+  const text = resetMs - t <= 24 * 3600_000 ? `${hm} local` : `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${hm} local`;
+  return matchesClientRetryText(text) ? 'the next window' : text;
+}
+
+function safeRefusalId(id) {
+  const s = String(id ?? '').trim();
+  return s && !matchesClientRetryText(s) ? s : 'source';
+}
+
+function safeRefusalWhy(why) {
+  const raw = String(why ?? '').trim();
+  let base = raw;
+  let derivedLimit = null;
+  const m = raw.match(/^(\d+)\s+((?:requests|tokens)\s+per\s+(?:minute|day|month))$/i);
+  if (m) {
+    base = m[2].toLowerCase();
+    derivedLimit = `${m[1]} ${base.replace(/\s+per\s+/, '/')}`;
+  }
+  const safeWhy = base && !matchesClientRetryText(base) ? base : 'quota limit';
+  return { why: safeWhy, derivedLimit };
+}
+
+function sanitizeDailyCapMessage(raw) {
+  const stripped = String(raw ?? '').replace(/ \(retry-after: \d+ s\)/gi, '');
+  if (isSafe402Message(stripped)) return stripped;
+  const withoutWait = stripped.replace(/, in \d+ h(?: \d+ min)?|, in \d+ min/gi, '');
+  if (isSafe402Message(withoutWait)) return withoutWait;
+  if (/\btokens?\b/i.test(stripped)) return "this key's daily cap on tokens is used up for today; it resets at local midnight";
+  if (/\brequests?\b/i.test(stripped)) return "this key's daily cap on requests is used up for today; it resets at local midnight";
+  return "this key's daily cap is used up for today; it resets at local midnight";
 }
 
 /**
@@ -78,9 +131,10 @@ function localResetText(resetMs, t) {
  * (`localLimit`, catalogue.js) that would make the client wait longer than `fastRefusalSeconds`
  * becomes a 402 with no retry-after, so opencode and the SDKs fail the call now instead of
  * sleeping until the reset. Its text keeps "daily cap" or "local limit reached" (the landing kit's
- * quota pattern) and says when the limit opens. A shorter wait, and every other error, is
- * returned as it is. The adapter's own error stays a 429 for alias failover; this runs only on
- * the answer.
+ * quota pattern) and says when the limit opens, while filtering out any id, reason, wait, reset
+ * string, or `provider` that matches client retry patterns. A shorter wait, and every other
+ * error, is returned as it is. The adapter's own error stays a 429 for alias failover; this
+ * runs only on the answer.
  */
 export function finalRefusal(e, { fastRefusalSeconds = FAST_REFUSAL_SECONDS, now = Date.now() } = {}) {
   if (!(e instanceof LlmError) || e.status !== 429 || !(e.dailyCap || e.localLimit)) return e;
@@ -88,13 +142,25 @@ export function finalRefusal(e, { fastRefusalSeconds = FAST_REFUSAL_SECONDS, now
   if (!Number.isFinite(wait) || wait <= fastRefusalSeconds) return e;
   // No seconds count in the text: opencode retries any error whose text matches /429|500|502|503|504|524/
   // (session/retry.ts), and a wait such as 15002 s would. There is no retry-after to quote either.
-  const message = e.localLimit
-    ? `${e.localLimit.adapterId}: local limit reached (${e.localLimit.why}); resets at ${localResetText(now + wait * 1000, now)}`
-    : e.message.replace(/ \(retry-after: \d+ s\)$/, '');
-  const out = new LlmError(message, { status: LONG_REFUSAL_STATUS, type: LONG_REFUSAL_TYPE, provider: e.provider ?? null });
+  let derivedLimit = null;
+  let message;
+  if (e.localLimit) {
+    const id = safeRefusalId(e.localLimit.adapterId);
+    const parsedWhy = safeRefusalWhy(e.localLimit.why);
+    derivedLimit = parsedWhy.derivedLimit;
+    const resetText = localResetText(now + wait * 1000, now);
+    const candidate = `${id}: local limit reached (${parsedWhy.why}); resets at ${resetText}`;
+    message = isSafe402Message(candidate) ? candidate : 'source: local limit reached (quota limit); resets at the next window';
+  } else {
+    message = sanitizeDailyCapMessage(e.message);
+  }
+  const rawProvider = String(e.provider ?? '').trim();
+  const provider = rawProvider && !matchesClientRetryText(rawProvider) ? rawProvider : null;
+  const out = new LlmError(message, { status: LONG_REFUSAL_STATUS, type: LONG_REFUSAL_TYPE, provider });
   for (const [k, v] of Object.entries(e)) {
     if (!['name', 'status', 'type', 'provider', 'retriable', 'retryAfter', 'code'].includes(k)) out[k] = v;
   }
+  if (!out.limitHeader && derivedLimit) out.limitHeader = derivedLimit;
   return out;
 }
 const UHP_DEFAULT_VERSION = '2026-10-19';
@@ -866,9 +932,18 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       if (status >= 500) log(`${route} crashed: ${e.stack || e.message}`);
       // The client gets the error the way a log line does: an upstream message can quote
       // a provider key, and a client of this gateway was never given that key.
-      const message = redactSecrets(e.message || String(e));
+      let message = redactSecrets(e.message || String(e));
       const meta = res._keysmith;
-      const errProvider = status === 403 || status === 404 ? null : (e?.provider || null);
+      let errProvider = status === 403 || status === 404 ? null : (e?.provider || null);
+      if (status === LONG_REFUSAL_STATUS && e?.type === LONG_REFUSAL_TYPE) {
+        const trimmedProvider = String(errProvider ?? '').trim();
+        errProvider = trimmedProvider && !matchesClientRetryText(trimmedProvider) ? trimmedProvider : null;
+        if (!isSafe402Message(message)) {
+          message = e?.localLimit
+            ? 'source: local limit reached (quota limit); resets at the next window'
+            : "this key's daily cap is used up for today; it resets at local midnight";
+        }
+      }
       let pendingErrBody = null;
       if (res.headersSent) {
         // A stream that already started must be closed politely, in its face's own error frame

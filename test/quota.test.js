@@ -739,3 +739,213 @@ test('the real server keeps 5000 and 429000 out of every daily-limit body and pu
     }
   }
 });
+
+/* ------------------------------------- FAB-4872: 402 text filter */
+
+test('FAB-4872: unsafe adapter ids and provider values are stripped from 402 refusal bodies on both faces', () => {
+  const now = at(2026, 12, 11, 12, 0, 0);
+  const unsafeIds = [
+    'api-500', 'pool429', 'gw-502', 'node503', 'edge-504', 'cf-524', 'tier-5000',
+    'rate-limit-free', 'rate_limit', 'overloaded', 'service-unavailable', 'server-error',
+    'terminated', 'network-error', 'econnrefused', 'etimedout', 'timeout',
+    'resource_exhausted', 'request timeout', 'try again later', '', '   ',
+  ];
+  for (const id of unsafeIds) {
+    const out = finalRefusal(
+      catalogueLimitError(id, { retryAfter: 43200, why: 'requests per day', limit: '5000 requests/day' }),
+      { now },
+    );
+    assert.equal(out.status, 402, `id=${JSON.stringify(id)}`);
+    assert.equal(out.provider, null, `id=${JSON.stringify(id)}: unsafe provider must be cleared`);
+    assert.equal(out.limitHeader, '5000 requests/day', `id=${JSON.stringify(id)}: header preserved`);
+    const openaiBody = JSON.stringify(errorBody(out.message, out.type, out.status, out.provider ?? null, null, null));
+    const messagesBody = JSON.stringify(errorBody(out.message, out.type, out.status, out.provider ?? null, 'messages', null));
+    for (const [face, body] of [['openai', openaiBody], ['messages', messagesBody]]) {
+      assert.equal(opencodeRetries(402, body), false, `id=${JSON.stringify(id)} ${face}: ${body}`);
+      assert.match(body, KIT_QUOTA, `id=${JSON.stringify(id)} ${face}: ${body}`);
+      assert.match(body, /resets at/, `id=${JSON.stringify(id)} ${face}: ${body}`);
+      assert.equal(JSON.parse(body).error.provider, undefined, `id=${JSON.stringify(id)} ${face}: provider omitted`);
+    }
+  }
+
+  for (const id of ['tr', 'sreq', 'deepseek-free', 'api-200']) {
+    const out = finalRefusal(
+      catalogueLimitError(id, { retryAfter: 43200, why: 'requests per day', limit: '5000 requests/day' }),
+      { now },
+    );
+    assert.equal(out.provider, id, `safe id ${id} keeps provider`);
+    assert.ok(out.message.startsWith(`${id}: local limit reached`), `safe id ${id} keeps prefix: ${out.message}`);
+  }
+
+  const mutated = catalogueLimitError('tr1', { retryAfter: 43200, why: 'requests per day', limit: '5000 requests/day' });
+  mutated.provider = 'pool-500';
+  const outMutated = finalRefusal(mutated, { now });
+  assert.equal(outMutated.provider, null);
+  assert.equal(opencodeRetries(402, bodyOf(outMutated)), false);
+});
+
+test('FAB-4872: requestsPerMinute under low fastRefusalSeconds and unsafe why strings produce non-retryable 402s', () => {
+  const now = at(2026, 12, 11, 12, 0, 0);
+  for (const n of [429, 500, 502, 503, 504, 524, 5000]) {
+    const limiter = new CatalogueLimiter({
+      catalogue: { get: () => new Map([['tr1', { limits: { requestsPerMinute: n } }]]) },
+      now: () => now,
+    });
+    limiter._st('tr1').minute = Array(n).fill(now - 5_000);
+    const d = limiter.admit('tr1');
+    assert.equal(d.ok, false, `rpm=${n}`);
+    assert.equal(d.retryAfter, 55, `rpm=${n}`);
+
+    const kept429 = finalRefusal(catalogueLimitError('tr1', d), { fastRefusalSeconds: 300, now });
+    assert.equal(kept429.status, 429, `rpm=${n} stays 429 at 300 s`);
+    assert.match(kept429.message, new RegExp(`${n} requests per minute`), `rpm=${n} keeps rpm message on 429`);
+
+    const out = finalRefusal(catalogueLimitError('tr1', d), { fastRefusalSeconds: 10, now });
+    const body = bodyOf(out);
+    assert.equal(out.status, 402, `rpm=${n}: ${body}`);
+    assert.equal(opencodeRetries(402, body), false, `rpm=${n}: ${body}`);
+    assert.ok(!body.includes(String(n)), `rpm=${n}: cap number leaked into body: ${body}`);
+    assert.equal(out.limitHeader, `${n} requests/minute`, `rpm=${n}: x-keysmith-limit`);
+    assert.match(out.message, KIT_QUOTA, `rpm=${n}: ${out.message}`);
+  }
+
+  const direct = finalRefusal(catalogueLimitError('tr1', { retryAfter: 600, why: '500 requests per minute' }), { now });
+  assert.equal(direct.status, 402);
+  assert.equal(direct.limitHeader, '500 requests/minute');
+  assert.ok(!bodyOf(direct).includes('500'), bodyOf(direct));
+  assert.equal(opencodeRetries(402, bodyOf(direct)), false, bodyOf(direct));
+
+  for (const why of ['rate limit', '429 cooldown', 'too many requests', 'overloaded', '5000 calls/hour', '']) {
+    const out = finalRefusal(catalogueLimitError('tr1', { retryAfter: 43200, why }), { now });
+    assert.equal(out.status, 402, `why=${JSON.stringify(why)}`);
+    assert.equal(opencodeRetries(402, bodyOf(out)), false, `why=${JSON.stringify(why)}: ${bodyOf(out)}`);
+    assert.match(out.message, KIT_QUOTA, `why=${JSON.stringify(why)}: ${out.message}`);
+    assert.match(out.message, /resets at/, `why=${JSON.stringify(why)}: ${out.message}`);
+  }
+});
+
+test('FAB-4872: dailyCap huge waits, custom unsafe messages, far-future years and invalid timestamps stay non-retryable', () => {
+  const now = at(2026, 12, 11, 12, 0, 0);
+  for (const h of [429, 500, 502, 503, 504, 524]) {
+    for (const [label, msg] of [
+      ['requests', overCapMessage({ retryAfter: h * 3600 })],
+      ['tokens', overTokensMessage({ retryAfter: h * 3600 })],
+    ]) {
+      const e = new LlmError(msg, { status: 429, type: 'rate_limit_error' });
+      e.retryAfter = h * 3600;
+      e.dailyCap = true;
+      const out = finalRefusal(e, { now });
+      const body = bodyOf(out);
+      assert.equal(out.status, 402, `${label} ${h}h: ${body}`);
+      assert.equal(opencodeRetries(402, body), false, `${label} ${h}h: ${body}`);
+      assert.match(out.message, KIT_QUOTA, `${label} ${h}h: ${out.message}`);
+      assert.match(out.message, /resets at/, `${label} ${h}h: ${out.message}`);
+    }
+  }
+
+  for (const msg of [
+    "this key's daily cap (500 requests) hit rate limit",
+    'overloaded daily tokens cap',
+    'retry-after: 500 s mid-string',
+  ]) {
+    const e = new LlmError(msg, { status: 429, type: 'rate_limit_error' });
+    e.retryAfter = 43200;
+    e.dailyCap = true;
+    const out = finalRefusal(e, { now });
+    assert.equal(out.status, 402);
+    assert.equal(opencodeRetries(402, bodyOf(out)), false, `custom=${msg}: ${bodyOf(out)}`);
+    assert.match(out.message, KIT_QUOTA, `custom=${msg}: ${out.message}`);
+    assert.match(out.message, /resets at/, `custom=${msg}: ${out.message}`);
+  }
+
+  const y2499 = Date.UTC(2499, 11, 31, 12, 0, 0);
+  const farFuture = finalRefusal(
+    catalogueLimitError('tr1', { retryAfter: 5 * 86400, why: 'tokens per month', limit: '9 tokens/month' }),
+    { now: y2499 },
+  );
+  assert.equal(farFuture.status, 402);
+  assert.equal(opencodeRetries(402, bodyOf(farFuture)), false, bodyOf(farFuture));
+  assert.ok(!bodyOf(farFuture).includes('2500'), bodyOf(farFuture));
+  assert.match(farFuture.message, KIT_QUOTA);
+  assert.match(farFuture.message, /resets at/);
+
+  const badClock = finalRefusal(
+    catalogueLimitError('tr1', { retryAfter: 43200, why: 'requests per day', limit: '5 requests/day' }),
+    { now: NaN },
+  );
+  assert.equal(badClock.status, 402);
+  assert.equal(opencodeRetries(402, bodyOf(badClock)), false, bodyOf(badClock));
+  assert.ok(!bodyOf(badClock).includes('NaN'), bodyOf(badClock));
+  assert.match(badClock.message, KIT_QUOTA);
+  assert.match(badClock.message, /resets at/);
+});
+
+test('FAB-4872: real server keeps unsafe adapter ids, reasons and provider out of 402 responses on /v1/chat/completions and /v1/messages', { timeout: 30_000 }, async (t) => {
+  const upRoot = await upstreamServer(t);
+  const dir = tmp(t);
+  const KEY = mint();
+  const clock = { t: at(2026, 12, 11, 12, 0, 0) };
+  const today = dayOf(clock.t);
+  const catalogue = path.join(dir, 'catalogue.json');
+  const models = [{ id: 'm', tier: 'free' }];
+  fs.writeFileSync(catalogue, JSON.stringify({
+    version: 1,
+    sources: [
+      { id: 's-day', reach: { keysmith: 'pool-500' }, limits: { requestsPerDay: 5000 }, models },
+      { id: 's-tok', reach: { keysmith: 'rate-limit-free' }, limits: { tokensPerDay: 429000 }, models },
+      { id: 's-rpm', reach: { keysmith: 'rpm-503' }, limits: { requestsPerMinute: 500 }, models },
+    ],
+  }));
+  const adapter = () => ({ kind: 'http', wire: 'openai', baseUrl: `${upRoot}/up/v1`, apiKey: false, models: ['m'] });
+  const cfg = {
+    auth: { enabled: true, keys: [KEY] },
+    catalogue,
+    limits: { fastRefusalSeconds: 0, streamHoldMs: 250 },
+    adapters: { 'pool-500': adapter(), 'rate-limit-free': adapter(), 'rpm-503': adapter() },
+    aliases: {},
+  };
+  const usage = new UsageLog(path.join(dir, 'usage.jsonl'), { now: () => clock.t });
+  const gateway = new Gateway(cfg, { usage, now: () => clock.t });
+  const sDay = gateway.catalogue._st('pool-500');
+  sDay.day = today;
+  sDay.dayCount = 5000;
+  const sTok = gateway.catalogue._st('rate-limit-free');
+  sTok.tokenDay = today;
+  sTok.dayTokens = 429000;
+  const sRpm = gateway.catalogue._st('rpm-503');
+  sRpm.minute = Array(500).fill(clock.t - 5_000);
+
+  const server = createServer(gateway, cfg, { usage, log: () => {}, now: () => clock.t });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  const cases = [
+    ['pool-500/m', '5000 requests/day'],
+    ['rate-limit-free/m', '429000 tokens/day'],
+    ['rpm-503/m', '500 requests/minute'],
+  ];
+  for (const [model, expectedLimit] of cases) {
+    for (const [face, route, body] of [
+      ['chat', '/v1/chat/completions', { model, ...say('hi') }],
+      ['messages', '/v1/messages', { model, max_tokens: 16, ...say('hi') }],
+    ]) {
+      const res = await fetch(`${base}${route}`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${KEY}`,
+          'content-type': 'application/json',
+          ...(face === 'messages' ? { 'anthropic-version': '2023-06-01' } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+      const text = await res.text();
+      assert.equal(res.status, 402, `${model} ${face}: ${text}`);
+      assert.equal(res.headers.get('retry-after'), null, `${model} ${face}: no retry-after`);
+      assert.equal(res.headers.get('x-keysmith-limit'), expectedLimit, `${model} ${face}: x-keysmith-limit`);
+      assert.equal(opencodeRetries(402, text), false, `${model} ${face}: ${text}`);
+      assert.match(text, KIT_QUOTA, `${model} ${face}: ${text}`);
+      assert.equal(JSON.parse(text).error.provider, undefined, `${model} ${face}: provider omitted`);
+    }
+  }
+});

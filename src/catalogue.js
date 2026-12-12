@@ -119,7 +119,7 @@ export class CatalogueLimiter {
     const { requestsPerMinute: rpm, requestsPerDay: rpd, tokensPerDay: tpd, tokensPerMonth: tpm } = entry.limits;
     s.minute = s.minute.filter((x) => x > t - 60000);
     if (rpm && s.minute.length >= rpm) {
-      return { ok: false, retryAfter: Math.max(1, Math.ceil((s.minute[0] + 60000 - t) / 1000)), why: `${rpm} requests per minute` };
+      return { ok: false, retryAfter: Math.max(1, Math.ceil((s.minute[0] + 60000 - t) / 1000)), why: `${rpm} requests per minute`, limit: `${rpm} requests/minute` };
     }
     const day = dayOf(t);
     if (s.day !== day) { s.day = day; s.dayCount = 0; }
