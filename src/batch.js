@@ -17,14 +17,16 @@
  *    carry the real cost either way).
  * Everything is off unless `batch.enabled` is true in the config.
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { dataDir } from './config.js';
 import { HttpAdapter } from './http-adapter.js';
 import { prepareAdapter } from './gateway.js';
 import { isKeyExpired, parseKeys, requestDecision } from './keys.js';
-import { matchPrice, batchFactorOf, cacheWrite1hRate, roundUsd, fmtUsd, UsageLog } from './usage.js';
+import { matchPrice, batchFactorOf, cacheWrite1hRate, roundUsd, fmtUsd, UsageLog, credentialAccount, utcMonth, nextMonthStartUtc, parseSpendCaps } from './usage.js';
 import { headerSecrets, redactSecrets, registerSecrets } from './redact.js';
+import { spendRefusal, spendCapMessage, windowCapMessage } from './spend-guard.js';
 
 export const MAX_REQUESTS = 100_000;
 export const MAX_BYTES = 256 * 1024 * 1024;
@@ -149,7 +151,7 @@ export function estimateUsd(requests, pricing, adapter, cachedTokens = new Map()
   let usd = 0;
   for (const r of requests) {
     const p = r.params;
-    const rates = matchPrice(pricing, adapter.id, p.model, { upstreamModel: adapter.upstreamModel(p.model) });
+    const rates = matchPrice(pricing, adapter.id, p.model, { upstreamModel: p.model });
     if (!rates) throw new BatchError(`no price for ${adapter.id}/${p.model} in the price table: a cap cannot be checked without one (add it under "pricing")`);
     const half = halfRates(rates);
     const total = tokensOf({ system: p.system, messages: p.messages, tools: p.tools });
@@ -203,7 +205,89 @@ export function callerKey(cfg, ref) {
   return hit[0];
 }
 
-function todaysRequests(fp) {
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+
+/**
+ * One write at a time in the batch directory: a job's estimate must be counted and the job file
+ * written as one step across processes, or two submits can each think the room is theirs. A live
+ * holder is waited for; a dead one (or an unreadable lock older than 30 s) is taken over. After
+ * 30 s the submit refuses and sends nothing.
+ */
+function acquireBatchLock(dir) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, '.submit.lock');
+  const started = Date.now();
+  for (;;) {
+    try {
+      const fd = fs.openSync(file, 'wx', 0o600);
+      const token = crypto.randomBytes(16).toString('hex');
+      try { fs.writeSync(fd, JSON.stringify({ pid: process.pid, token, at: new Date().toISOString() })); } finally { fs.closeSync(fd); }
+      return () => {
+        // Only the holder may remove the lock: a taken-over (dead) lock belongs to the new holder.
+        let holder = null;
+        try { holder = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* gone or torn */ }
+        if (holder && holder.token && holder.token !== token) return;
+        try { fs.unlinkSync(file); } catch { /* already gone */ }
+      };
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      let holder = null;
+      try { holder = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* unreadable or torn */ }
+      let live = false;
+      if (holder && Number.isInteger(holder.pid) && holder.pid > 0) {
+        live = pidAlive(holder.pid);
+      } else {
+        try { live = Date.now() - fs.statSync(file).mtimeMs < 30_000; } catch { live = false; }
+      }
+      if (!live) {
+        try { fs.unlinkSync(file); } catch { /* someone else took it over */ }
+        continue;
+      }
+      if (Date.now() - started > 30_000) throw new BatchError('the batch lock is held by another submit (waited 30 s): nothing was sent, try again');
+      sleepSync(50);
+    }
+  }
+}
+
+function jobAccountOf(cfg, job) {
+  if (job?.account != null) return job.account;
+  const raw = cfg?.adapters?.[job?.adapter] ?? null;
+  return raw ? credentialAccount(raw) : null;
+}
+
+/** Cap kind ('adapter'|'account'|null) that holds for `adapter`; the same rule `checkSpendCap` uses. */
+function capKindFor(c, adapterId, account) {
+  if (c.kind === 'adapter') return adapterId && c.target === adapterId ? 'adapter' : null;
+  if (c.kind === 'account') return account && c.target === account ? 'account' : null;
+  if (c.kind === 'any') {
+    if (adapterId && c.target === adapterId) return 'adapter';
+    if (account && c.target === account) return 'account';
+  }
+  return null;
+}
+
+function spendCapReaches(cfg, adapter) {
+  const adapterId = adapter?.id || null;
+  const account = adapter?.account || null;
+  return parseSpendCaps(cfg?.limits?.spend, cfg?.adapters).some((c) => capKindFor(c, adapterId, account));
+}
+
+/** The time span one cap counts over: its own window, or the current UTC month. */
+function capPeriod(window) {
+  if (window && !window.invalid && Number.isFinite(window.sinceMs) && Number.isFinite(window.untilMs)) {
+    return { fromMs: window.sinceMs, toMs: window.untilMs };
+  }
+  const m = utcMonth(Date.now());
+  return { fromMs: Date.parse(`${m}-01T00:00:00Z`), toMs: Date.parse(nextMonthStartUtc(m)) };
+}
+
+function todaysRequests(fp, jobs = listJobs()) {
   const day = new Date();
   const start = new Date(day.getFullYear(), day.getMonth(), day.getDate()).toISOString();
   const startMs = Date.parse(start);
@@ -212,11 +296,53 @@ function todaysRequests(fp) {
     const groups = new UsageLog().query({ by: ['key'], since: start }).groups || [];
     n = groups.filter((g) => g.key === `fp:${fp}`).reduce((a, g) => a + (g.requests || 0), 0);
   } catch { /* no log yet */ }
-  for (const j of listJobs()) {
-    // Jobs whose usage rows are not written yet are not in the log: count them, ended or not.
-    if (j.key === `fp:${fp}` && !j.usageRecorded && Date.parse(j.createdAt) >= startMs) n += j.requests;
+  for (const j of jobs) {
+    // A 4xx is not taken; every other unfinished job is not in the log yet: count it.
+    if (j.key === `fp:${fp}` && j.status !== 'failed' && !j.usageRecorded && Date.parse(j.createdAt) >= startMs) n += j.requests;
   }
   return n;
+}
+
+/** Earlier jobs whose cost is not in the usage log yet, and that did not fail: an estimate still to come.
+ *  A `submitting`/`unanswered` estimate is held only inside its cap period (an unanswered job is
+ *  held until its month ends). Any older live, ended or canceled job still holds its estimate
+ *  wherever it falls: it may have been billed and its results are not in the log.
+ */
+function pendingBatchUsd(match, { jobs = null, fromMs = null, toMs = null } = {}) {
+  let usd = 0;
+  for (const j of jobs || listJobs()) {
+    if (j.usageRecorded || j.status === 'failed' || !match(j)) continue;
+    if (j.status === 'submitting' || j.status === 'unanswered') {
+      const t = Date.parse(j.createdAt);
+      if (Number.isFinite(t) && ((fromMs != null && t < fromMs) || (toMs != null && t >= toMs))) continue;
+    }
+    const v = Number(j.estimateUsd);
+    if (Number.isFinite(v) && v > 0) usd += v;
+  }
+  return roundUsd(usd);
+}
+
+/** Read every job file; under a cap an unreadable one is refused, never skipped in silence. */
+function strictJobs() {
+  let names = [];
+  try { names = fs.readdirSync(batchDir()).filter((f) => f.endsWith('.json')); } catch { return []; }
+  const jobs = [];
+  for (const f of names.sort()) {
+    const file = path.join(batchDir(), f);
+    try {
+      jobs.push(JSON.parse(fs.readFileSync(file, 'utf8')));
+    } catch (e) {
+      throw new BatchError(`batch job file ${file} is unreadable (${e.code || e.message}): a spend cap cannot be counted`);
+    }
+  }
+  return jobs;
+}
+
+class HttpCallError extends BatchError {
+  constructor(message, status) {
+    super(message);
+    this.httpStatus = status;
+  }
 }
 
 async function call(adapter, method, suffix, body) {
@@ -229,8 +355,25 @@ async function call(adapter, method, suffix, body) {
     throw new BatchError(`${adapter.id}: ${method} ${suffix}: ${e.message}`);
   }
   const text = await res.text();
-  if (!res.ok) throw new BatchError(`${adapter.id}: ${method} ${suffix} answered ${res.status}: ${redactSecrets(text.slice(0, 300))}`);
+  if (!res.ok) throw new HttpCallError(`${adapter.id}: ${method} ${suffix} answered ${res.status}: ${redactSecrets(text.slice(0, 300))}`, res.status);
   return text;
+}
+
+/** "spent … of …, held by earlier batches …, this batch's estimate …": every part a cap counts. */
+function capRefusalMessage(refusal, estimate, scope) {
+  const c = refusal.capped;
+  if (scope) return refusal.message;
+  const extra = Number(c.extra) || 0;
+  const held = Math.max(0, roundUsd(extra - estimate));
+  const settled = Math.max(0, roundUsd((Number(c.spent) || 0) - extra));
+  const who = `${c.kind} "${c.target}"`;
+  if (c.window) {
+    if (c.windowStatus !== 'spent') return windowCapMessage(c, null);
+    const w = c.window || {};
+    return `batch refused for ${who} (${fmtUsd(c.cap)} in total from ${w.since} until ${w.until}): spent ${fmtUsd(settled)}, held by earlier batches ${fmtUsd(held)}, this batch's estimate ${fmtUsd(estimate)}`;
+  }
+  if (c.error) return spendCapMessage(c, null);
+  return `batch refused for ${who}: spent ${fmtUsd(settled)} of ${fmtUsd(c.cap)} monthly cap in ${c.month} (resets ${c.resetAt}), held by earlier batches ${fmtUsd(held)}, this batch's estimate ${fmtUsd(estimate)}`;
 }
 
 /** Check everything and, if it all holds, send. Nothing leaves this process before the last check. */
@@ -239,6 +382,7 @@ export async function submit(cfg, { name, file, adapterId, capUsd, keyRef = null
   if (!safeName(name)) throw new BatchError(`"${name}" is not a job name (letters, digits, . _ -; at most 64)`);
   if (!Number.isFinite(capUsd) || capUsd <= 0) throw new BatchError('--cap-usd is required and must be above 0');
   const adapter = batchAdapter(cfg, adapterId);
+  if (cfg.adapters?.[adapterId]?.disabled) throw new BatchError(`adapter "${adapterId}" is disabled`);
   if (!adapter._apiKey) throw new BatchError(`adapter "${adapterId}" has no credentials`);
   let requests = readRequests(file);
   const key = callerKey(cfg, keyRef);
@@ -253,8 +397,13 @@ export async function submit(cfg, { name, file, adapterId, capUsd, keyRef = null
       const d = requestDecision(key.scope, adapterId, adapter, model);
       if (!d.ok) throw new BatchError(`refused for key fp:${key.fp}${key.label ? ` (${key.label})` : ''}: ${d.reason}`);
     }
-    if (key.perDay != null && todaysRequests(key.fp) + requests.length > key.perDay) {
-      throw new BatchError(`refused for key fp:${key.fp}: ${requests.length} more requests would pass its daily cap of ${key.perDay}`);
+  }
+  const models = [...new Set(requests.map((r) => r.params.model))];
+  for (const model of models) {
+    try {
+      adapter.assertModelAllowed(model, model);
+    } catch {
+      throw new BatchError(`refused: model "${model}" is not allowed by adapter "${adapterId}"`);
     }
   }
   const cached = new Map();
@@ -265,6 +414,13 @@ export async function submit(cfg, { name, file, adapterId, capUsd, keyRef = null
       return w.req;
     });
   }
+  // The price is checked before an estimate can be made: a model the table cannot name is a
+  // closed door on a capped source (a cap refusal itself is repeated with the full parts below).
+  const preUsage = new UsageLog(undefined, { pricing: cfg.pricing });
+  for (const model of models) {
+    const refusal = spendRefusal(cfg, preUsage, adapter, model, { lookupModel: model, scope: key?.scope || null });
+    if (refusal && refusal.kind !== 'cap') throw new BatchError(refusal.message);
+  }
   const estimate = estimateUsd(requests, cfg.pricing, adapter, cached);
   if (estimate > capUsd) {
     throw new BatchError(`refused: the estimate ${fmtUsd(estimate)} is above the cap ${fmtUsd(capUsd)} (nothing was sent)`);
@@ -272,24 +428,109 @@ export async function submit(cfg, { name, file, adapterId, capUsd, keyRef = null
   const body = { requests };
   if (Buffer.byteLength(JSON.stringify(body)) > MAX_BYTES) throw new BatchError('the batch would be over 256 MB');
   const job = {
-    name, adapter: adapterId, input: path.resolve(file), key: key ? `fp:${key.fp}` : null, label: key?.label || null,
+    name, adapter: adapterId, account: adapter.account || null, input: path.resolve(file), key: key ? `fp:${key.fp}` : null, label: key?.label || null,
     requests: requests.length, models: [...new Set(requests.map((r) => r.params.model))], cache: !!cache,
     estimateUsd: estimate, capUsd, status: 'submitting', createdAt: new Date().toISOString(), id: null,
   };
-  if (dryRun) return { ...job, status: 'dry-run', dryRun: true };
-  // The file is created first and exclusively: a name sends once, however many times it is asked.
-  try { saveJob(job, { exclusive: true }); } catch (e) {
-    if (e.code === 'EEXIST') throw new BatchError(`job "${name}" exists already (nothing was sent): pick another name`);
-    throw e;
+  const needsLock = spendCapReaches(cfg, adapter) || (key && (key.perDay != null || key.usdPerMonth != null));
+  const decide = ({ jobs, write }) => {
+    // A scoped key is not told the spent amount or what other jobs hold.
+    if (key?.perDay != null && todaysRequests(key.fp, jobs) + requests.length > key.perDay) {
+      throw new BatchError(`refused for key fp:${key.fp}: ${requests.length} more requests would pass its daily cap of ${key.perDay}`);
+    }
+    const spendUsage = new UsageLog(undefined, { pricing: cfg.pricing });
+    const pendingFor = (kind, target, window) => {
+      const { fromMs, toMs } = capPeriod(window);
+      const match = kind === 'adapter'
+        ? (j) => j.adapter === target
+        : (j) => jobAccountOf(cfg, j) === target;
+      return pendingBatchUsd(match, { jobs, fromMs, toMs });
+    };
+    const refuse = () => {
+      for (const model of models) {
+        const refusal = spendRefusal(cfg, spendUsage, adapter, model, {
+          lookupModel: model,
+          scope: key?.scope || null,
+          extraUsdFor: (kind, target, window) => roundUsd(pendingFor(kind, target, window) + estimate),
+        });
+        if (!refusal) continue;
+        throw new BatchError(refusal.kind === 'cap' ? capRefusalMessage(refusal, estimate, key?.scope || null) : refusal.message);
+      }
+    };
+    refuse();
+    if (key?.usdPerMonth != null) {
+      const m = utcMonth(Date.now());
+      const fromMs = Date.parse(`${m}-01T00:00:00Z`);
+      const toMs = Date.parse(nextMonthStartUtc(m));
+      const queued = pendingBatchUsd((j) => j.key === `fp:${key.fp}`, { jobs, fromMs, toMs });
+      const capped = spendUsage.checkKeySpendCap(key.fp, key.usdPerMonth, { extraUsd: roundUsd(queued + estimate), strict: true });
+      if (capped) {
+        const who = `key fp:${key.fp}${key.label ? ` (${key.label})` : ''}`;
+        if (key.scope) {
+          throw new BatchError(`refused for ${who}: the estimate ${fmtUsd(estimate)} would pass its monthly spend cap of ${fmtUsd(key.usdPerMonth)}`);
+        }
+        if (capped.error) {
+          throw new BatchError(`refused for ${who}: the usage log is unreadable (${capped.error}), so its monthly spend cap of ${fmtUsd(key.usdPerMonth)} cannot be counted`);
+        }
+        throw new BatchError(
+          `refused for ${who}: spent ${fmtUsd(capped.spent)} of its monthly spend cap ${fmtUsd(key.usdPerMonth)} (resets ${capped.resetAt}), held by earlier batches ${fmtUsd(queued)}, this batch's estimate ${fmtUsd(estimate)}`,
+        );
+      }
+    }
+    if (write) {
+      // The job file is written under the lock and exclusively: it is the reservation, and a name
+      // sends once, however many times it is asked.
+      try { saveJob(write, { exclusive: true }); } catch (e) {
+        if (e.code === 'EEXIST') throw new BatchError(`job "${name}" exists already (nothing was sent): pick another name`);
+        throw e;
+      }
+    }
+  };
+  if (needsLock) {
+    const release = acquireBatchLock(batchDir());
+    let wrote = false;
+    try {
+      // The job file is the reservation: it goes down before the checks decide, so a concurrent
+      // submit (or a submit after a takeover) already sees this estimate in its own count.
+      if (!dryRun) {
+        try { saveJob(job, { exclusive: true }); wrote = true; } catch (e) {
+          if (e.code === 'EEXIST') throw new BatchError(`job "${name}" exists already (nothing was sent): pick another name`);
+          throw e;
+        }
+      }
+      decide({ jobs: strictJobs().filter((j) => !wrote || j.name !== name), write: null });
+    } catch (e) {
+      if (wrote) { try { fs.unlinkSync(jobFile(name)); } catch { /* best effort */ } }
+      throw e;
+    } finally {
+      release();
+    }
+  } else {
+    decide({ jobs: [], write: dryRun ? null : job });
   }
+  if (dryRun) return { ...job, status: 'dry-run', dryRun: true };
   let reply;
   try {
     reply = JSON.parse(await call(adapter, 'POST', '/messages/batches', body));
+    // A 2xx without a batch id is not a clear answer: the job may have been taken.
+    if (!reply || typeof reply !== 'object' || Array.isArray(reply) || typeof reply.id !== 'string' || !reply.id) {
+      throw new Error('the reply has no batch id');
+    }
   } catch (e) {
-    job.status = 'failed';
+    if (Number.isInteger(e.httpStatus) && e.httpStatus >= 400 && e.httpStatus < 500) {
+      job.status = 'failed';
+      job.error = redactSecrets(e.message);
+      saveJob(job);
+      throw e;
+    }
+    // No clear answer (lost connection, timeout, 5xx, or a 2xx that cannot be read): it may have
+    // been taken, so it keeps its estimate held until the month ends.
+    job.status = 'unanswered';
     job.error = redactSecrets(e.message);
     saveJob(job);
-    throw e;
+    throw new BatchError(
+      `job "${name}" has no clear answer (${job.error}): it may have been taken and its estimate ${fmtUsd(estimate)} is held until this month ends; check \`keysmith batch status ${name}\` before sending another`,
+    );
   }
   job.id = reply.id;
   job.status = reply.processing_status === 'ended' ? 'ended' : 'in_progress';
@@ -330,6 +571,7 @@ export async function cancel(cfg, job) {
 /** Download the results beside the input, write one usage row per request (once), report the real cost. */
 export async function fetchResults(cfg, job) {
   await refresh(cfg, job);
+  if (!job.id) throw new BatchError(`job "${job.name}" has no upstream id: there are no results to fetch (its estimate is held)`);
   if (!TERMINAL.has(job.status)) throw new BatchError(`job "${job.name}" is ${job.status}: results come when it has ended`);
   const adapter = batchAdapter(cfg, job.adapter);
   const text = await call(adapter, 'GET', `/messages/batches/${encodeURIComponent(job.id)}/results`);
@@ -379,5 +621,12 @@ export async function fetchResults(cfg, job) {
 export function describeJob(j) {
   const c = j.counts || {};
   const counts = j.counts ? `  succeeded ${c.succeeded ?? 0}, errored ${c.errored ?? 0}, expired ${c.expired ?? 0}, canceled ${c.canceled ?? 0}, processing ${c.processing ?? 0}` : '';
-  return `${j.name}  ${j.status}  ${j.adapter}  ${j.requests} requests  estimate ${fmtUsd(j.estimateUsd)} (cap ${fmtUsd(j.capUsd)})${j.actualUsd != null ? `  actual ${fmtUsd(j.actualUsd)}` : ''}${counts}`;
+  const noId = !j.id
+    ? j.status === 'unanswered'
+      ? '  no upstream id: it may have been taken, its estimate is held'
+      : j.status === 'failed'
+        ? '  failed before an answer: not taken, not counted'
+        : '  no upstream id yet'
+    : '';
+  return `${j.name}  ${j.status}  ${j.adapter}  ${j.requests} requests  estimate ${fmtUsd(j.estimateUsd)} (cap ${fmtUsd(j.capUsd)})${j.actualUsd != null ? `  actual ${fmtUsd(j.actualUsd)}` : ''}${counts}${noId}`;
 }

@@ -436,7 +436,7 @@ export function attachWsRelay(server, deps) {
     const recordSession = (status, { ms, bytesIn, bytesOut, tokens }) => {
       if (recorded) return;
       recorded = true;
-      const upstreamModel = found.adapter.upstreamModel(model);
+      const upstreamModel = model;
       const host = hostOf(found.liveUrl);
       const account = found.adapter.account ?? null;
       const costBasis = found.adapter.costBasis || 'metered';
@@ -469,7 +469,7 @@ export function attachWsRelay(server, deps) {
     };
 
     try {
-      found.adapter.assertModelAllowed(model, found.adapter.upstreamModel(model));
+      found.adapter.assertModelAllowed(model, model);
     } catch {
       recordSession('refused', { ms: 0, bytesIn: 0, bytesOut: 0, tokens: null });
       return rejectUpgrade(socket, 403, `model "${model}" is not allowed`);
@@ -479,6 +479,14 @@ export function attachWsRelay(server, deps) {
     if (!scopeDec.ok) {
       recordSession('refused', { ms: 0, bytesIn: 0, bytesOut: 0, tokens: null });
       return rejectUpgrade(socket, 403, scopeDec.reason || 'forbidden by key scope');
+    }
+
+    try {
+      gateway.checkSpend(found.adapter, model, who.scope, { sent: true });
+    } catch (err) {
+      recordSession('refused', { ms: 0, bytesIn: 0, bytesOut: 0, tokens: null });
+      const extra = err.retryAfter != null ? { 'Retry-After': String(err.retryAfter) } : {};
+      return rejectUpgrade(socket, err.status || 429, err.message, extra);
     }
 
     const upgradeHdr = String(req.headers.upgrade || '').toLowerCase();

@@ -17,7 +17,8 @@ import { CircuitBreakerRegistry, countsAsFailure, resolveBreakerConfig, retryAft
 import { MAX_STRUCTURED_CHARS, enforceStructuredOutput, prependStructuredInstruction } from './structured-output.js';
 import { DRIVERS } from './bridge/drivers.js';
 import { resolveEffort, suffixedIds } from './effort.js';
-import { credentialAccount, execAccountMigrationWarnings, fmtUsd, hostOf, isExecCredentialAdapter, matchPrice } from './usage.js';
+import { credentialAccount, execAccountMigrationWarnings, hostOf, isExecCredentialAdapter, matchPrice } from './usage.js';
+import { spendCapMessage, spendRefusal } from './spend-guard.js';
 import {
   buildVirtualCandidateList,
   checkVirtualModel,
@@ -301,22 +302,47 @@ export class Gateway {
   }
 
   /**
-   * Throw a 429 rate_limit_error when `adapter` (or its credential account) has reached its
-   * recorded metered spend cap for the current UTC calendar month (`limits.spend`).
+   * Throw when `adapter` (or its credential account) has a `limits.spend` cap and either it has
+   * reached that cap (429 rate_limit_error) or the model it would send has no price, so its row
+   * could never count toward the cap (400 invalid_request_error).
    */
-  checkSpend(adapter, upstreamModel = '', scope = null) {
-    const err = this._spendCapError(adapter, upstreamModel, scope);
+  checkSpend(adapter, upstreamModel = '', scope = null, { sent = false } = {}) {
+    const err = this._spendError(adapter, upstreamModel, scope, sent);
     if (err) throw err;
+  }
+
+  _spendError(adapter, upstreamModel = '', scope = null, sent = false) {
+    if (!adapter) return null;
+    if (this.cfg?.limits?.spend && this.usage) this._warnExecMigrationOnce({ checkDisk: false });
+    const sentModel = sent ? upstreamModel : (typeof adapter.upstreamModel === 'function' ? adapter.upstreamModel(upstreamModel) : upstreamModel);
+    const refusal = spendRefusal(this.cfg, this.usage, adapter, sentModel, { lookupModel: upstreamModel, scope });
+    if (!refusal) return null;
+    const err = new LlmError(refusal.message, {
+      status: refusal.status,
+      type: refusal.type,
+      provider: refusal.provider,
+      ...(refusal.retriable === false ? { retriable: false } : {}),
+    });
+    if (refusal.retryAfter != null) err.retryAfter = refusal.retryAfter;
+    if (refusal.kind === 'cap') {
+      this._noteSpendCap(refusal.capped);
+      err.spendCap = refusal.capped;
+    } else {
+      err.spendUnpriced = refusal.unpriced;
+    }
+    err.leg = legMetaOf(adapter, upstreamModel);
+    return err;
   }
 
   reserveSpend(adapter, upstreamModel = '', scope = null, { inputTokens = 1, outputTokens = 256 } = {}) {
     this.checkSpend(adapter, upstreamModel, scope);
     const spendCfg = this.cfg?.limits?.spend;
     if (!spendCfg || !this.usage || !adapter || typeof this.usage.reserveSpend !== 'function') return () => {};
+    const sent = typeof adapter.upstreamModel === 'function' ? adapter.upstreamModel(upstreamModel) : upstreamModel;
     return this.usage.reserveSpend(spendCfg, adapter, {
       adaptersCfg: this.cfg?.adapters,
       model: upstreamModel,
-      upstreamModel: typeof adapter.upstreamModel === 'function' ? adapter.upstreamModel(upstreamModel) : upstreamModel,
+      upstreamModel: sent,
       inputTokens,
       outputTokens,
     });
@@ -361,34 +387,6 @@ export class Gateway {
     );
     const outputTokens = Number.isFinite(adapterMax) && adapterMax > 0 ? adapterMax : 4096;
     return { inputTokens, outputTokens };
-  }
-
-  _spendCapError(adapter, upstreamModel = '', scope = null) {
-    const spendCfg = this.cfg?.limits?.spend;
-    if (!spendCfg || !this.usage || !adapter) return null;
-    const capped = this.usage.checkSpendCap(spendCfg, adapter, { adaptersCfg: this.cfg?.adapters });
-    this._warnExecMigrationOnce({ checkDisk: false });
-    if (!capped) return null;
-    const msg = spendCapMessage(capped, scope);
-    this._noteSpendCap(capped);
-    const err = new LlmError(msg, {
-      status: 429,
-      type: 'rate_limit_error',
-      provider: adapter.id,
-    });
-    if (capped.window) {
-      // A windowed cap never resets: closed, spent or invalid, only a config change lifts it.
-      err.retryAfter = capped.retryAfter || 3600;
-    } else if (capped.error) {
-      err.retryAfter = capped.retryAfter || 5;
-    } else {
-      const nowMs = this.usage?._nowDate ? this.usage._nowDate().getTime() : Date.now();
-      const resetMs = Date.parse(capped.resetAt);
-      err.retryAfter = Number.isFinite(resetMs) ? Math.max(1, Math.ceil((resetMs - nowMs) / 1000)) : 3600;
-    }
-    err.spendCap = capped;
-    err.leg = legMetaOf(adapter, upstreamModel);
-    return err;
   }
 
   /**
@@ -1816,7 +1814,7 @@ export class Gateway {
     if (!this.breakers?.active || !adapter) return;
     if (state) state.breakerNoted = true;
     const status = typeof err?.upstreamStatus === 'number' ? err.upstreamStatus : typeof err?.status === 'number' ? err.status : null;
-    const local = err?.spendCap || err?.scopeDenied || err?.clientError || err?.toolsNotCarried || err?.localFailure || err?.invalidOutput;
+    const local = err?.spendCap || err?.spendUnpriced || err?.scopeDenied || err?.clientError || err?.toolsNotCarried || err?.localFailure || err?.invalidOutput;
     if (signal?.aborted || local || !countsAsFailure(status)) {
       this.breakers.release(adapter.id);
       return;
@@ -2877,31 +2875,4 @@ function countPromptChars(val) {
     return n;
   }
   return 0;
-}
-
-/** The 429's message of a spend cap that refuses: a scoped key (`scope`) is not told the spend. */
-function spendCapMessage(capped, scope) {
-  if (capped.window) return windowCapMessage(capped, scope);
-  if (capped.error) return `spend cap for ${capped.kind} "${capped.target}" (${fmtUsd(capped.cap)} monthly cap in ${capped.month}, resets ${capped.resetAt}): refusing request because the usage log is unreadable (${capped.error})`;
-  return scope
-    ? `spend cap reached for ${capped.kind} "${capped.target}" (${fmtUsd(capped.cap)} monthly cap in ${capped.month}, resets ${capped.resetAt})`
-    : `spend cap reached for ${capped.kind} "${capped.target}": spent ${fmtUsd(capped.spent)} of ${fmtUsd(capped.cap)} monthly cap in ${capped.month} (resets ${capped.resetAt})`;
-}
-
-/** The 429's message of a windowed spend cap (limits.spend `{ usd, since, until }`) that refuses. */
-function windowCapMessage(capped, scope) {
-  const who = `${capped.kind} "${capped.target}"`;
-  const w = capped.window || {};
-  if (w.invalid) return `spend cap for ${who} has an invalid window (limits.spend: ${w.invalid}): refusing every request until it is fixed`;
-  const span = `${fmtUsd(capped.cap)} in total from ${w.since} until ${w.until}`;
-  switch (capped.windowStatus) {
-    case 'unreadable':
-      return `spend cap for ${who} (${span}): refusing request because the usage log is unreadable (${capped.error})`;
-    case 'not open':
-      return `spend cap for ${who} (${span}) has not opened yet: refusing requests before ${w.since}`;
-    case 'closed':
-      return `spend cap for ${who} (${span}) closed on ${w.until}: refusing requests after its window`;
-    default:
-      return scope ? `spend cap reached for ${who} (${span})` : `spend cap reached for ${who}: spent ${fmtUsd(capped.spent)} of ${span}`;
-  }
 }
