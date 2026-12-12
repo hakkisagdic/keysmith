@@ -3,10 +3,11 @@
  * the previous key file must still be there, byte for byte. A file this add created
  * (no --force, or --force and nothing was there) is removed. The key is never printed.
  *
- * A config directory at mode 0500 makes the locked write fail (the config lock cannot even be
- * created). Root ignores that mode, so
- * those tests are skipped when process.getuid() === 0. The key file lives in its own
- * temp directory: sealing the config directory must not make --out unwritable.
+ * The config save is made to fail after the lock is taken and the --out file is written: the
+ * config file's name is long enough that its dated backup sibling (`<file>.bak-<stamp>-config`,
+ * 27 bytes longer) overruns NAME_MAX, so backupFile throws ENAMETOOLONG. The lock is held and
+ * --out was written; only the config write falls. This works as root too, so no permission
+ * trick and no root skip. The key file lives in its own temp directory.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -21,10 +22,13 @@ const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 // Built at run time so the test source holds no secret-looking literal.
 const mint = () => ['ks', '_', crypto.randomBytes(24).toString('base64url')].join('');
 const MINTED_KEY = /ks_[A-Za-z0-9_-]{32}/;
+// Long enough that `<file>.bak-<YYYYMMDD-HHMMSS>-config` (27 bytes longer) overruns NAME_MAX
+// (255): the lock and the --out file are written, then backupFile throws ENAMETOOLONG.
+const LONG_CONFIG_NAME = 'k'.repeat(240);
 
-function sandbox(keys) {
+function sandbox(keys, { configName = 'config.json' } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-scopes-cli-'));
-  const config = path.join(home, '.config', 'keysmith', 'config.json');
+  const config = path.join(home, '.config', 'keysmith', configName);
   const data = path.join(home, '.local', 'share', 'keysmith');
   fs.mkdirSync(path.dirname(config), { recursive: true, mode: 0o700 });
   fs.writeFileSync(
@@ -74,16 +78,9 @@ function assertLinesHideKeys(r, keys, where) {
   for (const key of keys) if (typeof key === 'string' && key) assertNoKey(text, key, where);
 }
 
-function rootCannotBlockSave() {
-  return process.getuid && process.getuid() === 0;
-}
-
-function useSandbox(t) {
-  const sb = sandbox([mint()]);
-  t.after(() => {
-    try { fs.chmodSync(path.dirname(sb.config), 0o700); } catch { /* already removable */ }
-    sb.cleanup();
-  });
+function useSandbox(t, opts = {}) {
+  const sb = sandbox([mint()], opts);
+  t.after(() => sb.cleanup());
   return sb;
 }
 
@@ -93,26 +90,19 @@ function outFile(t) {
   return path.join(dir, 'ada.key');
 }
 
-function sealConfig(sb) {
-  fs.chmodSync(path.dirname(sb.config), 0o500);
-}
-
 test('K1 --force over an existing file, config save fails: exit non-zero, file bytes unchanged, config keys unchanged', (t) => {
-  if (rootCannotBlockSave()) {
-    t.skip('root ignores directory mode 0500');
-    return;
-  }
   const oldKey = mint();
-  const sb = useSandbox(t);
+  const sb = useSandbox(t, { configName: LONG_CONFIG_NAME });
   const file = outFile(t);
   fs.writeFileSync(file, `${oldKey}\n`, { mode: 0o600 });
   const before = fs.readFileSync(file);
   const configBefore = fs.readFileSync(sb.config);
   const keysBefore = sb.read().auth.keys.slice();
-  sealConfig(sb);
   const r = sb.run('key', 'add', 'ada2', '--out', file, '--force');
   assert.notEqual(r.status, 0);
   assert.equal(r.signal, null);
+  assert.match(r.stderr, /could not write .*the key was not added/, 'the config save failed');
+  assert.doesNotMatch(r.stderr, /is held by another writer/, 'the save failed after the lock was taken, not on the lock');
   assert.ok(fs.readFileSync(file).equals(before), 'previous key file was not restored byte for byte');
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.ok(fs.readFileSync(sb.config).equals(configBefore), 'config changed though the save failed');
@@ -139,18 +129,15 @@ test('K2 --force over an existing file, save succeeds: file holds the new key pl
 });
 
 test('K3 no --force, new path, config save fails: the new file does not exist afterwards', (t) => {
-  if (rootCannotBlockSave()) {
-    t.skip('root ignores directory mode 0500');
-    return;
-  }
-  const sb = useSandbox(t);
+  const sb = useSandbox(t, { configName: LONG_CONFIG_NAME });
   const file = outFile(t);
   const configBefore = fs.readFileSync(sb.config);
   const keysBefore = sb.read().auth.keys.slice();
-  sealConfig(sb);
   const r = sb.run('key', 'add', 'ada2', '--out', file);
   assert.notEqual(r.status, 0);
   assert.equal(r.signal, null);
+  assert.match(r.stderr, /could not write .*the key was not added/, 'the config save failed');
+  assert.doesNotMatch(r.stderr, /is held by another writer/, 'the save failed after the lock was taken, not on the lock');
   assert.equal(fs.existsSync(file), false);
   assert.ok(fs.readFileSync(sb.config).equals(configBefore), 'config changed though the save failed');
   assert.deepEqual(sb.read().auth.keys, keysBefore);
@@ -177,19 +164,16 @@ test('K4 no --force, file exists: refused as before, file untouched', (t) => {
 });
 
 test('K5 --force with a file that did not exist, config save fails: the file does not exist afterwards', (t) => {
-  if (rootCannotBlockSave()) {
-    t.skip('root ignores directory mode 0500');
-    return;
-  }
-  const sb = useSandbox(t);
+  const sb = useSandbox(t, { configName: LONG_CONFIG_NAME });
   const file = outFile(t);
   assert.equal(fs.existsSync(file), false);
   const configBefore = fs.readFileSync(sb.config);
   const keysBefore = sb.read().auth.keys.slice();
-  sealConfig(sb);
   const r = sb.run('key', 'add', 'ada2', '--out', file, '--force');
   assert.notEqual(r.status, 0);
   assert.equal(r.signal, null);
+  assert.match(r.stderr, /could not write .*the key was not added/, 'the config save failed');
+  assert.doesNotMatch(r.stderr, /is held by another writer/, 'the save failed after the lock was taken, not on the lock');
   assert.equal(fs.existsSync(file), false);
   assert.ok(fs.readFileSync(sb.config).equals(configBefore), 'config changed though the save failed');
   assert.deepEqual(sb.read().auth.keys, keysBefore);
@@ -198,21 +182,23 @@ test('K5 --force with a file that did not exist, config save fails: the file doe
 
 test('K6 no stdout or stderr line contains the previous key or the new key', (t) => {
   const oldKey = mint();
+
+  const failSb = useSandbox(t, { configName: LONG_CONFIG_NAME });
+  const failFile = outFile(t);
+  fs.writeFileSync(failFile, `${oldKey}\n`, { mode: 0o600 });
+  const failExisting = failSb.read().auth.keys[0];
+  const before = fs.readFileSync(failFile);
+  const failed = failSb.run('key', 'add', 'ada2', '--out', failFile, '--force');
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /could not write .*the key was not added/, 'the config save failed');
+  assert.doesNotMatch(failed.stderr, /is held by another writer/, 'the save failed after the lock was taken, not on the lock');
+  assert.ok(fs.readFileSync(failFile).equals(before), 'previous key file was not restored byte for byte');
+  assertLinesHideKeys(failed, [oldKey, failExisting], 'K6 failed save');
+
   const sb = useSandbox(t);
   const file = outFile(t);
   fs.writeFileSync(file, `${oldKey}\n`, { mode: 0o600 });
   const existing = sb.read().auth.keys[0];
-
-  if (!rootCannotBlockSave()) {
-    const before = fs.readFileSync(file);
-    sealConfig(sb);
-    const failed = sb.run('key', 'add', 'ada2', '--out', file, '--force');
-    try { fs.chmodSync(path.dirname(sb.config), 0o700); } catch { /* t.after unseals too */ }
-    assert.notEqual(failed.status, 0);
-    assert.ok(fs.readFileSync(file).equals(before), 'previous key file was not restored byte for byte');
-    assertLinesHideKeys(failed, [oldKey, existing], 'K6 failed save');
-  }
-
   const ok = sb.run('key', 'add', 'ada2', '--out', file, '--force');
   assert.equal(ok.status, 0);
   const newKey = sb.read().auth.keys.at(-1).key;
