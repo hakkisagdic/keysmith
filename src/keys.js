@@ -111,8 +111,38 @@ export function parsePattern(raw) {
   return { text: raw, kind: 'adapter', id: raw };
 }
 
+/** Most wildcards (runs of `*` count once) a scope pattern may have when it is written. */
+export const MAX_GLOB_WILDCARDS = 8;
+
+export function globWildcards(glob) {
+  return glob.replace(/\*+/g, '*').split('*').length - 1;
+}
+
+/**
+ * Linear-time glob matcher: `*` matches any run of characters (newlines too), everything else is
+ * literal. Same answers as the anchored regex it replaces. Returns an object with `test(name)`.
+ */
 function globRe(glob) {
-  return new RegExp(`^${glob.split('*').map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[\\s\\S]*')}$`);
+  const parts = glob.split('*');
+  const first = parts[0];
+  const last = parts[parts.length - 1];
+  const middle = parts.slice(1, -1).filter(Boolean);
+  if (parts.length === 1) return { test: (name) => name === glob };
+  return {
+    test(name) {
+      name = String(name);
+      if (name.length < first.length + last.length) return false;
+      if (!name.startsWith(first) || !name.endsWith(last)) return false;
+      let pos = first.length;
+      const end = name.length - last.length;
+      for (const m of middle) {
+        const at = name.indexOf(m, pos);
+        if (at < 0 || at + m.length > end) return false;
+        pos = at + m.length;
+      }
+      return true;
+    },
+  };
 }
 
 /** Some string that starts with `prefix` matches `glob`. */

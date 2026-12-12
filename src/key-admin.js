@@ -11,7 +11,7 @@ import { backupFile, writeJsonAtomic } from './config-edit.js';
 import { own as gatewayOwn } from './gateway.js';
 import {
   compileScope, describeParallel, describePerDay, describePerMinute, describeScope, describeTokensPerDay, describeUsdPerMonth, entryFp, hashKey,
-  isKeyExpired, parseKeys, parsePattern, requestDecision, unnamedPatterns,
+  isKeyExpired, MAX_GLOB_WILDCARDS, globWildcards, parseKeys, parsePattern, requestDecision, unnamedPatterns,
 } from './keys.js';
 
 export class KeyAdminError extends Error {
@@ -69,6 +69,9 @@ function checkLabel(doc, label, ownFp) {
 function checkScopePatterns(doc, patterns, field, { allowUnknown, force }, warnings) {
   const parsed = [];
   for (const raw of patterns) {
+    if (typeof raw === 'string' && globWildcards(raw) > MAX_GLOB_WILDCARDS) {
+      fail(`--${field}: pattern ${JSON.stringify(raw)} has more than ${MAX_GLOB_WILDCARDS} wildcards (\`*\`); use fewer`);
+    }
     try {
       parsed.push({ raw, pattern: parsePattern(raw) });
     } catch (e) {

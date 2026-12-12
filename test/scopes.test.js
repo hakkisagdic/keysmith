@@ -884,3 +884,42 @@ test('keysmith key add --per-day N writes labelled capped 0600 key, refuses N+1 
   assert.equal(b2.status, 403);
   assert.equal(b3.status, 402, 'a request whose alias leg is refused still counts toward the day');
 });
+
+test('glob matcher: same answers as the old regex on generated patterns and names', () => {
+  let seed = 12345;
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+  const alpha = ['a', 'b', '.', '\n', '/'];
+  const str = (max, al = alpha) => Array.from({ length: rnd(max + 1) }, () => al[rnd(al.length)]).join('');
+  const globAlpha = ['a', 'b', '.', '/'];
+  const oldRe = (g) => new RegExp(`^${g.split('*').map((s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[\\s\\S]*')}$`);
+  for (let i = 0; i < 600; i++) {
+    let glob = '';
+    const stars = rnd(5);
+    for (let k = 0; k <= stars; k++) glob += str(3, globAlpha) + (k < stars ? '*' : '');
+    if (!glob) glob = 'x/*';
+    const pat = parsePattern(glob.includes('/') || glob.includes('*') ? glob : `${glob}/m`);
+    const re = oldRe(pat.glob);
+    for (let j = 0; j < 8; j++) {
+      const name = str(8);
+      assert.equal(pat.re.test(name), re.test(name), `${JSON.stringify(pat.glob)} vs ${JSON.stringify(name)}`);
+    }
+  }
+});
+
+test('glob matcher: a 40-wildcard pattern on a long non-matching name is fast', () => {
+  const pat = parsePattern(`agy/${'*a'.repeat(40)}*b`);
+  const name = `agy/${'a'.repeat(5000)}`;
+  let best = Infinity;
+  for (let i = 0; i < 3; i++) {
+    const t = process.hrtime.bigint();
+    assert.equal(pat.re.test(name), false);
+    best = Math.min(best, Number(process.hrtime.bigint() - t) / 1e6);
+  }
+  assert.ok(best < 50, `took ${best} ms`);
+});
+
+test('glob matcher: a**b behaves like a*b', () => {
+  const a = parsePattern('x/a**b');
+  const b = parsePattern('x/a*b');
+  for (const n of ['x/ab', 'x/aXb', 'x/a\nb', 'x/a', 'x/b']) assert.equal(a.re.test(n), b.re.test(n));
+});

@@ -162,7 +162,16 @@ export function backupFile(file, tag = 'config') {
   for (let i = 0; ; i++) {
     const dest = i ? `${base}-${i}` : base;
     try {
-      fs.copyFileSync(file, dest, fs.constants.COPYFILE_EXCL);
+      const bytes = fs.readFileSync(file);
+      const fd = fs.openSync(dest, 'wx', 0o600);
+      try {
+        fs.writeSync(fd, bytes);
+        fs.closeSync(fd);
+      } catch (err) {
+        try { fs.closeSync(fd); } catch {}
+        try { fs.unlinkSync(dest); } catch {}
+        throw err;
+      }
       fs.chmodSync(dest, 0o600);
       return dest;
     } catch (e) {
@@ -176,7 +185,7 @@ export function writeJsonAtomic(file, doc) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tmp = path.join(dir, `.${path.basename(file)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`);
   try {
-    fs.writeFileSync(tmp, JSON.stringify(doc, null, 2) + '\n', { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify(doc, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
     fs.chmodSync(tmp, 0o600);
     fs.renameSync(tmp, file);
   } catch (e) {

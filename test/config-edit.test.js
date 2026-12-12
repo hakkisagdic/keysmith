@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { backupFile } from '../src/config-edit.js';
 import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
@@ -141,4 +142,15 @@ test('Check 8: structuredOutput.mode config edit, doctor error on invalid mode, 
   assert.equal(json.choices[0].message.content, rawMalformed);
   assert.deepEqual(received[0].messages, [{ role: 'user', content: 'hi' }]);
   assert.ok(logs.some((l) => /structuredOutput.*stays off/.test(l)));
+});
+
+test('backupFile: a 0644 config gives a 0600 backup from the first moment', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-bak-'));
+  const file = path.join(dir, 'config.json');
+  fs.writeFileSync(file, '{"a":1}\n', { mode: 0o644 });
+  fs.chmodSync(file, 0o644);
+  const dest = backupFile(file, 'test');
+  assert.equal(fs.statSync(dest).mode & 0o777, 0o600);
+  assert.equal(fs.readFileSync(dest, 'utf8'), '{"a":1}\n');
+  fs.rmSync(dir, { recursive: true, force: true });
 });

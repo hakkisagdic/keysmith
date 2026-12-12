@@ -133,3 +133,11 @@ test('K7: applyKeyChange with a failing fn keeps the file byte-identical, no loc
   assert.equal(fs.existsSync(`${file}.lock`), false);
   assert.equal(signalled, false);
 });
+
+test('FAB-3899: a pattern with more than 8 wildcards is refused at write time, 8 is fine', () => {
+  const nine = `agy/${'a*'.repeat(9)}`;
+  assert.throws(() => addKey(base(), { label: 'w', allow: [nine] }), /more than 8 wildcards/);
+  assert.throws(() => addKey(base(), { label: 'w', deny: [nine] }), KeyAdminError);
+  assert.doesNotThrow(() => addKey(base(), { label: 'w', allow: [`agy/${'a*'.repeat(8)}`] }));
+  assert.doesNotThrow(() => addKey(base(), { label: 'w2', allow: ['agy/a**********b'] }));
+});
