@@ -86,7 +86,8 @@ function confirmGate(doc, introduced, allowExplicit, spec) {
     // refusal, not with a confirm prompt: confirming could not make it valid.
     if (entry.unsafeTools || autoApproveFlag(entry) || kindOf(entry) === 'decision') continue;
     if (entry.explicitOnly && !allow) {
-      if (spec.confirm === true) allow = true;
+      if (spec.confirm === true && spec.noAllowExplicitOnly) fail(`${leg}: confirm cannot be combined with no-allow-explicit-only — the leg is explicit-only`);
+      else if (spec.confirm === true) allow = true;
       else if (!reason) reason = `${leg}: ${explicitOnlyMessage(id)}`;
     }
     if (isPaidAdapter(entry) && !reason) {

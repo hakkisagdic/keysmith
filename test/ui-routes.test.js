@@ -269,3 +269,132 @@ test('R7: the shell carries the Yönlendirme tab and the route endpoints are not
   assert.equal((await p.req('GET', '/ui/api/routes')).status, 401);
   assert.equal((await p.req('POST', '/ui/api/routes/alias', { headers: { 'content-type': 'application/json' }, body: '{}' })).status, 401);
 });
+
+// ---- the browser code, run against a hand-written DOM stub ----
+
+function stubDom() {
+  const text = (s) => ({ nodeType: 3, data: String(s) });
+  const make = (tag) => {
+    const e = {
+      nodeType: 1, tagName: tag, className: '', children: [], listeners: {}, disabled: false, value: '', checked: false,
+      appendChild(c) { this.children.push(c); return c; },
+      replaceChildren() { this.children = []; },
+      addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
+      click() { for (const fn of this.listeners.click || []) fn(); },
+      set textContent(v) { this.children = [text(v)]; },
+      get textContent() { return this.children.map((c) => (c.nodeType === 3 ? c.data : c.textContent)).join(''); },
+    };
+    return e;
+  };
+  return { createElement: make, createTextNode: text, make };
+}
+
+function walk(node, fn) {
+  fn(node);
+  for (const c of node.children || []) walk(c, fn);
+}
+
+async function browserRoutes(t, data) {
+  const p = await panel(t);
+  const page = await p.req('GET', '/ui', { headers: { cookie: p.cookie } });
+  const script = page.text.match(/<script>([\s\S]*?)<\/script>/)[1];
+  const pick = (name) => script.split('\n').find((l) => l.startsWith(`function ${name}(`));
+  const { ROUTES_JS } = await import('../src/ui/screens-routes.js');
+  const document = stubDom();
+  const main = document.make('div');
+  const requests = [];
+  const confirms = [];
+  let answer = true;
+  const fetch = (url, opts) => {
+    requests.push({ url, body: JSON.parse(opts.body) });
+    return Promise.resolve({ status: 200, json: () => Promise.resolve({ ok: true }) });
+  };
+  const window = { confirm: (m) => { confirms.push(m); return answer; } };
+  const body = `var csrf='x',main=document.getElementById('main');var load=function(){};
+${pick('el')}\n${pick('n')}\n${pick('table')}\n${ROUTES_JS}\nreturn routesView;`;
+  document.getElementById = () => main;
+  const routesView = new Function('document', 'fetch', 'window', body)(document, fetch, window);
+  routesView(data);
+  const buttons = (label, scope = main) => {
+    const out = [];
+    walk(scope, (n) => { if (n.tagName === 'button' && n.textContent === label) out.push(n); });
+    return out;
+  };
+  return { main, buttons, requests, confirms, setAnswer: (v) => { answer = v; }, walk, routesView };
+}
+
+const leg = (target) => ({ target, state: 'open', paid: false, explicitOnly: false });
+const aliasData = () => ({
+  canWrite: true,
+  restartRequired: false,
+  aliases: [
+    { name: 'ucuz', legs: [leg('free/m1'), leg('free/m2')], allowExplicitOnly: false, localOnly: true, savedOnly: false, issues: [] },
+    { name: 'yeni', legs: [leg('free/m1')], allowExplicitOnly: false, localOnly: false, savedOnly: true, issues: [] },
+  ],
+  virtualModels: [
+    { name: 'akilli', classifier: 'free/m1', tiers: { simple: [leg('free/m1')], medium: [], complex: [] }, rules: [], savedOnly: false, issues: [] },
+  ],
+  adapterStates: [],
+});
+
+test('B1: the alias table renders real cells, legs in order, düzenle and sil buttons', async (t) => {
+  const b = await browserRoutes(t, aliasData());
+  assert.ok(!b.main.textContent.includes('[object '), b.main.textContent);
+  const rows = [];
+  b.walk(b.main, (n) => { if (n.tagName === 'tr') rows.push(n); });
+  const ucuz = rows.find((r) => r.textContent.startsWith('ucuz'));
+  assert.ok(ucuz);
+  assert.ok(ucuz.textContent.indexOf('free/m1') < ucuz.textContent.indexOf('free/m2'));
+  assert.equal(b.buttons('düzenle', ucuz).length, 1);
+  assert.equal(b.buttons('sil', ucuz).length, 1);
+});
+
+test('B2: düzenle then seçenekleri uygula with nothing changed sends no request; removing local-only asks first', async (t) => {
+  const b = await browserRoutes(t, aliasData());
+  const apply = b.buttons('seçenekleri uygula')[0];
+  assert.equal(apply.disabled, true, 'nothing loaded yet');
+  b.buttons('düzenle')[0].click();
+  assert.equal(apply.disabled, false);
+  apply.click();
+  assert.equal(b.requests.length, 0);
+
+  let boxes = [];
+  b.walk(b.main, (n) => { if (n.tagName === 'input' && n.type === 'checkbox') boxes.push(n); });
+  const [expl, local] = boxes;
+  assert.equal(local.checked, true);
+  local.checked = false;
+  b.setAnswer(false);
+  apply.click();
+  assert.equal(b.confirms.length, 1);
+  assert.equal(b.requests.length, 0, 'a declined confirm sends nothing');
+  b.setAnswer(true);
+  apply.click();
+  assert.equal(b.requests.length, 1);
+  assert.deepEqual(b.requests[0].body, { name: 'ucuz', noLocalOnly: true });
+  assert.equal(expl.checked, false);
+});
+
+test('B3: the chain editor reorders, removes and adds legs and saves the whole chain', async (t) => {
+  const b = await browserRoutes(t, aliasData());
+  b.buttons('düzenle')[0].click();
+  b.buttons('aşağı')[0].click();
+  assert.deepEqual(b.buttons('yukarı').length, 2);
+  b.buttons('çıkar').at(-1).click();
+  let inputs = [];
+  b.walk(b.main, (n) => { if (n.tagName === 'input' && n.type === 'text') inputs.push(n); });
+  inputs[1].value = 'paid/m1';
+  b.buttons('ekle')[0].click();
+  b.buttons('zinciri kaydet')[0].click();
+  assert.equal(b.requests.length, 1);
+  assert.deepEqual(b.requests[0].body.legs, ['free/m2', 'paid/m1']);
+});
+
+test('B4: a saved-only alias is a disabled Dene option', async (t) => {
+  const b = await browserRoutes(t, aliasData());
+  const opts = [];
+  b.walk(b.main, (n) => { if (n.tagName === 'option') opts.push(n); });
+  const yeni = opts.find((o) => o.value === 'yeni');
+  assert.equal(yeni.disabled, true);
+  assert.match(yeni.textContent, /\(yeniden başlatınca\)$/);
+  assert.equal(opts.find((o) => o.value === 'akilli').disabled, false);
+});

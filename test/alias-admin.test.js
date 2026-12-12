@@ -150,3 +150,13 @@ test('AliasAdminError carries the CLI exit code', () => {
   assert.equal(e.code, 3);
   assert.equal(e.name, 'AliasAdminError');
 });
+
+test('R3-5: confirm together with noAllowExplicitOnly is refused, not turned into permission', () => {
+  const doc = baseDoc();
+  assert.throws(
+    () => applyAliasEdit(doc, { name: 'expali', legs: ['exp/m1'], fromPanel: true, confirm: true, noAllowExplicitOnly: true }),
+    (e) => e instanceof AliasAdminError && !(e instanceof AliasConfirmError),
+  );
+  assert.equal(doc.aliases.expali, undefined);
+  assert.equal(doc.aliasPolicy.expali, undefined);
+});

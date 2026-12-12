@@ -295,32 +295,61 @@ function routesView(d){
   if(!d.canWrite)main.appendChild(el('p','mut','Bu panel yapılandırma dosyasına yazamıyor; yalnız okuma.'));
   main.appendChild(err);
   main.appendChild(el('h2','','Takma adlar (alias)'));
+  var loaded=null,startEdit=null;
   if(d.canWrite){
     var f=el('div','form');
+    var chain=[];
     function field(lbl,inp){var w=el('span');w.appendChild(el('span','hint',lbl+' '));w.appendChild(inp);return w}
     var name=el('input');name.type='text';name.placeholder='ad (ör. ucuz)';
-    var legs=el('input');legs.type='text';legs.placeholder='agy/model, claude-api/model';
+    var addIn=el('input');addIn.type='text';addIn.placeholder='agy/model';
+    var addBtn=el('button','','ekle');
+    var chainBox=el('div','chain');
     var chkE=el('input');chkE.type='checkbox';
     var chkL=el('input');chkL.type='checkbox';
     var chkF=el('input');chkF.type='checkbox';
     var chkC=el('input');chkC.type='checkbox';
     function box(lbl,chk){var w=el('label','hint');w.appendChild(chk);w.appendChild(document.createTextNode(' '+lbl));return w}
-    f.appendChild(field('ad',name));f.appendChild(field('bacaklar',legs));
+    var save=el('button','','zinciri kaydet');
+    var policy=el('button','','seçenekleri uygula');
+    function refreshPolicy(){policy.disabled=!(loaded&&name.value.trim()===loaded.name)}
+    function renderChain(){
+      chainBox.replaceChildren();
+      chain.forEach(function(leg,i){
+        var row=el('div','legrow');row.appendChild(el('span','',(i+1)+'. '+leg+' '));
+        var up=el('button','','yukarı'),dn=el('button','','aşağı'),rm=el('button','','çıkar');
+        up.disabled=i===0;dn.disabled=i===chain.length-1;
+        up.addEventListener('click',function(){if(i>0){var t=chain[i-1];chain[i-1]=chain[i];chain[i]=t;renderChain()}});
+        dn.addEventListener('click',function(){if(i<chain.length-1){var t=chain[i+1];chain[i+1]=chain[i];chain[i]=t;renderChain()}});
+        rm.addEventListener('click',function(){chain.splice(i,1);renderChain()});
+        row.appendChild(up);row.appendChild(dn);row.appendChild(rm);chainBox.appendChild(row)});
+      if(!chain.length)chainBox.appendChild(el('span','hint','zincir boş'))
+    }
+    addBtn.addEventListener('click',function(){splitLegs(addIn.value).forEach(function(l){chain.push(l)});addIn.value='';renderChain()});
+    name.addEventListener('input',refreshPolicy);
+    startEdit=function(a){loaded={name:a.name,allowExplicitOnly:!!a.allowExplicitOnly,localOnly:!!a.localOnly};name.value=a.name;chain=a.legs.map(function(l){return l.target});chkE.checked=loaded.allowExplicitOnly;chkL.checked=loaded.localOnly;renderChain();refreshPolicy()};
+    function send(body,done){err.textContent='';postJson('/ui/api/routes/alias',body).then(function(r){if(r.status>=400){var m=r.json.error||('HTTP '+r.status);if(r.json.needsConfirm)m+=' (onay kutusunu işaretleyin)';err.textContent=m;return}done&&done()}).catch(function(){err.textContent='istek başarısız'})}
+    save.addEventListener('click',function(){send({name:name.value.trim(),legs:chain.slice(),allowExplicitOnly:chkE.checked||undefined,localOnly:chkL.checked||undefined,confirm:chkC.checked,force:chkF.checked},load)});
+    policy.addEventListener('click',function(){
+      if(!loaded||name.value.trim()!==loaded.name)return;
+      var body={name:loaded.name},diff=false;
+      if(chkE.checked!==loaded.allowExplicitOnly){diff=true;if(chkE.checked)body.allowExplicitOnly=true;else body.noAllowExplicitOnly=true}
+      if(chkL.checked!==loaded.localOnly){diff=true;if(chkL.checked)body.localOnly=true;else{if(!window.confirm('"'+loaded.name+'" için yalnız-yerel kilidi kaldırılsın mı? Bu takma ad dış kaynaklara gidebilir.'))return;body.noLocalOnly=true}}
+      if(!diff)return;
+      send(body,load)});
+    f.appendChild(field('ad',name));
+    f.appendChild(chainBox);
+    f.appendChild(field('bacak ekle',addIn));f.appendChild(addBtn);
     f.appendChild(box('explicit-only bacaklara izin',chkE));
     f.appendChild(box('yalnız yerel',chkL));
     f.appendChild(box('ücretli/kısıtlı bacağı onayla',chkC));
     f.appendChild(box('force: takılı olmayanı yine de kaydet',chkF));
-    var save=el('button','','zinciri kaydet');
-    var policy=el('button','','seçenekleri uygula');
-    function send(body,done){err.textContent='';postJson('/ui/api/routes/alias',body).then(function(r){if(r.status>=400){var m=r.json.error||('HTTP '+r.status);if(r.json.needsConfirm)m+=' (onay kutusunu işaretleyin)';err.textContent=m;return}done&&done()}).catch(function(){err.textContent='istek başarısız'})}
-    save.addEventListener('click',function(){send({name:name.value.trim(),legs:splitLegs(legs.value),allowExplicitOnly:chkE.checked||undefined,localOnly:chkL.checked||undefined,confirm:chkC.checked,force:chkF.checked},load)});
-    policy.addEventListener('click',function(){send({name:name.value.trim(),allowExplicitOnly:chkE.checked?true:undefined,noAllowExplicitOnly:chkE.checked?undefined:true,localOnly:chkL.checked?true:undefined,noLocalOnly:chkL.checked?undefined:true},load)});
     f.appendChild(save);f.appendChild(policy);
+    renderChain();refreshPolicy();
     main.appendChild(f);
   }
   main.appendChild(d.aliases.length?table(['ad','zincir','seçenekler','uyarılar','işlem'],d.aliases.map(function(a){
     var acts=el('span');
-    if(d.canWrite){var b=el('button','','sil');b.addEventListener('click',function(){if(!confirm('"'+a.name+'" silinsin mi?'))return;err.textContent='';postJson('/ui/api/routes/alias',{name:a.name,delete:true}).then(function(r){if(r.status>=400){err.textContent=r.json.error||('HTTP '+r.status);return}load()})});acts.appendChild(b)}
+    if(d.canWrite){var eb=el('button','','düzenle');eb.addEventListener('click',function(){startEdit(a)});acts.appendChild(eb);var b=el('button','','sil');b.addEventListener('click',function(){if(!window.confirm('"'+a.name+'" silinsin mi?'))return;err.textContent='';postJson('/ui/api/routes/alias',{name:a.name,delete:true}).then(function(r){if(r.status>=400){err.textContent=r.json.error||('HTTP '+r.status);return}load()})});acts.appendChild(b)}
     return[{t:a.name},legsCell(a.legs),optCell(a),issueCell(a.issues),acts]
   })):el('p','mut','Takma ad yok.'));
   main.appendChild(el('h2','','Sanal modeller'));
@@ -336,13 +365,14 @@ function routesView(d){
   var df=el('div','form');
   var sel=el('select');
   var opts=[];
-  d.virtualModels.forEach(function(v){opts.push(v.name)});
-  d.aliases.forEach(function(a){opts.push(a.name)});
-  opts.forEach(function(o){var x=el('option','',o);x.value=o;sel.appendChild(x)});
+  d.virtualModels.forEach(function(v){opts.push({name:v.name,saved:!!v.savedOnly})});
+  d.aliases.forEach(function(a){opts.push({name:a.name,saved:!!a.savedOnly})});
+  opts.forEach(function(o){var x=el('option','',o.saved?o.name+' (yeniden başlatınca)':o.name);x.value=o.name;if(o.saved)x.disabled=true;sel.appendChild(x)});
+  var firstLive=opts.filter(function(o){return !o.saved})[0];if(firstLive)sel.value=firstLive.name;
   var ta=el('textarea');ta.rows=3;ta.cols=50;ta.placeholder='önek/örnek istem';
   var go=el('button','','dene');
   var pre=el('pre','mut','');
-  go.addEventListener('click',function(){pre.textContent='çalışıyor…';postJson('/ui/api/routes/explain',{target:sel.value,prompt:ta.value}).then(function(r){if(r.status>=400){pre.textContent=r.json.error||('HTTP '+r.status);return}var e=r.json.explanation;var lines=['seçilen: '+n(e.chosen),'etiket: '+n(e.label)+' · gerekçe: '+n(e.reason),'model: '+n(e.model),'adaylar: '+(e.candidates||[]).join(' → ')||'—','atlanan: '+((e.skipped||[]).join('; ')||'—'),'gecikme: '+n(e.latency)+' ms','kuru: '+(e.dryRun?'evet':'hayır')];pre.textContent=lines.join('\\n')})});
+  go.addEventListener('click',function(){pre.textContent='çalışıyor…';postJson('/ui/api/routes/explain',{target:sel.value,prompt:ta.value}).then(function(r){if(r.status>=400){pre.textContent=r.json.error||('HTTP '+r.status);return}var e=r.json.explanation;var lines=['seçilen: '+n(e.chosen),'etiket: '+n(e.label)+' · gerekçe: '+n(e.reason),'model: '+n(e.model),'adaylar: '+((e.candidates||[]).join(' → ')||'—'),'atlanan: '+((e.skipped||[]).join('; ')||'—'),'gecikme: '+n(e.latency)+' ms','kuru: '+(e.dryRun?'evet':'hayır')];pre.textContent=lines.join('\\n')})});
   df.appendChild(sel);df.appendChild(ta);df.appendChild(go);
   main.appendChild(df);main.appendChild(pre);
   main.appendChild(el('h2','','Kaynak durumu'));

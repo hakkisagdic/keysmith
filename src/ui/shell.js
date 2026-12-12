@@ -29,7 +29,7 @@ function get(p){return fetch(p,{credentials:'same-origin'}).then(function(r){if(
 function n(v){return v==null?'—':String(v)}
 function up(s){var m=Math.floor(s/60);if(m<60)return m+' dk';var h=Math.floor(m/60);return h<48?h+' sa '+(m%60)+' dk':Math.floor(h/24)+' g'}
 function card(l,v,c){var d=el('div','card');d.appendChild(el('small','',l));d.appendChild(el('b',c||'',v));return d}
-function table(h,rows){var w=el('div','tw'),t=el('table'),th=el('thead'),tr=el('tr');h.forEach(function(x){tr.appendChild(el('th','',x))});th.appendChild(tr);t.appendChild(th);var b=el('tbody');rows.forEach(function(r){var q=el('tr');r.forEach(function(c){var d=el('td',c&&c.cls||'');if(c&&c.node)d.appendChild(c.node);else d.textContent=c&&c.t!==undefined?c.t:n(c);q.appendChild(d)});b.appendChild(q)});t.appendChild(b);w.appendChild(t);return w}
+function table(h,rows){var w=el('div','tw'),t=el('table'),th=el('thead'),tr=el('tr');h.forEach(function(x){tr.appendChild(el('th','',x))});th.appendChild(tr);t.appendChild(th);var b=el('tbody');rows.forEach(function(r){var q=el('tr');r.forEach(function(c){var d=el('td',c&&c.cls||'');if(c&&c.nodeType)d.appendChild(c);else if(c&&c.node)d.appendChild(c.node);else d.textContent=c&&c.t!==undefined?c.t:n(c);q.appendChild(d)});b.appendChild(q)});t.appendChild(b);w.appendChild(t);return w}
 ${KEYS_JS}
 ${USAGE_JS}
 ${ROUTES_JS}
