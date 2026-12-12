@@ -770,7 +770,7 @@ test('the docs and --help say a scope binds only an agent that cannot read the c
   assert.match(help, /A scope binds only an agent that cannot read this config/);
 });
 
-test('keysmith key add --per-day N writes labelled capped 0600 key, enforces daily limit (429 on N+1), and warns on bare alias allow', async (t) => {
+test('keysmith key add --per-day N writes labelled capped 0600 key, refuses N+1 with 402 for the day and a rate limit with 429, and warns on bare alias allow', async (t) => {
   const sb = sandbox([MAIN]);
   t.after(sb.cleanup);
 
@@ -833,10 +833,15 @@ test('keysmith key add --per-day N writes labelled capped 0600 key, enforces dai
   assert.match(bareAdd.stderr, /also checks each leg against --allow/);
   const bareKey = fs.readFileSync(bareFile, 'utf8').trim();
 
+  const minuteKey = mint();
   const liveCfg = sb.read();
+  liveCfg.auth.keys.push({ key: minuteKey, label: 'minutecap', allow: ['alias:cheap-public', 'groq/openai/gpt-oss-120b'], perMinute: 2, perDay: 50 });
   const dataDir = path.join(sb.home, '.local', 'share', 'keysmith');
-  const usageLog = new UsageLog(path.join(dataDir, 'usage.jsonl'));
-  const gwSrv = createServer(new Gateway(liveCfg), liveCfg, { usage: usageLog });
+  // A fixed local noon: the day's reset is 12 h away whenever the suite runs (a daily refusal in the
+  // last 5 minutes before midnight stays a 429), and the minute window cannot roll over on a slow run.
+  const noon = new Date(2026, 11, 12, 12, 0, 0).getTime();
+  const usageLog = new UsageLog(path.join(dataDir, 'usage.jsonl'), { now: () => new Date(noon) });
+  const gwSrv = createServer(new Gateway(liveCfg), liveCfg, { usage: usageLog, now: () => noon });
   await new Promise((r) => gwSrv.listen(0, '127.0.0.1', r));
   t.after(() => {
     gwSrv.closeAllConnections?.();
@@ -855,13 +860,27 @@ test('keysmith key add --per-day N writes labelled capped 0600 key, enforces dai
   const r3 = await ask(changelogKey);
   assert.equal(r1.status, 200);
   assert.equal(r2.status, 200);
-  assert.equal(r3.status, 429);
-  assert.ok(r3.headers.get('retry-after'));
+  // A spent daily cap: 402 and no retry-after, so no client waits out the day.
+  assert.equal(r3.status, 402);
+  assert.equal(r3.headers.get('retry-after'), null);
+  assert.equal(r3.headers.get('x-keysmith-limit'), '2 requests/day');
+  assert.equal((await r3.json()).error.type, 'quota_exceeded_error');
+
+  // A real rate limit, with room left in the day: 429 and a retry-after of at most a minute.
+  const m1 = await ask(minuteKey);
+  const m2 = await ask(minuteKey);
+  const m3 = await ask(minuteKey);
+  assert.equal(m1.status, 200);
+  assert.equal(m2.status, 200);
+  assert.equal(m3.status, 429);
+  const wait = Number(m3.headers.get('retry-after'));
+  assert.ok(wait >= 1 && wait <= 60, `retry-after ${wait}`);
+  assert.equal((await m3.json()).error.type, 'rate_limit_error');
 
   const b1 = await ask(bareKey);
   const b2 = await ask(bareKey);
   const b3 = await ask(bareKey);
   assert.equal(b1.status, 403);
   assert.equal(b2.status, 403);
-  assert.equal(b3.status, 429);
+  assert.equal(b3.status, 402, 'a request whose alias leg is refused still counts toward the day');
 });
