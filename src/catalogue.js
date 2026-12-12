@@ -124,10 +124,10 @@ export class CatalogueLimiter {
     const day = dayOf(t);
     if (s.day !== day) { s.day = day; s.dayCount = 0; }
     if (rpd && s.dayCount >= rpd) {
-      return { ok: false, retryAfter: Math.max(1, Math.ceil((nextMidnight(t) - t) / 1000)), why: `${rpd} requests per day` };
+      return { ok: false, retryAfter: Math.max(1, Math.ceil((nextMidnight(t) - t) / 1000)), why: 'requests per day', limit: `${rpd} requests/day` };
     }
     if (tpd && this._dayTokens(adapterId, s, t) >= tpd) {
-      return { ok: false, retryAfter: Math.max(1, Math.ceil((nextMidnight(t) - t) / 1000)), why: `${tpd} tokens per day` };
+      return { ok: false, retryAfter: Math.max(1, Math.ceil((nextMidnight(t) - t) / 1000)), why: 'tokens per day', limit: `${tpd} tokens/day` };
     }
     if (tpm) {
       const used = this._monthTokens(adapterId, s, t);
@@ -194,6 +194,9 @@ export function catalogueLimitError(adapterId, d) {
     status: 429, type: 'rate_limit_error', provider: adapterId, retriable: true,
   });
   err.retryAfter = String(d.retryAfter);
+  // The cap number is answered in a header, never in the text: opencode retries a body that
+  // carries 429/500/502/503/504/524, so a 5000 requests/day cap in the message would make it try again.
+  if (d.limit) err.limitHeader = d.limit;
   // Kept a 429 here so an alias falls through to its next leg (isFallthroughError). Only the
   // answer the client finally gets turns a long wait into a refusal it does not retry (server.js).
   err.localLimit = { adapterId, why: d.why };

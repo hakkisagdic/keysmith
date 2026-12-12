@@ -252,7 +252,8 @@ test('K7: a key over its token cap is refused (402, no retry-after) before the u
   assert.equal(refused.headers.get('retry-after'), null, 'hours to midnight: no retry-after, so the client fails now');
   assert.equal(JSON.parse(refused.text).error.type, 'quota_exceeded_error');
   assert.equal(opencodeRetries(refused.status, refused.text), false, refused.text);
-  assert.match(JSON.parse(refused.text).error.message, /daily cap of 100 tokens/);
+  assert.match(JSON.parse(refused.text).error.message, /daily cap on tokens/);
+  assert.equal(refused.headers.get('x-keysmith-limit'), '100 tokens/day');
   assert.ok(!refused.text.includes(KEY) && !refused.text.includes(fp) && !refused.text.includes('capped'));
   const warned = logs.filter((l) => /is at its daily cap: 120 of 100 tokens used/.test(l));
   assert.equal(warned.length, 1, 'the answer that crossed the cap warned once');

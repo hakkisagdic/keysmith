@@ -1091,7 +1091,9 @@ keysmith key list                              # … deny: claude-api · 300 req
   would make the kit hold the key as a bad one, which is why the answer is neither. A 429 with
   no header was not enough: opencode then made 9 requests over 144 s (11 Dec 2026). A shorter
   wait — the last minutes of the day — stays a **429** (`rate_limit_error`) with the header.
-  The message names the cap and when it resets, never the key. The day's first refusal
+  The message names the cap and when it resets, never the key — and never the cap's number,
+  because a body carrying 429/500/502/503/504/524 would be retried. The number is in
+  `x-keysmith-limit` (`5000 requests/day`, `200000 tokens/day`). The day's first refusal
   writes one usage row (`"status": "limited"`) and a gateway log line; the refusals after it are
   counted on the status page and write nothing, so a client that keeps asking does not fill the
   disk.
@@ -1585,8 +1587,10 @@ are ignored. Over a limit nothing is sent upstream. The adapter's refusal is a `
 moves on to its next leg. What the client gets: a wait up to `limits.fastRefusalSeconds`
 (default 300 s, a per-minute limit) stays that `429`; a longer one (a day or month limit) is a
 **402** (`quota_exceeded_error`) with no `retry-after`, which no client retries, and the text
-`<adapter>: local limit reached (<limit>); resets at 00:00 local` (a date before the time when
-the reset is more than a day away). The same applies when every leg of an alias is refused. After
+`<adapter>: local limit reached (requests per day | tokens per day); resets at 00:00 local`
+(a date before the time when the reset is more than a day away), and the cap's number in
+`x-keysmith-limit` (`5000 requests/day`, `429000 tokens/day`), never in the body. The same applies
+when every leg of an alias is refused. After
 an upstream `429` the adapter cools down for that response's `retry-after`, or 60 s without
 one, and requests in that time get a local `429`. Counters live in memory (the month's tokens
 are seeded from the usage file at start). A usage row gets `source` and `tier` when the

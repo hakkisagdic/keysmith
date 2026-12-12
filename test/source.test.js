@@ -145,7 +145,8 @@ test('tokensPerDay: refuses after the day total, resets on the next local day, s
     l.noteTokens('x', 100);
     const d = l.admit('x');
     assert.equal(d.ok, false);
-    assert.match(d.why, /100 tokens per day/);
+    assert.equal(d.why, 'tokens per day');
+    assert.equal(d.limit, '100 tokens/day');
     t += 24 * 3600_000;
     assert.equal(l.admit('x').ok, true);
     assert.equal(mk(150).admit('x').ok, false, 'a restart counts what the usage log already holds');

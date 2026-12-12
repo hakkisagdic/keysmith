@@ -884,6 +884,9 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
           res.end();
         }
       } else {
+        // The daily cap's number goes in a header, never in the body: opencode retries a body
+        // that carries 429/500/502/503/504/524, and a 5000 requests/day cap would match.
+        if (e?.limitHeader) res.setHeader('x-keysmith-limit', String(e.limitHeader));
         // A provider's "retry after N s" is for the client's backoff: pass it on.
         if (e?.retryAfter) res.setHeader('retry-after', String(e.retryAfter));
         const errCode = e instanceof LlmError ? (e.code ?? null) : null;
@@ -1112,6 +1115,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       const e = new LlmError(message, { status: 429, type: 'rate_limit_error' });
       e.retryAfter = tk.retryAfter;
       e.dailyCap = true; // finalRefusal: hours to midnight is answered so the client stops now
+      e.limitHeader = `${tk.tokensPerDay} tokens/day`; // the number the body must not carry
       throw e;
     }
     const d = quota.admit(who.fp, who.perDay ?? null);
@@ -1137,6 +1141,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
     const e = new LlmError(message, { status: 429, type: 'rate_limit_error' });
     e.retryAfter = d.retryAfter;
     e.dailyCap = true; // finalRefusal: hours to midnight is answered so the client stops now
+    e.limitHeader = `${d.perDay} requests/day`; // the number the body must not carry
     throw e;
   }
 

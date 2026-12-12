@@ -184,20 +184,24 @@ export function nextMidnight(t) {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
 }
 
-/** The refusal's reason: names the cap and when it resets, never the key (not even its fingerprint). */
-export function overCapMessage({ perDay, retryAfter }) {
+/**
+ * The refusal's reason: names the cap and when it resets, never the key (not even its
+ * fingerprint) and never the cap's number (a body with 429/500/502/503/504/524 in it makes
+ * opencode retry). The number travels in the `x-keysmith-limit` header (server.js).
+ */
+export function overCapMessage({ retryAfter }) {
   const minutes = Math.max(1, Math.ceil(retryAfter / 60));
   const [h, m] = [Math.floor(minutes / 60), minutes % 60];
   const wait = h ? `${h} h${m ? ` ${m} min` : ''}` : `${m} min`;
-  return `this key's daily cap of ${perDay} request${perDay === 1 ? '' : 's'} is used up for today; it resets at local midnight, in ${wait} (retry-after: ${retryAfter} s)`;
+  return `this key's daily cap on requests is used up for today; it resets at local midnight, in ${wait} (retry-after: ${retryAfter} s)`;
 }
 
-/** The token cap's refusal reason: names the cap and when it resets, never the key. */
-export function overTokensMessage({ tokensPerDay, retryAfter }) {
+/** The token cap's refusal reason: names the cap and when it resets, never the key or its number. */
+export function overTokensMessage({ retryAfter }) {
   const minutes = Math.max(1, Math.ceil(retryAfter / 60));
   const [h, m] = [Math.floor(minutes / 60), minutes % 60];
   const wait = h ? `${h} h${m ? ` ${m} min` : ''}` : `${m} min`;
-  return `this key's daily cap of ${tokensPerDay} token${tokensPerDay === 1 ? '' : 's'} is used up for today; it resets at local midnight, in ${wait} (retry-after: ${retryAfter} s)`;
+  return `this key's daily cap on tokens is used up for today; it resets at local midnight, in ${wait} (retry-after: ${retryAfter} s)`;
 }
 
 /**
