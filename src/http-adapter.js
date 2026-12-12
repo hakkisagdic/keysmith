@@ -40,6 +40,68 @@ function intOption(id, name, value, { min = 1, fallback }) {
 }
 
 /**
+ * The three limits of a streamed answer (FAB-4125): `budgetMs` until its first upstream byte,
+ * `idleMs` of silence between bytes once it began, and `maxMs` as a ceiling from the first
+ * request. `abort(err)` stops the request in flight once, with an error naming the limit that
+ * fired, so the translated answer (`complete`) and both verbatim relays are cut the same way.
+ */
+function createStreamClock({ budgetMs, idleMs, maxMs, abort }) {
+  const limitMs = { budget: budgetMs, idle: idleMs, max: maxMs };
+  const errorFor = (kind) => Object.assign(
+    new Error(`timeout after ${limitMs[kind]}ms (${kind} limit)`),
+    { name: 'TimeoutError', code: 'ETIMEDOUT', limit: kind },
+  );
+  let kind = null;
+  let stage = 'budget';
+  let budgetTimer = null;
+  let idleTimer = null;
+  let maxTimer = null;
+  const clear = () => {
+    if (budgetTimer) clearTimeout(budgetTimer);
+    if (idleTimer) clearTimeout(idleTimer);
+    if (maxTimer) clearTimeout(maxTimer);
+    budgetTimer = idleTimer = maxTimer = null;
+  };
+  const fire = (fired) => {
+    if (kind) return;
+    kind = fired;
+    clear();
+    abort(errorFor(fired));
+  };
+  const armIdle = () => {
+    if (kind) return;
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => fire('idle'), idleMs);
+    idleTimer.unref?.();
+  };
+  const enterIdle = () => {
+    if (kind || stage !== 'budget') return;
+    stage = 'idle';
+    if (budgetTimer) clearTimeout(budgetTimer);
+    budgetTimer = null;
+    armIdle();
+  };
+  const noteChunk = () => {
+    if (stage === 'idle') armIdle();
+  };
+  budgetTimer = setTimeout(() => fire('budget'), budgetMs);
+  budgetTimer.unref?.();
+  maxTimer = setTimeout(() => fire('max'), maxMs);
+  maxTimer.unref?.();
+  return { get kind() { return kind; }, limitMs, errorFor, noteChunk, enterIdle, clear };
+}
+
+/**
+ * A relay's answer carries the clock that times it, so the server can stop it on any end
+ * (client gone, upstream broke) instead of leaving a timer behind.
+ */
+export const STREAM_CLOCK = Symbol('keysmith.streamClock');
+
+export function clearStreamClock(res) {
+  res?.[STREAM_CLOCK]?.clear();
+}
+
+/**
  * Enforce adapter-level isolation policies (`loopbackOnly`, `apiKeyRefOnly`) from the adapter
  * config or its built-in profile by id. Never relies on hostname matching (which would fail
  * if `baseUrl` were repointed to a remote host).
@@ -547,51 +609,110 @@ export class HttpAdapter {
    * `caller` names the gateway key the request came with (a hash of it, never the key): a
    * signature only ever goes back up on a request from the caller it came down to.
    */
-  async rawChat(body, { caller = '' } = {}) {
+  async rawChat(body, { caller = '', signal = null } = {}) {
     if (this.wire !== 'openai') {
       throw new LlmError(`adapter "${this.id}" cannot relay tool calls on the ${this.wire} wire`, { status: 400, provider: this.id });
     }
     const upstream = this.upstreamModel(body.model);
     this.assertModelAllowed(body.model, upstream);
+    const streamed = body?.stream === true;
+    const ctrl = new AbortController();
+    const onAbort = () => ctrl.abort(signal.reason);
+    let clock = null;
+    let reqSignal;
+    if (streamed) {
+      // A streamed answer is timed by silence: the budget until its first byte, then the idle
+      // gap between bytes, under a hard ceiling (FAB-4125) — never by one total `timeoutMs`.
+      clock = createStreamClock({
+        budgetMs: this.timeoutMs,
+        idleMs: this.streamIdleMs,
+        maxMs: this.streamMaxMs,
+        abort: (err) => ctrl.abort(err),
+      });
+      reqSignal = ctrl.signal;
+    } else {
+      // Not streamed: the whole answer keeps `timeoutMs`, as before.
+      reqSignal = signal ? AbortSignal.any([AbortSignal.timeout(this.timeoutMs), signal]) : AbortSignal.timeout(this.timeoutMs);
+    }
+    if (streamed) {
+      if (signal?.aborted) onAbort();
+      else signal?.addEventListener('abort', onAbort, { once: true });
+    }
     const allowed = pickChatRelayFields(body);
     const outgoing = this.thoughtSignatures ? this.thoughtSignatures.attach(allowed, { caller }).body : allowed;
-    const res = await this._meteredFetch(this.route('/chat/completions'), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...this.authHeaders(), ...this.headers },
-      // The client's own fields win over `modelParams`: a request that set its reasoning effort
-      // meant it — in whichever spelling it chose (see withoutEffortIfSet).
-      body: JSON.stringify({ ...withoutEffortIfSet(this.paramsFor(upstream), outgoing), ...outgoing, model: upstream }),
-      signal: AbortSignal.timeout(this.timeoutMs),
-    }, { cooldownNeedsLimits: true });
+    let res;
+    try {
+      res = await this._meteredFetch(this.route('/chat/completions'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...this.authHeaders(), ...this.headers },
+        // The client's own fields win over `modelParams`: a request that set its reasoning effort
+        // meant it — in whichever spelling it chose (see withoutEffortIfSet).
+        body: JSON.stringify({ ...withoutEffortIfSet(this.paramsFor(upstream), outgoing), ...outgoing, model: upstream }),
+        signal: reqSignal,
+      }, { cooldownNeedsLimits: true });
+    } catch (e) {
+      clock?.clear();
+      signal?.removeEventListener('abort', onAbort);
+      if (e instanceof LlmError) throw e;
+      // A silent attempt the clock cut is a typed 504, as the translated path reports it.
+      if (clock?.kind) throw new LlmError(`${this.id}: ${clock.errorFor(clock.kind).message}`, { status: 504, provider: this.id, retriable: true });
+      throw e;
+    }
     noteRateLimits(this.id, upstream, res.headers, { status: res.status });
-    if (!this.thoughtSignatures || !res.ok || !res.body) return res;
-    const seen = this.thoughtSignatures.observe(res.headers.get('content-type'), { caller, messages: outgoing.messages });
+    if (!res.ok || !res.body) {
+      clock?.clear();
+      signal?.removeEventListener('abort', onAbort);
+      return res;
+    }
+    if (!this.thoughtSignatures && !clock) {
+      signal?.removeEventListener('abort', onAbort);
+      return res;
+    }
+    const seen = this.thoughtSignatures ? this.thoughtSignatures.observe(res.headers.get('content-type'), { caller, messages: outgoing.messages }) : null;
     const tapped = res.body.pipeThrough(
       new TransformStream({
         transform(chunk, controller) {
           // Read first, pass on second: the signature is stored before the client holds the
           // chunk, so its next request cannot outrun it.
-          try {
-            seen.push(chunk);
-          } catch {}
+          if (seen) {
+            try {
+              seen.push(chunk);
+            } catch {}
+          }
+          if (clock) {
+            // The first byte leaves the budget; every byte is traffic, not silence.
+            clock.enterIdle();
+            clock.noteChunk();
+          }
           controller.enqueue(chunk);
         },
         flush() {
-          try {
-            seen.end();
-          } catch {}
+          if (seen) {
+            try {
+              seen.end();
+            } catch {}
+          }
+          clock?.clear();
+          signal?.removeEventListener('abort', onAbort);
+        },
+        cancel() {
+          clock?.clear();
+          signal?.removeEventListener('abort', onAbort);
         },
       }),
     );
-    return new Response(tapped, { status: res.status, statusText: res.statusText, headers: res.headers });
+    const out = new Response(tapped, { status: res.status, statusText: res.statusText, headers: res.headers });
+    if (clock) Object.defineProperty(out, STREAM_CLOCK, { value: clock, enumerable: false });
+    return out;
   }
 
   /**
    * Shared header and timeout/abort setup for Anthropic wire verbatim relays (`/messages`,
    * `/messages/count_tokens`): sets `anthropic-version`, filters `anthropic-beta` (dropping OAuth
-   * tokens), and wires the adapter timeout alongside the caller's abort signal.
+   * tokens), and wires the adapter timeout alongside the caller's abort signal. A streamed
+   * `/messages` answer is timed by silence (FAB-4125); anything else keeps the total `timeoutMs`.
    */
-  _anthropicRelayOpts(beta = null, signal = null) {
+  _anthropicRelayOpts(beta = null, signal = null, { stream = false } = {}) {
     const headers = { 'content-type': 'application/json', ...this.authHeaders(), ...this.headers };
     const named = (h) => Object.keys(headers).find((k) => k.toLowerCase() === h);
     if (!named('anthropic-version')) headers['anthropic-version'] = '2023-06-01';
@@ -600,14 +721,27 @@ export class HttpAdapter {
     if (betas) headers['anthropic-beta'] = betas;
     // The adapter's budget (a typed timeout) or the client leaving, whichever comes first.
     const ctrl = new AbortController();
-    const timer = setTimeout(
-      () => ctrl.abort(Object.assign(new Error(`timeout after ${this.timeoutMs}ms`), { name: 'TimeoutError', code: 'ETIMEDOUT' })),
-      this.timeoutMs,
-    );
-    timer.unref?.();
+    let clock = null;
+    let clear;
+    if (stream) {
+      clock = createStreamClock({
+        budgetMs: this.timeoutMs,
+        idleMs: this.streamIdleMs,
+        maxMs: this.streamMaxMs,
+        abort: (err) => ctrl.abort(err),
+      });
+      clear = () => clock.clear();
+    } else {
+      const timer = setTimeout(
+        () => ctrl.abort(Object.assign(new Error(`timeout after ${this.timeoutMs}ms`), { name: 'TimeoutError', code: 'ETIMEDOUT' })),
+        this.timeoutMs,
+      );
+      timer.unref?.();
+      clear = () => clearTimeout(timer);
+    }
     if (signal?.aborted) ctrl.abort(signal.reason);
     else signal?.addEventListener('abort', () => ctrl.abort(signal.reason), { once: true });
-    return { headers, signal: ctrl.signal, clear: () => clearTimeout(timer) };
+    return { headers, signal: ctrl.signal, clear, clock };
   }
 
   /**
@@ -626,16 +760,48 @@ export class HttpAdapter {
     const upstream = this.upstreamModel(body.model);
     this.assertModelAllowed(body.model, upstream);
     const allowed = pickMessagesRelayFields(body);
-    const { headers, signal: reqSignal } = this._anthropicRelayOpts(beta, signal);
-    const res = await this._meteredFetch(this.route('/messages'), {
-      method: 'POST',
-      headers,
-      // The client's own fields win over `modelParams`, as on the chat relay.
-      body: JSON.stringify(this._cached({ ...this.paramsFor(upstream), ...allowed, model: upstream }, upstream)),
-      signal: reqSignal,
-    }, { cooldownNeedsLimits: true });
+    const streamed = body?.stream === true;
+    const { headers, signal: reqSignal, clear, clock } = this._anthropicRelayOpts(beta, signal, { stream: streamed });
+    let res;
+    try {
+      res = await this._meteredFetch(this.route('/messages'), {
+        method: 'POST',
+        headers,
+        // The client's own fields win over `modelParams`, as on the chat relay.
+        body: JSON.stringify(this._cached({ ...this.paramsFor(upstream), ...allowed, model: upstream }, upstream)),
+        signal: reqSignal,
+      }, { cooldownNeedsLimits: true });
+    } catch (e) {
+      clear();
+      if (e instanceof LlmError) throw e;
+      if (clock?.kind) throw new LlmError(`${this.id}: ${clock.errorFor(clock.kind).message}`, { status: 504, provider: this.id, retriable: true });
+      throw e;
+    }
     noteRateLimits(this.id, upstream, res.headers, { status: res.status });
-    return res;
+    if (!res.ok || !res.body) {
+      clock?.clear();
+      return res;
+    }
+    if (!clock) return res;
+    // The first byte leaves the budget; every byte is traffic, not silence.
+    const tapped = res.body.pipeThrough(
+      new TransformStream({
+        transform(chunk, controller) {
+          clock.enterIdle();
+          clock.noteChunk();
+          controller.enqueue(chunk);
+        },
+        flush() {
+          clock.clear();
+        },
+        cancel() {
+          clock.clear();
+        },
+      }),
+    );
+    const out = new Response(tapped, { status: res.status, statusText: res.statusText, headers: res.headers });
+    Object.defineProperty(out, STREAM_CLOCK, { value: clock, enumerable: false });
+    return out;
   }
 
   /**
@@ -810,63 +976,25 @@ export class HttpAdapter {
 
       // Before the first upstream event the whole request is on `timeoutMs`; after it, a stream
       // is timed by the silence between events (`streamIdleMs`), with `streamMaxMs` its ceiling.
-      let stage = 'budget';
-      let timedOut = false;
-      let timedOutKind = null;
-      let budgetTimer = null;
-      let idleTimer = null;
-      let maxTimer = null;
-      const limitMs = { budget: budgetMs, idle: this.streamIdleMs, max: this.streamMaxMs };
-      const timeoutError = (kind) => Object.assign(
-        new Error(`timeout after ${limitMs[kind]}ms (${kind} limit)`),
-        { name: 'TimeoutError', code: 'ETIMEDOUT' },
-      );
-      const fire = (kind) => {
-        if (timedOut) return;
-        timedOut = true;
-        timedOutKind = kind;
-        clearTimers();
-        controller.abort(timeoutError(kind));
-      };
-      const armIdle = () => {
-        if (idleTimer) clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => fire('idle'), this.streamIdleMs);
-        idleTimer.unref?.();
-      };
-      const enterIdle = () => {
-        if (stage !== 'budget') return;
-        stage = 'idle';
-        if (budgetTimer) clearTimeout(budgetTimer);
-        budgetTimer = null;
-        armIdle();
-      };
-      const noteChunk = () => {
-        if (stage === 'idle') armIdle();
-      };
-      const clearTimers = () => {
-        if (budgetTimer) clearTimeout(budgetTimer);
-        if (idleTimer) clearTimeout(idleTimer);
-        if (maxTimer) clearTimeout(maxTimer);
-        budgetTimer = idleTimer = maxTimer = null;
-      };
+      const clock = createStreamClock({
+        budgetMs,
+        idleMs: this.streamIdleMs,
+        maxMs: this.streamMaxMs,
+        abort: (err) => controller.abort(err),
+      });
       const cleanup = () => {
-        clearTimers();
+        clock.clear();
         signal?.removeEventListener('abort', onAbort);
       };
       const timeoutFailure = () => {
-        const kind = timedOutKind;
-        const err = new LlmError(`${this.id}: ${timeoutError(kind).message}`, { status: 504, provider: this.id, retriable: true });
+        const kind = clock.kind;
+        const err = new LlmError(`${this.id}: ${clock.errorFor(kind).message}`, { status: 504, provider: this.id, retriable: true });
         // Silent means no event was handed to the caller, headers or not: that one is retried.
         if (kind === 'budget' && !delivered && !clientAborted) err.silentBudget = true;
         // The provider had already answered (at least one body byte): the row counts.
         if (upstreamAnswered) err.answered = true;
         return err;
       };
-
-      budgetTimer = setTimeout(() => fire('budget'), budgetMs);
-      budgetTimer.unref?.();
-      maxTimer = setTimeout(() => fire('max'), this.streamMaxMs);
-      maxTimer.unref?.();
 
       try {
         let res;
@@ -880,7 +1008,7 @@ export class HttpAdapter {
         } catch (e) {
           cleanup();
           if (e instanceof LlmError) throw e;
-          if (timedOut) throw timeoutFailure();
+          if (clock.kind) throw timeoutFailure();
           const timeout = /abort|timeout/i.test(e.message ?? '');
           throw new LlmError(`${this.id}: ${e.message}`, { status: timeout ? 504 : 502, provider: this.id, retriable: true });
         }
@@ -898,7 +1026,7 @@ export class HttpAdapter {
               new TransformStream({
                 transform(chunk, out) {
                   upstreamAnswered = true;
-                  noteChunk();
+                  clock.noteChunk();
                   out.enqueue(chunk);
                 },
               }),
@@ -919,14 +1047,14 @@ export class HttpAdapter {
             // The header's upstream id waits for the first event, so a silent attempt that is
             // going to be retried never passed one on.
             if (!upstreamId && isUhp && evt.type === 'session' && evt.id) upstreamId = evt.id;
-            enterIdle();
+            clock.enterIdle();
             if (upstreamId) yield { type: 'upstream', upstreamId };
           } else if (!upstreamId && isUhp && evt.type === 'session' && evt.id) {
             upstreamId = evt.id;
             yield { type: 'upstream', upstreamId };
           }
           if (evt.type === 'usage' || evt.type === 'usage_unknown') sawUsage = true;
-          if (stage === 'idle') armIdle();
+          clock.noteChunk();
           if (evt.type === 'reasoning' && !includeReasoning) continue;
           if (evt.type === 'done' && !this.streamUsage && !isUhp && !isAnthropic && !sawUsage) {
             sawUsage = true;
@@ -937,7 +1065,7 @@ export class HttpAdapter {
       } catch (e) {
         // Our own limit ended the body read: a typed 504 that names which limit fired and its
         // milliseconds, never the raw abort reason a reader happens to see.
-        if (timedOut && !(e instanceof LlmError)) throw timeoutFailure();
+        if (clock.kind && !(e instanceof LlmError)) throw timeoutFailure();
         // An answer that had begun is an answer, even when it broke: the row counts.
         if (upstreamAnswered && e && typeof e === 'object' && !e.answered) e.answered = true;
         throw e;

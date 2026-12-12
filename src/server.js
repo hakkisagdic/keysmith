@@ -17,7 +17,7 @@ import { addUsage } from './tools/emulate.js';
 import { loginPage, statusPage } from './status-page.js';
 import { createUiHandler } from './ui/shell.js';
 import { redactSecrets, registerSecrets } from './redact.js';
-import { pickChatRelayFields, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
+import { clearStreamClock, pickChatRelayFields, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
 import { toolPath } from './tools/router.js';
 import { isLocalOnlyAlias } from './config.js';
 import { failureOf, legMetaOf, scopeError } from './gateway.js';
@@ -2458,6 +2458,28 @@ function extractEmbeddingsUsage(rawText) {
  * the upstream, whose answer could not go out (a request spent for nothing, on a quota of ~20 a
  * day for some models).
  */
+/** The stream-clock limit that cut a relay (`budget`, `idle`, `max`), or null for any other error. */
+function streamTimeoutKind(e) {
+  return e?.name === 'TimeoutError' && e?.limit ? e.limit : null;
+}
+
+/**
+ * A cut stream's last frame in its own wire's form, so a client raises on the error instead of
+ * taking the part it got for the whole answer: OpenAI an error chunk then `[DONE]`, Anthropic an
+ * `error` event.
+ */
+function writeStreamError(res, wire, message) {
+  if (res.writableEnded || res.destroyed) return;
+  const text = `keysmith: ${message}`;
+  if (wire === 'anthropic') {
+    res.write(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: text } })}\n\n`);
+  } else {
+    res.write(`data: ${JSON.stringify({ error: { message: text, type: 'timeout_error' } })}\n\n`);
+    res.write('data: [DONE]\n\n');
+  }
+  res.end();
+}
+
 async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t0, caller = '', requested }) {
   if (res.headersSent && (!out.face || out.face.wroteData)) throw cannotRelay(adapter.id, 'with another leg\'s frames in it');
   // Running from here: a stream whose hold ends while the upstream is asked opens as passthrough,
@@ -2478,9 +2500,16 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
         },
       }
     : { ...safeBody, model };
-  const upstream = await adapter.rawChat(upstreamBody, { caller });
+  // A client that goes away mid-answer stops the upstream's too: an answer nobody reads is
+  // still paid for to its last token.
+  const gone = new AbortController();
+  res.once('close', () => {
+    if (!res.writableEnded) gone.abort(new Error('client disconnected'));
+  });
+  const upstream = await adapter.rawChat(upstreamBody, { caller, signal: gone.signal });
   if (!upstream.ok) {
     const t = await upstream.text().catch(() => '');
+    clearStreamClock(upstream);
     throw upstreamError(adapter.id, upstream, t, { keepStatus: true });
   }
   const sse = /text\/event-stream/i.test(upstream.headers.get('content-type') || '');
@@ -2542,13 +2571,18 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
       sseBuf += tailStr;
       flushSseEvents(true);
     }
+    clearStreamClock(upstream);
   } catch (e) {
     // Part of the answer is out: it is the answer, broken, and no other leg is asked.
     log(`passthrough via ${adapter.id} failed after it had started answering: ${e.message}`);
+    clearStreamClock(upstream);
     if (addedIncludeUsage && sse && sseBuf) {
       try { flushSseEvents(true); } catch {}
     }
-    res.end();
+    const kind = streamTimeoutKind(e);
+    // Our own limit cut it: say so in the wire's own form, then end. Never a finished answer.
+    if (kind) writeStreamError(res, 'openai', e.message);
+    else res.end();
     const u = extractRelayedUsage(rawText);
     const relayedReason = u?.unknown || uReason;
     const effectiveU = u?.unknown ? null : u;
@@ -2564,7 +2598,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
       ...usageMarks(out.failed, effectiveU ?? (relayedReason ? null : undefined), relayedReason),
       ...marks({ retries }),
     };
-    record(usage, { ...row, status: 'error', ...(answered ? { answered: true } : {}), error: redactSecrets(e.message || String(e)) });
+    record(usage, { ...row, status: 'error', ...(answered ? { answered: true } : {}), error: kind ? `timeout (${kind} limit)` : redactSecrets(e.message || String(e)) });
     return true;
   }
   res.end();
@@ -2609,6 +2643,7 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
   const upstream = await adapter.rawMessages({ ...body, model }, { beta: req.headers['anthropic-beta'], signal: gone.signal });
   if (!upstream.ok) {
     const t = await upstream.text().catch(() => '');
+    clearStreamClock(upstream);
     throw upstreamError(adapter.id, upstream, t, { keepStatus: true });
   }
   const sse = /text\/event-stream/i.test(upstream.headers.get('content-type') || '');
@@ -2652,11 +2687,16 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
       res.write(chunk);
     }
     rawText += decoder.decode();
+    clearStreamClock(upstream);
   } catch (e) {
     // Part of the answer is out: it is the answer, broken, and no other leg is asked.
     log(`passthrough via ${adapter.id} failed after it had started answering: ${e.message}`);
-    res.end();
-    row('error', { ...(answered ? { answered: true } : {}), error: redactSecrets(e.message || String(e)) });
+    clearStreamClock(upstream);
+    const kind = streamTimeoutKind(e);
+    // Our own limit cut it: say so in the Messages API's own error event, then end.
+    if (kind) writeStreamError(res, 'anthropic', e.message);
+    else res.end();
+    row('error', { ...(answered ? { answered: true } : {}), error: kind ? `timeout (${kind} limit)` : redactSecrets(e.message || String(e)) });
     return true;
   }
   res.end();
