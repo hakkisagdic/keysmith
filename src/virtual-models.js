@@ -851,6 +851,7 @@ export async function classifyPrompt({
           usage: call.usage,
           classifyMs: result.classifyMs,
           ms: Math.max(0, Date.now() - t0),
+          ...(result.refusal ? { refusal: result.refusal } : {}),
         });
       }
     } catch {}
@@ -946,6 +947,9 @@ export async function classifyPrompt({
       classifyMs,
       promptHash,
       settled,
+      ...(err?.accountRefusal
+        ? { refusal: { status: err.upstreamStatus ?? err.status, upstreamStatus: err.upstreamStatus, retryAfter: err.retryAfter } }
+        : {}),
     };
     return result;
   } finally {

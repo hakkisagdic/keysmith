@@ -24,6 +24,7 @@ import { failureOf, legMetaOf, scopeError } from './gateway.js';
 import { handleDecision, handleDecisionModels } from './decision-route.js';
 import { authEnabled, describeScope, hashKey, isKeyExpired, parseKeys, scopeWarnings, targetDecision } from './keys.js';
 import { DailyQuota, MinuteLimiter, overCapMessage, overMinuteMessage, overTokensMessage, rowTokens } from './quota.js';
+import { isAccountRefusal, noteSourceTokens } from './catalogue.js';
 import { requestEffort } from './effort.js';
 import { checkCreditGuard } from './credit-guard.js';
 import { creditGuardLines, creditGuardRows, recentSkips, skipLines } from './failover-report.js';
@@ -451,14 +452,22 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
   const makeStamped = (who, req, res, route, releaseHeldSpend = null) => ({
     record: (entry) => {
       try {
-        if (usage) {
-          const row = stamp({ ts: new Date(now()).toISOString(), ...entry }, { who, req, res, route, gateway, cfg });
+        const row = usage || gateway?.catalogue ? stamp({ ts: new Date(now()).toISOString(), ...entry }, { who, req, res, route, gateway, cfg }) : null;
+        // The one funnel every route's usage row goes through: what it spent counts toward its
+        // key's token cap, and toward its source's catalogue token limit (a relay and a
+        // translated request alike), from the same tokens its row reports or estimates.
+        // Count toward the source BEFORE the row hits the log: a day-boundary re-seed reads the
+        // log, so a request admitted before midnight and answered after it must not be counted
+        // in both the seed and the answer. The source count does not depend on the log being on.
+        if (row) noteSourceTokens(gateway?.catalogue, row);
+        if (usage && row) {
           usage.record(row);
-          // The one funnel every route's usage row goes through: what it spent counts toward its key's token cap.
-          if (who?.fp && row.status !== 'limited') {
+          if (row.status !== 'limited') {
             const r = rowTokens(row);
-            quota.addTokens(who.fp, r.tokens, r.estimated);
-            if (who.tokensPerDay != null) logCapWarnings(who, 'tokens', quota.tokensToday(who.fp).tokens, who.tokensPerDay);
+            if (who?.fp) {
+              quota.addTokens(who.fp, r.tokens, r.estimated);
+              if (who.tokensPerDay != null) logCapWarnings(who, 'tokens', quota.tokensToday(who.fp).tokens, who.tokensPerDay);
+            }
           }
         }
       } finally {
@@ -888,7 +897,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
         // that carries 429/500/502/503/504/524, and a 5000 requests/day cap would match.
         if (e?.limitHeader) res.setHeader('x-keysmith-limit', String(e.limitHeader));
         // A provider's "retry after N s" is for the client's backoff: pass it on.
-        if (e?.retryAfter) res.setHeader('retry-after', String(e.retryAfter));
+        if (e?.retryAfter && !e.noRetryAfter) res.setHeader('retry-after', String(e.retryAfter));
         const errCode = e instanceof LlmError ? (e.code ?? null) : null;
         pendingErrBody = JSON.stringify(errorBody(message, e instanceof LlmError ? e.type : 'internal_error', status, errProvider, faceName, errCode));
       }
@@ -2351,12 +2360,14 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, holdSp
   let r;
   let text;
   try {
-    r = await fetch(`${adapter.baseUrl}/embeddings`, {
+    // The same door as the other routes: the catalogue admits embeddings (and may refuse them
+    // locally), and its 429/cooldown only holds a source that names catalogue limits.
+    r = await adapter._meteredFetch(`${adapter.baseUrl}/embeddings`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...adapter.authHeaders(), ...adapter.headers },
       body: JSON.stringify({ ...body, model: sent }),
       signal: AbortSignal.timeout(adapter.timeoutMs),
-    });
+    }, { cooldownNeedsLimits: true });
     noteRateLimits(adapterId, sent || upstreamModel || null, r.headers, { status: r.status });
     text = await r.text();
   } catch (e) {
@@ -2364,6 +2375,13 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, holdSp
     throw e;
   }
   const upstreamId = upstreamIdFromHeaders(r.headers);
+  if (!r.ok) {
+    gateway._noteAccountRefusal(adapter, {
+      accountRefusal: isAccountRefusal(r.status, text),
+      upstreamStatus: r.status,
+      retryAfter: r.headers?.get?.('retry-after'),
+    });
+  }
   const embUsage = r.ok ? extractEmbeddingsUsage(text) : undefined;
   meta.done = true;
   res.writeHead(r.status, { 'content-type': 'application/json' });
@@ -2484,6 +2502,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
   const decoder = new TextDecoder();
   let rawText = '';
   let sseBuf = '';
+  let answered = false;
   const flushSseEvents = (final = false) => {
     while (true) {
       const m = sseBuf.match(/\r?\n\r?\n/);
@@ -2507,6 +2526,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
   const uReason = body?.stream && !streamUsageAllowed ? `${adapter.id} has streamUsage false: streamed relay requests no usage from the upstream` : null;
   try {
     for await (const chunk of upstream.body) {
+      if (!answered) answered = true;
       const str = decoder.decode(chunk, { stream: true });
       rawText += str;
       if (addedIncludeUsage && sse) {
@@ -2544,7 +2564,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
       ...usageMarks(out.failed, effectiveU ?? (relayedReason ? null : undefined), relayedReason),
       ...marks({ retries }),
     };
-    record(usage, { ...row, status: 'error', error: redactSecrets(e.message || String(e)) });
+    record(usage, { ...row, status: 'error', ...(answered ? { answered: true } : {}), error: redactSecrets(e.message || String(e)) });
     return true;
   }
   res.end();
@@ -2606,8 +2626,10 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
   const leg = legMetaOf(adapter, model);
   const decoder = new TextDecoder();
   let rawText = '';
+  let answered = false;
   const row = (status, extra = {}) => {
     const u = extractRelayedUsage(rawText);
+    const effectiveU = u?.unknown ? null : u;
     record(usage, {
       model: requested,
       status,
@@ -2618,13 +2640,14 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
       toolMode: 'passthrough',
       _leg: leg,
       ...(upstreamId ? { upstreamId } : {}),
-      ...usageMarks(out.failed, u?.unknown ? null : u, u?.unknown || null),
+      ...usageMarks(out.failed, effectiveU, effectiveU ? null : (u?.unknown || null)),
       ...marks({ retries }),
       ...extra,
     });
   };
   try {
     for await (const chunk of upstream.body) {
+      if (!answered) answered = true;
       rawText += decoder.decode(chunk, { stream: true });
       res.write(chunk);
     }
@@ -2633,7 +2656,7 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
     // Part of the answer is out: it is the answer, broken, and no other leg is asked.
     log(`passthrough via ${adapter.id} failed after it had started answering: ${e.message}`);
     res.end();
-    row('error', { error: redactSecrets(e.message || String(e)) });
+    row('error', { ...(answered ? { answered: true } : {}), error: redactSecrets(e.message || String(e)) });
     return true;
   }
   res.end();
@@ -2975,6 +2998,7 @@ function errorMarks(e, meta = null) {
     // Why the engine failed, as a code (the bridge's: `foreign_tool` for the tripwire): the
     // security event is in the row, not in the gateway log only.
     ...(failure ? { failure } : {}),
+    ...(e && typeof e === 'object' && e.answered ? { answered: true } : {}),
     ...(e && typeof e === 'object' && e.failedLegs?.length ? { failedLegs: e.failedLegs } : {}),
   };
 }

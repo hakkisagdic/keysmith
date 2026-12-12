@@ -148,10 +148,60 @@ export function rowTokens(row) {
   if (row.cache === 'hit' || row.cache === 'hit-semantic') return { tokens: 0, estimated: false };
   const u = row.usage;
   if (u && typeof u === 'object' && !u.reason && Number.isFinite(u.input) && Number.isFinite(u.output) && u.input >= 0 && u.output >= 0) {
-    return { tokens: u.input + u.output, estimated: false };
+    const tokens = u.input + u.output;
+    // A cut answer's first usage frame can carry a placeholder 0/0 (Anthropic's message_start):
+    // the start of an answer is not a report of nothing spent. A whole `ok` row's 0/0 is real,
+    // and an error row without the `answered` mark (older rows) keeps its real counts.
+    if (tokens > 0 || row.status === 'ok' || row.answered !== true) return { tokens, estimated: false };
   }
   const bytes = (Number.isFinite(row.bytesIn) ? row.bytesIn : 0) + (Number.isFinite(row.bytesOut) ? row.bytesOut : 0);
   return { tokens: Math.max(1, Math.ceil(bytes / 4)), estimated: true };
+}
+
+/**
+ * What one row spent per source, as a Map of adapter id to tokens. A row counts when it was
+ * answered: `ok`, real token counts, or the adapter's `answered` mark (an answer had begun);
+ * a `limited`/refused-before-answer row, and a cache hit, count nothing. A failed leg's own
+ * usage is charged to the source named by its target, the rest to `row.adapter`; the split
+ * never adds more than the row's own total, so nothing is counted twice. Used by the live
+ * funnel (catalogue.noteSourceTokens) and by the restart seeds (usage.dayTokensByAdapter).
+ */
+export function sourceTokens(row) {
+  const out = new Map();
+  if (!row || typeof row !== 'object' || row.status === 'limited') return out;
+  const answered =
+    row.status === 'ok' ||
+    row.answered === true ||
+    (row.usage && typeof row.usage === 'object' && !row.usage.reason && Number.isFinite(row.usage.input) && Number.isFinite(row.usage.output));
+  if (!answered) return out;
+  const total = rowTokens(row).tokens;
+  if (!(total > 0)) return out;
+  let rest = total;
+  for (const f of Array.isArray(row.failedLegs) ? row.failedLegs : []) {
+    if (!(rest > 0)) break;
+    const u = f?.usage;
+    if (!u || typeof u !== 'object' || u.reason) continue;
+    if (!Number.isFinite(u.input) || !Number.isFinite(u.output)) continue;
+    const n = Math.max(0, u.input + u.output);
+    if (!(n > 0)) continue;
+    const id = failedLegSource(f);
+    if (!id) continue;
+    const take = Math.min(n, rest);
+    out.set(id, (out.get(id) || 0) + take);
+    rest -= take;
+  }
+  if (rest > 0 && typeof row.adapter === 'string' && row.adapter) {
+    out.set(row.adapter, (out.get(row.adapter) || 0) + rest);
+  }
+  return out;
+}
+
+/** The source a failed leg names: its recorded adapter, else the adapter part of `adapter/model`. */
+function failedLegSource(f) {
+  if (typeof f?.adapter === 'string' && f.adapter) return f.adapter;
+  const target = typeof f?.target === 'string' ? f.target : '';
+  const slash = target.indexOf('/');
+  return (slash < 0 ? target : target.slice(0, slash)) || null;
 }
 
 /**

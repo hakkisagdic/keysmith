@@ -10,7 +10,7 @@ import { adapterReach, aliasDecision, globCanStartWith, requestDecision, scopeTe
 import { describeUnsupported, relaysVerbatim, toolEvents, toolPath, toolSkipReason } from './tools/router.js';
 import { addUsage } from './tools/emulate.js';
 import { McpBridge } from './bridge/index.js';
-import { CatalogueLimiter, catalogueSettings, loadCatalogue } from './catalogue.js';
+import { CatalogueLimiter, accountClosedError, catalogueSettings, loadCatalogue, noteSourceTokens } from './catalogue.js';
 import { CreditGuard, creditGuardError } from './credit-guard.js';
 import { QuotaHint, sourceVerdict } from './quota-view.js';
 import { CircuitBreakerRegistry, countsAsFailure, resolveBreakerConfig, retryAfterMs } from './circuit-breaker.js';
@@ -162,6 +162,7 @@ export class Gateway {
           now: this.now,
           seedMonthTokens: (id) => this.usage?.monthTokensByAdapter?.()?.[id] ?? 0,
           seedDayTokens: (id) => this.usage?.dayTokensByAdapter?.()?.[id] ?? 0,
+          log: this.log,
         })
       : null;
     this._virtualCache = new Map();
@@ -1211,9 +1212,8 @@ export class Gateway {
     return {
       reserve: (est) => this.reserveSpend(adapter, leg.model, scope, est),
       record: (r) => {
-        if (!this.usage) return;
         const upstream = typeof adapter.upstreamModel === 'function' ? adapter.upstreamModel(leg.model) : leg.model;
-        this.usage.record({
+        const row = {
           ts: new Date(this.now()).toISOString(),
           purpose: 'classifier',
           virtual: vspec.name,
@@ -1232,7 +1232,14 @@ export class Gateway {
           ...(r.usage || r.status === 'limited' ? {} : { usageReason: 'the classifier reported no token counts' }),
           ...(r.error ? { error: String(r.error).slice(0, 300) } : {}),
           _leg: { upstreamModel: upstream, costBasis: adapter.costBasis || null },
-        });
+        };
+        // A classifier call counts toward its source's catalogue limits by the same rule as any
+        // other row (noteSourceTokens): a call refused before it answered counts nothing.
+        noteSourceTokens(this.catalogue, row);
+        // A classifier refused for its account closes the group through the same function the
+        // legs use, so the request walks past the closed accounts as medium.
+        if (r.refusal) this._noteAccountRefusal(adapter, { accountRefusal: true, ...r.refusal });
+        this.usage?.record(row);
       },
     };
   }
@@ -1468,6 +1475,8 @@ export class Gateway {
       virtualState,
       onVirtual,
       localOnly: Boolean(chain.localOnly),
+      // An alias or virtual model walks a chain; a directly named source is served alone as today.
+      chainRoute: isVirtual || own(this.cfg?.aliases, model),
       requestedModel: model,
       // The legs passed by without being asked (`{ target, reason, detail }`: one that cannot
       // carry the request's tools, one the credit guard holds back), for the usage row.
@@ -1542,6 +1551,13 @@ export class Gateway {
     const failed = [];
     for (const leg of chain) {
       const { adapter, model: upstreamModel } = leg;
+      // The account of this leg's group was refused during this walk (or an earlier one): an
+      // alias/virtual route passes by the rest of the group; a directly named source is served.
+      if (run.chainRoute && this.catalogue?.groupClosedUntil(adapter.id)) {
+        this._skipLeg(run, leg, 'account_closed', `${adapter.id} is closed after an account refusal`);
+        lastError = routeError(lastError, accountClosedError(adapter.id));
+        continue;
+      }
       const held = (await this._heldBack(leg, run)) || this._breakerOpen(leg, run, chain);
       if (held) {
         heldBack ||= held;
@@ -1615,10 +1631,14 @@ export class Gateway {
         if (run.virtualState) {
           recordVirtualFallback(run.virtualState, leg, err);
           run.onVirtual?.(snapshotVirtual(run.virtualState));
-          if (!isFallthroughError(err)) throw failed?.length ? withFailedLegs(err, failed) : err;
+          // A closed account group falls through like a local limit: the walk continues to other
+          // groups instead of ending on the provider's 403.
+          if (!isFallthroughError(err) && !(run.chainRoute && err.accountClosedGroup)) throw failed?.length ? withFailedLegs(err, failed) : err;
         }
         if (chain.length === 1) {
-          const finalErr = lastError ? routeError(lastError, err) : err;
+          const finalErr = run.chainRoute && err.accountClosedGroup
+            ? routeError(lastError, accountClosedError(adapter.id))
+            : lastError ? routeError(lastError, err) : err;
           if (run.localOnly && !args.signal?.aborted && !finalErr?.scopeDenied) {
             throw withLocalOnlyCause(
               localOnlyNoLegError(run.requestedModel, finalErr?.message || 'local leg failed', { cause: finalErr }),
@@ -1628,7 +1648,7 @@ export class Gateway {
           }
           throw failed?.length ? withFailedLegs(finalErr, failed) : finalErr;
         }
-        lastError = routeError(lastError, err);
+        lastError = run.chainRoute && err.accountClosedGroup ? routeError(lastError, accountClosedError(adapter.id)) : routeError(lastError, err);
       }
     }
     if (run.virtualState) {
@@ -1966,6 +1986,19 @@ export class Gateway {
     }
   }
 
+  /**
+   * The provider refused the account itself: close the source's group (catalogue.noteAccountRefusal)
+   * and mark the error, so an alias/virtual walk can pass by the rest of that group. A source
+   * without a group is served as today; a directly named source keeps its own refusal either way.
+   */
+  _noteAccountRefusal(adapter, err) {
+    if (!this.catalogue || !adapter || !err?.accountRefusal) return false;
+    const until = this.catalogue.noteAccountRefusal(adapter.id, err.upstreamStatus ?? err.status, err.retryAfter);
+    if (!until) return false;
+    err.accountClosedGroup = true;
+    return true;
+  }
+
   /** A leg's failure as the LlmError the route keeps, logged; rethrown when it must end the route. */
   _legFailed({ adapter, model: upstreamModel }, e, state, signal, next) {
     // Wrapped, a failure keeps what a tool engine marked it with: which engine, and what it spent.
@@ -1982,8 +2015,10 @@ export class Gateway {
             ? 429
             : 502;
     const err = e instanceof LlmError ? e : Object.assign(new LlmError(e.message, { status: inferredStatus, provider: adapter.id }), engineMarks(e));
+    if (e?.answered && !err.answered) err.answered = true;
     err.leg = e?.leg || legMetaOf(adapter, upstreamModel);
     if (e?.upstreamId && !err.upstreamId) err.upstreamId = e.upstreamId;
+    this._noteAccountRefusal(adapter, err);
     this._breakerNote(adapter, err, signal, state);
     if (signal?.aborted) throw err;
     if (state.emitted) {
@@ -2032,6 +2067,14 @@ export class Gateway {
     const textAllowed = !!spec?.historyOnly || spec?.choice?.mode === 'none';
     for (let i = 0; i < chain.length; i++) {
       const leg = chain[i];
+      // The account of this leg's group was refused: an alias/virtual walk passes by the rest of
+      // the group, and an all-closed route answers as a spent day does (402, no retry-after).
+      if (run.chainRoute && this.catalogue?.groupClosedUntil(leg.adapter.id)) {
+        tried.add(i);
+        this._skipLeg(run, leg, 'account_closed', `${leg.adapter.id} is closed after an account refusal`);
+        lastError = routeError(lastError, accountClosedError(leg.adapter.id));
+        continue;
+      }
       if (spec?.historyOnly) {
         tried.add(i);
         if (leg.adapter.kind === 'http' && relaysVerbatim(leg.adapter, face) && relay) {
@@ -2057,8 +2100,9 @@ export class Gateway {
             err.leg = e?.leg || legMetaOf(leg.adapter, leg.model);
             if (e?.upstreamId && !err.upstreamId) err.upstreamId = e.upstreamId;
             this._breakerNote(leg.adapter, err, args.signal);
+            this._noteAccountRefusal(leg.adapter, err);
             if (args.signal?.aborted) throw err;
-            lastError = routeError(lastError, err);
+            lastError = run.chainRoute && err.accountClosedGroup ? routeError(lastError, accountClosedError(leg.adapter.id)) : routeError(lastError, err);
             refused.push({ target: leg.target, status: err.status });
             this.log(`passthrough via ${leg.adapter.id} failed: ${truncate(e.message, 300)}`);
           }
@@ -2125,7 +2169,7 @@ export class Gateway {
             Object.defineProperty(entry, 'error', { value: err, enumerable: false });
             failed.push(entry);
           }
-          lastError = routeError(lastError, err);
+          lastError = run.chainRoute && err.accountClosedGroup ? routeError(lastError, accountClosedError(leg.adapter.id)) : routeError(lastError, err);
           refused.push({ target: leg.target, status: err.status });
         }
         continue;
@@ -2177,12 +2221,13 @@ export class Gateway {
           err.leg = e?.leg || legMetaOf(leg.adapter, leg.model);
           if (e?.upstreamId && !err.upstreamId) err.upstreamId = e.upstreamId;
           this._breakerNote(leg.adapter, err, args.signal);
+          this._noteAccountRefusal(leg.adapter, err);
           if (args.signal?.aborted) throw err;
           if (run.virtualState) {
             recordVirtualFallback(run.virtualState, leg, err);
             run.onVirtual?.(snapshotVirtual(run.virtualState));
           }
-          lastError = routeError(lastError, err);
+          lastError = run.chainRoute && err.accountClosedGroup ? routeError(lastError, accountClosedError(leg.adapter.id)) : routeError(lastError, err);
           refused.push({ target: leg.target, status: err.status });
           this.log(`passthrough via ${leg.adapter.id} failed: ${truncate(e.message, 300)}`);
         }
@@ -2241,7 +2286,7 @@ export class Gateway {
           run.onVirtual?.(snapshotVirtual(run.virtualState));
         }
         if (err.toolMode) failed.push(failedLeg(leg, err));
-        lastError = routeError(lastError, err);
+        lastError = run.chainRoute && err.accountClosedGroup ? routeError(lastError, accountClosedError(leg.adapter.id)) : routeError(lastError, err);
         refused.push({ target: leg.target, status: err.status });
       }
     }

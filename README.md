@@ -1581,8 +1581,25 @@ an unreadable or invalid one is logged once and ignored.
 }
 ```
 
-Only `reach.keysmith` (the adapter id), `limits` and `models[].tier` are read; unknown fields
-are ignored. Over a limit nothing is sent upstream. The adapter's refusal is a `429` with a
+Only `reach.keysmith` (the adapter id), `group`, `limits` and `models[].tier` are read; unknown
+fields are ignored. A `group` names sources that share one account: when one answers so no key
+can use it (`402`, `403`, or a `429` whose text says quota, billing, balance or credit), the whole
+group is passed by for the rest of that alias or `auto/*` walk, the refusing source included,
+until its `retry-after` (seconds or an HTTP date) or the next local midnight. A request that
+names the adapter itself is served as before while its source is open and keeps the provider's
+answer; once that refusal closed the source, a later request naming it is refused locally
+(`402` `quota_exceeded_error`, no `retry-after`) before anything is sent, while another source
+of the group is served as before. The refusal closes the group for later walks all the same,
+and an account refusal from the classifier call of an `auto/*` model closes it too: the
+request goes on as medium, past the closed legs. When every leg is gone the client gets the
+`402` (`quota_exceeded_error`) with no `retry-after` that a spent day gets. Every upstream
+request that spends the source is admitted first, translated or relayed as-is: a
+`/v1/chat/completions` call that carries tools, a
+`/v1/messages` relay, `/v1/embeddings`, the classifier call of an `auto/*` model, and the same
+requests streamed or not. `count_tokens` and model listings are free. Over a limit nothing
+is sent upstream, and a token limit counts each answer's usage row once (its usage, or the same
+`(bytes in + bytes out) / 4` estimate the row gets when it has none), so tool answers and
+answers cut short spend it too. The adapter's refusal is a `429` with a
 `retry-after` of the time until the minute, local day or month window opens again, so an alias
 moves on to its next leg. What the client gets: a wait up to `limits.fastRefusalSeconds`
 (default 300 s, a per-minute limit) stays that `429`; a longer one (a day or month limit) is a
@@ -1591,8 +1608,10 @@ moves on to its next leg. What the client gets: a wait up to `limits.fastRefusal
 (a date before the time when the reset is more than a day away), and the cap's number in
 `x-keysmith-limit` (`5000 requests/day`, `429000 tokens/day`, `9000000 tokens/month`), never in the body. The same applies
 when every leg of an alias is refused. After
-an upstream `429` the adapter cools down for that response's `retry-after`, or 60 s without
-one, and requests in that time get a local `429`. Counters live in memory (the month's tokens
+an upstream `429` the translated path cools the adapter down for that response's `retry-after`,
+or 60 s without one; a relayed or embeddings `429` does so only when the source has limits, and a
+source without limits passes it through and is asked again. Requests inside a cooldown get a
+local `429`. Counters live in memory (the month's tokens
 are seeded from the usage file at start). A usage row gets `source` and `tier` when the
 catalogue knows the model; without a catalogue the rows are unchanged.
 
