@@ -67,7 +67,10 @@ test('pure functions: set, replace in place, keep a window, clear, refuse unknow
     if (bad === '5 ') assert.equal(parseUsd(bad), 5);
     else assert.throws(() => parseUsd(bad), SpendAdminError, bad);
   }
-  assert.equal(setSpend(doc, 'other', 0).warnings.length, 1, 'a cap of 0 says what it does');
+  const zero = setSpend(doc, 'other', 0);
+  assert.equal(zero.warnings.length, 2, 'a cap of 0 and the promo note both warn');
+  assert.match(zero.warnings.map((w) => w.message).join('\n'), /cap 0: every metered request/);
+  assert.match(zero.warnings.map((w) => w.message).join('\n'), /keysmith_promo_tavan/);
 });
 
 test('K1: spend set writes the cap; usage shows it; list shows it; a backup is made', async () => {
@@ -448,4 +451,56 @@ test('set on an invalid window names it instead of claiming a monthly cap', asyn
   assert.match(res.stdout, /other: window cap 5\.00 USD \(invalid window\)/);
   assert.doesNotMatch(res.stdout, /monthly cap/);
   assert.match(res.stderr, /the window of this cap is not valid/);
+});
+
+test('a closed window says so instead of "no longer binds" for the other entry', async () => {
+  const now = new Date();
+  const since = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 3, 1)).toISOString().slice(0, 10);
+  const until = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 3, 10)).toISOString().slice(0, 10);
+  write(baseDoc({ adapters: { other: { usd: 100, since, until } }, other: 10 }));
+  const res = await cli('spend', 'set', 'other', '20');
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(read().limits.spend.other, 20);
+  assert.match(res.stdout, /limits\.spend\.adapters\.other: its window is closed/);
+  assert.doesNotMatch(res.stdout, /no longer binds/);
+});
+
+test('a window that has not opened says so instead of "no longer binds"', async () => {
+  write(baseDoc({ adapters: { other: { usd: 100, since: '2090-01-01', until: '2090-02-01' } }, other: 10 }));
+  const res = await cli('spend', 'set', 'other', '20');
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /limits\.spend\.adapters\.other: its window is not open yet/);
+  assert.doesNotMatch(res.stdout, /no longer binds/);
+});
+
+test('binding comparison uses the uncapped room, not the clipped balance', async () => {
+  write(baseDoc({ adapters: { other: 10 }, other: 20 }));
+  fs.writeFileSync(
+    path.join(dataDir, 'usage.jsonl'),
+    `${JSON.stringify({ ts: new Date().toISOString(), adapter: 'other', kind: 'http', model: 'other/m1', status: 'ok', ms: 1, cost: { usd: 100, basis: 'metered' } })}\n`,
+    { mode: 0o600 },
+  );
+  const res = await cli('spend', 'set', 'other', '5');
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(read().limits.spend.adapters.other, 5);
+  assert.equal(read().limits.spend.other, 20);
+  assert.match(res.stdout, /limits\.spend\.other allows 0\.00 more USD \(cap 20\.00, spent 100\.00\)/);
+  assert.match(res.stdout, /; it no longer binds/);
+});
+
+test('the promo note also comes when --entry adapters picks a single adapters entry', async () => {
+  write(baseDoc({ adapters: { other: 5 } }));
+  const res = await cli('spend', 'set', 'other', '7', '--entry', 'adapters');
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(read().limits.spend.adapters.other, 7);
+  assert.match(res.stderr, /keysmith_promo_tavan\.py/);
+});
+
+test('repairing an ignored entry does not also warn that the same entry is ignored', async () => {
+  write(baseDoc({ adapters: { other: null } }));
+  const res = await cli('spend', 'set', 'other', '5');
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(read().limits.spend.adapters.other, 5);
+  assert.doesNotMatch(res.stderr, /limits\.spend\.adapters\.other is ignored/);
+  assert.match(res.stderr, /keysmith_promo_tavan\.py/);
 });

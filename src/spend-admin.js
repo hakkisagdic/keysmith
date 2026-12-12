@@ -183,8 +183,8 @@ export function setSpend(doc, source, usd, { entry = null, spend = null, since, 
   const next = working(doc);
   const spendCfg = next.limits.spend;
   const { real, ignored } = classify(spendCfg, source);
-  const warnings = ignoredWarnings(ignored);
   const at = chooseEntry(real, source, { entry, spend }) ?? ignored[0] ?? null;
+  const warnings = ignoredWarnings(ignored.filter((p) => p !== at));
   const was = parsedAt(at, source)?.cap ?? null;
   if (at) {
     const cur = at.holder[at.key];
@@ -206,7 +206,7 @@ export function setSpend(doc, source, usd, { entry = null, spend = null, since, 
     spendCfg.adapters[source] = win ? { usd: amount, since: win.since, until: win.until } : amount;
   }
   const changed = at ? { path: at.path, shape: at.shape, via: at.via ?? null } : { path: `limits.spend.adapters.${source}`, shape: 'nested', via: 'adapters' };
-  if (real.length > 1 && changed.path.startsWith('limits.spend.adapters.')) {
+  if (changed.shape === 'nested' && changed.via === 'adapters') {
     warnings.push({ stderr: true, message: `! ${changed.path} is rewritten by machine-admin's keysmith_promo_tavan.py: a change here may be replaced by the next promo sync` });
   }
   const after = at ? parsedAt(at, source) : null;
@@ -228,6 +228,8 @@ export function setSpend(doc, source, usd, { entry = null, spend = null, since, 
       cap: c?.cap ?? null,
       spent,
       room: spent == null || c == null ? null : roundUsd(Math.max(0, c.cap - spent)),
+      roomRaw: spent == null || c == null ? null : roundUsd(c.cap - spent),
+      windowStatus: s?.windowStatus ?? null,
       error: s?.error ?? null,
     };
   });

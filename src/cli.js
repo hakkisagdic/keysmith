@@ -2345,7 +2345,7 @@ async function cmdSpend(flags) {
     change = admin.applySpendChange(file, (doc) => {
       if (sub !== 'set') return admin.clearSpend(doc, source);
       const spend = new Map();
-      for (const [path, row] of rowsOf(doc)) spend.set(path, { spent: row?.spent ?? null, error: row?.error ?? null });
+      for (const [path, row] of rowsOf(doc)) spend.set(path, { spent: row?.spent ?? null, error: row?.error ?? null, windowStatus: row?.windowStatus ?? null });
       return admin.setSpend(doc, source, flags._[2], { entry: flags.entry, spend, since: flags.since, until: flags.until });
     });
   } catch (e) {
@@ -2363,13 +2363,18 @@ async function cmdSpend(flags) {
         ? `window cap ${result.usd.toFixed(2)} USD (invalid window)`
         : `window cap ${result.usd.toFixed(2)} USD (since ${win.since} until ${win.until})`;
     out(`${source}: ${label}${result.was != null ? ` (was ${result.was.toFixed(2)})` : ''}${result.others.length ? ` — changed ${result.path}` : ''}`);
-    const changedRoom = row?.spent != null ? row.remaining : null;
+    const changedRoom = row?.spent != null && row?.cap != null ? row.cap - row.spent : null;
     for (const o of result.others) {
       if (o.room == null) {
         out(`  ${o.path}: its spend could not be read${o.error ? ` (${o.error})` : ''}: the entry still applies, binding unknown`);
         continue;
       }
-      const binds = changedRoom == null ? null : o.room <= changedRoom;
+      if (o.windowStatus === 'closed' || o.windowStatus === 'not open') {
+        const state = o.windowStatus === 'closed' ? 'closed' : 'not open yet';
+        out(`  ${o.path}: its window is ${state}, so it allows nothing now (cap ${o.cap.toFixed(2)}, spent ${o.spent.toFixed(2)}): the gateway refuses metered requests to ${source} until the window is open`);
+        continue;
+      }
+      const binds = changedRoom == null ? null : o.roomRaw <= changedRoom;
       out(`  ${o.path} allows ${o.room.toFixed(2)} more USD (cap ${o.cap.toFixed(2)}, spent ${o.spent.toFixed(2)})${binds == null ? '; binding unknown' : binds ? '; it still binds' : '; it no longer binds'}`);
     }
     if (row?.windowStatus === 'invalid') warn(`! the window of this cap is not valid (${row.error}): the gateway refuses metered requests to ${source} until it is fixed`);
