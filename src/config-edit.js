@@ -165,7 +165,7 @@ export function backupFile(file, tag = 'config') {
       const bytes = fs.readFileSync(file);
       const fd = fs.openSync(dest, 'wx', 0o600);
       try {
-        fs.writeSync(fd, bytes);
+        fs.writeFileSync(fd, bytes); // loops until every byte is written; writeSync may stop short
         fs.closeSync(fd);
       } catch (err) {
         try { fs.closeSync(fd); } catch {}
