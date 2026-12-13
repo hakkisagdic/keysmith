@@ -2447,6 +2447,19 @@ function extractEmbeddingsUsage(rawText) {
 }
 
 /**
+ * The end of a relayed answer that broke after it began. When our own limit cut a stream, its last
+ * frame says so in the wire's own form, as a translated answer's does, so a client raises instead
+ * of taking the part it got for the whole. The blank line first ends a frame cut in the middle.
+ */
+function endBrokenRelay(res, e, { sse, anthropic = false }) {
+  if (sse && e?.limit) {
+    const error = { message: `keysmith: ${redactSecrets(e.message)}`, type: anthropic ? 'api_error' : 'upstream_error' };
+    res.write(anthropic ? `\n\nevent: error\ndata: ${JSON.stringify({ type: 'error', error })}\n\n` : `\n\ndata: ${JSON.stringify({ error })}\n\ndata: [DONE]\n\n`);
+  }
+  res.end();
+}
+
+/**
  * One HTTP leg of a tool request's route: the client's body to the upstream, byte for byte both
  * ways (gateway._toolRoute calls it, in the route's order). `true` once the upstream's answer —
  * or a broken one — went out; a refusal before that is thrown, and the route moves on.
@@ -2478,7 +2491,13 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
         },
       }
     : { ...safeBody, model };
-  const upstream = await adapter.rawChat(upstreamBody, { caller });
+  // A client that goes away mid-answer stops the upstream's too: an answer nobody reads is
+  // still paid for to its last token.
+  const gone = new AbortController();
+  res.once('close', () => {
+    if (!res.writableEnded) gone.abort(new Error('client disconnected'));
+  });
+  const upstream = await adapter.rawChat(upstreamBody, { caller, signal: gone.signal });
   if (!upstream.ok) {
     const t = await upstream.text().catch(() => '');
     throw upstreamError(adapter.id, upstream, t, { keepStatus: true });
@@ -2548,7 +2567,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
     if (addedIncludeUsage && sse && sseBuf) {
       try { flushSseEvents(true); } catch {}
     }
-    res.end();
+    endBrokenRelay(res, e, { sse });
     const u = extractRelayedUsage(rawText);
     const relayedReason = u?.unknown || uReason;
     const effectiveU = u?.unknown ? null : u;
@@ -2655,7 +2674,7 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
   } catch (e) {
     // Part of the answer is out: it is the answer, broken, and no other leg is asked.
     log(`passthrough via ${adapter.id} failed after it had started answering: ${e.message}`);
-    res.end();
+    endBrokenRelay(res, e, { sse, anthropic: true });
     row('error', { ...(answered ? { answered: true } : {}), error: redactSecrets(e.message || String(e)) });
     return true;
   }
