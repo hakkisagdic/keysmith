@@ -1155,6 +1155,10 @@ export class Gateway {
           if (!v.ok) unavailable = `classifier adapter "${clfAdapter.id}" is held back by the kiro credit guard — ${v.detail}`;
         } catch {}
       }
+      // Nor is one whose account group is closed: the legs of that group are passed by too.
+      if (!unavailable && clfAdapter && this.catalogue?.groupClosedUntil(clfAdapter.id)) {
+        unavailable = `classifier adapter "${clfAdapter.id}" is closed after an account refusal`;
+      }
       // The fast path: a rule labels an obvious prompt without asking the classifier.
       const rule = matchVirtualRule(vspec, { promptText, hasTools, hasMedia: messagesCarryMedia(messages) });
       clf = await classifyPrompt({

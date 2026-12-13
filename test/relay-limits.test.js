@@ -831,6 +831,85 @@ test('R6: a classifier account refusal closes its group, so the request walks pa
   }
 });
 
+test('R7: a classifier whose group is closed is not asked, so the request is labelled medium unasked', async () => {
+  const boots = (catalogue, classifier = 'b/m1') =>
+    boot({
+      adapters: groupAdapters(),
+      catalogue,
+      extra: {
+        virtualModels: {
+          'auto/limits': { classifier, tiers: { simple: ['a/m1'], medium: ['a/m1', 'b/m1', 'c/m1'], complex: ['a/m1'] } },
+        },
+      },
+    });
+  const ask = (s, text, extra = {}) =>
+    s.post('/v1/chat/completions', { model: 'auto/limits', messages: [{ role: 'user', content: text }], ...extra });
+  const classifierRows = (s, id) => s.rows().filter((row) => row.purpose === 'classifier' && row.adapter === id);
+
+  const requests = [
+    { name: 'plain', extra: {} },
+    { name: 'streamed', extra: { stream: true } },
+    { name: 'tools', extra: { tools: openaiTools } },
+  ];
+  for (const refusal of [accountRefused(402), accountRefused(403), accountRefused(429, 'billing quota exhausted')]) {
+    for (const req of requests) {
+      const label = `${refusal.status} ${req.name}`;
+      const s = await boots(groupCatalogue());
+      try {
+        replies = { a: refusal };
+        await s.post('/v1/chat/completions', chatBody('a/m1'));
+        assert.equal(s.hitsFor('a'), 1, `${label}: a direct request met the refusal`);
+        const r = await ask(s, `question ${req.name}`, req.extra);
+        await s.gateway.settleClassifierCalls();
+        assert.equal(r.status, 200, `${label}: ${r.text}`);
+        assert.equal(s.hitsFor('b'), 0, `${label}: the closed group's other account is not asked, as a classifier either`);
+        assert.equal(s.hitsFor('a'), 1, `${label}: nor is the refusing one`);
+        assert.equal(s.hitsFor('c'), 1, `${label}: the open leg of the medium tier answers`);
+        assert.equal(classifierRows(s, 'b').length, 0, `${label}: no classifier row for a call that was not made`);
+      } finally {
+        await s.close();
+      }
+    }
+  }
+
+  // The closing ends with its retry-after: the classifier is asked again.
+  const ends = await boots(groupCatalogue());
+  try {
+    replies = { a: { ...accountRefused(403), headers: { 'retry-after': '30' } } };
+    await ends.post('/v1/chat/completions', chatBody('a/m1'));
+    ends.clock.t += 29_000;
+    const route = await ends.gateway.routeVirtual('auto/limits', { prompt: 'still closed' });
+    assert.equal(route.label, 'medium');
+    assert.match(route.baseReason, /^classifier_unavailable/);
+    assert.equal(ends.hitsFor('b'), 0, 'closed until the retry-after');
+    ends.clock.t += 2_000;
+    await ends.gateway.routeVirtual('auto/limits', { prompt: 'open again' });
+    await ends.gateway.settleClassifierCalls();
+    assert.equal(ends.hitsFor('b'), 1, 'asked again once it is over');
+  } finally {
+    await ends.close();
+  }
+
+  // Controls: a classifier outside the closed group, and sources without a group, are asked as before.
+  const controls = [
+    { name: 'outside the group', catalogue: groupCatalogue(), classifier: 'c/m1', id: 'c' },
+    { name: 'no group', catalogue: writeCatalogue(['a', 'b', 'c'].map((id) => ({ adapter: id, limits: {} }))), classifier: 'b/m1', id: 'b' },
+    { name: 'no catalogue', catalogue: undefined, classifier: 'b/m1', id: 'b' },
+  ];
+  for (const c of controls) {
+    const s = await boots(c.catalogue, c.classifier);
+    try {
+      replies = { a: accountRefused(403) };
+      await s.post('/v1/chat/completions', chatBody('a/m1'));
+      await s.gateway.routeVirtual('auto/limits', { prompt: 'question' });
+      await s.gateway.settleClassifierCalls();
+      assert.equal(s.hitsFor(c.id), 1, `${c.name}: the classifier is asked`);
+    } finally {
+      await s.close();
+    }
+  }
+});
+
 test('S1: a row counts when the provider answered; a refusal before it counts nothing', async () => {
   const relayFaces = [
     { name: 'chat relay', adapters: { a: adapter('tokenrouter', 'a') }, route: '/v1/chat/completions', body: (m) => chatBody(m, { tools: true, stream: true }) },

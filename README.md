@@ -1591,7 +1591,8 @@ answer; once that refusal closed the source, a later request naming it is refuse
 (`402` `quota_exceeded_error`, no `retry-after`) before anything is sent, while another source
 of the group is served as before. The refusal closes the group for later walks all the same,
 and an account refusal from the classifier call of an `auto/*` model closes it too: the
-request goes on as medium, past the closed legs. When every leg is gone the client gets the
+request goes on as medium, past the closed legs. While the group is closed a classifier in it is
+not asked, and the request is labelled medium. When every leg is gone the client gets the
 `402` (`quota_exceeded_error`) with no `retry-after` that a spent day gets. Every upstream
 request that spends the source is admitted first, translated or relayed as-is: a
 `/v1/chat/completions` call that carries tools, a
