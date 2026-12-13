@@ -244,7 +244,10 @@ labels an obvious prompt without asking, else it asks `classifier` for a one-wor
 (`simple|medium|complex`, under `classifierPrompt` when set; defaulting to `medium` on failure;
 the call is held to the classifier adapter's spend cap and gets its own usage row), tries the tier's
 candidates in order, and falls through on `429` / quota / timeout / `5xx` to the next candidate
-and the next tier up. Key scopes allowing `auto/*` are enforced against the concrete target at
+and the next tier up. A leg or classifier on a disabled adapter does not stop the config from loading
+(`keysmith disable` is always safe): the leg is passed by as an alias passes one (named in the usage
+row's `skippedLegs`), a disabled classifier labels the request `medium`, and a tier whose legs are all
+disabled is refused with the alias text `adapter "<id>" is disabled`. Key scopes allowing `auto/*` are enforced against the concrete target at
 routing time, every routed request logs `{virtual, label, chosen, fallbacks, reason, latency}`
 in `usage.jsonl`, `/v1/models` lists virtual models, and `keysmith route explain auto/text "<prompt>"`
 dry-runs the decision without calling the target. See [docs/adapters.md](docs/adapters.md#virtual-models-virtualmodels).

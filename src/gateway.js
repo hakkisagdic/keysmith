@@ -947,6 +947,7 @@ export class Gateway {
       });
       const out = [];
       const skipped = [];
+      const disabledLegs = [];
       let excluded = 0;
       let firstError = null;
       for (const cand of candidates) {
@@ -981,6 +982,8 @@ export class Gateway {
           firstError ??= err;
           if (candidates.length > 1) {
             this.log(`virtual model "${requested}" skipped a dead leg: ${err.message}`);
+            // The same reason text an alias gives in `route explain`; the usage row names it.
+            if (adapter?.disabled) disabledLegs.push({ target, reason: `adapter "${adapterId}" is disabled` });
             continue;
           }
           throw err;
@@ -1001,6 +1004,7 @@ export class Gateway {
         throw firstError || new LlmError(`every candidate of "${requested}" has already refused this request`, { status: 502 });
       }
       out.skipped = skipped;
+      out.skippedLegs = disabledLegs;
       out.virtual = true;
       return out;
     }
@@ -1201,6 +1205,7 @@ export class Gateway {
       baseReason,
       clf,
       skipped: chain.skipped || [],
+      skippedLegs: chain.skippedLegs || [],
       promptText,
     };
   }
@@ -1426,6 +1431,7 @@ export class Gateway {
     let chain;
     let quotaSkips = [];
     let virtualState = null;
+    let disabledSkips = [];
     if (isVirtual) {
       const routed = await this.routeVirtual(model, {
         messages,
@@ -1436,6 +1442,7 @@ export class Gateway {
         hasTools: !!tools && tools.spec !== null,
       });
       chain = routed.chain;
+      disabledSkips = routed.skippedLegs;
       ({ chain, skips: quotaSkips } = await this._quotaPass(model, chain, true));
       const first = chain[0] || null;
       virtualState = {
@@ -1492,6 +1499,7 @@ export class Gateway {
         this._skipLeg(run, { target: s.target }, 'non_local', s.reason);
       }
     }
+    for (const s of disabledSkips) this._skipLeg(run, { target: s.target }, s.reason);
     for (const q of quotaSkips) this._skipLeg(run, q.leg, 'quota', q.reason);
     const args = { messages, maxTokens, maxCompletionTokens, maxOutputTokens, temperature, includeReasoning, signal, effort, harnessId, trace, structured: tools ? null : structured };
     try {
