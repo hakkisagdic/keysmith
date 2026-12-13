@@ -10,6 +10,7 @@ import {
   responsesMessages,
   responsesResult,
   errorBody,
+  cutReason,
 } from './protocols.js';
 import { AnthropicStream, KEEPALIVE_MS, OpenaiChatStream, ResponsesStream, anthropicMessage, faceCall, openaiCompletion, responsesBody } from './tools/faces.js';
 import { MAX_TOOLS_HARD, anthropicToolMessages, anthropicToolSpec, openaiLegacy, openaiToolCount, openaiToolMessages, openaiToolSpec, responsesStateRefusal, responsesToolCount, responsesToolMessages, responsesToolSpec } from './tools/model.js';
@@ -1685,7 +1686,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
       }
     }
     reserveBudget?.({ requested, chain, estArgs: { messages, maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens }, tools });
-    const { text, reasoning, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, leg, upstreamId, structured, failedLegs, virtual: vRoute } = await gateway.collect({ model: requested, messages, session: publicId, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens, temperature: body.temperature, includeReasoning: !!body.include_reasoning, scope, tools, effort, harnessId: upstreamHarness, trace, holdSpend, ...(structuredSpec ? { structured: structuredSpec } : {}), onVirtual, onSkip: meta.onSkip });
+    const { text, reasoning, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, leg, upstreamId, structured, failedLegs, virtual: vRoute, finishReason } = await gateway.collect({ model: requested, messages, session: publicId, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens, temperature: body.temperature, includeReasoning: !!body.include_reasoning, scope, tools, effort, harnessId: upstreamHarness, trace, holdSpend, ...(structuredSpec ? { structured: structuredSpec } : {}), onVirtual, onSkip: meta.onSkip });
     if (vRoute) onVirtual(vRoute);
     if (relayed) {
       // An HTTP leg's answer went out verbatim, with its own usage row.
@@ -1693,16 +1694,19 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
       return;
     }
     const calls = toolCalls.map((c) => faceCall(c, 'openai'));
+    // An answer without calls that the provider cut says so to the client and in the row.
+    const cut = calls.length ? null : cutReason(finishReason);
     // Written before the row: an answer the face cannot write is the error row, not an `ok` one.
-    const payload = openaiCompletion({ id, model: requested, created, text, usage: faceUsage(u, usageReason), reasoning: body.include_reasoning ? reasoning || null : null, toolCalls: calls, legacy });
+    const payload = openaiCompletion({ id, model: requested, created, text, usage: faceUsage(u, usageReason), reasoning: body.include_reasoning ? reasoning || null : null, toolCalls: calls, legacy, finishReason });
     // The header carries the session for clients that read headers; the body carries it
     // for the ones that do not (curl, `keysmith chat`), and OpenAI SDKs ignore extras.
     if (sid) payload.keysmith = { session: sid, resumed: !!publicId };
     if (toolMode) res.setHeader('x-keysmith-mode', toolMode);
     if (meta.virtual?.chosen) res.setHeader('x-keysmith-route', meta.virtual.chosen);
-    // Store only a finished answer: no tool calls, not a cut-off, and under the size cap.
-    // set() clones. The header is miss only when this answer is now in the cache.
-    const cacheHeader = cacheKey && calls.length === 0 && !cutAt && responseCache.set(cacheKey, payload, semanticMeta) ? 'miss' : null;
+    // Store only a finished answer: no tool calls, not a cut-off (a call that ended the run, or the
+    // provider's limit or filter), and under the size cap. set() clones; the semantic entry is the
+    // same one. The header is miss only when this answer is now in the cache.
+    const cacheHeader = cacheKey && calls.length === 0 && !cutAt && !cut && responseCache.set(cacheKey, payload, semanticMeta) ? 'miss' : null;
     meta.done = true;
     json(res, 200, payload, sid, cacheHeader ? { 'x-keysmith-cache': cacheHeader } : null);
     const rowFailed = mergeFailedLegs(out.failed, failedLegs);
@@ -1716,7 +1720,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
       client: req.headers['user-agent'],
       ...(leg ? { _leg: leg } : {}),
       ...(upstreamId ? { upstreamId } : {}),
-      ...marks({ retries, cutAt, toolMode, toolCalls: calls.length, fallback, bridge, structuredOutput: soState, healed: !!structured?.healed }),
+      ...marks({ retries, cutAt, toolMode, toolCalls: calls.length, fallback, bridge, structuredOutput: soState, healed: !!structured?.healed, finishReason: cut }),
       ...effortMarks(ran),
     });
     return;
@@ -1751,6 +1755,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
   let leg = null;
   let upstreamId = null;
   let failedLegs = null;
+  let finishReason = null;
   for await (const evt of events) {
     if (evt.type === 'relayed') {
       // An HTTP leg took the open stream over (relayLeg) and finished it, row and all.
@@ -1788,6 +1793,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
     } else if (evt.type === 'error') {
       errMessage = redactSecrets(evt.message);
     } else if (evt.type === 'done') {
+      finishReason = evt.finishReason || null;
       break;
     }
   }
@@ -1795,7 +1801,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
   // closing chunk as an extra field — unknown keys are ignored by every client,
   // and `x-keysmith-session` is still set on non-streaming responses. An error the
   // engine reported after the answer began replaces that chunk with the error frame.
-  face.finish({ usage: faceUsage(u, uReason), keysmith: sid ? { session: sid, resumed: !!publicId } : null, error: errMessage });
+  face.finish({ usage: faceUsage(u, uReason), keysmith: sid ? { session: sid, resumed: !!publicId } : null, error: errMessage, finishReason });
   meta.done = true;
   record(usage, {
     model: requested,
@@ -1807,7 +1813,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
     client: req.headers['user-agent'],
     ...(leg ? { _leg: leg } : {}),
     ...(upstreamId ? { upstreamId } : {}),
-    ...marks({ retries, cutAt, toolMode, toolCalls: face.calls, fallback, bridge, structuredOutput: structuredSpec ? 'unchecked' : null }),
+    ...marks({ retries, cutAt, toolMode, toolCalls: face.calls, fallback, bridge, structuredOutput: structuredSpec ? 'unchecked' : null, finishReason: errMessage || face.calls ? null : cutReason(finishReason) }),
     ...effortMarks(ran),
   });
 }
@@ -1857,7 +1863,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
   // The Messages API defaults to a single JSON reply; SSE only when asked.
   reserveBudget?.({ requested, estArgs: { messages, maxTokens: body.max_tokens }, tools });
   if (!stream) {
-    const { text, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, leg, upstreamId, failedLegs, virtual: vRoute } = await gateway.collect({ model: requested, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, scope, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
+    const { text, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, leg, upstreamId, failedLegs, virtual: vRoute, finishReason } = await gateway.collect({ model: requested, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, scope, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
     if (vRoute) onVirtual(vRoute);
     if (relayed) {
       // An anthropic-wire leg's answer went out verbatim, with its own usage row.
@@ -1868,7 +1874,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
     if (toolMode) res.setHeader('x-keysmith-mode', toolMode);
     meta.done = true;
     // Session goes out as a header only: Anthropic clients schema-check the body.
-    json(res, 200, anthropicMessage({ id, model: requested, text, usage: faceUsage(u, usageReason), toolCalls: calls }), sid);
+    json(res, 200, anthropicMessage({ id, model: requested, text, usage: faceUsage(u, usageReason), toolCalls: calls, finishReason }), sid);
     record(usage, {
       model: requested,
       status: 'ok',
@@ -1879,7 +1885,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
       via: '/v1/messages',
       ...(leg ? { _leg: leg } : {}),
       ...(upstreamId ? { upstreamId } : {}),
-      ...marks({ retries, cutAt, toolMode, toolCalls: calls.length, fallback, bridge }),
+      ...marks({ retries, cutAt, toolMode, toolCalls: calls.length, fallback, bridge, finishReason: calls.length ? null : cutReason(finishReason) }),
       ...effortMarks(ran),
     });
     return;
@@ -1911,6 +1917,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
   let leg = null;
   let upstreamId = null;
   let failedLegs = null;
+  let finishReason = null;
   for await (const evt of events) {
     if (evt.type === 'relayed') {
       // An anthropic-wire leg took the open stream over (relayMessagesLeg) and finished it, row and all.
@@ -1935,9 +1942,12 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
       u = mergeUsage(u, evt.usage);
       meta.partialUsage = u;
     } else if (evt.type === 'error') errMessage = redactSecrets(evt.message); // written to the client below
-    else if (evt.type === 'done') break;
+    else if (evt.type === 'done') {
+      finishReason = evt.finishReason || null;
+      break;
+    }
   }
-  face.finish({ usage: faceUsage(u, uReason), error: errMessage });
+  face.finish({ usage: faceUsage(u, uReason), error: errMessage, finishReason });
   meta.done = true;
   record(usage, {
     model: requested,
@@ -1950,7 +1960,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
     via: '/v1/messages',
     ...(leg ? { _leg: leg } : {}),
     ...(upstreamId ? { upstreamId } : {}),
-    ...marks({ retries, cutAt, toolMode, toolCalls: face.calls, fallback, bridge }),
+    ...marks({ retries, cutAt, toolMode, toolCalls: face.calls, fallback, bridge, finishReason: errMessage || face.calls ? null : cutReason(finishReason) }),
     ...effortMarks(ran),
   });
   void log;
@@ -2142,11 +2152,11 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
     if (v?.skipped?.length) meta.skipped = v.skipped;
   };
   if (!stream) {
-    const { text, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, leg, upstreamId, structured, failedLegs, virtual: vRoute } = await gateway.collect({ model: requestedModel, messages, session, caller, signal: abortSignal(req, res), maxTokens: effectiveBody.max_tokens, maxOutputTokens: effectiveBody.max_output_tokens, scope, effort, harnessId: upstreamHarness, trace, holdSpend, ...(structuredSpec ? { structured: structuredSpec } : {}), onVirtual, onSkip: meta.onSkip });
+    const { text, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, leg, upstreamId, structured, failedLegs, virtual: vRoute, finishReason } = await gateway.collect({ model: requestedModel, messages, session, caller, signal: abortSignal(req, res), maxTokens: effectiveBody.max_tokens, maxOutputTokens: effectiveBody.max_output_tokens, scope, effort, harnessId: upstreamHarness, trace, holdSpend, ...(structuredSpec ? { structured: structuredSpec } : {}), onVirtual, onSkip: meta.onSkip });
     if (vRoute) onVirtual(vRoute);
     if (toolCalls.length) throw noResponsesToolCalls();
     meta.done = true;
-    const payload = responsesResult({ id, model: requestedModel, text, usage: faceUsage(u, usageReason), created });
+    const payload = responsesResult({ id, model: requestedModel, text, usage: faceUsage(u, usageReason), created, finishReason });
     onStore(payload, sid);
     json(res, 200, payload, sid);
     const soState = structured ? (structured.healed ? 'healed' : 'valid') : null;
@@ -2160,7 +2170,7 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
       via: '/v1/responses',
       ...(leg ? { _leg: leg } : {}),
       ...(upstreamId ? { upstreamId } : {}),
-      ...marks({ retries, cutAt, structuredOutput: soState, healed: !!structured?.healed }),
+      ...marks({ retries, cutAt, structuredOutput: soState, healed: !!structured?.healed, finishReason: cutReason(finishReason) }),
       ...effortMarks(ran),
     });
     return;
@@ -2174,6 +2184,7 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
   meta.face = face;
   face.open();
   let full = '';
+  let finishReason = null;
   let u = null;
   let uReason = null;
   let ran = null;
@@ -2205,10 +2216,13 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
       u = mergeUsage(u, evt.usage);
       meta.partialUsage = u;
     } else if (evt.type === 'error') errMessage = redactSecrets(evt.message); // written to the client below
-    else if (evt.type === 'done') break;
+    else if (evt.type === 'done') {
+      finishReason = evt.finishReason || null;
+      break;
+    }
   }
-  if (!errMessage) onStore(responsesResult({ id, model: requestedModel, text: full, usage: faceUsage(u, uReason), created }), sid);
-  face.finish({ usage: faceUsage(u, uReason), error: errMessage });
+  if (!errMessage) onStore(responsesResult({ id, model: requestedModel, text: full, usage: faceUsage(u, uReason), created, finishReason }), sid);
+  face.finish({ usage: faceUsage(u, uReason), error: errMessage, finishReason });
   meta.done = true;
   record(usage, {
     model: requestedModel,
@@ -2221,7 +2235,7 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
     via: '/v1/responses',
     ...(leg ? { _leg: leg } : {}),
     ...(upstreamId ? { upstreamId } : {}),
-    ...marks({ retries, cutAt, structuredOutput: structuredSpec ? 'unchecked' : null }),
+    ...marks({ retries, cutAt, structuredOutput: structuredSpec ? 'unchecked' : null, finishReason: errMessage ? null : cutReason(finishReason) }),
     ...effortMarks(ran),
   });
   void log;
@@ -2244,10 +2258,10 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
     if (v?.skipped?.length) meta.skipped = v.skipped;
   };
   if (!stream) {
-    const { text, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, leg, upstreamId, failedLegs, virtual: vRoute } = await gateway.collect({ model: body.model, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxOutputTokens: body.max_output_tokens, scope, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
+    const { text, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, leg, upstreamId, failedLegs, virtual: vRoute, finishReason } = await gateway.collect({ model: body.model, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxOutputTokens: body.max_output_tokens, scope, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
     if (vRoute) onVirtual(vRoute);
     const calls = toolCalls.map((c) => faceCall(c, 'responses'));
-    const payload = responsesBody({ id, model: body.model, created, text, usage: faceUsage(u, usageReason), toolCalls: calls, request });
+    const payload = responsesBody({ id, model: body.model, created, text, usage: faceUsage(u, usageReason), toolCalls: calls, request, finishReason });
     if (toolMode) res.setHeader('x-keysmith-mode', toolMode);
     onStore?.(payload, sid);
     meta.done = true;
@@ -2262,7 +2276,7 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
       via: '/v1/responses',
       ...(leg ? { _leg: leg } : {}),
       ...(upstreamId ? { upstreamId } : {}),
-      ...marks({ retries, cutAt, toolMode, toolCalls: calls.length, fallback, bridge }),
+      ...marks({ retries, cutAt, toolMode, toolCalls: calls.length, fallback, bridge, finishReason: calls.length ? null : cutReason(finishReason) }),
       ...effortMarks(ran),
     });
     return;
@@ -2285,6 +2299,7 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
   let leg = null;
   let upstreamId = null;
   let failedLegs = null;
+  let finishReason = null;
   for await (const evt of events) {
     if (evt.type === 'leg') leg = evt.leg;
     else if (evt.type === 'upstream' && evt.upstreamId) upstreamId = evt.upstreamId;
@@ -2299,12 +2314,13 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
     else if (evt.type === 'tool_mode') [toolMode, fallback, bridge] = [evt.mode || null, evt.fallback || null, evt.bridge || null];
     else if (evt.type === 'usage') u = mergeUsage(u, evt.usage);
     else if (evt.type === 'error') errMessage = redactSecrets(evt.message); // written to the client below
-    else if (evt.type === 'done') break;
+    else if (evt.type === 'done') {
+      finishReason = evt.finishReason || null;
+      break;
+    }
   }
-  face.finish({ usage: faceUsage(u, uReason), error: errMessage });
-  if (!errMessage && onStore) {
-    onStore(face._response('completed', { output: face.output, usage: faceUsage(u, uReason) }), sid);
-  }
+  face.finish({ usage: faceUsage(u, uReason), error: errMessage, finishReason });
+  if (!errMessage && onStore) onStore(face.final, sid);
   meta.done = true;
   record(usage, {
     model: body.model,
@@ -2317,7 +2333,7 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
     via: '/v1/responses',
     ...(leg ? { _leg: leg } : {}),
     ...(upstreamId ? { upstreamId } : {}),
-    ...marks({ retries, cutAt, toolMode, toolCalls: face.calls, fallback, bridge }),
+    ...marks({ retries, cutAt, toolMode, toolCalls: face.calls, fallback, bridge, finishReason: errMessage || face.calls ? null : cutReason(finishReason) }),
     ...effortMarks(ran),
   });
 }
@@ -2627,7 +2643,9 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
     ...usageMarks(out.failed, effectiveU ?? (relayedReason ? null : undefined), relayedReason),
     ...marks({ retries }),
   };
-  record(usage, { ...row, status: 'ok' });
+  // A provider can answer 200 and then put its error inside the stream: the row says so.
+  const relayedError = extractRelayedError(rawText);
+  record(usage, relayedError ? { ...row, status: 'error', answered: true, error: relayedError } : { ...row, status: 'ok' });
   return true;
 }
 
@@ -2701,7 +2719,10 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
     return true;
   }
   res.end();
-  row('ok');
+  // A provider can answer 200 and then send an `error` event inside the stream: the row says so.
+  const relayedError = extractRelayedError(rawText);
+  if (relayedError) row('error', { answered: true, error: relayedError });
+  else row('ok');
   return true;
 }
 
@@ -2818,6 +2839,63 @@ function extractRelayedUsage(rawText) {
     try { pull(JSON.parse(data)); } catch {}
   }
   return u || (unknownReason ? { unknown: unknownReason } : undefined);
+}
+
+/** How much of a provider's error message a relay's usage row keeps. */
+const RELAYED_ERROR_MAX = 500;
+
+/**
+ * The provider's own error inside a 200 answer a relay passed on, for the usage row: an
+ * openai-wire chunk `data: {"error": …}`, an anthropic-wire `event: error` (`{"type":"error"}`),
+ * or a JSON body that is one of the two. Only the parsed shape counts: a text that says "error"
+ * is an answer. Null when there is none. The message goes through redactSecrets (a provider may
+ * quote the key it rejected), then is capped; the client's bytes are not touched.
+ */
+function extractRelayedError(rawText) {
+  if (!rawText) return null;
+  const pick = (obj) => {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    const e = obj.type === 'error' ? (obj.error ?? obj) : obj.error;
+    if (!e) return null;
+    if (typeof e === 'string') return e;
+    if (typeof e !== 'object') return String(e);
+    const message = typeof e.message === 'string' && e.message ? e.message : JSON.stringify(e);
+    const code = typeof e.code === 'string' && e.code ? e.code : typeof e.type === 'string' && e.type !== 'error' && e.type ? e.type : null;
+    return code && !message.includes(code) ? `${code}: ${message}` : message;
+  };
+  const parse = (data) => {
+    try {
+      return JSON.parse(data);
+    } catch {
+      return undefined;
+    }
+  };
+  let found = null;
+  const trimmed = rawText.trim();
+  if (trimmed.startsWith('{')) {
+    found = pick(parse(trimmed));
+  } else {
+    let event = null;
+    for (const line of rawText.split(/\r?\n/)) {
+      if (!line) {
+        event = null;
+        continue;
+      }
+      if (line.startsWith('event:')) {
+        event = line.slice(6).trim();
+        continue;
+      }
+      if (!line.startsWith('data:')) continue;
+      const data = line.slice(5).trim();
+      if (!data || data === '[DONE]') continue;
+      const obj = parse(data);
+      found = pick(obj) || (event === 'error' ? (obj === undefined ? data : JSON.stringify(obj)) : null);
+      if (found) break;
+    }
+  }
+  if (!found) return null;
+  const safe = redactSecrets(found);
+  return safe.length > RELAYED_ERROR_MAX ? `${safe.slice(0, RELAYED_ERROR_MAX)}…` : safe;
 }
 
 function cannotRelay(id, why) {
@@ -3277,7 +3355,7 @@ function wrapBytesOut(res) {
  * (`bridge.session`, its short id), reached how (`new`, `attached`, `cold`) and on its how-many-th
  * turn — names and counts only: never a tool's arguments or result, which are the client's data.
  */
-function marks({ retries = 0, cutAt = null, toolMode = null, toolCalls = 0, fallback = null, bridge = null, guard = null, guardKinds = null, injection = null, structuredOutput = null, healed = false } = {}) {
+function marks({ retries = 0, cutAt = null, toolMode = null, toolCalls = 0, fallback = null, bridge = null, guard = null, guardKinds = null, injection = null, structuredOutput = null, healed = false, finishReason = null } = {}) {
   return {
     ...(retries ? { retries } : {}),
     ...(cutAt ? { cutAt } : {}),
@@ -3290,6 +3368,8 @@ function marks({ retries = 0, cutAt = null, toolMode = null, toolCalls = 0, fall
     ...(injection?.length ? { injection } : {}),
     ...(structuredOutput ? { structuredOutput } : {}),
     ...(healed ? { healed: true } : {}),
+    // Only an answer the provider cut (length, content_filter): a normal end adds no field.
+    ...(finishReason ? { finishReason } : {}),
   };
 }
 

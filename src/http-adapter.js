@@ -1273,7 +1273,7 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
         usageSent = true;
         yield uEvt;
       }
-      yield { type: 'done', finishReason: clientCalls.length ? 'tool_calls' : resp.status === 'incomplete' ? 'length' : 'stop' };
+      yield { type: 'done', finishReason: clientCalls.length ? 'tool_calls' : uhpFinish(resp) };
       return;
     } else if (type === 'response.failed' || type === 'error') {
       const errObj = d.response?.error || d.error;
@@ -1355,7 +1355,17 @@ function* eventsFromUhpResponse(resp, { expectTools = false, adapter = null } = 
   }
   const uEvt = extractUhpUsage(resp.usage, adapterId);
   if (uEvt) yield uEvt;
-  yield { type: 'done', finishReason: clientCalls.length ? 'tool_calls' : resp.status === 'incomplete' ? 'length' : 'stop' };
+  yield { type: 'done', finishReason: clientCalls.length ? 'tool_calls' : uhpFinish(resp) };
+}
+
+/**
+ * How a UHP response without calls ended, in the words of the `done` event: an incomplete one
+ * was cut by the provider's filter (`content_filter`) or at its output limit (`length`, every
+ * other reason, the default when none is given).
+ */
+function uhpFinish(resp) {
+  if (resp?.status !== 'incomplete') return 'stop';
+  return resp.incomplete_details?.reason === 'content_filter' ? 'content_filter' : 'length';
 }
 
 /**
@@ -1625,7 +1635,18 @@ async function* parseOpenaiStream(body, { reportsCost = false } = {}) {
   yield { type: 'done', finishReason };
 }
 
+/**
+ * An Anthropic stop_reason in the words of the `done` event: cut at the output limit (max_tokens,
+ * model_context_window_exceeded) is `length`, a refusal `content_filter`, anything else `stop`.
+ */
+function anthropicFinish(stopReason) {
+  if (stopReason === 'max_tokens' || stopReason === 'model_context_window_exceeded') return 'length';
+  if (stopReason === 'refusal') return 'content_filter';
+  return 'stop';
+}
+
 async function* parseAnthropicStream(body) {
+  let finishReason = 'stop';
   for await (const data of sseEvents(body)) {
     let d;
     try {
@@ -1655,6 +1676,7 @@ async function* parseAnthropicStream(body) {
         break;
       }
       case 'message_delta':
+        if (d.delta?.stop_reason) finishReason = anthropicFinish(d.delta.stop_reason);
         if (d.usage?.keysmith_usage === 'unknown') {
           yield {
             type: 'usage_unknown',
@@ -1681,20 +1703,20 @@ async function* parseAnthropicStream(body) {
           const cacheWrite = u.cache_creation_input_tokens || 0;
           yield { type: 'usage', usage: { input: (u.input_tokens || 0) + cacheRead + cacheWrite, output: u.output_tokens || 0, cacheRead, cacheWrite, ...(u.cache_creation?.ephemeral_1h_input_tokens ? { cacheWrite1h: u.cache_creation.ephemeral_1h_input_tokens } : {}) } };
         }
-        yield { type: 'done', finishReason: 'stop' };
+        yield { type: 'done', finishReason: anthropicFinish(d.stop_reason) };
         return;
       }
       case 'error':
         yield { type: 'error', message: redactSecrets(d.error?.message || 'anthropic stream error') };
         break;
       case 'message_stop':
-        yield { type: 'done', finishReason: 'stop' };
+        yield { type: 'done', finishReason };
         return;
       default:
         break;
     }
   }
-  yield { type: 'done', finishReason: 'stop' };
+  yield { type: 'done', finishReason };
 }
 
 /** Server-Sent Events -> the `data:` payload of each event (or a single JSON body when a stub answers without SSE). */

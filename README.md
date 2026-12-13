@@ -76,6 +76,8 @@ that is the interesting part.
 | `GET /` | status page in a browser: post the key once through its form, a cookie opens it for an hour |
 | `GET /healthz` | keyless liveness probe for a supervisor |
 
+An answer the provider cut at its output limit or by its filter says so on every face: `finish_reason` `length` / `content_filter` on chat, `stop_reason` `max_tokens` / `refusal` on Messages, `status: "incomplete"` with `incomplete_details.reason` on Responses; its usage row carries `finishReason`, and the response cache never stores it.
+
 Everything under `/v1` needs `Authorization: Bearer <key>` or `x-api-key` (`?api_key=` is off by
 default; when enabled via `auth.allowQueryApiKey: true`, it is accepted only from direct loopback
 clients with no `cf-connecting-ip` or `x-forwarded-for` header). A key can carry a scope — the adapters, models

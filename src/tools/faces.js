@@ -1,4 +1,4 @@
-import { openaiChunk, openaiResult, anthropicResult, anthropicDeltaUsage, responsesUsage } from '../protocols.js';
+import { openaiChunk, openaiResult, anthropicResult, anthropicDeltaUsage, responsesUsage, cutReason, messagesStopReason, responsesIncomplete } from '../protocols.js';
 import { LlmError } from '../util.js';
 import { FINISH_TOOL_CALLS, isPlainObject, newToolCallId, newToolItemId } from './model.js';
 
@@ -92,10 +92,11 @@ function oneLegacyCall(n) {
 /**
  * A non-streamed chat completion: with calls, `content` is the preamble or null, `finish_reason`
  * "tool_calls". `legacy`: the one call as `message.function_call`, finish_reason "function_call".
+ * Without calls, an answer the provider cut (`finishReason` length or content_filter) says so.
  */
-export function openaiCompletion({ id, model, created, text, usage, reasoning = null, toolCalls = [], legacy = false }) {
+export function openaiCompletion({ id, model, created, text, usage, reasoning = null, toolCalls = [], legacy = false, finishReason: ended = 'stop' }) {
   if (legacy) oneLegacyCall(toolCalls.length);
-  const finishReason = !toolCalls.length ? 'stop' : legacy ? FINISH_FUNCTION_CALL : FINISH_TOOL_CALLS;
+  const finishReason = !toolCalls.length ? cutReason(ended) || 'stop' : legacy ? FINISH_FUNCTION_CALL : FINISH_TOOL_CALLS;
   const payload = openaiResult({ id, model, created, text, usage, reasoning, finishReason });
   if (toolCalls.length) {
     const message = payload.choices[0].message;
@@ -186,12 +187,13 @@ export class OpenaiChatStream {
    * The closing chunk (finish_reason, and keysmith's session as an extra field), the usage chunk
    * when asked for, [DONE]. With `error` — the engine reported a failure after the answer began —
    * the answer is not finished: the error chunk and [DONE] go out in place of the closing chunk,
-   * as fail() writes them, the way the Anthropic face writes its `error` event.
+   * as fail() writes them, the way the Anthropic face writes its `error` event. `finishReason`:
+   * an answer without calls that the provider cut closes with length or content_filter.
    */
-  finish({ usage = null, keysmith = null, error = null } = {}) {
+  finish({ usage = null, keysmith = null, error = null, finishReason = 'stop' } = {}) {
     if (this.detached) return;
     if (error) return this.fail(error);
-    const closing = this._chunk({}, !this.calls ? 'stop' : this.legacy ? FINISH_FUNCTION_CALL : FINISH_TOOL_CALLS);
+    const closing = this._chunk({}, !this.calls ? cutReason(finishReason) || 'stop' : this.legacy ? FINISH_FUNCTION_CALL : FINISH_TOOL_CALLS);
     if (keysmith) closing.keysmith = keysmith;
     this._data(closing);
     if (this.includeUsage) {
@@ -217,9 +219,12 @@ export class OpenaiChatStream {
 
 /* --------------------------------------------------------------------- Anthropic */
 
-/** A non-streamed Messages answer: the preamble as a text block (when there is one), a tool_use block per call, stop_reason "tool_use". */
-export function anthropicMessage({ id, model, text, usage, toolCalls = [] }) {
-  const payload = anthropicResult({ id, model, text, usage });
+/**
+ * A non-streamed Messages answer: the preamble as a text block (when there is one), a tool_use block
+ * per call, stop_reason "tool_use". Without calls, a cut answer's stop_reason is max_tokens or refusal.
+ */
+export function anthropicMessage({ id, model, text, usage, toolCalls = [], finishReason = 'stop' }) {
+  const payload = anthropicResult({ id, model, text, usage, finishReason });
   if (toolCalls.length) {
     payload.content = [...(text ? [{ type: 'text', text }] : []), ...toolCalls.map((c) => ({ type: 'tool_use', id: c.id, name: c.name, input: c.args }))];
     payload.stop_reason = 'tool_use';
@@ -310,7 +315,7 @@ export class AnthropicStream {
   }
 
   /** Close what is open; an error event (when the answer broke after it started); message_delta with the stop reason; message_stop. */
-  finish({ usage = null, error = null } = {}) {
+  finish({ usage = null, error = null, finishReason = 'stop' } = {}) {
     if (this.detached) return;
     if (!this.blocks) {
       this._start({ type: 'text', text: '' });
@@ -318,7 +323,7 @@ export class AnthropicStream {
     }
     if (error) this._event('error', { type: 'error', error: { type: 'overloaded_error', message: error } });
     this._closeText();
-    const stop = error ? 'error' : this.calls ? 'tool_use' : 'end_turn';
+    const stop = error ? 'error' : this.calls ? 'tool_use' : messagesStopReason(finishReason);
     // The whole usage, not the output count alone: a CLI reports its tokens when its run (or turn)
     // ends, after message_start went out, and an SDK's accumulator takes input and cache counts
     // from here too. With no usage said at all, the output count of before. Unknown usage: 0 where
@@ -353,14 +358,14 @@ function callItem(call, itemId, status) {
  * it ended, and what the request asked for (`tools`, `tool_choice`, `parallel_tool_calls`), which
  * the API echoes and the openai SDK's model requires. `request` is the client's body.
  */
-function responseObject({ id, model, created, status, output, usage = null, error = null, request = {} }) {
+function responseObject({ id, model, created, status, output, usage = null, error = null, incomplete = null, request = {} }) {
   return {
     id: `resp_${id}`,
     object: 'response',
     created_at: created,
     status,
     error,
-    incomplete_details: null,
+    incomplete_details: incomplete,
     instructions: null,
     metadata: {},
     model,
@@ -378,13 +383,16 @@ function responseObject({ id, model, created, status, output, usage = null, erro
  * A non-streamed Responses answer to a request that offered tools: the text as a message item
  * (the preamble, when calls follow it), then a `function_call` item per call — its `call_id`
  * keysmith's call id (what the client's function_call_output names), its `id` an item id of its
- * own (`fc_<24>`). `output_text` mirrors the text, as on the text path.
+ * own (`fc_<24>`). `output_text` mirrors the text, as on the text path. An answer without calls
+ * that the provider cut is `incomplete`, with incomplete_details.reason.
  */
-export function responsesBody({ id, model, created, text = '', usage = null, toolCalls = [], request = {} }) {
+export function responsesBody({ id, model, created, text = '', usage = null, toolCalls = [], request = {}, finishReason = 'stop' }) {
+  const incomplete = toolCalls.length ? null : responsesIncomplete(finishReason);
+  const status = incomplete ? 'incomplete' : 'completed';
   const output = [];
-  if (text || !toolCalls.length) output.push(messageItem(`msg_${id}`, text, 'completed'));
+  if (text || !toolCalls.length) output.push(messageItem(`msg_${id}`, text, status));
   for (const c of toolCalls) output.push(callItem(c, newToolItemId(), 'completed'));
-  return { ...responseObject({ id, model, created, status: 'completed', output, usage, request }), output_text: text };
+  return { ...responseObject({ id, model, created, status, output, usage, incomplete, request }), output_text: text };
 }
 
 /**
@@ -434,13 +442,13 @@ export class ResponsesStream {
     this._event('response.output_text.delta', { item_id: this.msg.id, output_index: this.msg.index, content_index: 0, delta: text, logprobs: [] });
   }
 
-  _closeText() {
+  _closeText(status = 'completed') {
     const m = this.msg;
     if (!m) return;
     this.msg = null;
     this._event('response.output_text.done', { item_id: m.id, output_index: m.index, content_index: 0, text: m.text, logprobs: [] });
     this._event('response.content_part.done', { item_id: m.id, output_index: m.index, content_index: 0, part: { type: 'output_text', text: m.text, annotations: [] } });
-    this.output[m.index] = messageItem(m.id, m.text, 'completed');
+    this.output[m.index] = messageItem(m.id, m.text, status);
     this._event('response.output_item.done', { output_index: m.index, item: this.output[m.index] });
   }
 
@@ -456,11 +464,19 @@ export class ResponsesStream {
     this._event('response.output_item.done', { output_index: index, item: this.output[index] });
   }
 
-  /** Close what is open; response.completed with the output and usage — or, with `error`, the failure. */
-  finish({ usage = null, error = null } = {}) {
+  /**
+   * Close what is open; response.completed with the output and usage — or, with `error`, the
+   * failure. An answer without calls that the provider cut (`finishReason` length or
+   * content_filter) ends with response.incomplete and its incomplete_details instead.
+   * `final` is the closing response object, for the response store.
+   */
+  finish({ usage = null, error = null, finishReason = 'stop' } = {}) {
     if (error) return this.fail(error);
-    this._closeText();
-    this._event('response.completed', { response: this._response('completed', { output: this.output, usage }) });
+    const incomplete = this.calls ? null : responsesIncomplete(finishReason);
+    const status = incomplete ? 'incomplete' : 'completed';
+    this._closeText(status);
+    this.final = this._response(status, { output: this.output, usage, incomplete });
+    this._event(`response.${status}`, { response: this.final });
     this._end();
   }
 

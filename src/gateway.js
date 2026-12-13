@@ -2367,7 +2367,7 @@ export class Gateway {
    * which engine answered (`toolMode`), why not the one picked first (`fallback`) and, for the MCP
    * bridge, which session answered and how it was reached (`bridge`). `relayed`:
    * an HTTP leg's answer went to the client verbatim (the face's relay wrote it), so there is
-   * nothing here to write.
+   * nothing here to write. `finishReason`: the `done` event's, how the answer ended.
    */
   async collect(opts) {
     let text = '';
@@ -2389,6 +2389,8 @@ export class Gateway {
     let virtual = null;
     let structured = null;
     let failedLegs = null;
+    // How the answer ended (the first `done`): a face tells its client when the provider cut it.
+    let finishReason = null;
     const skippedLegs = [];
     const onSkip = (x) => {
       skippedLegs.push(x);
@@ -2412,6 +2414,7 @@ export class Gateway {
       else if (evt.type === 'effort') effort = evt;
       else if (evt.type === 'session') sessionId = sessionId || evt.id;
       else if (evt.type === 'error') err = evt.message;
+      else if (evt.type === 'done') finishReason ??= evt.finishReason || null;
     }
     if (err && !text && !toolCalls.length) {
       const e = new LlmError(err, { status: 502, provider: leg?.adapter || null });
@@ -2421,7 +2424,7 @@ export class Gateway {
       if (virtual) e.virtualRoute = virtual;
       throw e;
     }
-    return { text, reasoning, usage, usageReason, effort, session: sessionId, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, leg, upstreamId, ...(structured ? { structured } : {}), ...(failedLegs?.length ? { failedLegs } : {}), ...(virtual ? { virtual } : {}), ...(skippedLegs.length ? { skippedLegs } : {}) };
+    return { text, reasoning, usage, usageReason, effort, session: sessionId, retries, cutAt, toolCalls, finishReason, toolMode, fallback, bridge, relayed, leg, upstreamId, ...(structured ? { structured } : {}), ...(failedLegs?.length ? { failedLegs } : {}), ...(virtual ? { virtual } : {}), ...(skippedLegs.length ? { skippedLegs } : {}) };
   }
 }
 
