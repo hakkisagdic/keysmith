@@ -777,7 +777,7 @@ test('K15: three concurrent submits with room for one send exactly one, five rou
     const seed = path.join(box.data, 'batch');
     fs.mkdirSync(seed, { recursive: true, mode: 0o700 });
     for (let n = 0; n < 600; n++) {
-      fs.writeFileSync(path.join(seed, `seed-${String(n).padStart(4, '0')}.json`), JSON.stringify({ name: `seed-${n}`, adapter: 'other', estimateUsd: 0.01, status: 'failed' }));
+      fs.writeFileSync(path.join(seed, `seed-${String(n).padStart(4, '0')}.json`), JSON.stringify({ name: `seed-${n}`, adapter: 'other', requests: 1, estimateUsd: 0.01, status: 'failed', createdAt: new Date().toISOString() }));
     }
     const barrier = path.join(box.home, 'go');
     const procs = [0, 1, 2].map((i) =>
@@ -990,7 +990,7 @@ test('K19: an old live, ended or canceled job still holds its estimate', async (
   const old = new Date(Date.now() - 40 * 86_400_000).toISOString();
   const statuses = ['in_progress', 'ended', 'canceled'];
   statuses.forEach((status, i) => {
-    fs.writeFileSync(path.join(dir, `old-${i}.json`), JSON.stringify({ name: `old-${i}`, adapter: 'bpay', estimateUsd: estimate, status, usageRecorded: false, createdAt: old }));
+    fs.writeFileSync(path.join(dir, `old-${i}.json`), JSON.stringify({ name: `old-${i}`, adapter: 'bpay', requests: 1, estimateUsd: estimate, status, usageRecorded: false, createdAt: old }));
   });
 
   const run = await box.run('batch', 'submit', box.input, '--adapter', 'bpay', '--name', 'new', '--cap-usd', '5');
@@ -1020,7 +1020,7 @@ test('K20: a monthly cap still counts an old job when the same source also has a
   const box = await cliSandbox(doc, { lines: [line] });
   const dir = path.join(box.data, 'batch');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(path.join(dir, 'old.json'), JSON.stringify({ name: 'old', adapter: 'bpay', estimateUsd: estimate, status: 'unanswered', usageRecorded: false, createdAt: oldAt }));
+  fs.writeFileSync(path.join(dir, 'old.json'), JSON.stringify({ name: 'old', adapter: 'bpay', requests: 1, estimateUsd: estimate, status: 'unanswered', usageRecorded: false, createdAt: oldAt }));
 
   const run = await box.run('batch', 'submit', box.input, '--adapter', 'bpay', '--name', 'new', '--cap-usd', '5');
   assert.notEqual(run.status, 0, run.all);
@@ -1050,6 +1050,7 @@ test('K21 (round 6): a windowed cap names the held amount of an unanswered job i
     fs.writeFileSync(path.join(dir, 'held.json'), JSON.stringify({
       name: 'held',
       adapter: 'bpay',
+      requests: 1,
       estimateUsd: estimate,
       status: 'unanswered',
       usageRecorded: false,
@@ -1123,6 +1124,196 @@ syncBuiltinESMExports();
   assert.equal(third.status, 0, third.all);
   assert.match(third.all, /submitted third/);
   assert.equal(up.hits.get('bpay') || 0, 2, 'after the cap is raised the next submit is sent');
+});
+
+/** One and a half estimates of room under `bpay`, with `limits` made from that cap. */
+async function roomForOne(up, spend) {
+  const line = batchLine();
+  const estimate = await probeEstimate(await cliSandbox(batchDocFor(up.port, null, line), { lines: [line] }));
+  assert.ok(estimate > 0);
+  const cap = Number((estimate * 1.5).toFixed(6));
+  const box = async () => {
+    const doc = batchDocFor(up.port, null, line);
+    doc.limits = { spend: { bpay: spend(cap) } };
+    const b = await cliSandbox(doc, { lines: [line] });
+    b.dir = path.join(b.data, 'batch');
+    fs.mkdirSync(b.dir, { recursive: true, mode: 0o700 });
+    b.put = (name, value) => fs.writeFileSync(path.join(b.dir, `${name}.json`), typeof value === 'string' ? value : JSON.stringify(value));
+    b.submit = () => b.run('batch', 'submit', b.input, '--adapter', 'bpay', '--name', 'new', '--cap-usd', '5');
+    b.wrote = () => fs.existsSync(path.join(b.dir, 'new.json'));
+    return b;
+  };
+  return { estimate, box };
+}
+
+const heldJob = (estimate, extra = {}) => ({
+  name: 'held', adapter: 'bpay', requests: 1, estimateUsd: estimate, status: 'in_progress', usageRecorded: false, createdAt: new Date().toISOString(), ...extra,
+});
+
+test('K23 (round 7): a submit that waited for the lock is dated when it got it, not when it asked', async () => {
+  const up = await fakeUpstream();
+  const { box } = await roomForOne(up, (cap) => cap);
+  const b = await box();
+  const lock = path.join(b.dir, '.submit.lock');
+  fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, token: 'FAKE-live-holder', at: new Date().toISOString() }));
+  const running = b.submit();
+  await sleep(1500);
+  const freed = Date.now();
+  fs.unlinkSync(lock);
+  const run = await running;
+  assert.equal(run.status, 0, run.all);
+  assert.equal(up.hits.get('bpay') || 0, 1, 'the submit went through');
+  const { createdAt } = JSON.parse(fs.readFileSync(path.join(b.dir, 'new.json'), 'utf8'));
+  assert.ok(Date.parse(createdAt) >= freed, `createdAt ${createdAt} is before the lock was free (${new Date(freed).toISOString()})`);
+});
+
+test('K24 (round 7): a job with no clear answer holds its estimate for 24 hours, and then through the period they ended in', async () => {
+  const up = await fakeUpstream();
+  const today = new Date().toISOString().slice(0, 10);
+  const start = Date.parse(`${today}T00:00:00Z`);
+  const until = new Date(start + 5 * 86_400_000).toISOString().slice(0, 10);
+  const { estimate, box } = await roomForOne(up, (usd) => ({ usd, since: today, until }));
+  const cases = [];
+  for (const status of ['submitting', 'unanswered']) {
+    cases.push({ status, name: '2 s before the window', at: start - 2_000, held: true });
+    cases.push({ status, name: '1 minute ago', at: Date.now() - 60_000, held: true });
+    cases.push({ status, name: '25 hours before the window', at: start - 25 * 3_600_000, held: false });
+  }
+  for (const c of cases) {
+    const label = `${c.status}, ${c.name}`;
+    const b = await box();
+    b.put('held', heldJob(estimate, { status: c.status, createdAt: new Date(c.at).toISOString() }));
+    const before = up.hits.get('bpay') || 0;
+    const run = await b.submit();
+    const sent = (up.hits.get('bpay') || 0) - before;
+    if (c.held) {
+      assert.notEqual(run.status, 0, `${label}: ${run.all}`);
+      assert.ok(run.all.includes(`held by earlier batches ${fmtUsd(estimate)}`), `${label}: ${run.all}`);
+      assert.equal(sent, 0, `${label}: nothing was sent`);
+      assert.equal(b.wrote(), false, `${label}: no job file is left`);
+    } else {
+      assert.equal(run.status, 0, `${label}: ${run.all}`);
+      assert.equal(sent, 1, `${label}: sent`);
+    }
+  }
+});
+
+test('K24b (round 7): a job sent in the last seconds of a month is still held in the first second of the next', async () => {
+  const up = await fakeUpstream();
+  const clockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-batch-clock-'));
+  cleanups.push(() => fs.rmSync(clockDir, { recursive: true, force: true }));
+  const clock = path.join(clockDir, 'clock.mjs');
+  fs.writeFileSync(clock, `
+const D = Date;
+const off = Date.parse(process.env.KS_TEST_NOW) - D.now();
+globalThis.Date = class extends D {
+  constructor(...a) { if (a.length) super(...a); else super(D.now() + off); }
+  static now() { return D.now() + off; }
+};
+`);
+  const ref = `FAKE-${crypto.randomUUID()}`;
+  const faces = [
+    { name: 'the cap of the source', limits: (usd) => ({ limits: { spend: { bpay: usd } } }), args: [] },
+    { name: 'the cap of the key', limits: (usd) => ({ auth: { enabled: true, keys: [{ key: ref, label: 'capped', usdPerMonth: usd }] } }), args: ['--key', 'capped'] },
+  ];
+  const { estimate, box } = await roomForOne(up, () => 100);
+  // A key's cap holds whole cents: the room is for one job and not for two.
+  const room = Math.floor(estimate * 2 * 100) / 100;
+  assert.ok(room >= estimate && room < 2 * estimate, `room ${room}, estimate ${estimate}`);
+  const held = { createdAt: '2026-10-31T23:59:58.000Z', key: `fp:${crypto.createHash('sha256').update(ref).digest('hex').slice(0, 8)}` };
+  const times = [
+    { now: '2026-11-01T00:00:01.000Z', held: true },
+    { now: '2026-11-30T23:59:00.000Z', held: true },
+    { now: '2026-12-01T00:00:01.000Z', held: false },
+  ];
+  for (const face of faces) {
+    for (const status of ['submitting', 'unanswered']) {
+      for (const t of times) {
+        const label = `${face.name}, ${status}, at ${t.now}`;
+        const b = await box();
+        b.save({ ...batchDocFor(up.port, null), ...face.limits(room) });
+        b.put('held', heldJob(estimate, { ...held, status }));
+        Object.assign(b.env, { NODE_OPTIONS: `--import=${clock}`, KS_TEST_NOW: t.now });
+        const before = up.hits.get('bpay') || 0;
+        const run = await b.run('batch', 'submit', b.input, '--adapter', 'bpay', '--name', 'new', '--cap-usd', '5', ...face.args);
+        const sent = (up.hits.get('bpay') || 0) - before;
+        if (t.held) {
+          assert.notEqual(run.status, 0, `${label}: ${run.all}`);
+          assert.ok(run.all.includes(`held by earlier batches ${fmtUsd(estimate)}`), `${label}: ${run.all}`);
+        } else {
+          assert.equal(run.status, 0, `${label}: ${run.all}`);
+        }
+        assert.equal(sent, t.held ? 0 : 1, label);
+      }
+    }
+  }
+});
+
+test('K25 (round 7): a job file that is JSON but not a job refuses the submit, naming the file and the field', async () => {
+  const up = await fakeUpstream();
+  const { estimate, box } = await roomForOne(up, (cap) => cap);
+  // A failed job holds nothing, so only its shape can refuse the submit.
+  const right = heldJob(estimate, { status: 'failed' });
+  const without = (field) => Object.fromEntries(Object.entries(right).filter(([k]) => k !== field));
+  const damaged = [
+    ['an empty object', '{}', /adapter/],
+    ['an array', '[]', /object/],
+    ['null', 'null', /object/],
+    ['a string', '"x"', /object/],
+    ['no adapter', without('adapter'), /adapter/],
+    ['an empty adapter', { ...right, adapter: '' }, /adapter/],
+    ['an unknown status', { ...right, status: 'done' }, /status/],
+    ['no estimate', without('estimateUsd'), /estimateUsd/],
+    ['an estimate in text', { ...right, estimateUsd: '8' }, /estimateUsd/],
+    ['an estimate below 0', { ...right, estimateUsd: -1 }, /estimateUsd/],
+    ['an empty estimate', { ...right, estimateUsd: null }, /estimateUsd/],
+    ['no requests', without('requests'), /requests/],
+    ['0 requests', { ...right, requests: 0 }, /requests/],
+    ['no createdAt', without('createdAt'), /createdAt/],
+    ['a createdAt in words', { ...right, createdAt: 'yesterday' }, /createdAt/],
+    ['a cut createdAt', { ...right, createdAt: '2026-1' }, /createdAt/],
+    ['usageRecorded in text', { ...right, usageRecorded: 'no' }, /usageRecorded/],
+    ['a key that is not text', { ...right, key: 7 }, /key/],
+    ['an account that is not text', { ...right, account: {} }, /account/],
+  ];
+  for (const [name, value, field] of damaged) {
+    const b = await box();
+    b.put('held', value);
+    const run = await b.submit();
+    assert.notEqual(run.status, 0, `${name}: ${run.all}`);
+    assert.match(run.all, /held\.json is not a batch job \(/, `${name}: the file is named`);
+    assert.match(/is not a batch job \(([^)]*)\)/.exec(run.all)[1], field, `${name}: the field is named`);
+    assert.match(run.all, /repair or remove/, name);
+    assert.equal(up.hits.get('bpay') || 0, 0, `${name}: nothing was sent`);
+    assert.equal(b.wrote(), false, `${name}: no job file is left`);
+  }
+  // A file is told apart by its own name: one that says it is the new job is counted all the same.
+  const posing = await box();
+  posing.put('held', heldJob(estimate, { name: 'new' }));
+  const refused = await posing.submit();
+  assert.notEqual(refused.status, 0, refused.all);
+  assert.ok(refused.all.includes(`held by earlier batches ${fmtUsd(estimate)}`), refused.all);
+  assert.equal(up.hits.get('bpay') || 0, 0, 'nothing was sent');
+
+  const old = await box();
+  old.put('held', right); // as written before the account was kept in the file
+  const run = await old.submit();
+  assert.equal(run.status, 0, run.all);
+  assert.equal(up.hits.get('bpay') || 0, 1, 'a right failed job holds nothing');
+});
+
+test('K26 (round 7): a batch folder that cannot be listed refuses the submit', { skip: process.getuid?.() === 0 ? 'root reads every folder' : false }, async () => {
+  const up = await fakeUpstream();
+  const { estimate, box } = await roomForOne(up, (cap) => cap);
+  const b = await box();
+  b.put('held', heldJob(estimate));
+  fs.chmodSync(b.dir, 0o300);
+  let run;
+  try { run = await b.submit(); } finally { fs.chmodSync(b.dir, 0o700); }
+  assert.notEqual(run.status, 0, run.all);
+  assert.match(run.all, /batch folder \S+batch is unreadable \(EACCES\): a spend cap cannot be counted/);
+  assert.equal(up.hits.get('bpay') || 0, 0, 'nothing was sent');
+  assert.equal(b.wrote(), false, 'no job file is left');
 });
 
 test('K12 (round 6): a spend cap and a price decide every HTTP face the same way', async () => {
