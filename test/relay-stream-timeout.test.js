@@ -70,6 +70,7 @@ before(async () => {
       msg: { kind: 'http', wire: 'anthropic', baseUrl: at('msg'), apiKey: UPSTREAM_KEY, ...limits },
     },
     aliases: { pair: ['chat/m1', 'next/m1'] },
+    virtualModels: Object.fromEntries(['chat', 'msg'].map((id) => [`auto/${id}`, { classifier: 'next/m1', classifierTimeoutMs: BUDGET, tiers: { simple: [`${id}/m1`], medium: [`${id}/m1`], complex: [`${id}/m1`] } }])),
   };
   const usage = new UsageLog(usageFile);
   const gateway = new Gateway(cfg, { log: () => {}, usage });
@@ -168,6 +169,16 @@ for (const id of ['chat', 'msg']) {
     assertCut(await ask(id), id, 'idle', IDLE);
   });
 
+  test(`K2e ${id}: a connection left open after the answer's last event adds nothing to it, and the row is ok`, async () => {
+    script = (req, res) => {
+      sse(res);
+      res.write(FACES[id].answer);
+    };
+    const r = await ask(id);
+    assert.equal(r.text, FACES[id].answer);
+    assert.equal(r.row.status, 'ok', r.row.error);
+  });
+
   test(`K3 ${id}: no answer at all before timeoutMs is a 504 that names the budget`, async () => {
     script = () => {};
     const r = await ask(id);
@@ -234,6 +245,20 @@ for (const id of ['chat', 'msg']) {
     await waitFor(() => stopped, { message: 'the upstream request is closed' });
     assert.deepEqual(stopped, { finished: false });
     assert.ok(Date.now() - t0 < BUDGET, 'before any limit of ours would have cut it');
+  });
+}
+
+for (const id of ['chat', 'msg']) {
+  test(`K7c ${id}: a client that left before the leg's turn came sends it nothing`, async () => {
+    const gone = new AbortController();
+    script = (req) => {
+      if (req.url.startsWith('/next/')) gone.abort(); // the classifier is asked first, and never answers
+    };
+    asked.length = 0;
+    const before = rows().length;
+    await assert.rejects(ask(id, { model: `auto/${id}`, signal: gone.signal }), { name: 'AbortError' });
+    await waitFor(() => rows().slice(before).some((r) => r.virtual === `auto/${id}` && r.purpose !== 'classifier'), { message: 'the request has its row' });
+    assert.deepEqual(asked, ['next']);
   });
 }
 

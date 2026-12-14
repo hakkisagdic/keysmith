@@ -2459,6 +2459,34 @@ function endBrokenRelay(res, e, { sse, anthropic = false }) {
   res.end();
 }
 
+/** Whether a relayed stream already carried its wire's last event (`[DONE]`, `message_stop`). */
+function relayEnded(rawText, anthropic = false) {
+  const last = anthropic ? /(^|\n)data:[^\n]*"type"\s*:\s*"message_stop"[^\n]*\s*$/ : /(^|\n)data:\s*\[DONE\]\s*$/;
+  return last.test(rawText.slice(-2000));
+}
+
+/** The chunks of a relayed body. What breaks once `ended()` is true broke nothing of the answer. */
+async function* relayChunks(body, ended) {
+  try {
+    yield* body;
+  } catch (e) {
+    if (!ended()) throw e;
+  }
+}
+
+/**
+ * The signal of a relay's client going away. One that left before this leg's turn came throws
+ * here: its `close` event is past, and the upstream would be asked, and paid, for nobody.
+ */
+function clientGone(res) {
+  if (res.destroyed) throw new Error('client disconnected');
+  const gone = new AbortController();
+  res.once('close', () => {
+    if (!res.writableEnded) gone.abort(new Error('client disconnected'));
+  });
+  return gone.signal;
+}
+
 /**
  * One HTTP leg of a tool request's route: the client's body to the upstream, byte for byte both
  * ways (gateway._toolRoute calls it, in the route's order). `true` once the upstream's answer —
@@ -2493,11 +2521,8 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
     : { ...safeBody, model };
   // A client that goes away mid-answer stops the upstream's too: an answer nobody reads is
   // still paid for to its last token.
-  const gone = new AbortController();
-  res.once('close', () => {
-    if (!res.writableEnded) gone.abort(new Error('client disconnected'));
-  });
-  const upstream = await adapter.rawChat(upstreamBody, { caller, signal: gone.signal });
+  const gone = clientGone(res);
+  const upstream = await adapter.rawChat(upstreamBody, { caller, signal: gone });
   if (!upstream.ok) {
     const t = await upstream.text().catch(() => '');
     throw upstreamError(adapter.id, upstream, t, { keepStatus: true });
@@ -2544,7 +2569,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
   };
   const uReason = body?.stream && !streamUsageAllowed ? `${adapter.id} has streamUsage false: streamed relay requests no usage from the upstream` : null;
   try {
-    for await (const chunk of upstream.body) {
+    for await (const chunk of relayChunks(upstream.body, () => sse && relayEnded(rawText))) {
       if (!answered) answered = true;
       const str = decoder.decode(chunk, { stream: true });
       rawText += str;
@@ -2621,11 +2646,8 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
   out.mode = 'passthrough';
   // A client that goes away mid-answer stops the upstream's too: on an API key, an answer nobody
   // reads is still paid for to its last token.
-  const gone = new AbortController();
-  res.once('close', () => {
-    if (!res.writableEnded) gone.abort(new Error('client disconnected'));
-  });
-  const upstream = await adapter.rawMessages({ ...body, model }, { beta: req.headers['anthropic-beta'], signal: gone.signal });
+  const gone = clientGone(res);
+  const upstream = await adapter.rawMessages({ ...body, model }, { beta: req.headers['anthropic-beta'], signal: gone });
   if (!upstream.ok) {
     const t = await upstream.text().catch(() => '');
     throw upstreamError(adapter.id, upstream, t, { keepStatus: true });
@@ -2665,7 +2687,7 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
     });
   };
   try {
-    for await (const chunk of upstream.body) {
+    for await (const chunk of relayChunks(upstream.body, () => sse && relayEnded(rawText, true))) {
       if (!answered) answered = true;
       rawText += decoder.decode(chunk, { stream: true });
       res.write(chunk);
