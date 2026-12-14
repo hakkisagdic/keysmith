@@ -2944,6 +2944,10 @@ export class UsageLog {
    * Status of every configured per-key limit (`perDay`, `perMinute`, `expires`, `disabled` on
    * `auth.keys` entries) for the current local calendar day, counted consistently across
    * `/status`, `/v1/keysmith/usage`, and `keysmith usage`.
+   *
+   * A row names a key by its label only (`label` is present when the config entry has one); it
+   * carries neither `fp` nor `key`. The fingerprint stays internal: the quota and daily-state
+   * lookups above still use it.
    */
   dailySummary(keys = [], { who = null, quota = null, now = null } = {}) {
     if (!Array.isArray(keys) || !keys.length) return [];
@@ -2991,8 +2995,6 @@ export class UsageLog {
       // The worse of the two caps: the usage report says `near` from 80 % and `out` at the cap.
       const capNow = requestState === 'out' || tokenState === 'out' ? 'out' : requestState === 'near' || tokenState === 'near' ? 'near' : 'ok';
       return {
-        key: `fp:${c.fp}`,
-        fp: c.fp,
         ...(c.label ? { label: c.label } : {}),
         requests,
         cap: hasCap ? c.perDay : null,
@@ -4076,9 +4078,10 @@ export function formatUsageTable(report, { spend = [], daily = [], limits = null
   if (daily && daily.length) {
     lines.push('');
     lines.push(`daily caps (${daily[0].day}, resets at local midnight):`);
-    const labelOf = (d) => `fp:${d.fp}${d.label ? ` (${d.label})` : ''}`;
-    const w = maxWidth(daily, (d) => labelOf(d).length, 8);
-    for (const d of daily) {
+    const names = daily.map((d, i) => d.label || `(unlabelled #${i + 1})`);
+    const w = Math.max(8, ...names.map((s) => s.length));
+    for (let i = 0; i < daily.length; i++) {
+      const d = daily[i];
       const ref = d.refused ? ` (${d.refused} refused)` : '';
       const reqText = d.perDay != null ? `${d.requests} / ${d.perDay} requests${ref}` : `${d.requests} requests${ref}`;
       const tokText = d.tokensPerDay != null ? `${d.tokens} / ${d.tokensPerDay} tokens` : '';
@@ -4090,7 +4093,7 @@ export function formatUsageTable(report, { spend = [], daily = [], limits = null
         d.perMinute != null ? `${d.perMinute}/min` : '',
         d.expires ? (d.expired ? `(${d.expires})` : `expires ${d.expires}`) : '',
       ].filter(Boolean).join(' · ');
-      lines.push(`  ${labelOf(d).padEnd(w)}  ${[reqText, tokText].filter(Boolean).join(' · ')}  ${status}${extra ? ` · ${extra}` : ''}`);
+      lines.push(`  ${names[i].padEnd(w)}  ${[reqText, tokText].filter(Boolean).join(' · ')}  ${status}${extra ? ` · ${extra}` : ''}`);
     }
   }
   const limitLines = formatRateLimitLines(limits);

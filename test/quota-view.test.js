@@ -19,6 +19,7 @@ import { createServer } from '../src/server.js';
 import { createMcpServer, createToolRegistry, loadBuiltInTools } from '../src/mcp.js';
 import { QuotaHint, cleanRow, keyflipUrl, providerOf, quotaReport, readKeyflip, sourceVerdict } from '../src/quota-view.js';
 import { UsageLog, formatUsageTable } from '../src/usage.js';
+import { fingerprint } from '../src/redact.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const NOW = Date.parse('2026-12-02T08:00:00Z');
@@ -466,10 +467,66 @@ test('the status page shows a Kota section to an unscoped viewer, keyflipd up or
 
 test('keysmith usage daily caps: a row with no state (an older sidecar) still reads CAPPED when exceeded; state near/out read as before', () => {
   const day = '2026-12-11';
-  const row = (over) => ({ day, fp: 'f00dfeedcafe', label: 'ada', requests: 5, perDay: 5, tokens: 0, ...over });
-  const lineOf = (d) => formatUsageTable({ rows: [], totals: {} }, { daily: [d] }).split('\n').find((l) => l.includes('(ada)'));
+  const row = (over) => ({ day, label: 'ada', requests: 5, perDay: 5, tokens: 0, ...over });
+  const lineOf = (d) => formatUsageTable({ rows: [], totals: {} }, { daily: [d] }).split('\n').find((l) => l.includes('ada'));
   assert.match(lineOf(row({ exceeded: true })), /5 \/ 5 requests {2}CAPPED/, 'no state, exceeded: CAPPED, as before state existed');
   assert.match(lineOf(row({ exceeded: false, requests: 4 })), /4 \/ 5 requests {2}ok/, 'no state, not exceeded: ok');
   assert.match(lineOf(row({ state: 'near', requests: 4 })), /4 \/ 5 requests {2}near/);
   assert.match(lineOf(row({ state: 'out', exceeded: true })), /CAPPED/);
+});
+
+test('FAB-4812: dailySummary rows name a key by its label only, never by fingerprint; the daily caps table prints the label or #n', () => {
+  const A = `ks_FAKE-${crypto.randomUUID()}`;
+  const B = `ks_FAKE-${crypto.randomUUID()}`;
+  const fpA = fingerprint(A);
+  const fpB = fingerprint(B);
+  const usage = new UsageLog(path.join(sandbox().dataDir, 'usage.jsonl'));
+
+  const rows = usage.dailySummary([
+    { key: A, label: 'ada', perDay: 5 },
+    { key: B, perDay: 5 },
+  ]);
+  assert.equal(rows.length, 2);
+  for (const row of rows) {
+    assert.equal('fp' in row, false, 'a daily row carries no fp');
+    assert.equal('key' in row, false, 'a daily row carries no key: fp:…');
+  }
+  const serialized = JSON.stringify(rows);
+  assert.doesNotMatch(serialized, /fp:/);
+  assert.equal(serialized.includes(fpA), false, 'row list never carries ada fingerprint');
+  assert.equal(serialized.includes(fpB), false, 'row list never carries the unlabelled fingerprint');
+  assert.equal(rows[0].label, 'ada');
+  assert.equal('label' in rows[1], false, 'an unlabelled key has no label field');
+  assert.deepEqual([rows[0].requests, rows[0].perDay, rows[1].requests, rows[1].perDay], [0, 5, 0, 5]);
+
+  // A scoped viewer sees only its own key, still by label and without fp.
+  const scoped = usage.dailySummary(
+    [
+      { key: A, label: 'ada', perDay: 5 },
+      { key: B, perDay: 5 },
+    ],
+    { who: { scope: true, fp: fpA } },
+  );
+  assert.equal(scoped.length, 1);
+  assert.equal(scoped[0].label, 'ada');
+  assert.equal('fp' in scoped[0], false);
+
+  // Empty and bad input: an empty list, and a key with neither cap nor expiry, are not listed.
+  assert.deepEqual(usage.dailySummary([]), []);
+  assert.deepEqual(usage.dailySummary([{ key: A, label: 'ada' }]), []);
+
+  // The table prints label or #n and never fp:.
+  const table = formatUsageTable({ rows: [], totals: {} }, { daily: rows });
+  assert.match(table, /ada\s+0 \/ 5 requests {2}ok/);
+  assert.match(table, /\(unlabelled #2\) +0 \/ 5 requests {2}ok/);
+  assert.doesNotMatch(table, /fp:/);
+  assert.equal(table.includes(fpA), false, 'table never carries ada fingerprint');
+  assert.equal(table.includes(fpB), false, 'table never carries the unlabelled fingerprint');
+
+  // A fixture row that still carries fp: prints no fp: either.
+  const fixture = formatUsageTable({ rows: [], totals: {} }, {
+    daily: [{ ...rows[0], fp: 'f00dfeedcafe' }],
+  });
+  assert.doesNotMatch(fixture, /fp:/);
+  assert.doesNotMatch(fixture, /f00dfeedcafe/);
 });

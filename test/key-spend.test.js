@@ -411,7 +411,7 @@ test('K1: usdPerMonth 0.10 refuses next request at 0.10 with 429, retry-after, m
 
   // Unscoped K2 sees K1's budget in /v1/keysmith/usage and /status.
   const usageOwner = (await gw.call(K2, '/v1/keysmith/usage')).json();
-  assert.equal(usageOwner.daily.find((d) => d.fp === fp1).requests, 3, 'refusals did not consume perDay');
+  assert.equal(usageOwner.daily.find((d) => d.label === 'proj-alpha').requests, 3, 'refusals did not consume perDay');
   const k1SpendOwner = usageOwner.spend.find((s) => s.kind === 'key' && s.fp === fp1);
   assert.ok(k1SpendOwner);
   assert.equal(k1SpendOwner.spent, 0.1);
@@ -530,7 +530,7 @@ test('K2: concurrent requests exceeding remaining budget allow one and 429 the o
 
   // Refused req2 did not consume perDay (only req1 counted).
   const ownerUsage = (await gw.call(K_PATHS, '/v1/keysmith/usage')).json();
-  assert.equal(ownerUsage.daily.find((d) => d.fp === fingerprint(K_CONC)).requests, 1);
+  assert.equal(ownerUsage.daily.find((d) => d.label === 'conc').requests, 1);
 
   // 2. Release on stream abort.
   const s1 = await openStream(gw.port, K_PATHS, say(`hold:${bigPrompt}`, { max_tokens: 2000 }));

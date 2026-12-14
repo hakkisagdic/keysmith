@@ -359,7 +359,7 @@ test('K1: --parallel 1 lets one stream run, refuses second with 429 Retry-After:
   assert.equal(k1Rows.filter((r) => r.status === 'limited').length, 1);
   assert.equal(k1Rows.filter((r) => r.status === 'limited')[0].limit, 'parallel');
   const usageResp = (await gw.call(OTHER, '/v1/keysmith/usage')).json();
-  assert.equal(usageResp.daily.find((d) => d.fp === fingerprint(K1)).requests, 2);
+  assert.equal(usageResp.daily.find((d) => d.label === 'solo').requests, 2);
 });
 
 /* ----------------------------------------------------- K2: cleanup on abort, error, cache hit */
