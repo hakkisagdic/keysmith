@@ -233,17 +233,31 @@ test('K5: a request that times out, or whose client leaves, takes the process tr
     const fake = fakeKiro(dir, { request: 'hang' });
     const adapter = new CliAdapter('kiro', { kind: 'cli', bin: fake.bin, args: ['{prompt}'], cwd: dir, timeoutMs: 15_000 });
     adapter.creditGuard = null;
+    let childSeen;
+    let guard;
     if (how === 'timeout') {
       // The run's clock starts when the fake has started its child, not at spawn: a loaded machine
       // may take seconds to start node, and the timeout must fire on the hanging run, never before it.
-      adapter._runTimer = (fire) => {
-        const poll = setInterval(() => {
-          if (!childOf(fake)) return;
-          clearInterval(poll);
-          fire();
-        }, 10);
-        return poll;
-      };
+      // This is the adapter's documented test seam (src/cli-adapter.js `_runTimer`), swapped the
+      // same way as test/cli-usage.test.js.
+      childSeen = new Promise((resolve, reject) => {
+        guard = setTimeout(() => {
+          reject(new Error(`the fake never started its child (${fake.childPid} was never written) within 20 s`));
+        }, 20_000);
+        adapter._runTimer = (fire) => {
+          // A setInterval handle is stopped by clearTimeout in Node, so the adapter's own cleanup
+          // (clearTimeout(timer) when the run ends) ends this poll too, not only the fire below.
+          const poll = setInterval(() => {
+            const pid = childOf(fake);
+            if (!pid) return;
+            clearInterval(poll);
+            clearTimeout(guard);
+            resolve(pid);
+            fire();
+          }, 10);
+          return poll;
+        };
+      });
     }
     let ctx;
     try {
@@ -254,8 +268,11 @@ test('K5: a request that times out, or whose client leaves, takes the process tr
         messages: [{ role: 'user', content: 'hi' }],
         ...(how === 'abort' ? { signal: controller.signal } : {}),
       });
-      const pid = await waitForChild(fake);
-      if (how === 'abort') {
+      let pid;
+      if (how === 'timeout') {
+        pid = await childSeen;
+      } else {
+        pid = await waitForChild(fake);
         await sleep(30);
         controller.abort();
       }
@@ -263,6 +280,7 @@ test('K5: a request that times out, or whose client leaves, takes the process tr
       await waitFor(() => gone(pid), { timeoutMs: 10_000, message: `the ${how} run's child exited` });
       assert.ok(gone(pid), `child ${pid} is gone after the ${how}`);
     } finally {
+      clearTimeout(guard);
       const pid = childOf(fake);
       if (pid) {
         try {
