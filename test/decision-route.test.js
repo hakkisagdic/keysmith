@@ -137,7 +137,7 @@ test('K2: usage rows record only measures (time, model, ms, status, via, questio
   const respMarker = 'MARKER_PROBABILITY_PAYLOAD_7733';
   const fakeOllaya = await startFakeServer(t, (_req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ answer: respMarker, probabilities: [0.91, 0.09] }));
+    res.end(JSON.stringify({ answer: respMarker, probabilities: [0.123456789, 0.876543211] }));
   });
 
   const gw = await startGateway(t, {
@@ -192,7 +192,8 @@ test('K2: usage rows record only measures (time, model, ms, status, via, questio
     assert.equal(s.includes(reqMarker), false, 'usage row leaked request question text');
     assert.equal(s.includes(optMarker), false, 'usage row leaked option text');
     assert.equal(s.includes(respMarker), false, 'usage row leaked response text');
-    assert.equal(s.includes('0.91'), false, 'usage row leaked probabilities');
+    for (const p of ['0.123456789', '0.876543211']) assert.equal(s.includes(p), false, 'usage row leaked probabilities');
+    assert.equal('probabilities' in row, false, 'usage row carries a probabilities key');
   }
 });
 
