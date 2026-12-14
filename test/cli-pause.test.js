@@ -183,7 +183,9 @@ test('K3: the pause file gone, the next request starts the CLI and answers', asy
   const fake = fakeKiro(dir, { request: 'text', text: 'unpaused answer' });
   const pauseFile = path.join(dir, 'pause');
   fs.writeFileSync(pauseFile, 'sign-in expired\n');
-  const adapter = new CliAdapter('kiro', { kind: 'cli', bin: fake.bin, args: ['{prompt}'], cwd: dir, pauseFile, timeoutMs: 2_000 });
+  // Generous: the fake's node start-up counts against the timeout, and a loaded machine may take
+  // seconds. Nothing this test asserts depends on 2 s.
+  const adapter = new CliAdapter('kiro', { kind: 'cli', bin: fake.bin, args: ['{prompt}'], cwd: dir, pauseFile, timeoutMs: 15_000 });
   adapter.creditGuard = null;
   let ctx;
   try {
@@ -229,8 +231,20 @@ test('K5: a request that times out, or whose client leaves, takes the process tr
   for (const how of ['timeout', 'abort']) {
     const dir = tmp();
     const fake = fakeKiro(dir, { request: 'hang' });
-    const adapter = new CliAdapter('kiro', { kind: 'cli', bin: fake.bin, args: ['{prompt}'], cwd: dir, timeoutMs: 1_500 });
+    const adapter = new CliAdapter('kiro', { kind: 'cli', bin: fake.bin, args: ['{prompt}'], cwd: dir, timeoutMs: 15_000 });
     adapter.creditGuard = null;
+    if (how === 'timeout') {
+      // The run's clock starts when the fake has started its child, not at spawn: a loaded machine
+      // may take seconds to start node, and the timeout must fire on the hanging run, never before it.
+      adapter._runTimer = (fire) => {
+        const poll = setInterval(() => {
+          if (!childOf(fake)) return;
+          clearInterval(poll);
+          fire();
+        }, 10);
+        return poll;
+      };
+    }
     let ctx;
     try {
       ctx = await serve(dir, { kiro: adapter });
@@ -264,16 +278,20 @@ test('K5: a request that times out, or whose client leaves, takes the process tr
 test('K6: a reading silent for a while and then printed is read; one that stays silent is stopped at the stall, its child too; the defaults are 30 s and 45 s', async () => {
   assert.equal(STALL_TIMEOUT_MS, 30_000);
   assert.equal(RUN_TIMEOUT_MS, 45_000);
+  // Both stalls sit well clear of the fake's node start-up: a loaded machine may take seconds to
+  // reach its first write, and the stall must measure silence, not start-up.
+  const LATE_STALL_MS = 8_000;
+  const SILENT_STALL_MS = 8_000;
   const lateDir = tmp();
   const silentDir = tmp();
   const late = fakeKiro(lateDir, { usage: 'late', delayMs: 500, credits: usageOf(1200) });
   const silent = fakeKiro(silentDir, { usage: 'hang' });
   try {
-    const out = await runKiroUsage({ id: 'kiro', bin: late.bin, cwd: lateDir, args: ['{prompt}'] }, { stallMs: 1_500, timeoutMs: 6_000, killAfterMs: 100 });
+    const out = await runKiroUsage({ id: 'kiro', bin: late.bin, cwd: lateDir, args: ['{prompt}'] }, { stallMs: LATE_STALL_MS, timeoutMs: 20_000, killAfterMs: 100 });
     assert.match(out, /Credits \(1200 of 10000 covered in plan\)/);
     await assert.rejects(
-      runKiroUsage({ id: 'kiro', bin: silent.bin, cwd: silentDir, args: ['{prompt}'] }, { stallMs: 1_500, timeoutMs: 6_000, killAfterMs: 100, settleAfterMs: 100 }),
-      /no output after 1500 ms \(login prompt\?\)/,
+      runKiroUsage({ id: 'kiro', bin: silent.bin, cwd: silentDir, args: ['{prompt}'] }, { stallMs: SILENT_STALL_MS, timeoutMs: 20_000, killAfterMs: 100, settleAfterMs: 100 }),
+      /no output after 8 s \(login prompt\?\)/,
     );
     const pid = await waitForChild(silent);
     await waitFor(() => gone(pid), { timeoutMs: 10_000, message: 'the stalled reading\'s child exited' });
