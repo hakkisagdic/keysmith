@@ -1707,7 +1707,7 @@ async function cmdDoctor(flags) {
     { carriageLines, creditGuardLines, creditGuardRows, guardShiftLines, recentSkips, skipLines, toolCarriage },
     tunnel,
     { parseKeys, scopeWarnings },
-    { LEGACY_MAX_CONCURRENT_WARNING },
+    { LEGACY_MAX_CONCURRENT_WARNING, matchesClientRetryText },
     { resolveCacheConfig },
     { resolveStructuredConfig },
   ] = await Promise.all([
@@ -1732,6 +1732,10 @@ async function cmdDoctor(flags) {
   else if (breakerCfg.enabled || Object.values(breakerCfg.adapters).some((a) => a.enabled)) rows.push(['config', 'circuit breaker', `on: ${breakerCfg.failureThreshold} failures open an adapter for ${Math.round(breakerCfg.cooldownMs / 1000)} s (keysmith status shows the open ones)`]);
 
   for (const [id, raw] of Object.entries(cfg.adapters || {})) {
+    // The id travels in a 402 body: opencode retries one whose text matches a retry pattern,
+    // and a source id such as "rate-limit" would make a refusal look retryable. A refusal
+    // replaces such an id with "source", but the name is still a trap worth flagging once.
+    if (matchesClientRetryText(id)) rows.push([id, 'id warning', 'this adapter id matches a text clients retry on (a 402 body replaces it with "source"); rename the adapter so the name is safe on its own']);
     const adapter = gateway.adapters.get(id);
     if (!adapter) {
       rows.push([id, 'load error', gateway.loadError(id) || 'did not construct']);
@@ -1810,7 +1814,7 @@ async function cmdDoctor(flags) {
   for (const [id, state, detail] of rows) {
     // '!' rather than '✗': the route still answers, because the next leg in the chain picks it
     // up. What is broken is the ordering you asked for, and the money you think you are saving.
-    out(`  ${state === 'ok' ? '✓' : state === 'alias warning' || state === 'price warning' || state === 'version warning' || state === 'workspace warning' ? '!' : state === 'disabled' ? '·' : '✗'} ${id.padEnd(w)}  ${state.padEnd(16)} ${detail}`);
+    out(`  ${state === 'ok' ? '✓' : state === 'alias warning' || state === 'price warning' || state === 'version warning' || state === 'workspace warning' || state === 'id warning' ? '!' : state === 'disabled' ? '·' : '✗'} ${id.padEnd(w)}  ${state.padEnd(16)} ${detail}`);
   }
 
   // Failover: which legs carry a tool request (one that cannot is passed by; a route with none
