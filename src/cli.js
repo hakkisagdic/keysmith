@@ -1579,7 +1579,7 @@ async function restartCommand(rec = readPid()) {
  * Said after `add`, `remove`, `set` (fields other than `promptCache`, `creditGuardThreshold` and `disabled true`),
  * `alias`, `price set` and `config set` (keys other than `structuredOutput.mode`) save the config
  * while a gateway runs: what they changed is not what it serves until it restarts — in the safe
- * direction too (`set warp disabled true`).
+ * direction too (`remove warp`).
  */
 async function noteRestart(what) {
   const rec = readPid();
