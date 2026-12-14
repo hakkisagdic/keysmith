@@ -229,7 +229,7 @@ test('K7: a key over its token cap is refused (402, no retry-after) before the u
   const say = (c, extra = {}) => ({ model: 'up/m', messages: [{ role: 'user', content: c }], temperature: 0, ...extra });
   const status = async () => {
     const u = await (await fetch(`${base}/v1/keysmith/usage`, { headers: { authorization: `Bearer ${OTHER}` } })).json();
-    const d = u.daily.find((x) => x.fp === fp);
+    const d = u.daily.find((x) => x.label === 'capped');
     return { tokensPerDay: d.tokensPerDay, today: { tokens: d.tokens } };
   };
 

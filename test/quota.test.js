@@ -263,7 +263,7 @@ test('a key warns once at 80 % and once at its daily cap without naming it, repo
   const report = async () => {
     const r = await gw.call(MAIN, '/v1/keysmith/usage');
     assert.equal(r.status, 200, r.text);
-    return r.json().daily.find((d) => d.fp === fp);
+    return r.json().daily.find((d) => d.label === 'ada');
   };
 
   for (let i = 1; i <= 3; i++) assert.equal((await chat()).status, 200, `request ${i}`);
@@ -282,10 +282,10 @@ test('a key warns once at 80 % and once at its daily cap without naming it, repo
   assert.match(out[0], /"ada" is at its daily cap: 5 of 5 requests used/);
   assert.doesNotMatch(out[0], /reached its daily cap/);
   const full = await report();
-  // Known gap: `fp` and `key: fp:…` are main's own fields of this report (read by the CLI and the
-  // status page; a separate item). Every field this item added carries neither the key nor its fp.
-  const { fp: _fp, key: _key, ...added } = full;
-  assert.ok(!JSON.stringify(added).includes(fp) && !JSON.stringify(added).includes(KEY), JSON.stringify(added));
+  // The daily report names the key by its label only: no fp and no key: fp:… on the row.
+  assert.equal('fp' in full, false);
+  assert.equal('key' in full, false);
+  assert.ok(!JSON.stringify(full).includes(fp) && !JSON.stringify(full).includes(KEY), JSON.stringify(full));
   assert.equal(full.state, 'out');
   assert.equal(full.requests, 5);
 

@@ -1035,7 +1035,7 @@ test('daily cap and limits.spend: DailyQuota seeds across monthly files at local
     assert.equal(usageResp.spend[0].target, 'claude-api');
     assert.equal(usageResp.spend[0].exceeded, true);
     assert.equal(usageResp.daily.length, 1);
-    assert.equal(usageResp.daily[0].fp, fpAda);
+    assert.equal(usageResp.daily[0].label, 'ada');
     assert.equal(usageResp.daily[0].requests, 2);
     assert.equal(usageResp.daily[0].perDay, 2);
     assert.equal(usageResp.daily[0].refused, 1);
@@ -1058,7 +1058,7 @@ test('daily cap and limits.spend: DailyQuota seeds across monthly files at local
     assert.match(tableText, /spend caps/);
     assert.match(tableText, /adapter claude-api\s+\$0\.0082 \/ \$0\.0082\s+CAPPED/);
     assert.match(tableText, /daily caps/);
-    assert.match(tableText, new RegExp(`fp:${fpAda} \\(ada\\)\\s+2 / 2 requests \\(1 refused\\)\\s+CAPPED`));
+    assert.match(tableText, /ada\s+2 \/ 2 requests \(1 refused\)\s+CAPPED/);
   } finally {
     await new Promise((r) => srv.close(r));
   }
@@ -2920,7 +2920,7 @@ test('Round 5 New 6 & Round 4 New 6: /v1/keysmith/usage?by=key reports identical
     })).json();
     const adaFp = `fp:${fingerprint(KEY_ADA)}`;
     const adaGroup = res.groups.find((g) => g.key === adaFp);
-    const adaDaily = res.daily.find((d) => d.key === adaFp);
+    const adaDaily = res.daily.find((d) => d.label === 'ada');
     const adaKey = res.keys.find((k) => k.key === adaFp);
 
     assert.ok(adaGroup, 'ada group present');
@@ -3259,7 +3259,7 @@ test('Round 6 (2d & 2e): every refusal (including refused reads of /v1/keysmith/
     const adaFp = `fp:${fingerprint(KEY_ADA)}`;
     assert.equal(after4.groups.find((g) => g.key === adaFp).requests, 4);
     assert.equal(after4.groups.find((g) => g.key === adaFp).failures, 4);
-    assert.equal(after4.daily.find((d) => d.key === adaFp).requests, 4);
+    assert.equal(after4.daily.find((d) => d.label === 'ada').requests, 4);
 
     // Now ada is at her perDay=4 cap. Trigger 9 daily-cap refusals (402) at 2026-10-20T01:00:00Z, including on /v1/keysmith/usage
     for (let i = 0; i < 8; i++) {
