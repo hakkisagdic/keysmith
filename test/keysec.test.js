@@ -106,8 +106,11 @@ function runCli(args, env = {}) {
   return { code: res.status ?? 1, stdout: res.stdout || '', stderr: res.stderr || '' };
 }
 
+// The CLI reads `ps` before it signals a gateway; a sandbox refuses to start it (it is setuid), so nothing is signalled.
+const noPs = spawnSync('ps', ['-p', String(process.pid)]).status === 0 ? false : '`ps` cannot run here (a sandbox)';
+
 describe('Security fixes M1-M6 and L1-L6', () => {
-  it('M1: reloads auth.keys on config.json mtime change and SIGHUP, signals running pid on revoke/scope, and names actual running instance in restart hint', async () => {
+  it('M1: reloads auth.keys on config.json mtime change and SIGHUP, signals running pid on revoke/scope, and names actual running instance in restart hint', { skip: noPs }, async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-m1-'));
     const cfgPath = path.join(dir, 'config.json');
     const k1 = 'sk-ks-m1-alpha-1111111111111111';
@@ -688,7 +691,7 @@ describe('Security fixes M1-M6 and L1-L6', () => {
     }
   });
 
-  it('R1: SIGHUP signals only a keysmith serve process with matching config path, and suppresses restart hint when signalled', async () => {
+  it('R1: SIGHUP signals only a keysmith serve process with matching config path, and suppresses restart hint when signalled', { skip: noPs }, async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-r1-'));
     const cfgPath = path.join(dir, 'config.json');
     const pidFile = path.join(dir, 'keysmith.pid');

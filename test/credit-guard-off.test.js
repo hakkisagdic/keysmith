@@ -140,7 +140,7 @@ test('keysmith set and status: off and 3 are saved, abc and -1 are refused; stat
     delete cfg._path;
     cfg.adapters.kiro2 = { ...cfg.adapters.kiro };
     fs.writeFileSync(cfgPath, JSON.stringify(cfg), { mode: 0o600 });
-    const env = { ...process.env, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', KEYSMITH_DATA: data, KEYSMITH_CONFIG: cfgPath };
+    const env = { ...process.env, HOME: dir, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', KEYSMITH_DATA: data, KEYSMITH_CONFIG: cfgPath };
     delete env.KEYSMITH_VERBOSE;
     const run = (...args) => spawnSync(process.execPath, [CLI, ...args], { env, encoding: 'utf8', timeout: 60_000 });
     const out = (r) => r.stdout + r.stderr;
