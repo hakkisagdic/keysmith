@@ -784,7 +784,7 @@ test('CreditGuard fails fast on missing expanded binary without leaking env valu
 });
 
 test('runKiroUsage fails at ~stallMs with scrubbed first stderr line on login prompt hang and on silent hang', async () => {
-  assert.equal(STALL_TIMEOUT_MS, 10_000);
+  assert.equal(STALL_TIMEOUT_MS, 30_000);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-cg-stall-'));
   const bearerSecret = 'tok_' + 'prompt_12345';
   const pids = [];

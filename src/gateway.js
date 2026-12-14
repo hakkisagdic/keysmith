@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { HttpAdapter, checkHttpAdapterPolicy } from './http-adapter.js';
-import { CliAdapter, which } from './cli-adapter.js';
+import { CliAdapter, adapterPaused, which } from './cli-adapter.js';
 import { HTTP_PROFILES, httpProfileFor, isLoopbackUrl } from './profiles.js';
 import { LlmError, routeError, truncate } from './util.js';
 import { aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, isLocalOnlyAlias, resolveSecret } from './config.js';
@@ -1151,9 +1151,13 @@ export class Gateway {
       const classifierAllowed = !scope || this.checkVirtualTarget(vspec.classifierLeg.adapterId, vspec.classifierLeg.model, scope).ok;
       const clfAdapter = classifierAllowed ? this.adapters.get(vspec.classifierLeg.adapterId) || null : null;
       // A classifier under the Kiro credit guard is asked only while its plan is under the
-      // threshold, like any leg: held back, the request is labelled medium unasked.
+      // threshold, like any leg: held back, the request is labelled medium unasked. A paused
+      // classifier is not asked at all, for the same reason a paused leg is passed by.
       let unavailable = null;
-      if (clfAdapter?.creditGuard && this.creditGuard) {
+      if (clfAdapter && adapterPaused(clfAdapter)) {
+        unavailable = `classifier adapter "${clfAdapter.id}" is paused by its own pauseFile until its sign-in is renewed`;
+      }
+      if (!unavailable && clfAdapter?.creditGuard && this.creditGuard) {
         try {
           const v = await this.creditGuard.check(clfAdapter);
           if (!v.ok) unavailable = `classifier adapter "${clfAdapter.id}" is held back by the kiro credit guard — ${v.detail}`;
@@ -1768,11 +1772,26 @@ export class Gateway {
   }
 
   /**
-   * The credit guard's word on a leg (src/credit-guard.js): null when it may be asked, else the
-   * 429 a request that names it alone gets — the leg is passed by, the reason recorded.
+   * A leg's own pause file, and then the credit guard's word on it: null when it may be asked,
+   * else the 403 (paused) or 429 (held back) a request that names it alone gets — the leg is
+   * passed by, the reason recorded.
    */
   async _heldBack(leg, run) {
-    if (!leg?.adapter?.creditGuard || !this.creditGuard) return null;
+    const adapter = leg?.adapter;
+    if (adapterPaused(adapter)) {
+      const err = pausedError(adapter);
+      err.leg = legMetaOf(adapter, leg.model);
+      const detail = 'paused by its own pauseFile until its sign-in is renewed';
+      this._skipLeg(run, leg, 'paused', detail);
+      // The path is for the operator's log, never for the client or the usage row.
+      this.log(`adapter "${adapter.id}" is paused (${adapter.pauseFile}); remove that file once its sign-in is renewed`);
+      if (run.virtualState) {
+        recordVirtualFallback(run.virtualState, leg, err);
+        run.onVirtual?.(snapshotVirtual(run.virtualState));
+      }
+      return err;
+    }
+    if (!adapter?.creditGuard || !this.creditGuard) return null;
     let verdict;
     try {
       verdict = await this.creditGuard.check(leg.adapter);
@@ -2554,6 +2573,20 @@ async function* withStructuredOutput(events, spec, adapterId) {
   yield { type: 'structured', healed: result.healed };
   yield { type: 'delta', text: result.text };
   for (const evt of doneEvents) yield evt;
+}
+
+/**
+ * The answer to a request that names a paused adapter alone: a 403, not a rate limit — no
+ * retry-after, because nothing is being spent and waiting does not renew a sign-in. The source
+ * is named; the pause file's path is not (the operator's log has it).
+ */
+function pausedError(adapter) {
+  return new LlmError(`adapter "${adapter.id}": this source is paused until its sign-in is renewed — its pauseFile stops its CLI from starting; remove that file once it is renewed`, {
+    status: 403,
+    type: 'permission_error',
+    provider: adapter.id,
+    retriable: false,
+  });
 }
 
 export function legMetaOf(adapter, upstreamModel = '') {
