@@ -445,6 +445,22 @@ for (const pkg of ['openai', 'openbot-openai']) {
   });
 }
 
+describe('re-check · the plain /v1/responses stream, raw wire', () => {
+  const readEvents = async (model) => {
+    const r = await fetch(`${base}/v1/responses`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify({ model, input: 'hi', stream: true, store: false }) });
+    const text = await r.text();
+    return text.split('\n\n').filter((b) => b.includes('data: ')).map((b) => JSON.parse(b.slice(b.indexOf('data: ') + 6)));
+  };
+
+  test('sequence_number rises by one on every event; created_at is on response.created; the four closing events come in order', async () => {
+    const events = await readEvents('plain/m');
+    assert.deepEqual(events.map((e) => e.sequence_number), events.map((_, i) => i));
+    assert.equal(Number.isInteger(events[0].response.created_at), true);
+    assert.deepEqual(events.slice(-4).map((e) => e.type), ['response.output_text.done', 'response.content_part.done', 'response.output_item.done', 'response.completed']);
+    assert.equal(events.at(-2).item.status, 'completed');
+  });
+});
+
 /* ---------------------------------------------------------------- the rule, documented */
 
 test('docs/clients.md\'s table of unknown usage says, field by field, what src/protocols.js writes', () => {
