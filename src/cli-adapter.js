@@ -138,6 +138,9 @@ export class CliAdapter {
     this._firstEventTimeoutScopedToFreeTier = this._isOpencode && (cfg.firstEventTimeoutMs === undefined || cfg.firstEventTimeoutMs === defaultFirstEventMs);
     this.priority = cfg.priority ?? 200;
     this.disabled = !!cfg.disabled;
+    // A file whose presence stops this adapter's CLI from starting at all — the guard's `/usage`
+    // and every request refuse while it exists (see checkPauseFile).
+    this.pauseFile = checkPauseFile(id, cfg.pauseFile);
     this.stripSystemPrompt = !!cfg.stripSystemPrompt;
     this.systemFlag = cfg.systemFlag || null;
     this.maxPromptChars = cfg.maxPromptChars ?? 200_000;
@@ -776,7 +779,7 @@ export class CliAdapter {
 
   _spawn({ args, stdin = null, timeoutMs }) {
     this._ensureCwd();
-    const child = spawnCli(this.id, which(this.bin) || this.bin, args, { cwd: this.cwd, env: this._childEnv(this.cwd), stdio: [stdin != null ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+    const child = spawnCli(this.id, which(this.bin) || this.bin, args, { cwd: this.cwd, env: this._childEnv(this.cwd), detached: true, stdio: [stdin != null ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     if (stdin != null) {
       child.stdin.on('error', () => {});
       child.stdin.end(stdin);
@@ -847,6 +850,7 @@ export class CliAdapter {
       child = spawnCli(this.id, which(this.bin) || this.bin, args, {
         cwd: runCwd,
         env: childEnv,
+        detached: true,
         stdio: [stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       });
     } catch (e) {
@@ -1367,16 +1371,85 @@ function maxUsage(list) {
   return out;
 }
 
-function terminate(child) {
-  try {
-    child.kill('SIGTERM');
-    const killer = setTimeout(() => {
+/** After SIGTERM to a CLI's process group, SIGKILL this much later if anything of it is left. */
+export const STOP_GRACE_MS = 5_000;
+
+/**
+ * Stop a CLI and everything it started: SIGTERM to its process group when it leads one (a
+ * detached spawn), the CLI alone otherwise; SIGKILL after `killGraceMs`, or as soon as its leader
+ * exits and something of the group may be left. Returns a disposer that clears the wait.
+ */
+export function stopGroup(child, { killGraceMs = STOP_GRACE_MS } = {}) {
+  let closed = false;
+  let killer = null;
+  const signal = (sig) => {
+    if (child?.pid) {
       try {
-        child.kill('SIGKILL');
+        process.kill(-child.pid, sig);
+        return;
       } catch {}
-    }, 5_000);
+    }
+    try {
+      child?.kill(sig);
+    } catch {}
+  };
+  const onClose = () => {
+    closed = true;
+    if (killer) clearTimeout(killer);
+    if (child?.pid) signal('SIGKILL');
+  };
+  child?.once?.('close', onClose);
+  signal('SIGTERM');
+  if (!closed) {
+    killer = setTimeout(() => {
+      if (!closed) signal('SIGKILL');
+    }, killGraceMs);
     killer.unref?.();
-  } catch {}
+  }
+  return () => {
+    closed = true;
+    if (killer) clearTimeout(killer);
+    child?.removeListener?.('close', onClose);
+  };
+}
+
+function terminate(child) {
+  stopGroup(child);
+}
+
+/**
+ * `pauseFile` as an adapter carries it: null when it has none, else the expanded absolute path.
+ * A path must be absolute or start with `~`: a relative one would mean the gateway's working
+ * directory, which is not what the config says, so it is refused at load.
+ */
+export function checkPauseFile(id, raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new Error(`adapter "${id}": pauseFile must be a non-empty string — an absolute path, or one starting with ~ (or remove it to unpause)`);
+  }
+  const value = raw.trim();
+  if (!(value === '~' || value.startsWith('~/') || value.startsWith('~\\') || path.isAbsolute(value))) {
+    throw new Error(`adapter "${id}": pauseFile must be an absolute path or start with ~ — "${value}" is relative to the gateway's working directory, which is not what it says`);
+  }
+  return expand(value);
+}
+
+/** Whether a pause file is there: its mere existence pauses the adapter. */
+export function pauseFilePresent(file) {
+  if (!file) return false;
+  try {
+    statSync(file);
+    return true;
+  } catch (e) {
+    // Absent (or a path component is not a directory): not paused. Anything else is unreadable,
+    // and an adapter that cannot prove it is not paused stays paused.
+    return e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR';
+  }
+}
+
+/** Whether `adapter` is paused: its `pauseFile` exists. */
+export function adapterPaused(adapter) {
+  return pauseFilePresent(adapter?.pauseFile ?? null);
 }
 
 const _whichCache = new Map();

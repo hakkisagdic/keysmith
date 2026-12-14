@@ -208,6 +208,9 @@ with no `models` declared) can't be checked without spawning it — that's what
 `keysmith doctor --probe-models` is for.
 
 Per-adapter knobs that shape a route: `priority` (orders the flat listing), `disabled`,
+`pauseFile` (the absolute or `~/…` path of a file whose presence stops that source's CLI from
+starting at all — the credit guard skips it and a request that names it gets a `403`
+`permission_error` with no retry-after; remove the file once its sign-in is renewed),
 `timeoutMs`, `maxConcurrent` (a semaphore, so five browser tabs cannot fork five agents),
 `stripSystemPrompt`, `maxPromptChars`, `headers`, `modelMap`, `modelParams`, `defaultModel`,
 `explicitOnly`, and `toolMode` (whether a CLI leg takes tool requests, see
@@ -1554,11 +1557,14 @@ and the file is read again before the next one is decided, so the gateway and `k
 never both read the plan inside the ten minutes. `serve` reads the plan at start and keeps it
 fresh in the background, so no request — a failover leg least of all — waits for a reading;
 only the very first reading of a login nothing is known of is waited for (at most 10 s). A
-reading that does not exit in 30 s is stopped (SIGTERM, then SIGKILL) and counts as failed. The
-meter only climbs until the plan resets, so a reading at or over the threshold keeps the
-adapter held back when the readings after it fail (a timeout, a login prompt, a new wording) —
-until one succeeds or the plan resets; a failure with no reading of this period never holds
-anything back. Every failure is logged to the gateway's stderr, and doctor and `keysmith status`
+reading that stays silent for 30 s, or does not exit in 45 s, is stopped with the whole process
+tree it started (SIGTERM, then SIGKILL) and counts as failed; a request's run is stopped the same
+way when it times out or its client leaves. An adapter that runs kiro-cli with its own
+`KIRO_API_KEY` needs its own `HOME`: `/usage` still reports the plan of the login in the
+Keychain unless `HOME` points to that account. The meter only climbs until the plan resets, so
+a reading at or over the threshold keeps the adapter held back when the readings after it fail
+(a timeout, a login prompt, a new wording) — until one succeeds or the plan resets; a failure
+with no reading of this period never holds anything back. Every failure is logged to the gateway's stderr, and doctor and `keysmith status`
 show it (`the newest reading failed`). `doctor` shows each guarded adapter's state and the last
 reading, counts a held-back leg as not carrying tools, and warns of an alias where a guarded leg
 comes before a metered HTTP leg no `limits.spend` cap covers (from the threshold on, that leg
