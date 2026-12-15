@@ -1,0 +1,45 @@
+0	--version	0.1.2
+0	init	wrote ~/cfg/config.json (0600)
+0	adapters	attached:
+0	add ollama	added adapter "ollama" (http) → ~/cfg/config.json
+0	add google	! GOOGLE_API_KEY is not set in this shell. Either export it, or point at where the key already is:
+0	set ollama	ollama  http · built-in profile "ollama"
+0	set ollama timeoutMs 60000	set ollama.timeoutMs → ~/cfg/config.json
+0	upgrade	ollama ← "ollama": up to date
+0	disable google	set google.disabled → ~/cfg/config.json
+0	enable google	set google.disabled → ~/cfg/config.json
+0	vision ollama on	set ollama.vision → ~/cfg/config.json
+0	tools ollama off	set ollama.toolMode → ~/cfg/config.json
+0	alias local-triage ollama/qwen2.5:0.5b --local-only	alias "local-triage": ollama/qwen2.5:0.5b  [local-only]
+0	alias	local-triage ollama/qwen2.5:0.5b  [local-only]
+0	route explain local-triage Explain TCP and UDP	alias:         local-triage
+0	models	local-triage               http 
+0	status	process : not running
+3	ui --json	{"url":"http://127.0.0.1:8787/ui","running":false}
+0	usage	requests: 0 (0 failed) · tokens: 0 in / 0 out / 0 cache read / 0 cache write · metered: $0.00 · list-equiv: $0
+0	usage --by adapter --format json	{
+0	usage record --source qoder --model m --requests 1 --id r1	recorded 1 external row
+0	usage record --source qoder --model m --requests 1 --id r1	already recorded: r1
+0	usage --tail 5 --status ok	requests: 1 (0 failed) · tokens: 0 in / 0 out / 0 cache read / 0 cache write · metered: $0.00 · list-equiv: $0
+0	quota --json	{
+0	price list	USD per million tokens. Built-in rates: https://platform.claude.com/docs/en/about-claude/pricing, read 2026-11
+0	price set ollama/* --input 0 --output 0 --cache-read 0 --cache-write-5m 0 --dry-run	+ pricing.ollama/*: {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"setAt":"2026-12-14"}
+0	config get port	8787
+0	config set discovery.enabled true --dry-run	- discovery.enabled: (unset)
+0	source list	kilo-gateway  named models  note: paid, metered; capped at 25 USD a month by default; the organization header 
+0	spend list	(no spend caps)
+0	spend set ollama 5	  backup ~/cfg/config.json.bak-20261215-025040-config
+0	spend clear ollama	  backup ~/cfg/config.json.bak-20261215-025040-config-1
+0	key list	ks_c…35 fp:6e9b17c5  -  unscoped — every adapter and alias
+0	key add parite --deny google --per-day 10	ks_8…35 fp:c9d9deb6
+0	key who-can google	google: reachable by 1 of 2 key(s)
+2	key usage fp:00000000 --json	keysmith: no key matched fp:00000000 — `keysmith key list` shows each key's fingerprint
+1	discover ollama	keysmith: discovery is off (discovery.enabled)
+1	batch status	keysmith: batch is off (set "batch": { "enabled": true } in the config)
+0	tunnel status	{
+0	install-service --dry-run	no named tunnel configured — installing the gateway agent only.
+0	scrub-logs	  ~/data/keysmith.log  absent
+0	doctor	keysmith 0.1.2 — config ~/cfg/config.json
+0	mcp --setup	{
+0	remove google	removed "google"
+0	stop	not running

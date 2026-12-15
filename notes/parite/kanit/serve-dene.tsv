@@ -1,0 +1,34 @@
+200	GET /healthz	keyless probe
+401	GET /v1/models (no key)	must be 401
+200	GET /v1/models	catalogue
+200	GET /.well-known/uhp	uhp discovery
+200	GET /v1/harnesses	uhp harnesses
+200	GET /v1/keysmith/routes	routes
+200	GET /v1/keysmith/usage	usage stats
+200	GET /v1/keysmith/metrics	prometheus
+200	GET /v1/keysmith/breakers	breakers
+200	POST /v1/chat/completions	chat cache=miss
+200	POST /v1/chat/completions	chat again (exact cache) cache=hit
+200	POST /v1/chat/completions	alias, streamed
+200	POST /v1/chat/completions	virtual model auto/text
+200	POST /v1/chat/completions	structured output heal
+200	POST /v1/messages	anthropic face
+400	POST /v1/messages/count_tokens	count_tokens (no anthropic leg here)
+200	POST /v1/responses	responses face
+200	POST /v1/embeddings	embeddings
+503	POST /v1/decisions	decision (no ollaya attached)
+503	GET /v1/keysmith/decision/models	decision models (no ollaya)
+401	GET /status (no cookie)	login form
+401	GET /ui (loopback)	panel
+404	GET /ui (tunnelled)	must be refused
+row chat ok
+row chat ok cache=hit
+row chat ok stream
+row ok virtual
+row chat ok virtual
+row chat ok so=healed
+row messages ok
+row responses ok
+row embeddings ok
+row decision error
+stopped pid (own) rc=0
