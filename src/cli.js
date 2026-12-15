@@ -1731,55 +1731,55 @@ async function cmdDoctor(flags) {
   if (breakerCfg.error) rows.push(['config', 'config error', `circuitBreaker: ${breakerCfg.error}`]);
   else if (breakerCfg.enabled || Object.values(breakerCfg.adapters).some((a) => a.enabled)) rows.push(['config', 'circuit breaker', `on: ${breakerCfg.failureThreshold} failures open an adapter for ${Math.round(breakerCfg.cooldownMs / 1000)} s (keysmith status shows the open ones)`]);
 
-  for (const [id, raw] of Object.entries(cfg.adapters || {})) {
-    const adapter = gateway.adapters.get(id);
-    if (!adapter) {
-      rows.push([id, 'load error', gateway.loadError(id) || 'did not construct']);
-      continue;
-    }
-    if (adapter.disabled) {
-      rows.push([id, 'disabled', adapter.unsafeTools ? `can run commands and edit files (unsafeTools) — keysmith set ${id} disabled false --allow-unsafe-tools serves it` : 'disabled in the config']);
-      continue;
-    }
-    const tag = adapter.unsafeTools ? ' · UNSAFE TOOLS: can run commands, never an alias' : adapter.explicitOnly ? ' · explicit-only' : '';
-    if (adapter.kind === 'cli') {
-      const bin = which(adapter.bin);
-      if (!bin) {
-        rows.push([id, 'binary missing', `${adapter.bin} not on PATH`]);
-        continue;
+  const rawTimeout = flags.timeout != null ? Number(flags.timeout) : process.env.KEYSMITH_TEST_TIMEOUT_MS ? Number(process.env.KEYSMITH_TEST_TIMEOUT_MS) : DEFAULT_HEALTH_TIMEOUT_MS;
+  const doctorTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_HEALTH_TIMEOUT_MS;
+  const adapterRowGroups = await Promise.all(
+    Object.entries(cfg.adapters || {}).map(async ([id, raw]) => {
+      const adapter = gateway.adapters.get(id);
+      if (!adapter) {
+        return [[id, 'load error', gateway.loadError(id) || 'did not construct']];
       }
-      const isOc = path.basename(adapter.bin) === 'opencode' || adapter.parser === 'opencode-ndjson';
-      const wsCheck = isOc ? adapter.checkWorkspaceFiles() : null;
-      const ver = isOc ? await adapter.checkVersion() : null;
-      let models = [];
-      try {
-        models = await adapter.models();
-      } catch (e) {
-        rows.push([id, 'model list failed', truncate(e.message, 60)]);
-        if (wsCheck?.warning) rows.push([id, 'workspace warning', wsCheck.warning]);
-        if (ver?.warning) rows.push([id, 'version warning', ver.warning]);
-        continue;
+      if (adapter.disabled) {
+        return [[id, 'disabled', adapter.unsafeTools ? `can run commands and edit files (unsafeTools) — keysmith set ${id} disabled false --allow-unsafe-tools serves it` : 'disabled in the config']];
       }
-      rows.push([id, models.length ? 'ok' : 'no models', `${bin} · ${models.length} models · parser ${adapter.parser}${tag}`]);
-      if (wsCheck?.warning) rows.push([id, 'workspace warning', wsCheck.warning]);
-      if (ver?.warning) rows.push([id, 'version warning', ver.warning]);
-    } else if (adapter.kind === 'decision') {
-      const count = adapter.declaredModels?.length ? ` · ${adapter.declaredModels.length} model(s)` : '';
-      rows.push([id, 'ok', `${adapter.baseUrl} · decision pass-through (/v1/systemone, /v1/decisions)${count}${tag}`]);
-    } else {
-      const rawTimeout = flags.timeout != null ? Number(flags.timeout) : process.env.KEYSMITH_TEST_TIMEOUT_MS ? Number(process.env.KEYSMITH_TEST_TIMEOUT_MS) : DEFAULT_HEALTH_TIMEOUT_MS;
-      const doctorTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_HEALTH_TIMEOUT_MS;
+      const tag = adapter.unsafeTools ? ' · UNSAFE TOOLS: can run commands, never an alias' : adapter.explicitOnly ? ' · explicit-only' : '';
+      if (adapter.kind === 'cli') {
+        const bin = which(adapter.bin);
+        if (!bin) {
+          return [[id, 'binary missing', `${adapter.bin} not on PATH`]];
+        }
+        const isOc = path.basename(adapter.bin) === 'opencode' || adapter.parser === 'opencode-ndjson';
+        const wsCheck = isOc ? adapter.checkWorkspaceFiles() : null;
+        const ver = isOc ? await adapter.checkVersion() : null;
+        const adapterRows = [];
+        let models = [];
+        try {
+          models = await adapter.models();
+        } catch (e) {
+          adapterRows.push([id, 'model list failed', truncate(e.message, 60)]);
+          if (wsCheck?.warning) adapterRows.push([id, 'workspace warning', wsCheck.warning]);
+          if (ver?.warning) adapterRows.push([id, 'version warning', ver.warning]);
+          return adapterRows;
+        }
+        adapterRows.push([id, models.length ? 'ok' : 'no models', `${bin} · ${models.length} models · parser ${adapter.parser}${tag}`]);
+        if (wsCheck?.warning) adapterRows.push([id, 'workspace warning', wsCheck.warning]);
+        if (ver?.warning) adapterRows.push([id, 'version warning', ver.warning]);
+        return adapterRows;
+      }
+      if (adapter.kind === 'decision') {
+        const count = adapter.declaredModels?.length ? ` · ${adapter.declaredModels.length} model(s)` : '';
+        return [[id, 'ok', `${adapter.baseUrl} · decision pass-through (/v1/systemone, /v1/decisions)${count}${tag}`]];
+      }
       const probe = await probeHttpHealth(id, raw, adapter, { timeoutMs: doctorTimeoutMs });
       const safeBase = probe.target?.account ? adapter.baseUrl.split(probe.target.account).join('<account>') : adapter.baseUrl;
       if (probe.ok) {
-        rows.push([id, 'ok', `${safeBase} · ${probe.target.displayPath} (${probe.httpStatus}, ${probe.latencyMs} ms)${tag}`]);
-      } else {
-        const detail = probe.error ? truncate(probe.error, 70) : `HTTP ${probe.httpStatus} (${probe.target.displayPath})`;
-        rows.push([id, probe.status, detail]);
-        continue;
+        return [[id, 'ok', `${safeBase} · ${probe.target.displayPath} (${probe.httpStatus}, ${probe.latencyMs} ms)${tag}`]];
       }
-    }
-  }
+      const detail = probe.error ? truncate(probe.error, 70) : `HTTP ${probe.httpStatus} (${probe.target.displayPath})`;
+      return [[id, probe.status, detail]];
+    }),
+  );
+  for (const group of adapterRowGroups) rows.push(...group);
 
   // Read from gateway.aliasIssues, not the per-request log: failover makes a dead alias leg
   // look like a slow provider, so a typo is only visible before any traffic has been sent.
