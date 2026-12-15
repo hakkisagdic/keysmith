@@ -373,6 +373,7 @@ export function attachWsRelay(server, deps) {
     identify,
     isDirectLoopback,
     meter,
+    finalizeRefusal = null,
     makeStamped,
     record,
   } = deps;
@@ -489,8 +490,11 @@ export function attachWsRelay(server, deps) {
 
     try {
       meter(who, pathname, stamped, req);
-    } catch (err) {
-      const extra = err.retryAfter != null ? { 'Retry-After': String(err.retryAfter) } : {};
+    } catch (thrown) {
+      const err = finalizeRefusal ? finalizeRefusal(thrown) : thrown;
+      const extra = {};
+      if (err.limitHeader) extra['x-keysmith-limit'] = String(err.limitHeader);
+      if (err.retryAfter != null && !err.noRetryAfter) extra['Retry-After'] = String(err.retryAfter);
       return rejectUpgrade(socket, err.status || 429, err.message, extra);
     }
 

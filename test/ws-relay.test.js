@@ -310,6 +310,7 @@ let usageFile;
 let usage;
 let gateway;
 const logs = [];
+const fixedNow = () => new Date(2026, 11, 11, 12, 0, 0).getTime();
 
 before(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-ws-relay-'));
@@ -318,7 +319,7 @@ before(async () => {
   stubPort = stubServer.address().port;
 
   usageFile = path.join(dir, 'usage.jsonl');
-  usage = new UsageLog(usageFile);
+  usage = new UsageLog(usageFile, { now: fixedNow });
 
   const cfg = {
     auth: {
@@ -354,8 +355,8 @@ before(async () => {
     },
   };
 
-  gateway = new Gateway(cfg, { log: (m) => logs.push(m), usage });
-  server = createServer(gateway, cfg, { usage, log: (m) => logs.push(m) });
+  gateway = new Gateway(cfg, { log: (m) => logs.push(m), usage, now: fixedNow });
+  server = createServer(gateway, cfg, { usage, log: (m) => logs.push(m), now: fixedNow });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${server.address().port}`;
 });
@@ -723,8 +724,9 @@ test('key scope deny, disabled, expired, perMinute, and perDay limits are enforc
     headers: { Authorization: `Bearer ${KEY_LIMITED_DAY}` },
   });
   assert.equal(d2.upgraded, false);
-  assert.equal(d2.status, 429);
-  assert.ok(d2.headers['retry-after']);
+  assert.equal(d2.status, 402);
+  assert.equal(d2.headers['retry-after'], undefined);
+  assert.equal(d2.headers['x-keysmith-limit'], '1 requests/day');
 });
 
 test('binary upstream frames: usageMetadata populates usage row and key token count uses real value', async () => {
@@ -827,13 +829,15 @@ test('binary upstream frames: usageMetadata populates usage row and key token co
   assert.equal(d2.tokens, 567);
   assert.equal(d2.tokensEstimated, false);
 
-  // Session 3 is refused with 429 because real token count reached 567 >= 500.
+  // Session 3 is refused with 402 (no retry-after, cap in x-keysmith-limit) because real token count reached 567 >= 500.
   const r3 = await wsClientConnect(base, '/v1/live/gemini?model=gemini-2.0-flash-live-001', {
     headers: { Authorization: `Bearer ${KEY_LIMITED_TOKENS}` },
   });
   assert.equal(r3.upgraded, false);
-  assert.equal(r3.status, 429);
-  assert.ok(r3.headers['retry-after']);
+  assert.equal(r3.status, 402);
+  assert.equal(r3.headers['retry-after'], undefined);
+  assert.equal(r3.headers['x-keysmith-limit'], '500 tokens/day');
+  assert.ok(!r3.body.includes('500'));
 });
 
 test('fragmented binary upstream frames: usageMetadata across continuation frames is read and relayed byte-for-byte', async () => {

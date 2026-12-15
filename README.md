@@ -604,7 +604,10 @@ enabled `google` HTTP source before upgrading, verifies that the first client me
 source's `live` endpoint (`liveUrl` overridable for local tests, plain `ws://` on loopback
 only) with `x-goog-api-key` injected server-side, relays frames unchanged in both directions
 without negotiating extensions, and records one usage row per session (`bytesIn`, `bytesOut`,
-and per-turn `usageMetadata` tokens).
+and per-turn `usageMetadata` tokens). When a daily request/token cap or monthly budget wait is longer
+than `limits.fastRefusalSeconds` (default 300 s), the upgrade is refused with HTTP `402`
+without `Retry-After` and with `x-keysmith-limit` (never the number in the body); per-minute limits
+and short waits keep `429` with `Retry-After`.
 
 A CLI that emits thinking (`cmd`, Claude, opencode) keeps it to itself unless the request
 says `"include_reasoning": true` — then it arrives as `delta.reasoning_content` on
@@ -1173,8 +1176,10 @@ keysmith key list                               # … 30 requests/minute · para
 - **Order of refusals:** `disabled` (**403** `permission_error`), then `expires` (**401**
   `authentication_error`, `"key expired"`), then `parallel` (**429** `rate_limit_error` with
   `Retry-After: 1` and `"too many concurrent requests for this key (parallel=N)"` on metered POST
-  routes), then `usdPerMonth` (**429** `rate_limit_error` with `retry-after` in seconds until the
-  UTC calendar month turns and `"this key's monthly budget of $N is spent (resets YYYY-MM-01T00:00:00Z)"`),
+  routes), then `usdPerMonth` (**402** `quota_exceeded_error` with no `retry-after` and the budget in
+  `x-keysmith-limit` (`"<amount> USD/month"`, never in the body) while the UTC month turn is more
+  than `limits.fastRefusalSeconds` away, **429** with `retry-after` in the last minutes or for the
+  5 s unreadable-log refusal),
   then `perMinute` (**429** `rate_limit_error` with `retry-after` in whole seconds from
   1 to 60), then `tokensPerDay` and `perDay` (**402** `quota_exceeded_error` with no `retry-after` while local midnight is more than `limits.fastRefusalSeconds` away, **429** with it in the last minutes). A refused request counts
   toward no daily or per-minute limit, and messages name only the key's own limit, never the key or other keys' totals.
@@ -1499,8 +1504,8 @@ a dated `config.json.bak-…` backup (0600) first, writes the file atomically an
 the running gateway, which also picks the file up on the next request. A window on an existing cap
 is kept: `set` changes only its amount. A source whose cap is written in two places of `limits.spend`
 (for example `adapters.openai` and a flat `openai`) makes `set` and `clear` exit 2: reduce it to one by hand first. Lowering a cap to or under the month's spend prints a
-warning, because that source then stops at once (HTTP `429` `rate_limit_error` with `retry-after`,
-no model call). Each change appends one line `{ ts, kind: "spend.set" | "spend.clear", adapter,
+warning, because that source then stops at once (HTTP `402` `quota_exceeded_error` with no
+`retry-after`, or `429` within `limits.fastRefusalSeconds` of the month turn; no model call). Each change appends one line `{ ts, kind: "spend.set" | "spend.clear", adapter,
 cost_usd }` (the new cap; `null` for `clear`) to `admin.jsonl` in the data directory, apart from
 `usage.jsonl` so it adds no request to the counts.
 
@@ -1509,9 +1514,9 @@ whose spend would fall on paid credit after it: `{ "usd": 25, "since": "2026-11-
 "2026-12-09" }` counts the metered spend of every row from `since` 00:00Z up to `until` 00:00Z
 (`until` is the first day it no longer covers), across the month turn, with what requests in
 flight hold. It refuses once that total reaches the cap, and outside its window: before `since`
-it has not opened (`retry-after` until it does), from `until` on it has closed — it never resets,
-so its `retry-after` is an hour and a config change is what lifts it. A window that is not two
-UTC days with `until` after `since` refuses every request instead of capping nothing. `keysmith
+it has not opened (`retry-after` until it does, turning `402` without `retry-after` when that wait is longer than `limits.fastRefusalSeconds`), from `until` on it has closed — it never resets,
+so it answers `402` (`quota_exceeded_error`) without `retry-after` or an invented reset time, and a config change is what lifts it. A window that is not two
+UTC days with `until` after `since` also refuses with `402` without `retry-after` instead of capping nothing. `keysmith
 usage` and the status page show the window beside the spend (`total 2026-11-12 … 2026-12-09,
 until excluded`).
 
@@ -1520,11 +1525,12 @@ UTC month's file on first use and again when the UTC month turns, and incremente
 new row is written, with `adaptersSeen` bounded to 200 characters per name (cut with
 `…[truncated]`, as in the aggregates) and at most 1,000 distinct adapter names
 (`MAX_ADAPTERS_SEEN`) — so checking a cap reads no file on the request path. Once the recorded spend
-has reached or passed the cap, keysmith refuses the request with HTTP `429` (`rate_limit_error`)
-and a `retry-after` header in seconds until the UTC month turns, naming the cap, the current
-spend (for an unscoped key; a scoped key sees the cap and reset time without totals across keys),
-and when the month resets (`YYYY-MM-01T00:00:00Z`), in each face's error shape
-(`/v1/chat/completions`, `/v1/messages`, `/v1/responses`), and records the refusal as a line of
+has reached or passed the cap, an adapter leg fails internally with `429` so aliases still fall through
+to the next leg; when no leg answers, the client gets HTTP `402` (`quota_exceeded_error`) with no
+`retry-after` and the cap in `x-keysmith-limit` (`"<amount> USD/month"` or `"<amount> USD/window"`,
+never in the body), naming the target and reset month (or window, without an invented reset time),
+in each face's error shape (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`), unless the wait
+is within `limits.fastRefusalSeconds` or the usage log is unreadable (5 s `429` backoff). Each refusal records a line of
 its own; the gateway's log gets one `! spend cap hit — …` line with the spend when a cap starts
 refusing, and another when what it says changes (another month, its window closed, another cap),
 not one per refused request. A request already in flight when the cap is crossed finishes. An unreadable month file is

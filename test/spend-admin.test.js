@@ -189,9 +189,10 @@ test('K4: a source lowered under this month\'s spend is refused with 429, Retry-
 
     const refused = await chat();
     const body = await refused.json();
-    assert.equal(refused.status, 429);
-    assert.equal(body.error.type, 'rate_limit_error');
-    assert.ok(Number(refused.headers.get('retry-after')) > 0, `retry-after: ${refused.headers.get('retry-after')}`);
+    assert.equal(refused.status, 402);
+    assert.equal(body.error.type, 'quota_exceeded_error');
+    assert.equal(refused.headers.get('retry-after'), null);
+    assert.equal(refused.headers.get('x-keysmith-limit'), '3.00 USD/month');
     assert.equal(upstreamCalls, 1, 'the model was not called');
   } finally {
     await new Promise((r) => server.close(r));

@@ -388,6 +388,10 @@ export class Gateway {
       err.retryAfter = Number.isFinite(resetMs) ? Math.max(1, Math.ceil((resetMs - nowMs) / 1000)) : 3600;
     }
     err.spendCap = capped;
+    const limitAmt = fmtUsd(capped.cap);
+    if (limitAmt !== 'unreadable') {
+      err.limitHeader = `${limitAmt.slice(1)} ${capped.window ? 'USD/window' : 'USD/month'}`;
+    }
     err.leg = legMetaOf(adapter, upstreamModel);
     return err;
   }

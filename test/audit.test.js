@@ -792,24 +792,28 @@ test('limits.spend caps monthly metered USD per adapter and per account, refuses
       headers: authAda,
       body: JSON.stringify({ model: 'claude-api/claude-sonnet-5-5', messages: [{ role: 'user', content: 'blocked' }] }),
     });
-    assert.equal(refChat.status, 429);
+    assert.equal(refChat.status, 402);
+    assert.equal(refChat.headers.get('retry-after'), null);
+    assert.equal(refChat.headers.get('x-keysmith-limit'), '0.015 USD/month');
     const bodyChat = await refChat.json();
-    assert.equal(bodyChat.error.type, 'rate_limit_error');
-    assert.match(bodyChat.error.message, /\$0\.015/);
-    assert.match(bodyChat.error.message, /\$0\.0246/);
+    assert.equal(bodyChat.error.type, 'quota_exceeded_error');
+    assert.doesNotMatch(bodyChat.error.message, /\$0\.015/);
+    assert.doesNotMatch(bodyChat.error.message, /\$0\.0246/);
     assert.match(bodyChat.error.message, /2026-11-01T00:00:00Z/);
 
-    // Face 2: /v1/messages (Anthropic error shape: top-level type: "error" + error.type: "rate_limit_error")
+    // Face 2: /v1/messages (Anthropic error shape: top-level type: "error" + error.type: "quota_exceeded_error")
     const refMsg = await fetch(`${base1}/v1/messages`, {
       method: 'POST',
       headers: authAda,
       body: JSON.stringify({ model: 'claude-api/claude-sonnet-5-5', max_tokens: 32, messages: [{ role: 'user', content: 'blocked' }] }),
     });
-    assert.equal(refMsg.status, 429);
+    assert.equal(refMsg.status, 402);
+    assert.equal(refMsg.headers.get('retry-after'), null);
+    assert.equal(refMsg.headers.get('x-keysmith-limit'), '0.015 USD/month');
     const bodyMsg = await refMsg.json();
     assert.equal(bodyMsg.type, 'error');
-    assert.equal(bodyMsg.error.type, 'rate_limit_error');
-    assert.match(bodyMsg.error.message, /\$0\.015/);
+    assert.equal(bodyMsg.error.type, 'quota_exceeded_error');
+    assert.doesNotMatch(bodyMsg.error.message, /\$0\.015/);
     assert.match(bodyMsg.error.message, /2026-11-01T00:00:00Z/);
 
     // Face 3: /v1/responses
@@ -818,10 +822,12 @@ test('limits.spend caps monthly metered USD per adapter and per account, refuses
       headers: authAda,
       body: JSON.stringify({ model: 'claude-api/claude-sonnet-5-5', input: 'blocked' }),
     });
-    assert.equal(refResp.status, 429);
+    assert.equal(refResp.status, 402);
+    assert.equal(refResp.headers.get('retry-after'), null);
+    assert.equal(refResp.headers.get('x-keysmith-limit'), '0.015 USD/month');
     const bodyResp = await refResp.json();
-    assert.equal(bodyResp.error.type, 'rate_limit_error');
-    assert.match(bodyResp.error.message, /\$0\.015/);
+    assert.equal(bodyResp.error.type, 'quota_exceeded_error');
+    assert.doesNotMatch(bodyResp.error.message, /\$0\.015/);
     assert.match(bodyResp.error.message, /2026-11-01T00:00:00Z/);
 
     // Upstream never heard of any of the 3 refused requests
@@ -840,10 +846,12 @@ test('limits.spend caps monthly metered USD per adapter and per account, refuses
       headers: authBob,
       body: JSON.stringify({ model: 'acct-capped/claude-sonnet-5-5', messages: [{ role: 'user', content: 'acct-2' }] }),
     });
-    assert.equal(acctRef.status, 429);
+    assert.equal(acctRef.status, 402);
+    assert.equal(acctRef.headers.get('retry-after'), null);
+    assert.equal(acctRef.headers.get('x-keysmith-limit'), '0.0082 USD/month');
     const bodyAcct = await acctRef.json();
     assert.match(bodyAcct.error.message, /KEYSMITH_AUDIT_TEST_KEY/);
-    assert.match(bodyAcct.error.message, /\$0\.0082/);
+    assert.doesNotMatch(bodyAcct.error.message, /\$0\.0082/);
     assert.match(bodyAcct.error.message, /2026-11-01T00:00:00Z/);
 
     // Check scoped vs unscoped view on GET /v1/keysmith/usage
@@ -875,7 +883,7 @@ test('limits.spend caps monthly metered USD per adapter and per account, refuses
       headers: authAda,
       body: JSON.stringify({ model: 'claude-api/claude-sonnet-5-5', messages: [{ role: 'user', content: 'after-restart' }] }),
     });
-    assert.equal(afterRestart.status, 429, 'spend cap survives a gateway restart');
+    assert.equal(afterRestart.status, 402, 'spend cap survives a gateway restart');
 
     // Advance clock to next UTC month (2026-11): cap resets and requests succeed again
     now = new Date('2026-11-01T00:00:05.000Z');
@@ -992,13 +1000,13 @@ test('daily cap and limits.spend: DailyQuota seeds across monthly files at local
     });
     assert.equal(req1.status, 200);
 
-    // Request 2 by ada: admitted by daily cap (2/2 daily cap used), refused by `limits.spend` (429)
+    // Request 2 by ada: admitted by daily cap (2/2 daily cap used), refused by `limits.spend` (402)
     const req2 = await fetch(`${base}/v1/chat/completions`, {
       method: 'POST',
       headers: authAda,
       body: JSON.stringify({ model: 'claude-api/claude-sonnet-5-5', messages: [{ role: 'user', content: 'r2' }] }),
     });
-    assert.equal(req2.status, 429);
+    assert.equal(req2.status, 402);
     const err2 = await req2.json();
     assert.match(err2.error.message, /spend cap reached for adapter "claude-api"/);
 
@@ -1477,13 +1485,15 @@ test('scoped keys see only reachable limits.spend on /v1/keysmith/routes, null/f
     assert.equal(bobUsage.spend[0].ownSpent, undefined);
     assert.equal(bobUsage.spend[0].remaining, undefined);
 
-    // And a 429 to scoped Bob says the cap is reached and when it resets, without Ada's total spend:
+    // And a 402 to scoped Bob says the cap is reached and when it resets, without Ada's total spend:
     const rBobCapped = await fetch(`${base}/v1/chat/completions`, {
       method: 'POST',
       headers: authBob,
       body: JSON.stringify({ model: 'claude-api/claude-sonnet-5-5', messages: [{ role: 'user', content: 'bob tries' }] }),
     });
-    assert.equal(rBobCapped.status, 429);
+    assert.equal(rBobCapped.status, 402);
+    assert.equal(rBobCapped.headers.get('retry-after'), null);
+    assert.equal(rBobCapped.headers.get('x-keysmith-limit'), '0.0082 USD/month');
     const bobErr = await rBobCapped.json();
     assert.match(bobErr.error.message, /spend cap reached for adapter "claude-api"/);
     assert.match(bobErr.error.message, /resets 2026-11-01T00:00:00Z/);
@@ -1595,8 +1605,8 @@ line({
     assert.equal(usage.spendFor({ adapter: 'openrouter' }), 0.011);
 
     // 2) Request 2 with tools on `combo`: bad-cli fails again (20k in, 10k out), and then OpenRouter
-    // is at its $0.011 spend cap and refuses with 429.
-    // The 429 refusal row carries bad-cli's failedLegs tokens, but its metered cost on OpenRouter must be $0!
+    // is at its $0.011 spend cap and refuses with 402.
+    // The refusal row carries bad-cli's failedLegs tokens, but its metered cost on OpenRouter must be $0!
     const r2 = await fetch(`${base}/v1/chat/completions`, {
       method: 'POST',
       headers: authAda,
@@ -1607,7 +1617,7 @@ line({
         tool_choice: 'required',
       }),
     });
-    assert.equal(r2.status, 429);
+    assert.equal(r2.status, 402);
 
     const rowsAfter2 = usage.readAll();
     assert.equal(rowsAfter2.length, 2);
@@ -2412,13 +2422,13 @@ test('Round 4 & 6 (3b) Passthrough usage: non-streamed and streamed tool passthr
     }
     assert.equal(ptUsage.spendFor({ account: 'ks-shared-cred' }), 0.021);
 
-    // 4) Next request on either claude-api-oai or claude-api is refused with 429 because shared `ks-shared-cred` account cap is reached!
+    // 4) Next request on either claude-api-oai or claude-api is refused with 402 because shared `ks-shared-cred` account cap is reached!
     const r4 = await fetch(`${ptBase}/v1/chat/completions`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ model: 'claude-api-oai/claude-sonnet-5-5', stream: true, messages: [{ role: 'user', content: 'q4' }], tools }),
     });
-    assert.equal(r4.status, 429);
+    assert.equal(r4.status, 402);
     const err4 = await r4.json();
     assert.match(err4.error.message, /account "ks-shared-cred"/);
 
@@ -2427,7 +2437,7 @@ test('Round 4 & 6 (3b) Passthrough usage: non-streamed and streamed tool passthr
       headers,
       body: JSON.stringify({ model: 'claude-api/claude-sonnet-5-5', stream: false, messages: [{ role: 'user', content: 'q5' }] }),
     });
-    assert.equal(r5.status, 429);
+    assert.equal(r5.status, 402);
     await r5.json();
   } finally {
     ptSrv.closeAllConnections?.();
@@ -2493,13 +2503,13 @@ test('Round 5 New 1: /v1/embeddings records usage, prices input tokens, and enfo
       body: JSON.stringify({ model: 'openai/text-embedding-3-large', input: 'world' }),
     });
     assert.equal(c2.status, 200);
-    // 3rd call: refused with 429 because spend ($0.26) >= cap ($0.20)
+    // 3rd call: refused with 402 because spend ($0.26) >= cap ($0.20)
     const c3 = await fetch(`${base}/v1/embeddings`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ model: 'openai/text-embedding-3-large', input: 'again' }),
     });
-    assert.equal(c3.status, 429);
+    assert.equal(c3.status, 402);
     const err3 = await c3.json();
     assert.match(err3.error.message, /spend cap reached/i);
 
@@ -4435,6 +4445,7 @@ process.stdout.write(reply + '\\n');
   const cfg = {
     auth: { enabled: true, keys: [{ key: KEY_ADA, label: 'ada' }] },
     limits: {
+      fastRefusalSeconds: 0,
       spend: {
         harnessrouter: 0.015,
       },
@@ -4627,17 +4638,19 @@ process.stdout.write(reply + '\\n');
       assert.equal(report.totals.meteredUsd, 0.03048, 'totals.meteredUsd includes the failed metered leg from the unknown-answering row');
     }
 
-    // 6) MEDIUM Spend cap enforcement: `harnessrouter` is now at $0.01986 >= $0.015 cap, so it refuses with 429 without hitting upstream again!
+    // 6) MEDIUM Spend cap enforcement: `harnessrouter` is now at $0.01986 >= $0.015 cap, so it refuses with 402 without hitting upstream again!
     const hitsBeforeCap = hrUhpHits;
     const r6 = await fetch(`${base}/v1/chat/completions`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ model: 'harnessrouter/claude/claude-sonnet-5-5', stream: false, messages: [{ role: 'user', content: 'should be capped' }], tools }),
     });
-    assert.equal(r6.status, 429);
+    assert.equal(r6.status, 402);
+    assert.equal(r6.headers.get('retry-after'), null);
+    assert.equal(r6.headers.get('x-keysmith-limit'), '0.015 USD/month');
     assert.equal(hrUhpHits, hitsBeforeCap, 'upstream was not called once spend cap was reached from failed legs');
     const j6 = await r6.json();
-    assert.match(j6.error.message, /spend cap reached for adapter "harnessrouter": spent \$0\.01986 of \$0\.015 monthly cap/);
+    assert.match(j6.error.message, /spend cap reached for adapter "harnessrouter" \(monthly cap in /);
   } finally {
     srv.closeAllConnections?.();
     upstream.closeAllConnections?.();

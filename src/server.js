@@ -75,27 +75,61 @@ function localResetText(resetMs, t) {
   return resetMs - t <= 24 * 3600_000 ? `${hm} local` : `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${hm} local`;
 }
 
+function usdLimitHeader(cap, unit = 'USD/month') {
+  const amount = fmtUsd(cap);
+  return amount === 'unreadable' ? null : `${amount.slice(1)} ${unit}`;
+}
+
+function spendCapFinalMessage(c) {
+  const who = `${c.kind} "${c.target}"`;
+  if (c.window) {
+    const w = c.window;
+    if (w.invalid || c.windowStatus === 'invalid') {
+      return `spend cap for ${who} has an invalid window: refusing every request until the config is fixed`;
+    }
+    const span = `window ${w.since} until ${w.until}`;
+    if (c.windowStatus === 'not open') {
+      return `spend cap for ${who} (${span}) has not opened yet: refusing requests before ${w.since}`;
+    }
+    if (c.windowStatus === 'closed') {
+      return `spend cap for ${who} (${span}) closed on ${w.until}: refusing requests after its window`;
+    }
+    return `spend cap reached for ${who} (${span}; only a config change lifts it)`;
+  }
+  const when = [c.month ? `monthly cap in ${c.month}` : 'monthly cap', c.resetAt ? `resets ${c.resetAt}` : null].filter(Boolean).join(', ');
+  return `spend cap reached for ${who} (${when})`;
+}
+
 /**
- * The error the client is answered with. A key's daily cap (`dailyCap`) or a source's local limit
- * (`localLimit`, catalogue.js) that would make the client wait longer than `fastRefusalSeconds`
- * becomes a 402 with no retry-after, so opencode and the SDKs fail the call now instead of
- * sleeping until the reset. Its text keeps "daily cap" or "local limit reached" (the landing kit's
- * quota pattern) and says when the limit opens. A shorter wait, and every other error, is
- * returned as it is. The adapter's own error stays a 429 for alias failover; this runs only on
- * the answer.
+ * The error the client is answered with. A key's daily cap (`dailyCap`), monthly budget
+ * (`_keyBudgetRefused`), a source's local limit (`localLimit`, catalogue.js) or spend cap
+ * (`spendCap`, gateway.js) that would make the client wait longer than `fastRefusalSeconds` (or a
+ * permanently closed/spent/invalid windowed spend cap) becomes a 402 with no retry-after, so
+ * opencode and the SDKs fail the call now instead of sleeping until the reset. A shorter wait, an
+ * unreadable usage-log backoff, and every other error is returned as it is. The adapter's own
+ * error stays a 429 for alias failover; this runs only on the answer.
  */
 export function finalRefusal(e, { fastRefusalSeconds = FAST_REFUSAL_SECONDS, now = Date.now() } = {}) {
-  if (!(e instanceof LlmError) || e.status !== 429 || !(e.dailyCap || e.localLimit)) return e;
+  const spend = e?.spendCap || null;
+  if (!(e instanceof LlmError) || e.status !== 429 || !(e.dailyCap || e.localLimit || e._keyBudgetRefused || spend)) return e;
+  if (e.unreadable || (spend && (spend.window ? spend.windowStatus === 'unreadable' : Boolean(spend.error)))) return e;
+  const permanentWindow = Boolean(spend?.window && spend.windowStatus !== 'not open');
   const wait = Number(e.retryAfter);
-  if (!Number.isFinite(wait) || wait <= fastRefusalSeconds) return e;
+  if (!permanentWindow && (!Number.isFinite(wait) || wait <= fastRefusalSeconds)) return e;
   // No seconds count in the text: opencode retries any error whose text matches /429|500|502|503|504|524/
   // (session/retry.ts), and a wait such as 15002 s would. There is no retry-after to quote either.
   const message = e.localLimit
     ? `${e.localLimit.adapterId}: local limit reached (${e.localLimit.why}); resets at ${localResetText(now + wait * 1000, now)}`
-    : e.message.replace(/ \(retry-after: \d+ s\)$/, '');
+    : spend
+      ? spendCapFinalMessage(spend)
+      : e.message.replace(/ \(retry-after: \d+ s\)$/, '');
   const out = new LlmError(message, { status: LONG_REFUSAL_STATUS, type: LONG_REFUSAL_TYPE, provider: e.provider ?? null });
   for (const [k, v] of Object.entries(e)) {
     if (!['name', 'status', 'type', 'provider', 'retriable', 'retryAfter', 'code'].includes(k)) out[k] = v;
+  }
+  if (spend && !out.limitHeader) {
+    const limitHeader = usdLimitHeader(spend.cap, spend.window ? 'USD/window' : 'USD/month');
+    if (limitHeader) out.limitHeader = limitHeader;
   }
   return out;
 }
@@ -488,6 +522,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
     identify,
     isDirectLoopback,
     meter,
+    finalizeRefusal: (err) => finalRefusal(err, { fastRefusalSeconds, now: now() }),
     makeStamped,
     record,
   });
@@ -999,9 +1034,9 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
 
   function overKeyBudgetMessage(capped) {
     if (capped.error) {
-      return `this key's monthly budget of ${fmtUsd(capped.cap)} cannot be checked because the usage log is unreadable (${capped.error}) (resets ${capped.resetAt})`;
+      return `this key's monthly budget cannot be checked because the usage log is unreadable (${capped.error}) (resets ${capped.resetAt})`;
     }
-    return `this key's monthly budget of ${fmtUsd(capped.cap)} is spent (resets ${capped.resetAt})`;
+    return `this key's monthly budget is spent (resets ${capped.resetAt})`;
   }
 
   function refuseKeyBudget(who, capped, route, stamped, req, res = null, { undoMeter = false } = {}) {
@@ -1015,6 +1050,9 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
     const e = new LlmError(message, { status: 429, type: 'rate_limit_error' });
     e.retryAfter = capped.retryAfter;
     e._keyBudgetRefused = true;
+    if (capped.error) e.unreadable = true;
+    const limitHeader = usdLimitHeader(capped.cap, 'USD/month');
+    if (limitHeader) e.limitHeader = limitHeader;
     throw e;
   }
 

@@ -22,6 +22,7 @@ import { createServer, errorBody, finalRefusal } from '../src/server.js';
 import { CatalogueLimiter, catalogueLimitError } from '../src/catalogue.js';
 import { LlmError } from '../src/util.js';
 import { UsageLog } from '../src/usage.js';
+import { HTTP_PROFILES } from '../src/profiles.js';
 import { fingerprint, redactKey } from '../src/redact.js';
 import { describePerDay, parseKeys, targetDecision } from '../src/keys.js';
 import { DailyQuota, dayOf, nextMidnight, overCapMessage, overTokensMessage } from '../src/quota.js';
@@ -737,5 +738,530 @@ test('the real server keeps 5000 and 429000 out of every daily-limit body and pu
       assert.match(r.text, KIT_QUOTA, `${where} ${n}: the kit still sees the quota`);
       assert.ok(!r.text.includes(key), `${where} ${n}: no key in the refusal`);
     }
+  }
+});
+
+/* ----------------------- FAB-4890: usdPerMonth, WebSocket upgrade & limits.spend */
+
+function budgetRefusalError(cap, { retryAfter = 86400, unreadable = false } = {}) {
+  const resetAt = '2027-01-01T00:00:00Z';
+  const msg = unreadable
+    ? `this key's monthly budget of $${Number(cap).toFixed(2)} cannot be checked because the usage log is unreadable (EACCES) (resets ${resetAt})`
+    : `this key's monthly budget of $${Number(cap).toFixed(2)} is spent (resets ${resetAt})`;
+  const e = new LlmError(msg, { status: 429, type: 'rate_limit_error' });
+  e.retryAfter = retryAfter;
+  e._keyBudgetRefused = true;
+  if (unreadable) e.unreadable = true;
+  e.limitHeader = `${Number(cap).toFixed(2)} USD/month`;
+  return e;
+}
+
+function spendCapErrorFixture(capped, { retryAfter = 86400 } = {}) {
+  const who = `${capped.kind} "${capped.target}"`;
+  const msg = capped.window
+    ? `spend cap reached for ${who} ($${Number(capped.cap).toFixed(2)} in total from ${capped.window.since} until ${capped.window.until})`
+    : capped.error
+      ? `spend cap for ${who} ($${Number(capped.cap).toFixed(2)} monthly cap in ${capped.month}, resets ${capped.resetAt}): refusing request because the usage log is unreadable (${capped.error})`
+      : `spend cap reached for ${who}: spent $${Number(capped.spent).toFixed(2)} of $${Number(capped.cap).toFixed(2)} monthly cap in ${capped.month} (resets ${capped.resetAt})`;
+  const e = new LlmError(msg, { status: 429, type: 'rate_limit_error', provider: capped.target });
+  e.retryAfter = retryAfter;
+  e.spendCap = capped;
+  e.limitHeader = `${Number(capped.cap).toFixed(2)} ${capped.window ? 'USD/window' : 'USD/month'}`;
+  return e;
+}
+
+test('finalRefusal handles usdPerMonth, monthly/windowed limits.spend, unreadable logs, and unknown inputs safely (FAB-4890)', () => {
+  const now = Date.parse('2026-12-10T12:00:00Z');
+
+  // 1) _keyBudgetRefused: long wait -> 402 quota_exceeded_error, no retryAfter, preserves _keyBudgetRefused
+  for (const n of LIMIT_VALUES) {
+    const e = budgetRefusalError(n, { retryAfter: 86400 });
+    e.message = `this key's monthly budget is spent (resets 2027-01-01T00:00:00Z)`;
+    const out = finalRefusal(e, { fastRefusalSeconds: 300, now });
+    assert.equal(out.status, 402, `usdPerMonth ${n}`);
+    assert.equal(out.type, 'quota_exceeded_error');
+    assert.equal(out.retryAfter, undefined);
+    assert.equal(out._keyBudgetRefused, true);
+    assert.equal(out.limitHeader, `${n.toFixed(2)} USD/month`);
+    const body = bodyOf(out);
+    assert.ok(!body.includes(String(n)), `usdPerMonth ${n} body must not contain ${n}: ${body}`);
+    assert.equal(opencodeRetries(402, body), false, `usdPerMonth ${n} must not retry: ${body}`);
+  }
+  assert.equal(finalRefusal(budgetRefusalError(5000, { retryAfter: 120 }), { fastRefusalSeconds: 300, now }).status, 429);
+  const unreadableBudget = finalRefusal(budgetRefusalError(5000, { retryAfter: 5, unreadable: true }), { fastRefusalSeconds: 0, now });
+  assert.equal(unreadableBudget.status, 429);
+  assert.equal(unreadableBudget.retryAfter, 5);
+
+  // 2) Monthly spendCap: long wait -> 402, cap/spent omitted from body, limitHeader set
+  for (const n of LIMIT_VALUES) {
+    const capped = { kind: 'adapter', target: 'up', cap: n, spent: n + 0.42, month: '2026-12', resetAt: '2027-01-01T00:00:00Z' };
+    const out = finalRefusal(spendCapErrorFixture(capped, { retryAfter: 86400 }), { fastRefusalSeconds: 300, now });
+    assert.equal(out.status, 402, `spendCap ${n}`);
+    assert.equal(out.type, 'quota_exceeded_error');
+    assert.equal(out.retryAfter, undefined);
+    assert.equal(out.limitHeader, `${n.toFixed(2)} USD/month`);
+    const body = bodyOf(out);
+    assert.ok(!body.includes(String(n)), `spendCap ${n} body must not contain ${n}: ${body}`);
+    assert.equal(opencodeRetries(402, body), false, `spendCap ${n} must not retry: ${body}`);
+  }
+  assert.equal(
+    finalRefusal(spendCapErrorFixture({ kind: 'adapter', target: 'up', cap: 5000, spent: 5000, month: '2026-12', resetAt: '2027-01-01T00:00:00Z' }, { retryAfter: 120 }), { fastRefusalSeconds: 300, now }).status,
+    429,
+  );
+  const unreadableMonthly = finalRefusal(
+    spendCapErrorFixture({ kind: 'adapter', target: 'up', cap: 5000, spent: null, error: 'EACCES', month: '2026-12', resetAt: '2027-01-01T00:00:00Z' }, { retryAfter: 5 }),
+    { fastRefusalSeconds: 0, now },
+  );
+  assert.equal(unreadableMonthly.status, 429);
+  assert.equal(unreadableMonthly.retryAfter, 5);
+
+  // 3) Windowed spendCap: spent/closed/invalid -> always 402 with no invented reset time; not open respects fastRefusalSeconds; unreadable -> 429
+  for (const status of ['spent', 'closed', 'invalid']) {
+    const capped = {
+      kind: 'adapter',
+      target: 'up',
+      cap: 500,
+      spent: status === 'invalid' ? null : 500,
+      window: status === 'invalid' ? { invalid: 'bad window' } : { since: '2026-11-12', until: '2026-12-09' },
+      windowStatus: status,
+      ...(status === 'invalid' ? { error: 'bad window' } : {}),
+    };
+    const out = finalRefusal(spendCapErrorFixture(capped, { retryAfter: status === 'invalid' ? 60 : 3600 }), { fastRefusalSeconds: 10_000, now });
+    assert.equal(out.status, 402, `window ${status}`);
+    assert.equal(out.type, 'quota_exceeded_error');
+    assert.equal(out.retryAfter, undefined);
+    assert.doesNotMatch(out.message, /resets/i, `window ${status} must not invent a reset time`);
+    const body = bodyOf(out);
+    assert.ok(!body.includes('500'), `window ${status} body must not carry 500: ${body}`);
+    assert.equal(opencodeRetries(402, body), false, `window ${status}: ${body}`);
+  }
+  const notOpenLong = finalRefusal(
+    spendCapErrorFixture({ kind: 'adapter', target: 'up', cap: 500, spent: 0, window: { since: '2027-01-10', until: '2027-02-01' }, windowStatus: 'not open' }, { retryAfter: 86400 }),
+    { fastRefusalSeconds: 300, now },
+  );
+  assert.equal(notOpenLong.status, 402);
+  assert.equal(notOpenLong.retryAfter, undefined);
+  assert.match(notOpenLong.message, /2027-01-10/);
+  assert.doesNotMatch(notOpenLong.message, /resets/i);
+
+  const notOpenShort = finalRefusal(
+    spendCapErrorFixture({ kind: 'adapter', target: 'up', cap: 500, spent: 0, window: { since: '2026-12-10', until: '2026-12-20' }, windowStatus: 'not open' }, { retryAfter: 120 }),
+    { fastRefusalSeconds: 300, now },
+  );
+  assert.equal(notOpenShort.status, 429);
+  assert.equal(notOpenShort.retryAfter, 120);
+
+  const unreadableWin = finalRefusal(
+    spendCapErrorFixture({ kind: 'adapter', target: 'up', cap: 500, spent: null, window: { since: '2026-11-12', until: '2026-12-09' }, windowStatus: 'unreadable', error: 'EACCES' }, { retryAfter: 5 }),
+    { fastRefusalSeconds: 0, now },
+  );
+  assert.equal(unreadableWin.status, 429);
+  assert.equal(unreadableWin.retryAfter, 5);
+
+  // 4) Unknown/invalid retryAfter, upstream 429, non-LlmError -> safe unchanged fallback
+  for (const badWait of [NaN, undefined, '', 0, -1]) {
+    const e = new LlmError('cap', { status: 429 });
+    e.dailyCap = true;
+    e.retryAfter = badWait;
+    assert.equal(finalRefusal(e, { fastRefusalSeconds: 0, now }).status, 429);
+  }
+  const plain = new Error('boom');
+  assert.equal(finalRefusal(plain, { fastRefusalSeconds: 0, now }), plain);
+});
+
+test('real server: usdPerMonth 5000, 429 and 500 return 402 without retry-after or number in body; short wait and unreadable log stay 429 (FAB-4890)', async (t) => {
+  const upRoot = await upstreamServer(t);
+  const dir = tmp(t);
+  const K_5000 = mint();
+  const K_429 = mint();
+  const K_500 = mint();
+  const K_RPM = mint();
+  const K_DIS = mint();
+  const K_EXP = mint();
+  const clock = { t: Date.parse('2026-12-10T12:00:00Z') };
+
+  const usageFile = path.join(dir, 'usage.jsonl');
+  const seed = [
+    [K_5000, 5000],
+    [K_429, 429],
+    [K_500, 500],
+  ].map(([k, usd]) => JSON.stringify({
+    ts: '2026-12-05T10:00:00Z',
+    key: `fp:${fingerprint(k)}`,
+    adapter: 'up',
+    cost: { usd, basis: 'metered' },
+    status: 'ok',
+  }));
+  fs.writeFileSync(usageFile, seed.join('\n') + '\n', { mode: 0o600 });
+
+  const cfg = {
+    auth: {
+      enabled: true,
+      keys: [
+        { key: K_5000, label: 'b5000', usdPerMonth: 5000 },
+        { key: K_429, label: 'b429', usdPerMonth: 429 },
+        { key: K_500, label: 'b500', usdPerMonth: 500 },
+        { key: K_RPM, label: 'rpm0', perMinute: 0 },
+        { key: K_DIS, label: 'disabled', disabled: true },
+        { key: K_EXP, label: 'expired', expires: '2020-01-01' },
+      ],
+    },
+    limits: { fastRefusalSeconds: 300, streamHoldMs: 250 },
+    adapters: {
+      up: { kind: 'http', wire: 'openai', baseUrl: `${upRoot}/up/v1`, apiKey: false, models: ['m'] },
+    },
+    aliases: {},
+  };
+  const now = () => clock.t;
+  const usage = new UsageLog(usageFile, { now });
+  const server = createServer(new Gateway(cfg, { usage, now }), cfg, { usage, now });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = async (key, route, body) => {
+    const res = await fetch(base + route, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    return { status: res.status, text, headers: res.headers, json: () => JSON.parse(text) };
+  };
+
+  const beforeHits = hits.up;
+  for (const [n, key] of [[5000, K_5000], [429, K_429], [500, K_500]]) {
+    for (const [face, route, body] of [
+      ['chat', '/v1/chat/completions', { model: 'up/m', ...say('hi') }],
+      ['messages', '/v1/messages', { model: 'up/m', max_tokens: 16, ...say('hi') }],
+      ['responses', '/v1/responses', { model: 'up/m', input: 'hi' }],
+    ]) {
+      const r = await post(key, route, body);
+      assert.equal(r.status, 402, `${n} ${face}: ${r.text}`);
+      assert.equal(r.headers.get('retry-after'), null, `${n} ${face}: no retry-after`);
+      assert.equal(r.headers.get('x-keysmith-limit'), `${n}.00 USD/month`, `${n} ${face}: header`);
+      assert.equal(r.json().error.type, 'quota_exceeded_error', `${n} ${face}`);
+      assert.ok(!r.text.includes(String(n)), `${n} ${face}: body must not include ${n}: ${r.text}`);
+      assert.equal(opencodeRetries(402, r.text), false, `${n} ${face}: ${r.text}`);
+      assertNoKey(r.text, key, `${n} ${face}`);
+    }
+  }
+  assert.equal(hits.up, beforeHits);
+
+  // Short wait (120 s before next UTC month): stays 429 with retry-after and x-keysmith-limit
+  clock.t = Date.parse('2026-12-31T23:58:00Z');
+  const shortWait = await post(K_5000, '/v1/chat/completions', { model: 'up/m', ...say('hi') });
+  assert.equal(shortWait.status, 429, shortWait.text);
+  assert.equal(shortWait.headers.get('retry-after'), '120');
+  assert.equal(shortWait.headers.get('x-keysmith-limit'), '5000.00 USD/month');
+  assert.ok(!shortWait.text.includes('5000'));
+
+  // Auth & per-minute checks remain unchanged
+  assert.equal((await post(K_DIS, '/v1/chat/completions', { model: 'up/m', ...say('hi') })).status, 403);
+  assert.equal((await post(K_EXP, '/v1/chat/completions', { model: 'up/m', ...say('hi') })).status, 401);
+  assert.equal((await post('ks_wrong_key_000000000000000000', '/v1/chat/completions', { model: 'up/m', ...say('hi') })).status, 401);
+  const rpm = await post(K_RPM, '/v1/chat/completions', { model: 'up/m', ...say('hi') });
+  assert.equal(rpm.status, 429);
+  assert.ok(rpm.headers.get('retry-after'));
+
+  // Unreadable usage log (5 s backoff) stays 429 even when fastRefusalSeconds is 0
+  const badDir = tmp(t);
+  fs.mkdirSync(path.join(badDir, 'usage.jsonl'));
+  const badUsage = new UsageLog(path.join(badDir, 'usage.jsonl'), { now: () => Date.parse('2026-12-10T12:00:00Z') });
+  const badCfg = { ...cfg, limits: { fastRefusalSeconds: 0, streamHoldMs: 250 } };
+  const badSrv = createServer(new Gateway(badCfg, { usage: badUsage }), badCfg, { usage: badUsage, now: () => Date.parse('2026-12-10T12:00:00Z') });
+  await new Promise((r) => badSrv.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => badSrv.close(r)));
+  const badRes = await fetch(`http://127.0.0.1:${badSrv.address().port}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${K_5000}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'up/m', ...say('hi') }),
+  });
+  assert.equal(badRes.status, 429);
+  assert.equal(badRes.headers.get('retry-after'), '5');
+});
+
+function wsUpgradeRequest(baseUrl, pathAndQuery, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(baseUrl);
+    const req = http.request({
+      hostname: u.hostname,
+      port: Number(u.port),
+      path: pathAndQuery,
+      method: 'GET',
+      headers: {
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'Sec-WebSocket-Version': '13',
+        'Sec-WebSocket-Key': crypto.randomBytes(16).toString('base64'),
+        ...headers,
+      },
+    });
+    req.on('response', (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('upgrade', (_res, socket) => {
+      socket.destroy();
+      resolve({ status: 101, headers: {}, body: '' });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('real server: WebSocket /v1/live/gemini refuses perDay 0 and 5000 with 402, no retry-after and x-keysmith-limit; auth and short wait stay unchanged (FAB-4890)', async (t) => {
+  const dir = tmp(t);
+  const K_ZERO = mint();
+  const K_5000 = mint();
+  const K_RPM = mint();
+  const K_DIS = mint();
+  const K_EXP = mint();
+  const clock = { t: at(2026, 12, 11, 12, 0, 0) };
+  const usageFile = path.join(dir, 'usage.jsonl');
+  fs.writeFileSync(
+    usageFile,
+    Array(5000).fill(JSON.stringify({ ts: new Date(clock.t - 1000).toISOString(), key: `fp:${fingerprint(K_5000)}`, status: 'ok' })).join('\n') + '\n',
+    { mode: 0o600 },
+  );
+  const cfg = {
+    auth: {
+      enabled: true,
+      keys: [
+        { key: K_ZERO, label: 'ws-zero', perDay: 0 },
+        { key: K_5000, label: 'ws-5000', perDay: 5000 },
+        { key: K_RPM, label: 'ws-rpm', perMinute: 0 },
+        { key: K_DIS, label: 'ws-dis', disabled: true },
+        { key: K_EXP, label: 'ws-exp', expires: '2020-01-01' },
+      ],
+    },
+    limits: { fastRefusalSeconds: 300 },
+    adapters: {
+      google: {
+        ...structuredClone(HTTP_PROFILES.google),
+        profile: 'google',
+        baseUrl: 'http://127.0.0.1:1/v1beta/openai',
+        liveUrl: 'ws://127.0.0.1:1',
+        apiKey: false,
+        models: ['gemini-2.0-flash-live-001'],
+      },
+    },
+  };
+  const now = () => clock.t;
+  const usage = new UsageLog(usageFile, { now });
+  const server = createServer(new Gateway(cfg, { usage, now }), cfg, { usage, now });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const pathQ = '/v1/live/gemini?model=gemini-2.0-flash-live-001';
+
+  const zeroRes = await wsUpgradeRequest(base, pathQ, { Authorization: `Bearer ${K_ZERO}` });
+  assert.equal(zeroRes.status, 402, zeroRes.body);
+  assert.equal(zeroRes.headers['retry-after'], undefined);
+  assert.equal(zeroRes.headers['x-keysmith-limit'], '0 requests/day');
+  assert.ok(!zeroRes.body.includes('43200'), zeroRes.body);
+  assert.ok(!zeroRes.body.includes('0'), zeroRes.body);
+  assert.equal(opencodeRetries(402, zeroRes.body), false, zeroRes.body);
+
+  const r5000 = await wsUpgradeRequest(base, pathQ, { Authorization: `Bearer ${K_5000}` });
+  assert.equal(r5000.status, 402, r5000.body);
+  assert.equal(r5000.headers['retry-after'], undefined);
+  assert.equal(r5000.headers['x-keysmith-limit'], '5000 requests/day');
+  assert.ok(!r5000.body.includes('5000'), r5000.body);
+  assert.equal(opencodeRetries(402, r5000.body), false, r5000.body);
+
+  // Short wait (120 s before midnight) stays 429 with retry-after
+  clock.t = at(2026, 12, 11, 23, 58, 0);
+  const shortWs = await wsUpgradeRequest(base, pathQ, { Authorization: `Bearer ${K_ZERO}` });
+  assert.equal(shortWs.status, 429, shortWs.body);
+  assert.equal(shortWs.headers['retry-after'], '120');
+  assert.equal(shortWs.headers['x-keysmith-limit'], '0 requests/day');
+
+  // perMinute and auth/expiry checks remain unchanged
+  const rpmWs = await wsUpgradeRequest(base, pathQ, { Authorization: `Bearer ${K_RPM}` });
+  assert.equal(rpmWs.status, 429);
+  assert.ok(rpmWs.headers['retry-after']);
+  assert.equal((await wsUpgradeRequest(base, pathQ, { Authorization: `Bearer ${K_DIS}` })).status, 403);
+  assert.equal((await wsUpgradeRequest(base, pathQ, { Authorization: `Bearer ${K_EXP}` })).status, 401);
+  assert.equal((await wsUpgradeRequest(base, pathQ)).status, 401);
+});
+
+test('real server: limits.spend monthly and windowed caps return 402 directly, fall through in aliases, and preserve short/unreadable 429s (FAB-4890)', async (t) => {
+  const upRoot = await upstreamServer(t);
+  const KEY = mint();
+
+  // Monthly caps: 5000, 429, 500 + alias failover + all-capped alias + short wait + unreadable log
+  for (const cap of [5000, 429, 500]) {
+    const dir = tmp(t);
+    const clock = { t: Date.parse('2026-12-10T12:00:00Z') };
+    const usageFile = path.join(dir, 'usage.jsonl');
+    fs.writeFileSync(
+      usageFile,
+      [
+        JSON.stringify({ ts: '2026-12-05T10:00:00Z', adapter: 'capped', kind: 'http', model: 'capped/m', status: 'ok', cost: { usd: cap, basis: 'metered' } }),
+        JSON.stringify({ ts: '2026-12-05T10:00:01Z', adapter: 'capped2', kind: 'http', model: 'capped2/m', status: 'ok', cost: { usd: cap, basis: 'metered' } }),
+      ].join('\n') + '\n',
+      { mode: 0o600 },
+    );
+    const cfg = {
+      auth: { enabled: true, keys: [KEY] },
+      limits: { fastRefusalSeconds: 300, spend: { capped: cap, capped2: cap } },
+      adapters: {
+        capped: { kind: 'http', wire: 'openai', baseUrl: `${upRoot}/up/v1`, apiKey: false, models: ['m'] },
+        capped2: { kind: 'http', wire: 'openai', baseUrl: `${upRoot}/up/v1`, apiKey: false, models: ['m'] },
+        backup: { kind: 'http', wire: 'openai', baseUrl: `${upRoot}/up/v1`, apiKey: false, models: ['m'] },
+      },
+      aliases: { failover: ['capped/m', 'backup/m'], both: ['capped/m', 'capped2/m'] },
+    };
+    const now = () => clock.t;
+    const usage = new UsageLog(usageFile, { now });
+    const server = createServer(new Gateway(cfg, { usage, now }), cfg, { usage, now });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    t.after(() => new Promise((r) => server.close(r)));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const call = async (model) => {
+      const res = await fetch(`${base}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ model, ...say('hi') }),
+      });
+      const text = await res.text();
+      return { status: res.status, text, headers: res.headers, json: () => JSON.parse(text) };
+    };
+
+    const hitsBefore = hits.up;
+    const direct = await call('capped/m');
+    assert.equal(direct.status, 402, `${cap}: ${direct.text}`);
+    assert.equal(direct.headers.get('retry-after'), null);
+    assert.equal(direct.headers.get('x-keysmith-limit'), `${cap}.00 USD/month`);
+    assert.equal(direct.json().error.type, 'quota_exceeded_error');
+    assert.ok(!direct.text.includes(String(cap)), `${cap} in body: ${direct.text}`);
+    assert.equal(opencodeRetries(402, direct.text), false, direct.text);
+    assert.equal(hits.up, hitsBefore, 'capped direct request never hits upstream');
+
+    // Alias falls through internal 429 and succeeds via backup
+    const viaAlias = await call('failover');
+    assert.equal(viaAlias.status, 200, viaAlias.text);
+    assert.equal(hits.up, hitsBefore + 1);
+
+    // Alias where every leg is capped ends in 402
+    const allCapped = await call('both');
+    assert.equal(allCapped.status, 402, allCapped.text);
+    assert.equal(allCapped.headers.get('retry-after'), null);
+    assert.equal(opencodeRetries(402, allCapped.text), false, allCapped.text);
+
+    if (cap === 5000) {
+      clock.t = Date.parse('2026-12-31T23:58:00Z');
+      const short = await call('capped/m');
+      assert.equal(short.status, 429, short.text);
+      assert.equal(short.headers.get('retry-after'), '120');
+      assert.equal(short.headers.get('x-keysmith-limit'), '5000.00 USD/month');
+    }
+  }
+
+  // Unreadable monthly usage log -> stays 429 retry-after 5 even with fastRefusalSeconds: 0
+  {
+    const dir = tmp(t);
+    fs.mkdirSync(path.join(dir, 'usage.jsonl'));
+    const now = () => Date.parse('2026-12-10T12:00:00Z');
+    const usage = new UsageLog(path.join(dir, 'usage.jsonl'), { now });
+    const cfg = {
+      auth: { enabled: true, keys: [KEY] },
+      limits: { fastRefusalSeconds: 0, spend: { capped: 500 } },
+      adapters: { capped: { kind: 'http', wire: 'openai', baseUrl: `${upRoot}/up/v1`, apiKey: false, models: ['m'] } },
+    };
+    const server = createServer(new Gateway(cfg, { usage, now }), cfg, { usage, now });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    t.after(() => new Promise((r) => server.close(r)));
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'capped/m', ...say('hi') }),
+    });
+    assert.equal(res.status, 429);
+    assert.equal(res.headers.get('retry-after'), '5');
+  }
+
+  // Windowed spend caps: spent, closed, invalid -> always 402 with no invented reset time; not open respects fastRefusalSeconds; unreadable -> 429
+  for (const scenario of [
+    { name: 'spent', clockIso: '2026-11-20T12:00:00Z', win: { usd: 500, since: '2026-11-12', until: '2026-12-09' }, spent: 500, expectStatus: 402 },
+    { name: 'closed', clockIso: '2026-12-10T12:00:00Z', win: { usd: 500, since: '2026-11-12', until: '2026-12-09' }, spent: 0, expectStatus: 402 },
+    { name: 'invalid', clockIso: '2026-11-20T12:00:00Z', win: { usd: 500, since: '2026-12-09', until: '2026-11-12' }, spent: 0, expectStatus: 402 },
+    { name: 'not-open-long', clockIso: '2026-11-10T12:00:00Z', win: { usd: 500, since: '2026-11-12', until: '2026-12-09' }, spent: 0, expectStatus: 402 },
+    { name: 'not-open-short', clockIso: '2026-11-11T23:58:00Z', win: { usd: 500, since: '2026-11-12', until: '2026-12-09' }, spent: 0, expectStatus: 429, expectRetryAfter: '120' },
+  ]) {
+    const dir = tmp(t);
+    const now = () => Date.parse(scenario.clockIso);
+    const usageFile = path.join(dir, 'usage.jsonl');
+    if (scenario.spent > 0) {
+      fs.writeFileSync(
+        usageFile,
+        JSON.stringify({ ts: '2026-11-15T10:00:00Z', adapter: 'capped', kind: 'http', model: 'capped/m', status: 'ok', cost: { usd: scenario.spent, basis: 'metered' } }) + '\n',
+        { mode: 0o600 },
+      );
+    }
+    const cfg = {
+      auth: { enabled: true, keys: [KEY] },
+      limits: { fastRefusalSeconds: scenario.name === 'not-open-short' ? 300 : 10_000, spend: { capped: scenario.win } },
+      adapters: {
+        capped: { kind: 'http', wire: 'openai', baseUrl: `${upRoot}/up/v1`, apiKey: false, models: ['m'] },
+        backup: { kind: 'http', wire: 'openai', baseUrl: `${upRoot}/up/v1`, apiKey: false, models: ['m'] },
+      },
+      aliases: { failover: ['capped/m', 'backup/m'] },
+    };
+    const usage = new UsageLog(usageFile, { now });
+    const server = createServer(new Gateway(cfg, { usage, now }), cfg, { usage, now });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    t.after(() => new Promise((r) => server.close(r)));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const res = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'capped/m', ...say('hi') }),
+    });
+    const text = await res.text();
+    assert.equal(res.status, scenario.expectStatus, `${scenario.name}: ${text}`);
+    if (scenario.expectStatus === 402) {
+      assert.equal(res.headers.get('retry-after'), null, scenario.name);
+      assert.equal(res.headers.get('x-keysmith-limit'), '500.00 USD/window', scenario.name);
+      assert.ok(!text.includes('500'), `${scenario.name}: ${text}`);
+      assert.doesNotMatch(text, /resets/i, `${scenario.name}: must not invent reset time: ${text}`);
+      assert.equal(opencodeRetries(402, text), false, `${scenario.name}: ${text}`);
+    } else {
+      assert.equal(res.headers.get('retry-after'), scenario.expectRetryAfter, scenario.name);
+    }
+    if (scenario.name === 'spent') {
+      const aliasRes = await fetch(`${base}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'failover', ...say('hi') }),
+      });
+      assert.equal(aliasRes.status, 200);
+    }
+  }
+
+  // Unreadable archive month in window -> stays 429 retry-after 5
+  {
+    const dir = tmp(t);
+    const now = () => Date.parse('2026-12-02T12:00:00Z');
+    const usageFile = path.join(dir, 'usage.jsonl');
+    fs.writeFileSync(usageFile, '', { mode: 0o600 });
+    fs.mkdirSync(`${usageFile}.2026-11`);
+    const usage = new UsageLog(usageFile, { now });
+    const cfg = {
+      auth: { enabled: true, keys: [KEY] },
+      limits: { fastRefusalSeconds: 0, spend: { capped: { usd: 500, since: '2026-11-12', until: '2026-12-09' } } },
+      adapters: { capped: { kind: 'http', wire: 'openai', baseUrl: `${upRoot}/up/v1`, apiKey: false, models: ['m'] } },
+    };
+    const server = createServer(new Gateway(cfg, { usage, now }), cfg, { usage, now });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    t.after(() => new Promise((r) => server.close(r)));
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'capped/m', ...say('hi') }),
+    });
+    assert.equal(res.status, 429);
+    assert.equal(res.headers.get('retry-after'), '5');
   }
 });
