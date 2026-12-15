@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -345,7 +345,7 @@ export class CreditGuard {
     this.statePath = statePath;
     this.log = log;
     this.entries = new Map(); // login key -> { bin, adapters, reading, at, error, lastAttemptAt, inflight, said }
-    this._fileStamp = null; // the state file as last read or written: inode, mtime and size
+    this._lastRaw = null; // the state file text as last read or written
     this._sync({ force: true });
   }
 
@@ -502,21 +502,11 @@ export class CreditGuard {
     }));
   }
 
-  /** The state file's logins, or null when there is none to read. */
-  _readFile() {
+  /** The state file's raw text, or null when missing or unreadable. */
+  _readRaw() {
     if (!this.statePath) return null;
     try {
-      const data = JSON.parse(fs.readFileSync(this.statePath, 'utf8'));
-      return data?.logins && typeof data.logins === 'object' ? data.logins : null;
-    } catch {
-      return null;
-    }
-  }
-
-  _stamp() {
-    try {
-      const st = fs.statSync(this.statePath);
-      return `${st.ino}:${st.mtimeMs}:${st.size}`;
+      return fs.readFileSync(this.statePath, 'utf8');
     } catch {
       return null;
     }
@@ -529,16 +519,34 @@ export class CreditGuard {
    */
   _sync({ force = false } = {}) {
     if (!this.statePath) return;
-    const stamp = this._stamp();
-    if (!stamp || (!force && stamp === this._fileStamp)) return;
-    const logins = this._readFile();
-    this._fileStamp = stamp;
+    const raw = this._readRaw();
+    if (raw === null || (!force && raw === this._lastRaw)) return;
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    const logins = data?.logins && typeof data.logins === 'object' && !Array.isArray(data.logins) ? data.logins : null;
     if (!logins) return;
     for (const [key, s] of Object.entries(logins)) {
-      if (!s || typeof s !== 'object') continue;
-      const reading = s.reading && Number.isFinite(s.reading.used) && Number.isFinite(s.reading.limit) && s.reading.limit > 0 ? { used: s.reading.used, limit: s.reading.limit, ratio: s.reading.used / s.reading.limit, resetsOn: s.reading.resetsOn || null } : null;
-      const at = Number(s.at) || 0;
-      const lastAttemptAt = Number(s.lastAttemptAt) || 0;
+      if (!s || typeof s !== 'object' || Array.isArray(s)) continue;
+      const reading =
+        s.reading &&
+        typeof s.reading === 'object' &&
+        Number.isFinite(s.reading.used) &&
+        s.reading.used >= 0 &&
+        Number.isFinite(s.reading.limit) &&
+        s.reading.limit > 0
+          ? {
+              used: s.reading.used,
+              limit: s.reading.limit,
+              ratio: s.reading.used / s.reading.limit,
+              resetsOn: typeof s.reading.resetsOn === 'string' && s.reading.resetsOn ? s.reading.resetsOn : null,
+            }
+          : null;
+      const at = Number.isFinite(s.at) && s.at > 0 ? s.at : 0;
+      const lastAttemptAt = Number.isFinite(s.lastAttemptAt) && s.lastAttemptAt > 0 ? s.lastAttemptAt : 0;
       const error = typeof s.error === 'string' ? s.error : null;
       const adapters = Array.isArray(s.adapters) ? s.adapters.filter((a) => typeof a === 'string') : [];
       let e = this.entries.get(key);
@@ -550,12 +558,16 @@ export class CreditGuard {
       if (reading && at > e.at) {
         e.reading = reading;
         e.at = at;
+        if (at >= Math.max(e.lastAttemptAt, lastAttemptAt) && error === null) e.error = null;
       }
       if (lastAttemptAt > e.lastAttemptAt) {
         e.lastAttemptAt = lastAttemptAt;
         e.error = error;
+      } else if (lastAttemptAt === e.lastAttemptAt && lastAttemptAt > e.at && error && !e.error) {
+        e.error = error;
       }
     }
+    this._lastRaw = raw;
   }
 
   _save() {
@@ -564,13 +576,17 @@ export class CreditGuard {
     this._sync({ force: true });
     const logins = {};
     for (const [key, e] of this.entries) logins[key] = { bin: e.bin, adapters: e.adapters, reading: e.reading, at: e.at, error: e.error, lastAttemptAt: e.lastAttemptAt };
+    const payload = JSON.stringify({ version: 1, logins }, null, 2);
+    const dir = path.dirname(this.statePath);
+    const tmp = path.join(dir, `.${path.basename(this.statePath)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
     try {
-      fs.mkdirSync(path.dirname(this.statePath), { recursive: true, mode: 0o700 });
-      const tmp = `${this.statePath}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ version: 1, logins }, null, 2), { mode: 0o600 });
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(tmp, payload, { mode: 0o600 });
+      try { fs.chmodSync(tmp, 0o600); } catch {}
       fs.renameSync(tmp, this.statePath);
-      this._fileStamp = this._stamp();
+      this._lastRaw = payload;
     } catch (err) {
+      try { fs.unlinkSync(tmp); } catch {}
       this.log(`kiro credit guard: could not keep its reading in ${this.statePath}: ${err.message}`);
     }
   }

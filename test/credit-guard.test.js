@@ -478,6 +478,154 @@ test('CreditGuard: one /usage per ten minutes per login across processes — an 
   }
 });
 
+test('CreditGuard: _sync reads an updated state file even when inode, mtime and size match the last stamp (Linux ext4/coarse-mtime)', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-cg-stamp-'));
+  try {
+    const statePath = path.join(dir, 'credit-guard.json');
+    let t = Date.parse('2026-11-12T10:00:00Z');
+    const runs = [];
+    const gateway = new CreditGuard({
+      now: () => t,
+      statePath,
+      firstWaitMs: 5,
+      run: async () => {
+        runs.push(t);
+        return usageOf(3000);
+      },
+    });
+    const kiro = kiroLike('kiro');
+    await gateway.refresh(kiro);
+    assert.equal(runs.length, 1);
+    const sec = Math.floor(fs.statSync(statePath).mtimeMs / 1000);
+    fs.utimesSync(statePath, sec, sec);
+    gateway._sync();
+    const st = fs.statSync(statePath);
+    assert.equal(st.mtimeMs, sec * 1000);
+
+    t += 11 * 60_000;
+    const doc = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    const [loginKey] = Object.keys(doc.logins);
+    doc.logins[loginKey].reading = { ...doc.logins[loginKey].reading, used: 4000, ratio: 0.4 };
+    doc.logins[loginKey].at = t;
+    doc.logins[loginKey].lastAttemptAt = t;
+    const nextJson = JSON.stringify(doc, null, 2);
+    assert.equal(Buffer.byteLength(nextJson), st.size);
+    fs.writeFileSync(statePath, nextJson);
+    fs.utimesSync(statePath, sec, sec);
+    const afterSt = fs.statSync(statePath);
+    assert.equal(afterSt.ino, st.ino);
+    assert.equal(afterSt.mtimeMs, st.mtimeMs);
+    assert.equal(afterSt.size, st.size);
+
+    t += 60_000;
+    assert.equal(gateway.refresh(kiro), null);
+    assert.equal(runs.length, 1);
+    assert.equal((await gateway.check(kiro)).reading.used, 4000);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CreditGuard: state-file sync handles corrupt files, same-timestamp mid-flight completion, deletion/recreation, and save failures', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-cg-sync-edge-'));
+  try {
+    const statePath = path.join(dir, 'credit-guard.json');
+    let t = Date.parse('2026-11-12T10:00:00Z');
+    const kiro = kiroLike('kiro');
+    let mode = 'ok-3000';
+    let release;
+    const make = () =>
+      new CreditGuard({
+        now: () => t,
+        statePath,
+        firstWaitMs: 5,
+        run: async () => {
+          if (mode === 'deferred') return new Promise((res, rej) => (release = { res, rej }));
+          if (mode === 'ok-4000') return usageOf(4000);
+          return usageOf(3000);
+        },
+      });
+
+    // 1. Corrupt/invalid state files leave in-memory state intact and never throw; subsequent valid write at same mtime is picked up.
+    const gateway = make();
+    await gateway.refresh(kiro);
+    const sec = Math.floor(fs.statSync(statePath).mtimeMs / 1000);
+    fs.utimesSync(statePath, sec, sec);
+    gateway._sync();
+    const st = fs.statSync(statePath);
+    const savedDoc = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    const [loginKey] = Object.keys(savedDoc.logins);
+
+    for (const bad of ['{', '', '{"version":1,"logins":[]}', `{"version":1,"logins":{"${loginKey}":{"reading":{"used":-5,"limit":10000},"at":1e309,"lastAttemptAt":-1}}}`]) {
+      fs.writeFileSync(statePath, bad);
+      assert.equal(gateway.snapshot()[0].reading.used, 3000);
+    }
+
+    t += 11 * 60_000;
+    savedDoc.logins[loginKey].reading = { ...savedDoc.logins[loginKey].reading, used: 4000, ratio: 0.4 };
+    savedDoc.logins[loginKey].at = t;
+    savedDoc.logins[loginKey].lastAttemptAt = t;
+    const nextJson = JSON.stringify(savedDoc, null, 2);
+    assert.equal(Buffer.byteLength(nextJson), st.size);
+    fs.writeFileSync(statePath, nextJson);
+    fs.utimesSync(statePath, sec, sec);
+    assert.equal(gateway.snapshot()[0].reading.used, 4000);
+
+    // 2. Same-timestamp mid-flight sync: error and subsequent success at the same lastAttemptAt update peer.
+    const midStatePath = path.join(dir, 'midflight.json');
+    let releaseMid;
+    const makeMid = (next) =>
+      new CreditGuard({
+        now: () => t,
+        statePath: midStatePath,
+        firstWaitMs: 5,
+        run: async () => next(),
+      });
+    let step = 0;
+    const gwMid = makeMid(() => new Promise((res, rej) => (releaseMid = { res, rej, step: ++step })));
+    const p1 = gwMid.refresh(kiro);
+    const doctor = makeMid(async () => usageOf(100));
+    assert.equal(doctor.snapshot()[0].error, null);
+    releaseMid.rej(new Error('exited 1: not logged in'));
+    await p1;
+    assert.equal(doctor.snapshot()[0].error, 'exited 1: not logged in');
+
+    t += 11 * 60_000;
+    const p2 = gwMid.refresh(kiro);
+    assert.equal(doctor.refresh(kiro), null);
+    releaseMid.res(usageOf(4000));
+    await p2;
+    assert.equal(doctor.snapshot()[0].reading.used, 4000);
+    assert.equal(doctor.snapshot()[0].error, null);
+
+    // 3. Deleted and recreated state file.
+    fs.unlinkSync(statePath);
+    assert.equal(gateway.snapshot()[0].reading.used, 4000);
+    t += 11 * 60_000;
+    savedDoc.logins[loginKey].reading = { ...savedDoc.logins[loginKey].reading, used: 5000, ratio: 0.5 };
+    savedDoc.logins[loginKey].at = t;
+    savedDoc.logins[loginKey].lastAttemptAt = t;
+    fs.writeFileSync(statePath, JSON.stringify(savedDoc, null, 2));
+    assert.equal(gateway.snapshot()[0].reading.used, 5000);
+
+    // 4. _save() failure logs and leaves no stray .tmp files.
+    const blockerFile = path.join(dir, 'blocker');
+    fs.writeFileSync(blockerFile, 'not a dir');
+    const logs = [];
+    const badGuard = new CreditGuard({
+      now: () => t,
+      statePath: path.join(blockerFile, 'credit-guard.json'),
+      log: (m) => logs.push(m),
+      run: async () => usageOf(1000),
+    });
+    await badGuard.refresh(kiro);
+    assert.ok(logs.some((l) => l.includes('could not keep its reading')));
+    assert.equal(fs.readdirSync(dir).some((f) => f.endsWith('.tmp')), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('CreditGuard: with a state file the reading outlives the process — a restart inside ten minutes runs nothing; status reads it without a guard', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-cg-'));
   try {
