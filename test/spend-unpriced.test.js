@@ -1007,17 +1007,27 @@ test('K20: a monthly cap still counts an old job when the same source also has a
   const estimate = await probeEstimate(probeBox);
   const cap = Number((estimate * 1.5).toFixed(6));
 
-  const now = new Date();
-  const y = now.getUTCFullYear();
-  const mo = now.getUTCMonth();
-  const mm = String(mo + 1).padStart(2, '0');
-  const since = `${y}-${mm}-02`;
-  const until = new Date(Date.UTC(y, mo + 1, 1)).toISOString().slice(0, 10);
-  const oldAt = `${y}-${mm}-01T00:00:00.000Z`;
+  // The clock is fixed mid-month and the window opens on the third day: the old job's 24 hours end
+  // on the second, inside the month and before the window, so only the monthly cap may hold it.
+  const clockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-batch-clock-'));
+  cleanups.push(() => fs.rmSync(clockDir, { recursive: true, force: true }));
+  const clock = path.join(clockDir, 'clock.mjs');
+  fs.writeFileSync(clock, `
+const D = Date;
+const off = Date.parse(process.env.KS_TEST_NOW) - D.now();
+globalThis.Date = class extends D {
+  constructor(...a) { if (a.length) super(...a); else super(D.now() + off); }
+  static now() { return D.now() + off; }
+};
+`);
+  const since = '2026-11-03';
+  const until = '2026-12-01';
+  const oldAt = '2026-11-01T00:00:00.000Z';
 
   const doc = batchDocFor(up.port, null, line);
   doc.limits = { spend: { bpay: cap, adapters: { bpay: { usd: 100, since, until } } } };
   const box = await cliSandbox(doc, { lines: [line] });
+  Object.assign(box.env, { NODE_OPTIONS: `--import=${clock}`, KS_TEST_NOW: '2026-11-15T12:00:00.000Z' });
   const dir = path.join(box.data, 'batch');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(dir, 'old.json'), JSON.stringify({ name: 'old', adapter: 'bpay', requests: 1, estimateUsd: estimate, status: 'unanswered', usageRecorded: false, createdAt: oldAt }));

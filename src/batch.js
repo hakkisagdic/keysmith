@@ -35,6 +35,14 @@ const CHARS_PER_TOKEN = 3.5; // pessimistic on purpose: an estimate below the tr
 const TERMINAL = new Set(['ended', 'expired', 'canceled']);
 const JOB_STATUSES = new Set(['submitting', 'unanswered', 'in_progress', 'canceling', 'failed', ...TERMINAL]);
 const BATCH_RUN_MS = 24 * 3_600_000; // the longest an upstream works on a batch it took
+const SEND_TIMEOUT_MS = 120_000; // a send's own timeout when the adapter names none
+const KEY_FP = /^fp:[0-9a-f]{8}$/;
+
+/** How long one call to the upstream may take: the adapter's `timeoutMs`, or two minutes. */
+function sendTimeoutMs(adapter) {
+  const t = Number(adapter?.timeoutMs);
+  return Number.isFinite(t) && t > 0 ? Math.ceil(t) : SEND_TIMEOUT_MS;
+}
 
 export class BatchError extends Error {}
 
@@ -257,10 +265,25 @@ function acquireBatchLock(dir) {
   }
 }
 
+/**
+ * The credential account a job spends. An empty, blank or padded name matches no cap and is
+ * refused, never read as "none" and never replaced by the adapter's. A file that keeps no
+ * account (written before the field existed) is read through its adapter; when that adapter is
+ * gone too, the account cannot be told and the cap is not counted without it.
+ */
 function jobAccountOf(cfg, job) {
-  if (job?.account != null) return job.account;
+  if (typeof job?.account === 'string') {
+    if (!job.account.trim() || job.account !== job.account.trim()) {
+      throw new BatchError(`batch job "${job.name}" has an empty or padded account: a spend cap cannot be counted, repair or remove the file`);
+    }
+    return job.account;
+  }
   const raw = cfg?.adapters?.[job?.adapter] ?? null;
-  return raw ? credentialAccount(raw) : null;
+  if (raw && typeof raw === 'object') return credentialAccount(raw);
+  if (job?.account === undefined) {
+    throw new BatchError(`batch job "${job?.name}" keeps no account and its adapter "${job?.adapter}" is not in the config: an account's spend cap cannot be counted, repair or remove the file`);
+  }
+  return null;
 }
 
 /** Cap kind ('adapter'|'account'|null) that holds for `adapter`; the same rule `checkSpendCap` uses. */
@@ -281,18 +304,19 @@ function spendCapReaches(cfg, adapter) {
 }
 
 /** When the period one cap counts over began: its own window, or the current UTC month. */
-function capSince(window) {
+function capSince(window, nowMs) {
   if (window && !window.invalid && Number.isFinite(window.sinceMs)) return window.sinceMs;
-  return Date.parse(`${utcMonth(Date.now())}-01T00:00:00Z`);
+  return Date.parse(`${utcMonth(nowMs)}-01T00:00:00Z`);
 }
 
-function todaysRequests(fp, jobs = listJobs()) {
-  const day = new Date();
+/** The key's requests on the local day of `nowMs`: the usage log and the jobs not in it yet, read on one clock. */
+function todaysRequests(fp, jobs, nowMs) {
+  const day = new Date(nowMs);
   const start = new Date(day.getFullYear(), day.getMonth(), day.getDate()).toISOString();
   const startMs = Date.parse(start);
   let n = 0;
   try {
-    const groups = new UsageLog().query({ by: ['key'], since: start }).groups || [];
+    const groups = new UsageLog(undefined, { now: () => nowMs }).query({ by: ['key'], since: start, now: nowMs }).groups || [];
     n = groups.filter((g) => g.key === `fp:${fp}`).reduce((a, g) => a + (g.requests || 0), 0);
   } catch { /* no log yet */ }
   for (const j of jobs) {
@@ -304,32 +328,56 @@ function todaysRequests(fp, jobs = listJobs()) {
 
 /** Earlier jobs whose cost is not in the usage log yet, and that did not fail: an estimate still to come.
  *  A `submitting`/`unanswered` job may have been taken, and a batch runs for up to 24 hours, so its
- *  cost can fall after the period it was sent in: it is held for 24 hours and then until the month
- *  (or window) they ended in is over, so it is let go only when they ended before this period began.
- *  A job whose date cannot be read is held. Any older live, ended or canceled job still holds its
- *  estimate wherever it falls: it may have been billed and its results are not in the log.
+ *  cost can fall after the period it was sent in: it is held for 24 hours from the latest moment
+ *  the upstream could have taken it (see latestTakenMs) and then until the month (or window) they
+ *  ended in is over, so it is let go only when they ended before this period began. Any older
+ *  live, ended or canceled job still holds its estimate wherever it falls: it may have been billed
+ *  and its results are not in the log.
  */
 function pendingBatchUsd(match, { jobs, sinceMs }) {
   let usd = 0;
   for (const j of jobs) {
     if (j.usageRecorded || j.status === 'failed' || !match(j)) continue;
-    if ((j.status === 'submitting' || j.status === 'unanswered') && Date.parse(j.createdAt) + BATCH_RUN_MS < sinceMs) continue;
+    if ((j.status === 'submitting' || j.status === 'unanswered') && latestTakenMs(j) + BATCH_RUN_MS < sinceMs) continue;
     const v = Number(j.estimateUsd);
     if (Number.isFinite(v) && v > 0) usd += v;
   }
   return roundUsd(usd);
 }
 
+/**
+ * The latest moment the upstream could have taken a job that has no clear answer: the last time
+ * the file names (reserved, sent, answer seen), plus the send's own timeout, since a request
+ * still in flight (or a 502 from a proxy whose backend went on) can be taken after it. Never a
+ * moment before the send ended.
+ */
+function latestTakenMs(j) {
+  const times = [j.createdAt, j.sentAt, j.answeredAt].filter((t) => t != null).map((t) => Date.parse(t));
+  const margin = Number.isInteger(j.timeoutMs) && j.timeoutMs > 0 ? j.timeoutMs : SEND_TIMEOUT_MS;
+  return Math.max(...times) + margin;
+}
+
+const isIsoDate = (v) => typeof v === 'string' && /^\d{4}-\d\d-\d\dT/.test(v) && Number.isFinite(Date.parse(v));
+
 /** What is wrong with a parsed job file as far as a cap reads it, or null. */
 function jobFault(j) {
   if (!j || typeof j !== 'object' || Array.isArray(j)) return 'it is not an object';
-  if (typeof j.adapter !== 'string' || !j.adapter) return 'adapter is not a name';
+  if (typeof j.adapter !== 'string' || !j.adapter.trim() || j.adapter !== j.adapter.trim()) return 'adapter is not a name';
   if (!JOB_STATUSES.has(j.status)) return 'status is unknown';
   if (!Number.isFinite(j.estimateUsd) || j.estimateUsd < 0) return 'estimateUsd is not an amount';
   if (!Number.isInteger(j.requests) || j.requests < 1) return 'requests is not a count';
-  if (typeof j.createdAt !== 'string' || !/^\d{4}-\d\d-\d\dT/.test(j.createdAt) || !Number.isFinite(Date.parse(j.createdAt))) return 'createdAt is not a date';
+  if (!isIsoDate(j.createdAt)) return 'createdAt is not a date';
+  for (const k of ['sentAt', 'answeredAt']) if (j[k] != null && !isIsoDate(j[k])) return `${k} is not a date`;
+  if (j.timeoutMs != null && (!Number.isInteger(j.timeoutMs) || j.timeoutMs < 1)) return 'timeoutMs is not a duration';
   if (j.usageRecorded != null && typeof j.usageRecorded !== 'boolean') return 'usageRecorded is not true or false';
-  for (const k of ['key', 'account']) if (j[k] != null && typeof j[k] !== 'string') return `${k} is not text`;
+  for (const k of ['key', 'account', 'id']) if (j[k] != null && typeof j[k] !== 'string') return `${k} is not text`;
+  if (j.key != null && !KEY_FP.test(j.key)) return 'key is not a key fingerprint (fp:<8 hex>)';
+  if (j.account != null && !j.account.trim()) return 'account is empty';
+  // A cap names an account trimmed (credentialAccount): a padded one would match no cap.
+  if (j.account != null && j.account !== j.account.trim()) return 'account has spaces around it';
+  if (j.id != null && !j.id.trim()) return 'id is empty';
+  // Results are fetched by the upstream id: a job without one cannot have its usage recorded.
+  if (j.usageRecorded === true && j.id == null) return 'usageRecorded is true but the job has no upstream id';
   return null;
 }
 
@@ -338,7 +386,8 @@ function strictJobs(except = null) {
   const dir = batchDir();
   let names = [];
   try {
-    names = fs.readdirSync(dir).filter((f) => f.endsWith('.json') && f !== `${except}.json`);
+    // A name no submit can give (`.metadata.json`) is not a job file; every other one is read.
+    names = fs.readdirSync(dir).filter((f) => f.endsWith('.json') && safeName(f.slice(0, -5)) && !(except != null && f === `${except}.json`));
   } catch (e) {
     throw new BatchError(`batch folder ${dir} is unreadable (${e.code || e.message}): a spend cap cannot be counted`);
   }
@@ -370,7 +419,7 @@ async function call(adapter, method, suffix, body) {
   if (body !== undefined) headers['content-type'] = 'application/json';
   let res;
   try {
-    res = await fetch(adapter.route(suffix), { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(adapter.timeoutMs || 120_000) });
+    res = await fetch(adapter.route(suffix), { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(sendTimeoutMs(adapter)) });
   } catch (e) {
     throw new BatchError(`${adapter.id}: ${method} ${suffix}: ${e.message}`);
   }
@@ -450,20 +499,22 @@ export async function submit(cfg, { name, file, adapterId, capUsd, keyRef = null
   const job = {
     name, adapter: adapterId, account: adapter.account || null, input: path.resolve(file), key: key ? `fp:${key.fp}` : null, label: key?.label || null,
     requests: requests.length, models: [...new Set(requests.map((r) => r.params.model))], cache: !!cache,
-    estimateUsd: estimate, capUsd, status: 'submitting', createdAt: null, id: null,
+    estimateUsd: estimate, capUsd, status: 'submitting', createdAt: null, id: null, timeoutMs: sendTimeoutMs(adapter),
   };
   const needsLock = spendCapReaches(cfg, adapter) || (key && (key.perDay != null || key.usdPerMonth != null));
-  const decide = ({ jobs, write }) => {
+  // `nowMs` is the one clock reading of the decision: the job's date, its day for the daily cap,
+  // the month (or window) the held jobs are judged in and the usage log's period are all read from it.
+  const decide = ({ jobs, write, nowMs }) => {
     // A scoped key is not told the spent amount or what other jobs hold.
-    if (key?.perDay != null && todaysRequests(key.fp, jobs) + requests.length > key.perDay) {
+    if (key?.perDay != null && todaysRequests(key.fp, jobs, nowMs) + requests.length > key.perDay) {
       throw new BatchError(`refused for key fp:${key.fp}: ${requests.length} more requests would pass its daily cap of ${key.perDay}`);
     }
-    const spendUsage = new UsageLog(undefined, { pricing: cfg.pricing });
+    const spendUsage = new UsageLog(undefined, { pricing: cfg.pricing, now: () => nowMs });
     const pendingFor = (kind, target, window) => {
       const match = kind === 'adapter'
         ? (j) => j.adapter === target
         : (j) => jobAccountOf(cfg, j) === target;
-      return pendingBatchUsd(match, { jobs, sinceMs: capSince(window) });
+      return pendingBatchUsd(match, { jobs, sinceMs: capSince(window, nowMs) });
     };
     const refuse = () => {
       for (const model of models) {
@@ -478,7 +529,7 @@ export async function submit(cfg, { name, file, adapterId, capUsd, keyRef = null
     };
     refuse();
     if (key?.usdPerMonth != null) {
-      const queued = pendingBatchUsd((j) => j.key === `fp:${key.fp}`, { jobs, sinceMs: capSince(null) });
+      const queued = pendingBatchUsd((j) => j.key === `fp:${key.fp}`, { jobs, sinceMs: capSince(null, nowMs) });
       const capped = spendUsage.checkKeySpendCap(key.fp, key.usdPerMonth, { extraUsd: roundUsd(queued + estimate), strict: true });
       if (capped) {
         const who = `key fp:${key.fp}${key.label ? ` (${key.label})` : ''}`;
@@ -505,7 +556,8 @@ export async function submit(cfg, { name, file, adapterId, capUsd, keyRef = null
   if (needsLock) {
     const release = acquireBatchLock(batchDir());
     let wrote = false;
-    job.createdAt = new Date().toISOString(); // after the wait for the lock, not before it
+    const nowMs = Date.now(); // after the wait for the lock, not before it, and read once
+    job.createdAt = new Date(nowMs).toISOString();
     try {
       // The job file is the reservation: it goes down before the checks decide, so a concurrent
       // submit (or a submit after a takeover) already sees this estimate in its own count.
@@ -515,7 +567,7 @@ export async function submit(cfg, { name, file, adapterId, capUsd, keyRef = null
           throw e;
         }
       }
-      decide({ jobs: strictJobs(wrote ? name : null), write: null });
+      decide({ jobs: strictJobs(wrote ? name : null), write: null, nowMs });
     } catch (e) {
       if (wrote) { try { fs.unlinkSync(jobFile(name)); } catch { /* best effort */ } }
       throw e;
@@ -523,10 +575,15 @@ export async function submit(cfg, { name, file, adapterId, capUsd, keyRef = null
       release();
     }
   } else {
-    job.createdAt = new Date().toISOString();
-    decide({ jobs: [], write: dryRun ? null : job });
+    const nowMs = Date.now();
+    job.createdAt = new Date(nowMs).toISOString();
+    decide({ jobs: [], write: dryRun ? null : job, nowMs });
   }
   if (dryRun) return { ...job, status: 'dry-run', dryRun: true };
+  // The send's start is on disk before a byte leaves: a submit that dies in flight still says when
+  // the upstream may have taken the job (see latestTakenMs).
+  job.sentAt = new Date().toISOString();
+  saveJob(job);
   let reply;
   try {
     reply = JSON.parse(await call(adapter, 'POST', '/messages/batches', body));
@@ -535,6 +592,7 @@ export async function submit(cfg, { name, file, adapterId, capUsd, keyRef = null
       throw new Error('the reply has no batch id');
     }
   } catch (e) {
+    job.answeredAt = new Date().toISOString();
     if (Number.isInteger(e.httpStatus) && e.httpStatus >= 400 && e.httpStatus < 500) {
       job.status = 'failed';
       job.error = redactSecrets(e.message);
@@ -547,7 +605,7 @@ export async function submit(cfg, { name, file, adapterId, capUsd, keyRef = null
     job.error = redactSecrets(e.message);
     saveJob(job);
     throw new BatchError(
-      `job "${name}" has no clear answer (${job.error}): it may have been taken and its estimate ${fmtUsd(estimate)} is held for 24 hours and then until that month ends; check \`keysmith batch status ${name}\` before sending another`,
+      `job "${name}" has no clear answer (${job.error}): it may have been taken and its estimate ${fmtUsd(estimate)} is held for 24 hours from the end of this send and then until the month (or a cap's window) in which they end is over; check \`keysmith batch status ${name}\` before sending another`,
     );
   }
   job.id = reply.id;
