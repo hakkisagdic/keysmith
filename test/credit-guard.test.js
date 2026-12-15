@@ -478,6 +478,44 @@ test('CreditGuard: one /usage per ten minutes per login across processes — an 
   }
 });
 
+test("CreditGuard: a write by another process is seen even when the state file's stamp looks unchanged (Linux: a reused inode, one mtime tick, the same size)", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-cg-ab-'));
+  try {
+    const statePath = path.join(dir, 'credit-guard.json');
+    let t = Date.parse('2026-11-12T10:00:00Z');
+    const runs = [];
+    let release;
+    const make = (who) => new CreditGuard({ now: () => t, statePath, firstWaitMs: 5, run: async () => (runs.push(`${who}@+${Math.round((t - Date.parse('2026-11-12T10:00:00Z')) / 60_000)}`), who === 'gateway' && runs.length === 1 ? new Promise((r) => (release = r)) : usageOf(4000)) });
+    const unchanged = () => (fs.existsSync(statePath) ? 'unchanged' : null);
+    const gateway = make('gateway');
+    gateway._stamp = unchanged;
+    const kiro = kiroLike('kiro');
+    const prime = gateway.refresh(kiro); // the gateway's start: in flight
+    const doctor = make('doctor');
+    doctor._stamp = unchanged;
+    assert.equal(doctor.refresh(kiro), null, "doctor sees the gateway's attempt in flight: none of its own");
+    release(usageOf(3000));
+    await prime;
+    // Doctor at +11 min reads (the gateway's reading is past the TTL); the gateway at +12 does not,
+    // though the file's stamp repeats: the file is read again before a reading is started.
+    t += 11 * 60_000;
+    await doctor.refresh(kiro);
+    t += 60_000;
+    assert.equal(gateway.refresh(kiro), null, 'doctor read a minute ago, though the stamp did not change');
+    assert.deepEqual(runs, ['gateway@+0', 'doctor@+11']);
+    assert.equal(gateway.snapshot()[0].reading.used, 4000, 'the snapshot reads the file too');
+    // An empty file is no evidence of another attempt: a due reading still starts.
+    fs.writeFileSync(statePath, '');
+    t += 11 * 60_000;
+    const due = gateway.refresh(kiro);
+    assert.ok(due, 'a due reading starts');
+    await due;
+    assert.equal(runs.length, 3);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('CreditGuard: with a state file the reading outlives the process — a restart inside ten minutes runs nothing; status reads it without a guard', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-cg-'));
   try {

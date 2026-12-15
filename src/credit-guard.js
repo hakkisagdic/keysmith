@@ -382,7 +382,13 @@ export class CreditGuard {
     const e = this._entry(adapter);
     if (e.inflight) return e.inflight;
     this._sync();
-    const now = this.now();
+    let now = this.now();
+    if (e.reading && now - e.at < this.ttlMs) return null;
+    if (e.lastAttemptAt && now - e.lastAttemptAt < this.ttlMs) return null;
+    // About to start a reading: the file decides, not its stamp. A rename onto a reused inode,
+    // inside one tick of the file system's clock, with the same size, looks unchanged (Linux).
+    this._sync({ force: true });
+    now = this.now();
     if (e.reading && now - e.at < this.ttlMs) return null;
     if (e.lastAttemptAt && now - e.lastAttemptAt < this.ttlMs) return null;
     e.lastAttemptAt = now;
@@ -483,7 +489,7 @@ export class CreditGuard {
 
   /** What the guard knows, per login, for doctor, status and /v1/keysmith/routes: no secrets in it. */
   snapshot() {
-    this._sync();
+    this._sync({ force: true });
     const now = this.now();
     return [...this.entries.values()].map((e) => ({
       bin: e.bin,
@@ -525,7 +531,9 @@ export class CreditGuard {
   /**
    * What other processes kept in the state file since this one last looked, merged in: per login
    * the newer reading (by when it was read) and the newer attempt (with its error). `force` reads
-   * the file even when it looks unchanged.
+   * the file even when it looks unchanged. The stamp only saves a read: it can repeat after another
+   * process wrote (a reused inode, one clock tick, the same size), so a decision to start a reading
+   * reads with `force`.
    */
   _sync({ force = false } = {}) {
     if (!this.statePath) return;
