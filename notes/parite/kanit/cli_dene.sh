@@ -11,7 +11,7 @@ mask() { sed -E 's/ks_[A-Za-z0-9_-]{6,}/ks_<masked>/g; s/(sk|AIza)[A-Za-z0-9_-]{
 run() {
   out=$(cd "$H" && node "$REPO/src/cli.js" "$@" < /dev/null 2>&1)
   rc=$?
-  first=$(printf '%s\n' "$out" | grep -v '^\s*$' | head -1 | cut -c1-110 | mask)
+  first=$(printf '%s\n' "$out" | grep -v '^\s*$' | head -1 | cut -c1-110 | mask | sed 's/[[:space:]]*$//')
   printf '%s\t%s\t%s\n' "$rc" "$*" "$first"
 }
 run --version

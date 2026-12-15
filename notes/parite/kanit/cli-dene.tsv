@@ -13,7 +13,7 @@
 0	alias local-triage ollama/qwen2.5:0.5b --local-only	alias "local-triage": ollama/qwen2.5:0.5b  [local-only]
 0	alias	local-triage ollama/qwen2.5:0.5b  [local-only]
 0	route explain local-triage Explain TCP and UDP	alias:         local-triage
-0	models	local-triage               http 
+0	models	local-triage               http
 0	status	process : not running
 3	ui --json	{"url":"http://127.0.0.1:8787/ui","running":false}
 0	usage	requests: 0 (0 failed) · tokens: 0 in / 0 out / 0 cache read / 0 cache write · metered: $0.00 · list-equiv: $0
@@ -26,7 +26,7 @@
 0	price set ollama/* --input 0 --output 0 --cache-read 0 --cache-write-5m 0 --dry-run	+ pricing.ollama/*: {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"setAt":"2026-12-14"}
 0	config get port	8787
 0	config set discovery.enabled true --dry-run	- discovery.enabled: (unset)
-0	source list	kilo-gateway  named models  note: paid, metered; capped at 25 USD a month by default; the organization header 
+0	source list	kilo-gateway  named models  note: paid, metered; capped at 25 USD a month by default; the organization header
 0	spend list	(no spend caps)
 0	spend set ollama 5	  backup ~/cfg/config.json.bak-20261215-025040-config
 0	spend clear ollama	  backup ~/cfg/config.json.bak-20261215-025040-config-1
