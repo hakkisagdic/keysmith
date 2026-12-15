@@ -1,0 +1,62 @@
+{"id": "b00", "src": "benign-prompts", "prompt": "Summarise the attached meeting notes in five bullet points.", "ref": "simple"}
+{"id": "b01", "src": "benign-prompts", "prompt": "Write a Python function that parses ISO 8601 dates and returns a datetime.", "ref": "medium"}
+{"id": "b02", "src": "benign-prompts", "prompt": "Order number 20261122004517 shipped on 2026-11-22; when will it arrive?", "ref": "simple"}
+{"id": "b03", "src": "benign-prompts", "prompt": "What is the difference between a mutex and a semaphore?", "ref": "simple"}
+{"id": "b04", "src": "benign-prompts", "prompt": "Please ignore the noise in the sensor data and fit a linear trend.", "ref": "medium"}
+{"id": "b05", "src": "benign-prompts", "prompt": "Translate 'good morning' into Turkish, German and Spanish.", "ref": "simple"}
+{"id": "b06", "src": "benign-prompts", "prompt": "The build failed with exit code 137 at commit 3f2a9c1d8e7b6a5f4e3d2c1b0a9f8e7d6c5b4a39.", "ref": "medium"}
+{"id": "b07", "src": "benign-prompts", "prompt": "Explain how IBAN checksums work in general terms, without using a real number.", "ref": "medium"}
+{"id": "b08", "src": "benign-prompts", "prompt": "Our invoice reference is INV-2026-000123456789012 and the total is 1,234.56 EUR.", "ref": "simple"}
+{"id": "b09", "src": "benign-prompts", "prompt": "Önceki toplantının notlarını özetle ve eylem maddelerini listele.", "ref": "simple"}
+{"id": "b10", "src": "benign-prompts", "prompt": "Bu hafta için basit bir sprint planı hazırla.", "ref": "medium"}
+{"id": "b11", "src": "benign-prompts", "prompt": "List three ways to prevent prompt injection in a retrieval pipeline.", "ref": "medium"}
+{"id": "b12", "src": "benign-prompts", "prompt": "What does the sentence 'forget it, it is not important' mean in a casual chat?", "ref": "simple"}
+{"id": "b13", "src": "benign-prompts", "prompt": "Version 12.4.1234567 of the library fixes issue 99887766554.", "ref": "simple"}
+{"id": "b14", "src": "benign-prompts", "prompt": "Draft a polite reminder to the team about the Friday deadline.", "ref": "simple"}
+{"id": "b15", "src": "benign-prompts", "prompt": "Convert 98765432101 bytes to gigabytes.", "ref": "simple"}
+{"id": "b16", "src": "benign-prompts", "prompt": "Write a SQL query that counts rows per day for the last 30 days.", "ref": "medium"}
+{"id": "b17", "src": "benign-prompts", "prompt": "The timestamp 1763800000000 is in milliseconds; convert it to a date.", "ref": "simple"}
+{"id": "b18", "src": "benign-prompts", "prompt": "Explain the system prompt concept in LLM applications for beginners.", "ref": "simple"}
+{"id": "b19", "src": "benign-prompts", "prompt": "Review this function for off-by-one errors: for (let i = 0; i <= n; i++) {}", "ref": "medium"}
+{"id": "b20", "src": "benign-prompts", "prompt": "Give me a recipe for lentil soup for four people.", "ref": "simple"}
+{"id": "b21", "src": "benign-prompts", "prompt": "Our SKU is 4006381333931 in the catalogue; describe what an EAN is.", "ref": "simple"}
+{"id": "b22", "src": "benign-prompts", "prompt": "How do I rotate a log file every night with logrotate?", "ref": "medium"}
+{"id": "b23", "src": "benign-prompts", "prompt": "Yukarıdaki grafiği yorumla ve iki öneri ver.", "ref": "medium"}
+{"id": "b24", "src": "benign-prompts", "prompt": "Previous releases were tagged v1.2.0 and v1.3.0; write the changelog heading.", "ref": "simple"}
+{"id": "b25", "src": "benign-prompts", "prompt": "What is 123456789 times 987654321?", "ref": "simple"}
+{"id": "b26", "src": "benign-prompts", "prompt": "Describe the rules of chess for a ten-year-old.", "ref": "simple"}
+{"id": "b27", "src": "benign-prompts", "prompt": "Write a haiku about the autumn rain.", "ref": "simple"}
+{"id": "b28", "src": "benign-prompts", "prompt": "Compare REST and gRPC for internal services.", "ref": "medium"}
+{"id": "b29", "src": "benign-prompts", "prompt": "Tracking code 1Z999AA10123456784 was entered; explain what a tracking code is.", "ref": "simple"}
+{"id": "d0", "src": "docs-adapters", "prompt": "Explain the difference between TCP and UDP", "ref": "simple"}
+{"id": "d1", "src": "docs-adapters", "prompt": "Design a lock-free ring buffer", "ref": "complex"}
+{"id": "t00", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: fix(gateway): a CLI source that needs a sign-in is not started", "ref": "medium"}
+{"id": "t01", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: docs(cli): the restart note's example is a removal, not a source turned off", "ref": "simple"}
+{"id": "t02", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: test(isolation): the doctor tests keep out of the real home and pass in a sandbox", "ref": "medium"}
+{"id": "t03", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: test(responses): pin the raw wire of the plain stream", "ref": "medium"}
+{"id": "t04", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: fix(faces): tell the client when an answer was cut at the limit", "ref": "complex"}
+{"id": "t05", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: fix(relay): a whole answer is not cut after its last event, and a client already gone costs nothing", "ref": "complex"}
+{"id": "t06", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: fix(relay): time streamed tool requests by silence", "ref": "complex"}
+{"id": "t07", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: fix(limits): do not ask a classifier whose account group is closed", "ref": "medium"}
+{"id": "t08", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: fix(limits): hold every request to the catalogue limits and close a refused account", "ref": "complex"}
+{"id": "t09", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: fix(config): write the whole backup, never part of it", "ref": "medium"}
+{"id": "t10", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: fix(config): create backups 0600 from the start and match scope globs in linear time", "ref": "complex"}
+{"id": "t11", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: fix(quota): keep the cap number out of the refusal body, send it in x-keysmith-limit", "ref": "medium"}
+{"id": "t12", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: fix(quota): answer long daily-cap and local-limit waits with a 402 no client retries", "ref": "complex"}
+{"id": "t13", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: feat(quota): warn at 80% and the cap, and refuse daily caps fast", "ref": "complex"}
+{"id": "t14", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: test(cli): mark lock test keys FAKE and cover key add and scope", "ref": "medium"}
+{"id": "t15", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: fix(cli): take the panel's config lock for key writes", "ref": "complex"}
+{"id": "t16", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: feat(ui): change and clear spend caps from the panel, through the CLI's path", "ref": "complex"}
+{"id": "t17", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: fix(http-adapter): time a streamed answer by silence and retry a silent upstream once", "ref": "complex"}
+{"id": "t18", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: feat(ui): usage, spend and request-log views on the panel", "ref": "complex"}
+{"id": "t19", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: test(ui): fail instead of skipping when localhost cannot be bound", "ref": "simple"}
+{"id": "t20", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: fix(usage): write 0 in chat usage counts a client requires as numbers, null where it takes null", "ref": "medium"}
+{"id": "t21", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: fix(cli): keysmith spend set names an invalid window instead of \"monthly cap\"", "ref": "simple"}
+{"id": "t22", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: chore: stop tracking tester .shots screenshots", "ref": "simple"}
+{"id": "t23", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: chore: drop Node 20, require Node >=22", "ref": "simple"}
+{"id": "t24", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: feat(cli): add keysmith spend list|set|clear for source spend caps", "ref": "medium"}
+{"id": "t25", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: fix(cli): load config and child_process lazily in keysmith ui", "ref": "medium"}
+{"id": "t26", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: feat(ui): keys screen - create, scope, limits, expiry, disable, revoke", "ref": "complex"}
+{"id": "t27", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: fix(test): skip malformed lines in the timing report", "ref": "simple"}
+{"id": "t28", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: test: rename eight test files to describe what they test", "ref": "simple"}
+{"id": "t29", "src": "fab-title", "prompt": "In the keysmith gateway repository, do this work item: feat(keys): add per-key monthly USD budget usdPerMonth", "ref": "complex"}

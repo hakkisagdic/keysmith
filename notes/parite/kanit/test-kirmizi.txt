@@ -1,0 +1,5 @@
+not ok 22 - opencode adapter: the tool-less agent and opencode.json are in its workspace, it runs in an empty per-request scratch directory, and no --auto reaches it
+not ok 7 - the MCP bridge: a follow-up that names previous_response_id is refused before it reaches a session — the waiting one is neither answered nor evicted
+not ok 11 - the MCP bridge through /v1/responses (opencode, streamed): a step's two calls are two function_call items of one response, and both outputs go back in the next
+not ok 12 - the MCP bridge through /v1/responses (opencode): two calls of one answer sent back each followed by its output still continue the session
+not ok 13 - the MCP bridge through /v1/responses (opencode, streamed): two calls of one answer sent back each followed by its output still continue the session
