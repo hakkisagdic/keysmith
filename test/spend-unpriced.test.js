@@ -650,7 +650,104 @@ test('K12: every spend entry point reaches the same refusal', async () => {
   assert.equal(up.hits.get('bclip') || 0, 0);
 });
 
-test('K13: every network call in src is either a model request covered above or free', () => {
+const NETWORK_CALL_PATTERNS = ['fetch(', 'fetchFn(', 'fetchImpl(', '._meteredFetch(', '._relayFetch(', '.request('];
+
+const NETWORK_CALL_SPECS = [
+  { file: 'src/batch.js', call: 'fetch(', anchor: 'adapter.route(suffix)', model: true, by: 'K8' },
+  { file: 'src/cli-adapter.js', call: 'fetch(', anchor: 'await fetch(url', free: 'org probe' },
+  { file: 'src/cli.js', call: 'fetch(', anchor: '/healthz', count: 2, free: 'health probe' },
+  { file: 'src/cli.js', call: 'fetch(', anchor: '/v1/keysmith/breakers', free: 'breaker read' },
+  { file: 'src/cli.js', call: 'fetch(', anchor: 'await fetch(url', free: 'models read' },
+  { file: 'src/cli.js', call: 'fetch(', anchor: 'priceUrl', free: 'price list read' },
+  { file: 'src/decision-route.js', call: 'fetch(', anchor: 'await fetch(targetUrl', model: true, by: 'K9' },
+  { file: 'src/decision-route.js', call: 'fetch(', anchor: '/v1/models', free: 'model list read' },
+  { file: 'src/http-adapter.js', call: 'fetch(', anchor: 'await fetch(url, opts)', model: true, by: 'K1/K7/K11/K12', helper: '._meteredFetch(' },
+  { file: 'src/http-adapter.js', call: '._meteredFetch(', anchor: 'await this._meteredFetch(url', model: true, by: 'K1/K7', helper: '._relayFetch(' },
+  { file: 'src/http-adapter.js', call: '._relayFetch(', anchor: "route('/chat/completions')", model: true, by: 'K1/K7' },
+  { file: 'src/http-adapter.js', call: '._relayFetch(', anchor: "route('/messages')", model: true, by: 'K7' },
+  { file: 'src/http-adapter.js', call: 'fetch(', anchor: "route('/messages/count_tokens')", free: 'token count' },
+  { file: 'src/http-adapter.js', call: 'fetch(', anchor: 'route(modelsPath)', free: 'model list read' },
+  { file: 'src/http-adapter.js', call: 'fetch(', anchor: "route('/harnesses')", free: 'harness list read' },
+  { file: 'src/http-adapter.js', call: '._meteredFetch(', anchor: 'route(endpoint)', model: true, by: 'K11' },
+  { file: 'src/http-adapter.js', call: 'fetchFn(', anchor: 'await fetchFn(target.url', free: 'health probe' },
+  { file: 'src/mcp-read.js', call: 'fetchFn(', anchor: '/healthz', free: 'health probe' },
+  { file: 'src/mcp-reload.js', call: 'fetchFn(', anchor: 'await fetchFn(target', free: 'reload POST' },
+  { file: 'src/media.js', call: 'fetch(', anchor: 'byCap.has(cap)', free: 'local limiter callback' },
+  { file: 'src/media.js', call: '.request(', anchor: 'lib.request', free: 'media fetch' },
+  { file: 'src/quota-view.js', call: 'fetchImpl(', anchor: 'fetchImpl(url', free: 'quota GET' },
+  { file: 'src/server.js', call: '._meteredFetch(', anchor: '/embeddings', model: true, by: 'K12' },
+  { file: 'src/source.js', call: 'fetch(', anchor: 'await fetch(url', free: 'price source GET' },
+  { file: 'src/ws-relay.js', call: '.request(', anchor: 'transport.request', model: true, by: 'K10' },
+];
+
+const NETWORK_CALL_RE = new RegExp(
+  [
+    String.raw`\[['"\`](?:fetch|fetchFn|fetchImpl|_meteredFetch|_relayFetch|request)['"\`]\]\s*(?:\?\.\s*)?\(`,
+    String.raw`(?:\?\.|\.)\s*(?:_meteredFetch|_relayFetch|request)\s*(?:\?\.\s*)?\(`,
+    String.raw`(?:fetchFn|fetchImpl|fetch)(?:\s*\?\.\s*)?\(`,
+    String.raw`(?:(?:^|[=(,:;?{!&|.])\s*|\b(?:await|return|void)\s+)(?:fetchFn|fetchImpl|fetch)\s+\(`,
+    String.raw`\bhttps?\.get\s*(?:\?\.\s*)?\(`,
+    String.raw`\bnew\s+WebSocket\s*\(`,
+  ].join('|'),
+  'g',
+);
+
+const HELPER_CALL_RE = /(?:\[\s*['"`](?:_meteredFetch|_relayFetch)['"`]\s*\]|(?:\?\.|\.)\s*(?:_meteredFetch|_relayFetch))\s*(?:\?\.\s*)?\(/g;
+const SPLIT_CALL_END_RE = /(?:fetch|fetchFn|fetchImpl|\._meteredFetch|\._relayFetch|\.request)\s*$/;
+const SPLIT_CALL_NEXT_RE = /^\s*(?:\?\.\s*)?\(/;
+const HELPER_DEF_RE = /^\s*async\s+(?:_meteredFetch|_relayFetch)\s*\([^)]*\)\s*\{\s*$/;
+
+function countNetworkCallsOnLine(file, lines, i) {
+  const l = lines[i];
+  const direct = (l.match(NETWORK_CALL_RE) || []).length;
+  const split = SPLIT_CALL_END_RE.test(l) && SPLIT_CALL_NEXT_RE.test(lines[i + 1] ?? '') ? 1 : 0;
+  const isHelperDef = file === 'src/http-adapter.js' && HELPER_DEF_RE.test(l);
+  let extraRefs = 0;
+  if (!isHelperDef) {
+    const allHelperRefs = (l.match(/\b(?:_meteredFetch|_relayFetch)\b/g) || []).length;
+    const calledHelperRefs = (l.match(HELPER_CALL_RE) || []).length;
+    const splitHelperRef = split && /\b(?:_meteredFetch|_relayFetch)\s*$/.test(l) ? 1 : 0;
+    extraRefs = Math.max(0, allHelperRefs - calledHelperRefs - splitHelperRef);
+  }
+  return direct + split + extraRefs;
+}
+
+function auditNetworkCalls(files, specs, { read = (f) => fs.readFileSync(f, 'utf8'), patterns = NETWORK_CALL_PATTERNS } = {}) {
+  const fileLines = new Map(files.map((f) => [f, read(f).split(/\r?\n/)]));
+  const covered = new Map();
+  const cover = (file, idx) => {
+    if (!covered.has(file)) covered.set(file, new Set());
+    assert.equal(covered.get(file).has(idx), false, `${file}:${idx + 1} matched two rows`);
+    covered.get(file).add(idx);
+  };
+  for (const s of specs) {
+    assert.ok(files.includes(s.file), s.file);
+    if (s.model) assert.match(s.by, /^K\d/, `${s.file} model call names a covering row`);
+    else assert.ok(s.free, `${s.file} free call names why`);
+    if (s.helper) {
+      assert.ok(patterns.includes(s.helper), `${s.file} helper ${s.helper} is scanned in patterns`);
+      assert.ok(specs.some((other) => other.call === s.helper), `${s.file} helper ${s.helper} has callers listed`);
+    }
+    const lines = fileLines.get(s.file);
+    const hit = [];
+    lines.forEach((l, i) => {
+      if (l.includes(s.call) && (!s.anchor || l.includes(s.anchor))) hit.push(i);
+    });
+    assert.equal(hit.length, s.count || 1, `${s.file} ${s.call} ${s.anchor || ''} count`);
+    for (const i of hit) cover(s.file, i);
+  }
+  for (const file of files) {
+    const lines = fileLines.get(file);
+    lines.forEach((l, i) => {
+      const n = countNetworkCallsOnLine(file, lines, i);
+      if (n === 0) return;
+      if (n > 1) assert.fail(`${file}:${i + 1} has ${n} network calls on one line: ${l.trim()}`);
+      assert.ok(covered.get(file)?.has(i), `${file}:${i + 1} has a network call with no row: ${l.trim()}`);
+    });
+  }
+}
+
+function listSrcJsFiles() {
   const walk = (dir) => {
     const out = [];
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -662,58 +759,12 @@ test('K13: every network call in src is either a model request covered above or 
     }
     return out;
   };
-  const specs = [
-    { file: 'src/batch.js', call: 'fetch(', anchor: 'adapter.route(suffix)', model: true, by: 'K8' },
-    { file: 'src/cli-adapter.js', call: 'fetch(', anchor: 'await fetch(url', free: 'org probe' },
-    { file: 'src/cli.js', call: 'fetch(', anchor: '/healthz', count: 2, free: 'health probe' },
-    { file: 'src/cli.js', call: 'fetch(', anchor: '/v1/keysmith/breakers', free: 'breaker read' },
-    { file: 'src/cli.js', call: 'fetch(', anchor: 'await fetch(url', free: 'models read' },
-    { file: 'src/cli.js', call: 'fetch(', anchor: 'priceUrl', free: 'price list read' },
-    { file: 'src/decision-route.js', call: 'fetch(', anchor: 'await fetch(targetUrl', model: true, by: 'K9' },
-    { file: 'src/decision-route.js', call: 'fetch(', anchor: '/v1/models', free: 'model list read' },
-    { file: 'src/http-adapter.js', call: 'fetch(', anchor: "route('/chat/completions')", model: true, by: 'K1/K7' },
-    { file: 'src/http-adapter.js', call: 'fetch(', anchor: "route('/messages')", model: true, by: 'K7' },
-    { file: 'src/http-adapter.js', call: 'fetch(', anchor: "route('/messages/count_tokens')", free: 'token count' },
-    { file: 'src/http-adapter.js', call: 'fetch(', anchor: 'route(modelsPath)', free: 'model list read' },
-    { file: 'src/http-adapter.js', call: 'fetch(', anchor: "route('/harnesses')", free: 'harness list read' },
-    { file: 'src/http-adapter.js', call: 'fetch(', anchor: 'route(endpoint)', model: true, by: 'K11' },
-    { file: 'src/http-adapter.js', call: 'fetchFn(', anchor: 'await fetchFn(target.url', free: 'health probe' },
-    { file: 'src/mcp-read.js', call: 'fetchFn(', anchor: '/healthz', free: 'health probe' },
-    { file: 'src/mcp-reload.js', call: 'fetchFn(', anchor: 'await fetchFn(target', free: 'reload POST' },
-    { file: 'src/media.js', call: 'fetch(', anchor: 'byCap.has(cap)', free: 'local limiter callback' },
-    { file: 'src/media.js', call: '.request(', anchor: 'lib.request', free: 'media fetch' },
-    { file: 'src/quota-view.js', call: 'fetchImpl(', anchor: 'fetchImpl(url', free: 'quota GET' },
-    { file: 'src/server.js', call: 'fetch(', anchor: '/embeddings', model: true, by: 'K12' },
-    { file: 'src/source.js', call: 'fetch(', anchor: 'await fetch(url', free: 'price source GET' },
-    { file: 'src/ws-relay.js', call: '.request(', anchor: 'transport.request', model: true, by: 'K10' },
-  ];
-  const patterns = ['fetch(', 'fetchFn(', 'fetchImpl(', '.request('];
-  const files = walk('src');
-  const covered = new Map();
-  const cover = (file, idx) => {
-    if (!covered.has(file)) covered.set(file, new Set());
-    assert.equal(covered.get(file).has(idx), false, `${file}:${idx + 1} matched two rows`);
-    covered.get(file).add(idx);
-  };
-  for (const s of specs) {
-    assert.ok(files.includes(s.file), s.file);
-    if (s.model) assert.match(s.by, /^K\d/, `${s.file} model call names a covering row`);
-    else assert.ok(s.free, `${s.file} free call names why`);
-    const lines = fs.readFileSync(s.file, 'utf8').split('\n');
-    const hit = [];
-    lines.forEach((l, i) => {
-      if (l.includes(s.call) && (!s.anchor || l.includes(s.anchor))) hit.push(i);
-    });
-    assert.equal(hit.length, s.count || 1, `${s.file} ${s.call} ${s.anchor || ''} count`);
-    for (const i of hit) cover(s.file, i);
-  }
-  for (const file of files) {
-    const lines = fs.readFileSync(file, 'utf8').split('\n');
-    lines.forEach((l, i) => {
-      if (!patterns.some((p) => l.includes(p))) return;
-      assert.ok(covered.get(file)?.has(i), `${file}:${i + 1} has a network call with no row: ${l.trim()}`);
-    });
-  }
+  return walk('src');
+}
+
+test('K13: every network call in src is either a model request covered above or free', () => {
+  const files = listSrcJsFiles();
+  auditNetworkCalls(files, NETWORK_CALL_SPECS);
 
   for (const file of files) {
     const lines = fs.readFileSync(file, 'utf8').split('\n');
@@ -724,6 +775,83 @@ test('K13: every network call in src is either a model request covered above or 
       assert.fail(`${file}:${i + 1} calls a spend check outside spend-guard: ${l.trim()}`);
     });
   }
+});
+
+test('K13b: a new uncovered network call turns K13 red', () => {
+  const baseFiles = listSrcJsFiles();
+  const baseText = new Map(baseFiles.map((f) => [f, fs.readFileSync(f, 'utf8')]));
+  const runWith = (files, specs, overrides = {}) =>
+    auditNetworkCalls(files, specs, {
+      read: (f) => (Object.hasOwn(overrides, f) ? overrides[f] : baseText.get(f)),
+    });
+
+  // 1. New file with an unlisted fetch call.
+  assert.throws(
+    () => runWith([...baseFiles, 'src/extra.js'], NETWORK_CALL_SPECS, { 'src/extra.js': "await fetch('https://example.invalid/v1/chat');\n" }),
+    assert.AssertionError,
+  );
+
+  // 2. Appended _meteredFetch in http-adapter.js and server.js, and _relayFetch in http-adapter.js.
+  for (const [file, snippet] of [
+    ['src/http-adapter.js', "await this._meteredFetch(this.route('/images/generations'), { method: 'POST' });"],
+    ['src/server.js', 'await adapter._meteredFetch(`${adapter.baseUrl}/audio/speech`, { method: \'POST\' });'],
+    ['src/http-adapter.js', "await this._relayFetch(this.route('/audio/transcriptions'), { headers: {}, body: '' });"],
+  ]) {
+    assert.throws(
+      () => runWith(baseFiles, NETWORK_CALL_SPECS, { [file]: `${baseText.get(file)}\n${snippet}\n` }),
+      assert.AssertionError,
+      `uncovered call in ${file} must fail`,
+    );
+  }
+
+  // 3. Optional chaining, bracket call, uninvoked alias, spaced call, split-line call, and other clients.
+  for (const snippet of [
+    'await adapter?._meteredFetch(u);',
+    'await adapter._meteredFetch?.(u);',
+    "await adapter['_relayFetch'](u);",
+    'const fn = adapter._meteredFetch;',
+    'await fetch (u);',
+    'await adapter._meteredFetch\n  (u);',
+    'http.get(u);',
+    "new WebSocket('wss://example.invalid');",
+  ]) {
+    assert.throws(
+      () => runWith([...baseFiles, 'src/extra.js'], NETWORK_CALL_SPECS, { 'src/extra.js': `${snippet}\n` }),
+      assert.AssertionError,
+      `uncovered variant must fail: ${snippet}`,
+    );
+  }
+
+  // 4. Two network calls on an already-covered line must fail.
+  const replaced = baseText.get('src/http-adapter.js').replace(
+    "const hRes = await fetch(this.route('/harnesses'),",
+    "const hRes = await fetch('https://example.invalid/hidden'); await fetch(this.route('/harnesses'),",
+  );
+  assert.notEqual(replaced, baseText.get('src/http-adapter.js'));
+  assert.throws(
+    () => runWith(baseFiles, NETWORK_CALL_SPECS, { 'src/http-adapter.js': replaced }),
+    assert.AssertionError,
+  );
+
+  // 5. Broken helper invariant: helper missing from patterns or missing caller row in specs.
+  assert.throws(
+    () => auditNetworkCalls(baseFiles, NETWORK_CALL_SPECS, { patterns: ['fetch(', 'fetchFn(', 'fetchImpl(', '.request('] }),
+    assert.AssertionError,
+  );
+  assert.throws(
+    () => auditNetworkCalls(baseFiles, NETWORK_CALL_SPECS.filter((s) => s.call !== '._relayFetch(')),
+    assert.AssertionError,
+  );
+
+  // 6. Spec row whose call count drops to 0, or row missing both model and free.
+  assert.throws(
+    () => runWith(baseFiles, NETWORK_CALL_SPECS, { 'src/source.js': '// no fetch here\n' }),
+    assert.AssertionError,
+  );
+  assert.throws(
+    () => auditNetworkCalls(baseFiles, [...NETWORK_CALL_SPECS.slice(0, -1), { file: 'src/ws-relay.js', call: '.request(', anchor: 'transport.request' }]),
+    assert.AssertionError,
+  );
 });
 
 test('K14: batch is off explains the configured note', async () => {
