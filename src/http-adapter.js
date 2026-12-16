@@ -4,7 +4,7 @@ import { redactSecrets } from './redact.js';
 import { checkMedia, hasMedia, upstreamMessages } from './media.js';
 import { checkMaxTools } from './tools/router.js';
 import { credentialAccount, hostOf } from './usage.js';
-import { catalogueLimitError, discoveredPath, readDiscovered } from './catalogue.js';
+import { accountClosedError, catalogueLimitError, discoveredPath, isAccountRefusal, readDiscovered } from './catalogue.js';
 import { dataDir } from './config.js';
 import { cachePlanScope, checkPromptCache, planCache } from './prompt-cache.js';
 import { getProfile, isLoopbackUrl, resolveHttpHealthTarget } from './profiles.js';
@@ -37,6 +37,73 @@ function intOption(id, name, value, { min = 1, fallback }) {
   const want = min === 0 ? '0 or a positive integer' : 'a positive integer';
   process.stderr.write(`keysmith: adapter "${id}": ${name} must be ${want} — got ${JSON.stringify(value)}, using ${fallback}\n`);
   return fallback;
+}
+
+/**
+ * The three limits of a streamed answer (FAB-4125): `budgetMs` until it begins, `idleMs` of
+ * silence once it did, and `maxMs` in all. `abort(err)` is called once, with an error naming the
+ * limit that fired. One clock for the translated answer (`chatStream`) and both verbatim relays.
+ */
+function createStreamClock({ budgetMs, idleMs, maxMs, abort }) {
+  const limitMs = { budget: budgetMs, idle: idleMs, max: maxMs };
+  let kind = null;
+  let began = false;
+  const timers = {};
+  const clear = () => {
+    for (const k of Object.keys(timers)) clearTimeout(timers[k]);
+  };
+  const arm = (k) => {
+    clearTimeout(timers[k]);
+    timers[k] = setTimeout(() => {
+      kind = k;
+      clear();
+      abort(clock.error());
+    }, limitMs[k]);
+    timers[k].unref?.();
+  };
+  const clock = {
+    /** The limit that fired (`budget`, `idle`, `max`), or null. */
+    get kind() {
+      return kind;
+    },
+    error: () => Object.assign(new Error(`timeout after ${limitMs[kind]}ms (${kind} limit)`), { name: 'TimeoutError', code: 'ETIMEDOUT', limit: kind }),
+    /** The answer began: from here on it is timed by its silence. */
+    begin() {
+      if (began || kind) return;
+      began = true;
+      clearTimeout(timers.budget);
+      arm('idle');
+    },
+    /** A sign of life; it counts for nothing before the answer began. */
+    note() {
+      if (began && !kind) arm('idle');
+    },
+    clear,
+  };
+  arm('budget');
+  arm('max');
+  return clock;
+}
+
+/**
+ * `res` with every chunk of its body shown to `onChunk` before it is passed on unchanged.
+ * `onDone` runs when the body ended by itself, `onEnd` on every end: done, broken or dropped.
+ */
+function watchBody(res, { onChunk, onDone = () => {}, onEnd = () => {} }) {
+  const body = res.body.pipeThrough(
+    new TransformStream({
+      transform(chunk, controller) {
+        onChunk(chunk);
+        controller.enqueue(chunk);
+      },
+      flush() {
+        onDone();
+        onEnd();
+      },
+      cancel: onEnd,
+    }),
+  );
+  return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
 }
 
 /**
@@ -522,6 +589,23 @@ export class HttpAdapter {
   }
 
   /**
+   * The one door every metered upstream request goes through: the catalogue admits it first (one
+   * admit per request, a retry included) and an upstream 429 starts that source's cooldown.
+   * Model listings and `/messages/count_tokens` are free and call `fetch` directly.
+   */
+  async _meteredFetch(url, opts, { cooldownNeedsLimits = false } = {}) {
+    if (this.limiter) {
+      const d = this.limiter.admit(this.id, { cooldownNeedsLimits });
+      if (!d.ok) throw d.accountClosed ? accountClosedError(this.id, { own: true }) : catalogueLimitError(this.id, d);
+    }
+    const res = await fetch(url, opts);
+    if (res.status === 429 && this.limiter) {
+      this.limiter.noteUpstream429(this.id, res.headers?.get?.('retry-after'), { onlyWithLimits: cooldownNeedsLimits });
+    }
+    return res;
+  }
+
+  /**
    * Verbatim relay — used when the client asked for `tools` (see server.tryPassthrough).
    *
    * With `thoughtSignatures` on, "verbatim" has one exception each way: on the way up, a
@@ -530,7 +614,7 @@ export class HttpAdapter {
    * `caller` names the gateway key the request came with (a hash of it, never the key): a
    * signature only ever goes back up on a request from the caller it came down to.
    */
-  async rawChat(body, { caller = '' } = {}) {
+  async rawChat(body, { caller = '', signal = null } = {}) {
     if (this.wire !== 'openai') {
       throw new LlmError(`adapter "${this.id}" cannot relay tool calls on the ${this.wire} wire`, { status: 400, provider: this.id });
     }
@@ -538,59 +622,86 @@ export class HttpAdapter {
     this.assertModelAllowed(body.model, upstream);
     const allowed = pickChatRelayFields(body);
     const outgoing = this.thoughtSignatures ? this.thoughtSignatures.attach(allowed, { caller }).body : allowed;
-    const res = await fetch(this.route('/chat/completions'), {
-      method: 'POST',
+    const res = await this._relayFetch(this.route('/chat/completions'), {
       headers: { 'content-type': 'application/json', ...this.authHeaders(), ...this.headers },
       // The client's own fields win over `modelParams`: a request that set its reasoning effort
       // meant it — in whichever spelling it chose (see withoutEffortIfSet).
       body: JSON.stringify({ ...withoutEffortIfSet(this.paramsFor(upstream), outgoing), ...outgoing, model: upstream }),
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
+    }, { signal, stream: body.stream === true });
     noteRateLimits(this.id, upstream, res.headers, { status: res.status });
     if (!this.thoughtSignatures || !res.ok || !res.body) return res;
     const seen = this.thoughtSignatures.observe(res.headers.get('content-type'), { caller, messages: outgoing.messages });
-    const tapped = res.body.pipeThrough(
-      new TransformStream({
-        transform(chunk, controller) {
-          // Read first, pass on second: the signature is stored before the client holds the
-          // chunk, so its next request cannot outrun it.
-          try {
-            seen.push(chunk);
-          } catch {}
-          controller.enqueue(chunk);
-        },
-        flush() {
-          try {
-            seen.end();
-          } catch {}
-        },
-      }),
-    );
-    return new Response(tapped, { status: res.status, statusText: res.statusText, headers: res.headers });
+    return watchBody(res, {
+      // Read first, pass on second: the signature is stored before the client holds the
+      // chunk, so its next request cannot outrun it.
+      onChunk(chunk) {
+        try {
+          seen.push(chunk);
+        } catch {}
+      },
+      onDone() {
+        try {
+          seen.end();
+        } catch {}
+      },
+    });
   }
 
   /**
-   * Shared header and timeout/abort setup for Anthropic wire verbatim relays (`/messages`,
-   * `/messages/count_tokens`): sets `anthropic-version`, filters `anthropic-beta` (dropping OAuth
-   * tokens), and wires the adapter timeout alongside the caller's abort signal.
+   * The request of a verbatim relay, on the adapter's limits and the caller's abort signal,
+   * whichever comes first. Streamed, its answer is timed by silence like a translated one
+   * (FAB-4125), and every byte is a sign of life: thinking, a comment, a keepalive. Anything else
+   * has `timeoutMs` for the whole answer. The limits hold for the body too, a refusal's included.
    */
-  _anthropicRelayOpts(beta = null, signal = null) {
+  async _relayFetch(url, { headers, body }, { signal = null, stream = false } = {}) {
+    const { signal: reqSignal, clock, clear } = this._relayLimits(signal, stream);
+    let res;
+    try {
+      res = await this._meteredFetch(url, { method: 'POST', headers, body, signal: reqSignal }, { cooldownNeedsLimits: true });
+    } catch (e) {
+      clear();
+      throw e;
+    }
+    if (!res.body) clear();
+    if (!res.body || !clock) return res;
+    return watchBody(res, {
+      onChunk() {
+        clock.begin();
+        clock.note();
+      },
+      onEnd: clear,
+    });
+  }
+
+  /** The abort signal of one relayed request, with the timers behind it. */
+  _relayLimits(signal, stream = false) {
+    const ctrl = new AbortController();
+    const abort = (reason) => ctrl.abort(reason);
+    let clock = null;
+    let timer = null;
+    if (stream) {
+      clock = createStreamClock({ budgetMs: this.timeoutMs, idleMs: this.streamIdleMs, maxMs: this.streamMaxMs, abort });
+    } else {
+      timer = setTimeout(() => abort(Object.assign(new Error(`timeout after ${this.timeoutMs}ms`), { name: 'TimeoutError', code: 'ETIMEDOUT' })), this.timeoutMs);
+      timer.unref?.();
+    }
+    if (signal?.aborted) abort(signal.reason);
+    else signal?.addEventListener('abort', () => abort(signal.reason), { once: true });
+    return { signal: ctrl.signal, clock, clear: () => (clock ? clock.clear() : clearTimeout(timer)) };
+  }
+
+  /**
+   * The headers of the Anthropic wire verbatim relays (`/messages`, `/messages/count_tokens`):
+   * sets `anthropic-version` and filters `anthropic-beta` (dropping OAuth tokens).
+   */
+  _anthropicRelayHeaders(beta = null) {
     const headers = { 'content-type': 'application/json', ...this.authHeaders(), ...this.headers };
     const named = (h) => Object.keys(headers).find((k) => k.toLowerCase() === h);
     if (!named('anthropic-version')) headers['anthropic-version'] = '2023-06-01';
     const betas = anthropicBetas([named('anthropic-beta') ? headers[named('anthropic-beta')] : null, beta]);
     if (named('anthropic-beta')) delete headers[named('anthropic-beta')];
     if (betas) headers['anthropic-beta'] = betas;
-    // The adapter's budget (a typed timeout) or the client leaving, whichever comes first.
-    const ctrl = new AbortController();
-    const timer = setTimeout(
-      () => ctrl.abort(Object.assign(new Error(`timeout after ${this.timeoutMs}ms`), { name: 'TimeoutError', code: 'ETIMEDOUT' })),
-      this.timeoutMs,
-    );
-    timer.unref?.();
-    if (signal?.aborted) ctrl.abort(signal.reason);
-    else signal?.addEventListener('abort', () => ctrl.abort(signal.reason), { once: true });
-    return { headers, signal: ctrl.signal, clear: () => clearTimeout(timer) };
+    return headers;
   }
 
   /**
@@ -609,14 +720,11 @@ export class HttpAdapter {
     const upstream = this.upstreamModel(body.model);
     this.assertModelAllowed(body.model, upstream);
     const allowed = pickMessagesRelayFields(body);
-    const { headers, signal: reqSignal } = this._anthropicRelayOpts(beta, signal);
-    const res = await fetch(this.route('/messages'), {
-      method: 'POST',
-      headers,
+    const res = await this._relayFetch(this.route('/messages'), {
+      headers: this._anthropicRelayHeaders(beta),
       // The client's own fields win over `modelParams`, as on the chat relay.
       body: JSON.stringify(this._cached({ ...this.paramsFor(upstream), ...allowed, model: upstream }, upstream)),
-      signal: reqSignal,
-    });
+    }, { signal, stream: body.stream === true });
     noteRateLimits(this.id, upstream, res.headers, { status: res.status });
     return res;
   }
@@ -632,7 +740,8 @@ export class HttpAdapter {
     const upstream = this.upstreamModel(body.model);
     this.assertModelAllowed(body.model, upstream);
     const allowed = pickCountTokensFields(body);
-    const { headers, signal: reqSignal, clear } = this._anthropicRelayOpts(beta, signal);
+    const headers = this._anthropicRelayHeaders(beta);
+    const { signal: reqSignal, clear } = this._relayLimits(signal);
     try {
       const res = await fetch(this.route('/messages/count_tokens'), {
         method: 'POST',
@@ -679,10 +788,6 @@ export class HttpAdapter {
     const effectiveModel = isTraycer ? traycerTarget.upstreamModelId : this.upstreamModel(model);
 
     this.assertModelAllowed(model, effectiveModel);
-    if (this.limiter) {
-      const d = this.limiter.admit(this.id);
-      if (!d.ok) throw catalogueLimitError(this.id, d);
-    }
 
     if (rendered && typeof rendered.prompt === 'string' && effectiveWire !== 'uhp') {
       messages = [
@@ -786,6 +891,7 @@ export class HttpAdapter {
     let clientAborted = false;
 
     const attempt = async function* () {
+      let upstreamAnswered = false;
       const controller = new AbortController();
       const onAbort = () => {
         clientAborted = true;
@@ -796,66 +902,30 @@ export class HttpAdapter {
 
       // Before the first upstream event the whole request is on `timeoutMs`; after it, a stream
       // is timed by the silence between events (`streamIdleMs`), with `streamMaxMs` its ceiling.
-      let stage = 'budget';
-      let timedOut = false;
-      let timedOutKind = null;
-      let budgetTimer = null;
-      let idleTimer = null;
-      let maxTimer = null;
-      const limitMs = { budget: budgetMs, idle: this.streamIdleMs, max: this.streamMaxMs };
-      const timeoutError = (kind) => Object.assign(
-        new Error(`timeout after ${limitMs[kind]}ms (${kind} limit)`),
-        { name: 'TimeoutError', code: 'ETIMEDOUT' },
-      );
-      const fire = (kind) => {
-        if (timedOut) return;
-        timedOut = true;
-        timedOutKind = kind;
-        clearTimers();
-        controller.abort(timeoutError(kind));
-      };
-      const armIdle = () => {
-        if (idleTimer) clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => fire('idle'), this.streamIdleMs);
-        idleTimer.unref?.();
-      };
-      const enterIdle = () => {
-        if (stage !== 'budget') return;
-        stage = 'idle';
-        if (budgetTimer) clearTimeout(budgetTimer);
-        budgetTimer = null;
-        armIdle();
-      };
-      const noteChunk = () => {
-        if (stage === 'idle') armIdle();
-      };
-      const clearTimers = () => {
-        if (budgetTimer) clearTimeout(budgetTimer);
-        if (idleTimer) clearTimeout(idleTimer);
-        if (maxTimer) clearTimeout(maxTimer);
-        budgetTimer = idleTimer = maxTimer = null;
-      };
+      const clock = createStreamClock({
+        budgetMs,
+        idleMs: this.streamIdleMs,
+        maxMs: this.streamMaxMs,
+        abort: (err) => controller.abort(err),
+      });
       const cleanup = () => {
-        clearTimers();
+        clock.clear();
         signal?.removeEventListener('abort', onAbort);
       };
       const timeoutFailure = () => {
-        const kind = timedOutKind;
-        const err = new LlmError(`${this.id}: ${timeoutError(kind).message}`, { status: 504, provider: this.id, retriable: true });
+        const kind = clock.kind;
+        const err = new LlmError(`${this.id}: ${clock.error().message}`, { status: 504, provider: this.id, retriable: true });
         // Silent means no event was handed to the caller, headers or not: that one is retried.
         if (kind === 'budget' && !delivered && !clientAborted) err.silentBudget = true;
+        // The provider had already answered (at least one body byte): the row counts.
+        if (upstreamAnswered) err.answered = true;
         return err;
       };
-
-      budgetTimer = setTimeout(() => fire('budget'), budgetMs);
-      budgetTimer.unref?.();
-      maxTimer = setTimeout(() => fire('max'), this.streamMaxMs);
-      maxTimer.unref?.();
 
       try {
         let res;
         try {
-          res = await fetch(this.route(endpoint), {
+          res = await this._meteredFetch(this.route(endpoint), {
             method: 'POST',
             headers: requestHeaders,
             body: requestBody,
@@ -863,7 +933,8 @@ export class HttpAdapter {
           });
         } catch (e) {
           cleanup();
-          if (timedOut) throw timeoutFailure();
+          if (e instanceof LlmError) throw e;
+          if (clock.kind) throw timeoutFailure();
           const timeout = /abort|timeout/i.test(e.message ?? '');
           throw new LlmError(`${this.id}: ${e.message}`, { status: timeout ? 504 : 502, provider: this.id, retriable: true });
         }
@@ -871,8 +942,7 @@ export class HttpAdapter {
         if (!res.ok) {
           const text = await res.text().catch(() => '');
           cleanup();
-          if (res.status === 429 && this.limiter) this.limiter.noteUpstream429(this.id, parseFloat(res.headers?.get?.('retry-after')));
-          throw upstreamError(this.id, res, text);
+          throw upstreamError(this.id, res, text, { catalogue: this.limiter?.catalogue });
         }
         // Reset the idle clock on every upstream chunk too, so a comment or a keepalive is
         // traffic, not silence (a chunk can carry no complete event).
@@ -881,7 +951,8 @@ export class HttpAdapter {
           ? res.body.pipeThrough(
               new TransformStream({
                 transform(chunk, out) {
-                  noteChunk();
+                  upstreamAnswered = true;
+                  clock.note();
                   out.enqueue(chunk);
                 },
               }),
@@ -898,18 +969,18 @@ export class HttpAdapter {
         for await (const evt of events) {
           if (firstEvent) {
             firstEvent = false;
+            upstreamAnswered = true;
             // The header's upstream id waits for the first event, so a silent attempt that is
             // going to be retried never passed one on.
             if (!upstreamId && isUhp && evt.type === 'session' && evt.id) upstreamId = evt.id;
-            enterIdle();
+            clock.begin();
             if (upstreamId) yield { type: 'upstream', upstreamId };
           } else if (!upstreamId && isUhp && evt.type === 'session' && evt.id) {
             upstreamId = evt.id;
             yield { type: 'upstream', upstreamId };
           }
           if (evt.type === 'usage' || evt.type === 'usage_unknown') sawUsage = true;
-          if (evt.type === 'usage' && this.limiter && evt.usage) this.limiter.noteTokens(this.id, (evt.usage.input || 0) + (evt.usage.output || 0));
-          if (stage === 'idle') armIdle();
+          clock.note();
           if (evt.type === 'reasoning' && !includeReasoning) continue;
           if (evt.type === 'done' && !this.streamUsage && !isUhp && !isAnthropic && !sawUsage) {
             sawUsage = true;
@@ -920,7 +991,9 @@ export class HttpAdapter {
       } catch (e) {
         // Our own limit ended the body read: a typed 504 that names which limit fired and its
         // milliseconds, never the raw abort reason a reader happens to see.
-        if (timedOut && !(e instanceof LlmError)) throw timeoutFailure();
+        if (clock.kind && !(e instanceof LlmError)) throw timeoutFailure();
+        // An answer that had begun is an answer, even when it broke: the row counts.
+        if (upstreamAnswered && e && typeof e === 'object' && !e.answered) e.answered = true;
         throw e;
       } finally {
         cleanup();
@@ -1200,7 +1273,7 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
         usageSent = true;
         yield uEvt;
       }
-      yield { type: 'done', finishReason: clientCalls.length ? 'tool_calls' : resp.status === 'incomplete' ? 'length' : 'stop' };
+      yield { type: 'done', finishReason: clientCalls.length ? 'tool_calls' : uhpFinish(resp) };
       return;
     } else if (type === 'response.failed' || type === 'error') {
       const errObj = d.response?.error || d.error;
@@ -1282,7 +1355,17 @@ function* eventsFromUhpResponse(resp, { expectTools = false, adapter = null } = 
   }
   const uEvt = extractUhpUsage(resp.usage, adapterId);
   if (uEvt) yield uEvt;
-  yield { type: 'done', finishReason: clientCalls.length ? 'tool_calls' : resp.status === 'incomplete' ? 'length' : 'stop' };
+  yield { type: 'done', finishReason: clientCalls.length ? 'tool_calls' : uhpFinish(resp) };
+}
+
+/**
+ * How a UHP response without calls ended, in the words of the `done` event: an incomplete one
+ * was cut by the provider's filter (`content_filter`) or at its output limit (`length`, every
+ * other reason, the default when none is given).
+ */
+function uhpFinish(resp) {
+  if (resp?.status !== 'incomplete') return 'stop';
+  return resp.incomplete_details?.reason === 'content_filter' ? 'content_filter' : 'length';
 }
 
 /**
@@ -1552,7 +1635,18 @@ async function* parseOpenaiStream(body, { reportsCost = false } = {}) {
   yield { type: 'done', finishReason };
 }
 
+/**
+ * An Anthropic stop_reason in the words of the `done` event: cut at the output limit (max_tokens,
+ * model_context_window_exceeded) is `length`, a refusal `content_filter`, anything else `stop`.
+ */
+function anthropicFinish(stopReason) {
+  if (stopReason === 'max_tokens' || stopReason === 'model_context_window_exceeded') return 'length';
+  if (stopReason === 'refusal') return 'content_filter';
+  return 'stop';
+}
+
 async function* parseAnthropicStream(body) {
+  let finishReason = 'stop';
   for await (const data of sseEvents(body)) {
     let d;
     try {
@@ -1582,6 +1676,7 @@ async function* parseAnthropicStream(body) {
         break;
       }
       case 'message_delta':
+        if (d.delta?.stop_reason) finishReason = anthropicFinish(d.delta.stop_reason);
         if (d.usage?.keysmith_usage === 'unknown') {
           yield {
             type: 'usage_unknown',
@@ -1608,20 +1703,20 @@ async function* parseAnthropicStream(body) {
           const cacheWrite = u.cache_creation_input_tokens || 0;
           yield { type: 'usage', usage: { input: (u.input_tokens || 0) + cacheRead + cacheWrite, output: u.output_tokens || 0, cacheRead, cacheWrite, ...(u.cache_creation?.ephemeral_1h_input_tokens ? { cacheWrite1h: u.cache_creation.ephemeral_1h_input_tokens } : {}) } };
         }
-        yield { type: 'done', finishReason: 'stop' };
+        yield { type: 'done', finishReason: anthropicFinish(d.stop_reason) };
         return;
       }
       case 'error':
         yield { type: 'error', message: redactSecrets(d.error?.message || 'anthropic stream error') };
         break;
       case 'message_stop':
-        yield { type: 'done', finishReason: 'stop' };
+        yield { type: 'done', finishReason };
         return;
       default:
         break;
     }
   }
-  yield { type: 'done', finishReason: 'stop' };
+  yield { type: 'done', finishReason };
 }
 
 /** Server-Sent Events -> the `data:` payload of each event (or a single JSON body when a stub answers without SSE). */
@@ -1682,7 +1777,7 @@ async function* iterate(body) {
  * provider directly. Anything else is a 502 from the gateway's point of view — except on
  * the tool-call relay (`keepStatus`), which answers with whatever status the provider did.
  */
-export function upstreamError(id, res, text, { keepStatus = false } = {}) {
+export function upstreamError(id, res, text, { keepStatus = false, catalogue = null } = {}) {
   const status = res.status;
   const kept = keepStatus || status === 401 || status === 403 || status === 429 || status === 503;
   const err = new LlmError(`${id} ${status}: ${describeErrorBody(text)}`, {
@@ -1691,6 +1786,19 @@ export function upstreamError(id, res, text, { keepStatus = false } = {}) {
     provider: id,
   });
   err.upstreamStatus = status; // the provider's own status: err.status is a 502 for most (see above)
+  err.accountRefusal = isAccountRefusal(status, text);
+  // A 402 account refusal from a grouped catalogue source is not a generic upstream failure:
+  // the described face keeps the provider's status and type, so the client sees the spent
+  // account, and no retry-after invites it to ask again. Relay sites already pass keepStatus;
+  // only the translated faces need this lookup.
+  const grouped = !kept && status === 402 && err.accountRefusal && Boolean(catalogue?.get?.()?.get?.(id)?.group);
+  if (grouped) {
+    err.status = 402;
+    err.type = 'quota_exceeded_error';
+    // The provider's wait still closes the group for as long as it said (the catalogue reads
+    // retryAfter), but the client must not be invited to ask again: no header on this answer.
+    err.noRetryAfter = true;
+  }
   const retryAfter = res.headers?.get?.('retry-after');
   if (retryAfter) err.retryAfter = retryAfter;
   const upstreamId = upstreamIdFromHeaders(res.headers);

@@ -76,6 +76,8 @@ that is the interesting part.
 | `GET /` | status page in a browser: post the key once through its form, a cookie opens it for an hour |
 | `GET /healthz` | keyless liveness probe for a supervisor |
 
+An answer the provider cut at its output limit or by its filter says so on every face: `finish_reason` `length` / `content_filter` on chat, `stop_reason` `max_tokens` / `refusal` on Messages, `status: "incomplete"` with `incomplete_details.reason` on Responses; its usage row carries `finishReason`, and the response cache never stores it.
+
 Everything under `/v1` needs `Authorization: Bearer <key>` or `x-api-key` (`?api_key=` is off by
 default; when enabled via `auth.allowQueryApiKey: true`, it is accepted only from direct loopback
 clients with no `cf-connecting-ip` or `x-forwarded-for` header). A key can carry a scope — the adapters, models
@@ -206,6 +208,9 @@ with no `models` declared) can't be checked without spawning it — that's what
 `keysmith doctor --probe-models` is for.
 
 Per-adapter knobs that shape a route: `priority` (orders the flat listing), `disabled`,
+`pauseFile` (the absolute or `~/…` path of a file whose presence stops that source's CLI from
+starting at all — the credit guard skips it and a request that names it gets a `403`
+`permission_error` with no retry-after; remove the file once its sign-in is renewed),
 `timeoutMs`, `maxConcurrent` (a semaphore, so five browser tabs cannot fork five agents),
 `stripSystemPrompt`, `maxPromptChars`, `headers`, `modelMap`, `modelParams`, `defaultModel`,
 `explicitOnly`, and `toolMode` (whether a CLI leg takes tool requests, see
@@ -244,7 +249,10 @@ labels an obvious prompt without asking, else it asks `classifier` for a one-wor
 (`simple|medium|complex`, under `classifierPrompt` when set; defaulting to `medium` on failure;
 the call is held to the classifier adapter's spend cap and gets its own usage row), tries the tier's
 candidates in order, and falls through on `429` / quota / timeout / `5xx` to the next candidate
-and the next tier up. Key scopes allowing `auto/*` are enforced against the concrete target at
+and the next tier up. A leg or classifier on a disabled adapter does not stop the config from loading
+(`keysmith disable` is always safe): the leg is passed by as an alias passes one (named in the usage
+row's `skippedLegs`), a disabled classifier labels the request `medium`, and a tier whose legs are all
+disabled is refused with the alias text `adapter "<id>" is disabled`. Key scopes allowing `auto/*` are enforced against the concrete target at
 routing time, every routed request logs `{virtual, label, chosen, fallbacks, reason, latency}`
 in `usage.jsonl`, `/v1/models` lists virtual models, and `keysmith route explain auto/text "<prompt>"`
 dry-runs the decision without calling the target. See [docs/adapters.md](docs/adapters.md#virtual-models-virtualmodels).
@@ -1570,11 +1578,14 @@ and the file is read again before the next one is decided, so the gateway and `k
 never both read the plan inside the ten minutes. `serve` reads the plan at start and keeps it
 fresh in the background, so no request — a failover leg least of all — waits for a reading;
 only the very first reading of a login nothing is known of is waited for (at most 10 s). A
-reading that does not exit in 30 s is stopped (SIGTERM, then SIGKILL) and counts as failed. The
-meter only climbs until the plan resets, so a reading at or over the threshold keeps the
-adapter held back when the readings after it fail (a timeout, a login prompt, a new wording) —
-until one succeeds or the plan resets; a failure with no reading of this period never holds
-anything back. Every failure is logged to the gateway's stderr, and doctor and `keysmith status`
+reading that stays silent for 30 s, or does not exit in 45 s, is stopped with the whole process
+tree it started (SIGTERM, then SIGKILL) and counts as failed; a request's run is stopped the same
+way when it times out or its client leaves. An adapter that runs kiro-cli with its own
+`KIRO_API_KEY` needs its own `HOME`: `/usage` still reports the plan of the login in the
+Keychain unless `HOME` points to that account. The meter only climbs until the plan resets, so
+a reading at or over the threshold keeps the adapter held back when the readings after it fail
+(a timeout, a login prompt, a new wording) — until one succeeds or the plan resets; a failure
+with no reading of this period never holds anything back. Every failure is logged to the gateway's stderr, and doctor and `keysmith status`
 show it (`the newest reading failed`). `doctor` shows each guarded adapter's state and the last
 reading, counts a held-back leg as not carrying tools, and warns of an alias where a guarded leg
 comes before a metered HTTP leg no `limits.spend` cap covers (from the threshold on, that leg
@@ -1602,8 +1613,26 @@ an unreadable or invalid one is logged once and ignored.
 }
 ```
 
-Only `reach.keysmith` (the adapter id), `limits` and `models[].tier` are read; unknown fields
-are ignored. Over a limit nothing is sent upstream. The adapter's refusal is a `429` with a
+Only `reach.keysmith` (the adapter id), `group`, `limits` and `models[].tier` are read; unknown
+fields are ignored. A `group` names sources that share one account: when one answers so no key
+can use it (`402`, `403`, or a `429` whose text says quota, billing, balance or credit), the whole
+group is passed by for the rest of that alias or `auto/*` walk, the refusing source included,
+until its `retry-after` (seconds or an HTTP date) or the next local midnight. A request that
+names the adapter itself is served as before while its source is open and keeps the provider's
+answer; once that refusal closed the source, a later request naming it is refused locally
+(`402` `quota_exceeded_error`, no `retry-after`) before anything is sent, while another source
+of the group is served as before. The refusal closes the group for later walks all the same,
+and an account refusal from the classifier call of an `auto/*` model closes it too: the
+request goes on as medium, past the closed legs. While the group is closed a classifier in it is
+not asked, and the request is labelled medium. When every leg is gone the client gets the
+`402` (`quota_exceeded_error`) with no `retry-after` that a spent day gets. Every upstream
+request that spends the source is admitted first, translated or relayed as-is: a
+`/v1/chat/completions` call that carries tools, a
+`/v1/messages` relay, `/v1/embeddings`, the classifier call of an `auto/*` model, and the same
+requests streamed or not. `count_tokens` and model listings are free. Over a limit nothing
+is sent upstream, and a token limit counts each answer's usage row once (its usage, or the same
+`(bytes in + bytes out) / 4` estimate the row gets when it has none), so tool answers and
+answers cut short spend it too. The adapter's refusal is a `429` with a
 `retry-after` of the time until the minute, local day or month window opens again, so an alias
 moves on to its next leg. What the client gets: a wait up to `limits.fastRefusalSeconds`
 (default 300 s, a per-minute limit) stays that `429`; a longer one (a day or month limit) is a
@@ -1612,8 +1641,10 @@ moves on to its next leg. What the client gets: a wait up to `limits.fastRefusal
 (a date before the time when the reset is more than a day away), and the cap's number in
 `x-keysmith-limit` (`5000 requests/day`, `429000 tokens/day`, `9000000 tokens/month`), never in the body. The same applies
 when every leg of an alias is refused. After
-an upstream `429` the adapter cools down for that response's `retry-after`, or 60 s without
-one, and requests in that time get a local `429`. Counters live in memory (the month's tokens
+an upstream `429` the translated path cools the adapter down for that response's `retry-after`,
+or 60 s without one; a relayed or embeddings `429` does so only when the source has limits, and a
+source without limits passes it through and is asked again. Requests inside a cooldown get a
+local `429`. Counters live in memory (the month's tokens
 are seeded from the usage file at start). A usage row gets `source` and `tier` when the
 catalogue knows the model; without a catalogue the rows are unchanged.
 
@@ -1717,8 +1748,8 @@ Fields people set often:
 ```bash
 keysmith set claude models '["sonnet","opus"]'   # what /v1/models lists for it
 keysmith set claude timeoutMs 600000             # a run may take ten minutes
-keysmith set evren streamIdleMs 60000            # HTTP stream silence timeout after first event (default: timeoutMs)
-keysmith set evren streamMaxMs 1800000           # HTTP stream hard cap even while active (default: 1800000)
+keysmith set evren streamIdleMs 60000            # HTTP stream: longest silence once the answer began, tool requests too (default: timeoutMs)
+keysmith set evren streamMaxMs 1800000           # HTTP stream: hard cap even while active (default: 1800000)
 keysmith set evren timeoutRetries 1              # retries on a silent HTTP upstream before first event (default: 1; 0 disables)
 keysmith set claude maxImages 5                  # images per request (20)
 keysmith set claude maxImageBytes 2097152        # the largest image, decoded (5 MB)

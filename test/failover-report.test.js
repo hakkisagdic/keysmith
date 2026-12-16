@@ -233,7 +233,7 @@ test('keysmith doctor and status: the tool carriage, the credit guard and the le
         .join('\n') + '\n',
       { mode: 0o600 },
     );
-    const env = { ...process.env, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', KEYSMITH_DATA: data, KEYSMITH_CONFIG: cfgPath };
+    const env = { ...process.env, HOME: dir, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', KEYSMITH_DATA: data, KEYSMITH_CONFIG: cfgPath };
     delete env.KEYSMITH_VERBOSE;
     const run = (cmd) => spawnSync(process.execPath, [CLI, cmd], { env, encoding: 'utf8', timeout: 60_000 });
     const usageRuns = () => (fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8').split('\n').filter((l) => l === 'chat --v2 --no-interactive --trust-tools= /usage').length : 0);

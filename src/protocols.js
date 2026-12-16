@@ -43,6 +43,30 @@ export function openaiChunk(id, model, created, delta, finish = null) {
   };
 }
 
+/**
+ * Why an answer was cut, from a `done` event's finishReason: `length` (the provider's output
+ * limit) or `content_filter` (its filter), the two every parser reports in these words. Null for
+ * a normal end: `stop`, a tool call, and any reason keysmith does not know.
+ */
+export function cutReason(finishReason) {
+  return finishReason === 'length' || finishReason === 'content_filter' ? finishReason : null;
+}
+
+/** A cut answer's stop_reason on the Messages face, and its incomplete_details.reason on Responses. */
+const MESSAGES_CUT = { length: 'max_tokens', content_filter: 'refusal' };
+const RESPONSES_CUT = { length: 'max_output_tokens', content_filter: 'content_filter' };
+
+/** The Messages stop_reason of an answer without tool calls. */
+export function messagesStopReason(finishReason) {
+  return MESSAGES_CUT[cutReason(finishReason)] || 'end_turn';
+}
+
+/** A Responses answer's incomplete_details for a cut answer, null for a finished one. */
+export function responsesIncomplete(finishReason) {
+  const cut = cutReason(finishReason);
+  return cut ? { reason: RESPONSES_CUT[cut] } : null;
+}
+
 export function openaiResult({ id, model, created, text, usage, finishReason = 'stop', reasoning = null }) {
   return {
     id,
@@ -183,14 +207,14 @@ export function anthropicStreamEvents({ id, model, text, usage }) {
   ];
 }
 
-export function anthropicResult({ id, model, text, usage }) {
+export function anthropicResult({ id, model, text, usage, finishReason = 'stop' }) {
   return {
     id: `msg_${id}`,
     type: 'message',
     role: 'assistant',
     model,
     content: [{ type: 'text', text }],
-    stop_reason: 'end_turn',
+    stop_reason: messagesStopReason(finishReason),
     stop_sequence: null,
     usage: anthropicUsage(usage),
   };
@@ -214,19 +238,27 @@ export function responsesMessages(body) {
   return out;
 }
 
-export function responsesResult({ id, model, text, usage, created }) {
+/**
+ * A Responses answer without tools. A cut one (`finishReason` length or content_filter) is
+ * `status: "incomplete"` with `incomplete_details.reason`, its message item incomplete too; a
+ * finished one is as it always was, with no incomplete_details field.
+ */
+export function responsesResult({ id, model, text, usage, created, finishReason = 'stop' }) {
+  const incomplete = responsesIncomplete(finishReason);
+  const status = incomplete ? 'incomplete' : 'completed';
   return {
     id: `resp_${id}`,
     object: 'response',
     created_at: created,
-    status: 'completed',
+    status,
+    ...(incomplete ? { incomplete_details: incomplete } : {}),
     model,
     output: [
       {
         id: `msg_${id}`,
         type: 'message',
         role: 'assistant',
-        status: 'completed',
+        status,
         content: [{ type: 'output_text', text, annotations: [] }],
       },
     ],

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getParser, toLines } from '../parsers.js';
 import { agentCleanEnv, keepTail, LlmError } from '../util.js';
-import { createExclusiveScratchDir, KEYSMITH_OPENCODE_ENV_ALLOWLIST, preflightOpencodePermissions, sanitizeOpencodeEnv, spawnCli, which } from '../cli-adapter.js';
+import { createExclusiveScratchDir, KEYSMITH_OPENCODE_ENV_ALLOWLIST, preflightOpencodePermissions, sanitizeOpencodeEnv, spawnCli, stopGroup, which } from '../cli-adapter.js';
 import { redactSecrets } from '../redact.js';
 
 /**
@@ -72,25 +72,12 @@ export async function spawnGroup(adapter, { argv, env, stdinText = null, parser,
     if (stderr.length > 64_000) stderr = keepTail(stderr, 32_000);
   });
   let stopped = null;
-  let exited = false;
-  const group = (sig) => {
-    if (!child.pid) return;
-    try {
-      process.kill(-child.pid, sig);
-    } catch {
-      try {
-        if (!exited) child.kill(sig);
-      } catch {}
-    }
-  };
   const done = new Promise((resolve) => {
     child.on('error', (e) => {
-      exited = true;
       cleanupCwd?.();
       resolve({ code: -1, stderr: redactSecrets(e.message), killed: !!stopped });
     });
     child.on('close', (code, signal) => {
-      exited = true;
       cleanupCwd?.();
       resolve({ code: code ?? -1, signal: signal || null, stderr: redactSecrets(stderr.trim()), killed: !!stopped });
     });
@@ -98,14 +85,9 @@ export async function spawnGroup(adapter, { argv, env, stdinText = null, parser,
   const stop = (why = 'stopped') => {
     if (!stopped) {
       stopped = why;
-      group('SIGTERM');
-      const t = setTimeout(() => group('SIGKILL'), killGraceMs);
-      t.unref?.();
-      done.then(() => {
-        // The leader is gone; whatever of its group is left (a shim) gets the same end now.
-        clearTimeout(t);
-        group('SIGKILL');
-      });
+      // SIGTERM to the group now, SIGKILL to it after `killGraceMs`; when the leader closes,
+      // stopGroup SIGKILLs whatever of the group is left (a shim) at once.
+      stopGroup(child, { killGraceMs });
     }
     return done;
   };

@@ -177,9 +177,8 @@ function checkLegReference(where, rawLeg, { cfg = {}, adapters = null, loadError
     if (effective.explicitOnly) {
       throw new Error(`${where}: adapter "${adapterId}" is marked explicitOnly and cannot be used in a virtual model`);
     }
-    if (effective.disabled) {
-      throw new Error(`${where}: adapter "${adapterId}" is disabled`);
-    }
+    // A disabled adapter loads: `keysmith disable` must never leave a config the gateway refuses.
+    // The leg is passed by at request time (Gateway.resolve), a classifier on it labels medium.
     const declared = declaredModelList(loaded, rawAdapter);
     if (declared && declared.length > 0 && !declared.includes(model)) {
       const stripPrefix = effective.stripModelPrefix;
@@ -851,6 +850,7 @@ export async function classifyPrompt({
           usage: call.usage,
           classifyMs: result.classifyMs,
           ms: Math.max(0, Date.now() - t0),
+          ...(result.refusal ? { refusal: result.refusal } : {}),
         });
       }
     } catch {}
@@ -946,6 +946,9 @@ export async function classifyPrompt({
       classifyMs,
       promptHash,
       settled,
+      ...(err?.accountRefusal
+        ? { refusal: { status: err.upstreamStatus ?? err.status, upstreamStatus: err.upstreamStatus, retryAfter: err.retryAfter } }
+        : {}),
     };
     return result;
   } finally {

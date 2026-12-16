@@ -505,7 +505,9 @@ async function cmdSet(flags) {
   if (imageOff) out(`  and image out of ${id}.media → ${JSON.stringify(next.media)}`);
   if (engineOff) out(`  and ${id}.toolMode ${engineOff} → off: a CLI marked unsafeTools takes no tool request (after unsafeTools false: keysmith set ${id} toolMode ${engineOff})`);
   if (unsafe) out(`! "${id}": ${unsafe}, with --allow-unsafe-tools. It can run commands and edit files on this machine${next.disabled ? ' once it is enabled' : ''}; it is still never an alias leg.`);
-  if (field === 'promptCache' || field === 'creditGuardThreshold') {
+  // `disabled true` is read from the file on the next request (server.js reloadDisabledAdapters);
+  // `disabled false` and `--unset` are not, so they still wait for a restart.
+  if (field === 'promptCache' || field === 'creditGuardThreshold' || (field === 'disabled' && !flags.unset && value === true)) {
     if (!(await signalRunningGateway())) noteLiveReload(`${id}.${field}`);
   } else {
     await noteRestart(`${id}.${field}`);
@@ -1574,10 +1576,10 @@ async function restartCommand(rec = readPid()) {
 }
 
 /**
- * Said after `add`, `remove`, `set` (fields other than `promptCache` and `creditGuardThreshold`),
+ * Said after `add`, `remove`, `set` (fields other than `promptCache`, `creditGuardThreshold` and `disabled true`),
  * `alias`, `price set` and `config set` (keys other than `structuredOutput.mode`) save the config
  * while a gateway runs: what they changed is not what it serves until it restarts — in the safe
- * direction too (`set warp disabled true`).
+ * direction too (`remove warp`).
  */
 async function noteRestart(what) {
   const rec = readPid();
@@ -1587,7 +1589,7 @@ async function noteRestart(what) {
 
 /**
  * Said after a live-reloaded config change (`auth.keys`, `promptCache`, `creditGuardThreshold`,
- * `structuredOutput`) when a gateway pidfile exists but SIGHUP was not delivered: the gateway
+ * `structuredOutput`, `disabled true`) when a gateway pidfile exists but SIGHUP was not delivered: the gateway
  * still reloads the file automatically on the next request without a restart.
  */
 function noteLiveReload(what) {

@@ -8,7 +8,7 @@ import path from 'node:path';
 import { expand } from './config.js';
 import { LlmError } from './util.js';
 import { utcMonth, nextMonthStartUtc } from './usage.js';
-import { dayOf, nextMidnight } from './quota.js';
+import { dayOf, nextMidnight, sourceTokens } from './quota.js';
 
 const DEFAULT_COOLDOWN_SEC = 60;
 const DEFAULT_PRICE_PATHS = { inputPricePath: 'pricing.prompt', outputPricePath: 'pricing.completion' };
@@ -33,6 +33,8 @@ function pick(o, keys) {
 
 const posInt = (v) => (Number.isFinite(v) && v > 0 ? Math.floor(v) : null);
 
+const hasLimits = (entry) => Boolean(entry && Object.values(entry.limits).some((v) => Number.isFinite(v) && v > 0));
+
 function normalise(doc) {
   const sources = new Map();
   if (!doc || typeof doc !== 'object' || doc.version !== 1 || !Array.isArray(doc.sources)) {
@@ -48,6 +50,7 @@ function normalise(doc) {
     }
     sources.set(id, {
       source: typeof s.id === 'string' ? s.id : id,
+      group: typeof s.group === 'string' && s.group ? s.group : null,
       limits: {
         requestsPerMinute: posInt(l.requestsPerMinute),
         requestsPerDay: posInt(l.requestsPerDay),
@@ -89,30 +92,53 @@ export function loadCatalogue(file, { log = (m) => console.warn(m) } = {}) {
   };
 }
 
+/**
+ * A `retry-after` as an absolute stamp: seconds from now, or the HTTP date the provider sent.
+ * A date in the past or a value that cannot be read is null (the caller's own default applies).
+ */
+function retryAfterUntil(value, t) {
+  if (value == null || value === '') return null;
+  const n = Number(value);
+  if (Number.isFinite(n) && n > 0) return t + Math.ceil(n * 1000);
+  const date = Date.parse(String(value));
+  return Number.isFinite(date) && date > t ? date : null;
+}
+
 export class CatalogueLimiter {
-  constructor({ catalogue, now = () => Date.now(), seedMonthTokens = () => 0, seedDayTokens = () => 0 } = {}) {
+  constructor({ catalogue, now = () => Date.now(), seedMonthTokens = () => 0, seedDayTokens = () => 0, log = () => {} } = {}) {
     this.catalogue = catalogue;
     this.now = now;
     this.seedMonthTokens = seedMonthTokens;
     this.seedDayTokens = seedDayTokens;
+    this.log = log;
     this.state = new Map();
   }
 
   _st(id) {
     let s = this.state.get(id);
     if (!s) {
-      s = { minute: [], day: null, dayCount: 0, tokenDay: null, dayTokens: 0, month: null, monthTokens: 0, cooldownUntil: 0 };
+      s = { minute: [], day: null, dayCount: 0, tokenDay: null, dayTokens: 0, month: null, monthTokens: 0, cooldownUntil: 0, accountClosedUntil: 0 };
       this.state.set(id, s);
     }
     return s;
   }
 
-  /** `{ ok: true }` or `{ ok: false, retryAfter, why }`. An admitted request is counted; a refused one is not. */
-  admit(adapterId) {
+  /**
+   * `{ ok: true }` or `{ ok: false, retryAfter, why }`. An admitted request is counted; a refused one is not.
+   * `cooldownNeedsLimits` keeps a source without catalogue limits from being held by an upstream 429
+   * (the language relay and embeddings): only a source that names a limit may be refused there.
+   */
+  admit(adapterId, { cooldownNeedsLimits = false } = {}) {
     const entry = this.catalogue.get().get(adapterId);
     const t = this.now();
     const s = this._st(adapterId);
-    if (s.cooldownUntil > t) {
+    // A source the provider refused the account of is closed for every path, its own too:
+    // the request is answered locally before anything goes upstream. A direct request to
+    // another source of the same group is served as today (only this source closed itself).
+    if (entry && s.accountClosedUntil > t) {
+      return { ok: false, retryAfter: Math.max(1, Math.ceil((s.accountClosedUntil - t) / 1000)), why: 'closed after the provider refused this source account', accountClosed: true };
+    }
+    if (s.cooldownUntil > t && !(cooldownNeedsLimits && !hasLimits(entry))) {
       return { ok: false, retryAfter: Math.max(1, Math.ceil((s.cooldownUntil - t) / 1000)), why: 'cooling down after the upstream refused' }; // no "429" in the text: opencode retries on it
     }
     if (!entry) return { ok: true };
@@ -173,10 +199,42 @@ export class CatalogueLimiter {
     s.monthTokens += n;
   }
 
-  noteUpstream429(adapterId, retryAfterSec) {
-    const n = Number(retryAfterSec);
-    const sec = Number.isFinite(n) && n > 0 ? n : DEFAULT_COOLDOWN_SEC;
-    this._st(adapterId).cooldownUntil = this.now() + sec * 1000;
+  noteUpstream429(adapterId, retryAfterSec, { onlyWithLimits = false } = {}) {
+    if (onlyWithLimits && !hasLimits(this.catalogue.get().get(adapterId))) return;
+    this._st(adapterId).cooldownUntil = retryAfterUntil(retryAfterSec, this.now()) ?? this.now() + DEFAULT_COOLDOWN_SEC * 1000;
+  }
+
+  /**
+   * The provider refused the account itself (402/403, or a 429 that names quota/billing). Close the
+   * source's group until the retry-after, else until midnight. Returns the until stamp, or 0 when
+   * the source has no group (it is served as today). The log line carries source/status/until only.
+   */
+  noteAccountRefusal(adapterId, status, retryAfterSec) {
+    const entry = this.catalogue.get().get(adapterId);
+    if (!entry || !entry.group) return 0;
+    const t = this.now();
+    const until = retryAfterUntil(retryAfterSec, t) ?? nextMidnight(t);
+    const s = this._st(adapterId);
+    const wasOpen = s.accountClosedUntil <= t;
+    if (until > s.accountClosedUntil) s.accountClosedUntil = until;
+    if (wasOpen) {
+      try { this.log(`catalogue: source ${adapterId} closed after an account refusal (${Number(status) || 'unknown'}) until ${new Date(s.accountClosedUntil).toISOString()}`); } catch {}
+    }
+    return s.accountClosedUntil;
+  }
+
+  /** The open group refusal of `adapterId`'s group as a stamp, or 0 when the group is open. */
+  groupClosedUntil(adapterId) {
+    const entry = this.catalogue.get().get(adapterId);
+    if (!entry || !entry.group) return 0;
+    const t = this.now();
+    let until = 0;
+    for (const [id, e] of this.catalogue.get()) {
+      if (e.group !== entry.group) continue;
+      const s = this.state.get(id);
+      if (s && s.accountClosedUntil > until) until = s.accountClosedUntil;
+    }
+    return until > t ? until : 0;
   }
 
   /** `{ source, tier }` for a model the catalogue knows, else null. */
@@ -200,6 +258,46 @@ export function catalogueLimitError(adapterId, d) {
   // Kept a 429 here so an alias falls through to its next leg (isFallthroughError). Only the
   // answer the client finally gets turns a long wait into a refusal it does not retry (server.js).
   err.localLimit = { adapterId, why: d.why };
+  return err;
+}
+
+/**
+ * Count a finished row against its source's catalogue limits, by the one rule the server funnel and
+ * the classifier meter share: a refused (-limited) row counts nothing, an answered one always does.
+ * Returns the tokens counted (0 when the row does not count).
+ */
+export function noteSourceTokens(catalogue, row) {
+  if (!catalogue || !row || typeof row !== 'object') return 0;
+  let total = 0;
+  for (const [id, n] of sourceTokens(row)) {
+    if (!id || !(n > 0)) continue;
+    catalogue.noteTokens(id, n);
+    total += n;
+  }
+  return total;
+}
+
+/** 402/403 is the provider refusing the account; a 429 only when its text names quota/billing. */
+export function isAccountRefusal(status, bodyText) {
+  const s = Number(status);
+  if (s === 402 || s === 403) return true;
+  if (s === 429) return /quota|billing|balance|credit/i.test(String(bodyText || ''));
+  return false;
+}
+
+/**
+ * The client answer when a group has no leg left: the shape a spent day has today (402, no
+ * retry-after), never the provider's text. Also returned when a leg closed its group and the walk
+ * found nothing else.
+ */
+export function accountClosedError(adapterId, { own = false } = {}) {
+  const message = own
+    ? `${adapterId}: the provider refused this source's account; this source is closed`
+    : `${adapterId}: the provider refused this source's account; no other source of its group answers`;
+  const err = new LlmError(message, {
+    status: 402, type: 'quota_exceeded_error', provider: adapterId,
+  });
+  err.accountClosed = true;
   return err;
 }
 

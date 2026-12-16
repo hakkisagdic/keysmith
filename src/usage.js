@@ -6,7 +6,7 @@ import { dataDir } from './config.js';
 import { CLAUDE_PRICING, PRICE_SOURCE } from './prices.js';
 import { FILE_MODE, ensurePrivateDir, openPrivateLog } from './logfiles.js';
 import { fingerprint, redactSecrets } from './redact.js';
-import { capState, dayOf, nextMidnight, rowTokens, startOfDay } from './quota.js';
+import { capState, dayOf, nextMidnight, rowTokens, sourceTokens, startOfDay } from './quota.js';
 import { formatRateLimitLines } from './ratelimits.js';
 
 /**
@@ -2225,29 +2225,35 @@ export class UsageLog {
     return out;
   }
 
-  /** This UTC month's input+output tokens per adapter (rows without a known count add 0). */
+  /**
+   * This UTC month's tokens per source: every counted row split by the source of each leg
+   * (sourceTokens), the same rule the live funnel counts by, so a restart seeds the same
+   * numbers. Rows without a known count add their estimate.
+   */
   monthTokensByAdapter() {
     const now = this._nowDate();
     const month = utcMonth(now);
-    const stats = this.query({ by: ['adapter'], since: `${month}-01T00:00:00.000Z` });
+    const since = Date.parse(`${month}-01T00:00:00.000Z`);
     const out = {};
-    for (const r of stats.groups || []) {
-      const id = r.adapter ?? r.key;
-      if (typeof id !== 'string' || !id) continue;
-      out[id] = (out[id] || 0) + (Number(r.tokensIn) || 0) + (Number(r.tokensOut) || 0);
+    for (const row of this.rowsSince(since)) {
+      for (const [id, n] of sourceTokens(row)) {
+        if (!id || !(n > 0)) continue;
+        out[id] = (out[id] || 0) + n;
+      }
     }
     return out;
   }
 
-  /** Today's (local day) input+output tokens per adapter, as `monthTokensByAdapter` counts the month. */
+  /** Today's (local day) tokens per source, as `monthTokensByAdapter` counts the month. */
   dayTokensByAdapter() {
     const now = this._nowDate();
-    const since = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
+    const since = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
     const out = {};
-    for (const r of this.query({ by: ['adapter'], since }).groups || []) {
-      const id = r.adapter ?? r.key;
-      if (typeof id !== 'string' || !id) continue;
-      out[id] = (out[id] || 0) + (Number(r.tokensIn) || 0) + (Number(r.tokensOut) || 0);
+    for (const row of this.rowsSince(since)) {
+      for (const [id, n] of sourceTokens(row)) {
+        if (!id || !(n > 0)) continue;
+        out[id] = (out[id] || 0) + n;
+      }
     }
     return out;
   }

@@ -154,3 +154,17 @@ test('backupFile: a 0644 config gives a 0600 backup from the first moment', () =
   assert.equal(fs.readFileSync(dest, 'utf8'), '{"a":1}\n');
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test('backupFile: a backup whose write fails throws and leaves no part of a backup', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-bak-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'config.json');
+  fs.writeFileSync(file, '{"a":1}\n');
+  const write = t.mock.method(fs, 'writeFileSync', (fd) => {
+    fs.writeSync(fd, '{"a"');
+    throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+  });
+  assert.throws(() => backupFile(file, 'test'), { code: 'ENOSPC' });
+  assert.equal(write.mock.callCount(), 1);
+  assert.deepEqual(fs.readdirSync(dir), ['config.json']);
+});

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { expand } from './config.js';
-import { which } from './cli-adapter.js';
+import { adapterPaused, stopGroup, which } from './cli-adapter.js';
 import { redactSecrets } from './redact.js';
 import { LlmError, truncate } from './util.js';
 
@@ -50,15 +50,18 @@ export const CREDIT_GUARD_MAX_RETRY_AFTER_S = 300;
 /**
  * The argv of a reading, before the adapter's agent: headless, trusting no tool, on the v2 engine.
  * kiro-cli 2.x made the v3 agent (KAS) its default engine, which has no local `/usage` (it takes it for a
- * prompt and hangs past the stall timeout: "no output after 10 s (login prompt?)"), so from 4 Dec 2026 no
+ * prompt and hangs past the stall timeout ("no output after ... (login prompt?)"), so from 4 Dec 2026 no
  * reading succeeded, every Kiro figure went stale and the factory's idle-fill dispatcher skipped the Kiro
  * pool. `--v2` ("the pre-3.0 default") answers `/usage` locally, in about 7 s, with no model call.
  */
 export const KIRO_USAGE_ARGS = ['chat', '--v2', '--no-interactive', '--trust-tools=', '/usage'];
 const FIRST_WAIT_MS = 10_000;
-export const STALL_TIMEOUT_MS = 10_000;
-const RUN_TIMEOUT_MS = 30_000;
-// SIGTERM first, SIGKILL this long after (the adapter's own runs do the same, cli-adapter terminate()).
+// A reading's first output can take ~15 s on a loaded machine (a tool-less agent's start-up on
+// top of kiro-cli's own); 10 s stopped healthy readings. A stall is silent past this, and the
+// whole run is capped a little later — both stop the process tree (cli-adapter stopGroup).
+export const STALL_TIMEOUT_MS = 30_000;
+export const RUN_TIMEOUT_MS = 45_000;
+// SIGTERM first, SIGKILL this long after (the adapter's own runs do the same, cli-adapter stopGroup()).
 const KILL_AFTER_MS = 5_000;
 // A reading that names no reset date is taken as this period's for at most this long.
 const PERIOD_MS = 32 * 24 * 3_600_000;
@@ -229,7 +232,7 @@ export function runKiroUsage(
     const env = typeof adapter._childEnv === 'function' ? adapter._childEnv(cwd) : process.env;
     let child;
     try {
-      child = spawnImpl(binToSpawn, kiroUsageArgs(adapter), { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      child = spawnImpl(binToSpawn, kiroUsageArgs(adapter), { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     } catch (e) {
       return reject(e?.code === 'ENOENT' ? notFoundErr() : new Error(scrubGuardText(e?.message || String(e), adapter, lookedAt)));
     }
@@ -270,16 +273,7 @@ export function runKiroUsage(
           if (settled || timedOut || stalled) return;
           stalled = true;
           stallDiag = firstDiagnosticLine(stderr, stdout, adapter, lookedAt);
-          try {
-            child.kill('SIGTERM');
-          } catch {}
-          addTimer(
-            setTimeout(() => {
-              try {
-                child.kill('SIGKILL');
-              } catch {}
-            }, killAfterMs),
-          );
+          stopGroup(child, { killGraceMs: killAfterMs });
           addTimer(setTimeout(() => settle(reject, new Error(stallMsg())), killAfterMs + settleAfterMs));
         }, stallMs),
       );
@@ -296,17 +290,8 @@ export function runKiroUsage(
       setTimeout(() => {
         if (settled || stalled) return;
         timedOut = true;
-        try {
-          child.kill('SIGTERM');
-        } catch {}
+        stopGroup(child, { killGraceMs: killAfterMs });
       }, timeoutMs),
-    );
-    addTimer(
-      setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {}
-      }, timeoutMs + killAfterMs),
     );
     // A child that outlives SIGKILL (or a grandchild holding its pipes) never pins a reading.
     addTimer(setTimeout(() => settle(reject, new Error(`timed out after ${timeoutMs} ms, and kiro-cli did not exit when stopped`)), timeoutMs + killAfterMs + settleAfterMs));
@@ -391,6 +376,9 @@ export class CreditGuard {
    * process's or another's, by the state file — started inside it: the promise, or null.
    */
   refresh(adapter) {
+    // A paused source has no sign-in to read: no attempt, no state write, and (every keepFresh
+    // tick) no log line. The gateway still holds its requests back through _heldBack.
+    if (adapterPaused(adapter)) return null;
     const e = this._entry(adapter);
     if (e.inflight) return e.inflight;
     this._sync();

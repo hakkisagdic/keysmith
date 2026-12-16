@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { HttpAdapter, checkHttpAdapterPolicy } from './http-adapter.js';
-import { CliAdapter, which } from './cli-adapter.js';
+import { CliAdapter, adapterPaused, which } from './cli-adapter.js';
 import { HTTP_PROFILES, httpProfileFor, isLoopbackUrl } from './profiles.js';
 import { LlmError, routeError, truncate } from './util.js';
 import { aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, isLocalOnlyAlias, resolveSecret } from './config.js';
@@ -10,7 +10,7 @@ import { adapterReach, aliasDecision, globCanStartWith, requestDecision, scopeTe
 import { describeUnsupported, relaysVerbatim, toolEvents, toolPath, toolSkipReason } from './tools/router.js';
 import { addUsage } from './tools/emulate.js';
 import { McpBridge } from './bridge/index.js';
-import { CatalogueLimiter, catalogueSettings, loadCatalogue } from './catalogue.js';
+import { CatalogueLimiter, accountClosedError, catalogueSettings, loadCatalogue, noteSourceTokens } from './catalogue.js';
 import { CreditGuard, creditGuardError } from './credit-guard.js';
 import { QuotaHint, sourceVerdict } from './quota-view.js';
 import { CircuitBreakerRegistry, countsAsFailure, resolveBreakerConfig, retryAfterMs } from './circuit-breaker.js';
@@ -163,6 +163,7 @@ export class Gateway {
           now: this.now,
           seedMonthTokens: (id) => this.usage?.monthTokensByAdapter?.()?.[id] ?? 0,
           seedDayTokens: (id) => this.usage?.dayTokensByAdapter?.()?.[id] ?? 0,
+          log: this.log,
         })
       : null;
     this._virtualCache = new Map();
@@ -944,6 +945,7 @@ export class Gateway {
       });
       const out = [];
       const skipped = [];
+      const disabledLegs = [];
       let excluded = 0;
       let firstError = null;
       for (const cand of candidates) {
@@ -978,6 +980,8 @@ export class Gateway {
           firstError ??= err;
           if (candidates.length > 1) {
             this.log(`virtual model "${requested}" skipped a dead leg: ${err.message}`);
+            // The same reason text an alias gives in `route explain`; the usage row names it.
+            if (adapter?.disabled) disabledLegs.push({ target, reason: `adapter "${adapterId}" is disabled` });
             continue;
           }
           throw err;
@@ -998,6 +1002,7 @@ export class Gateway {
         throw firstError || new LlmError(`every candidate of "${requested}" has already refused this request`, { status: 502 });
       }
       out.skipped = skipped;
+      out.skippedLegs = disabledLegs;
       out.virtual = true;
       return out;
     }
@@ -1144,13 +1149,21 @@ export class Gateway {
       const classifierAllowed = !scope || this.checkVirtualTarget(vspec.classifierLeg.adapterId, vspec.classifierLeg.model, scope).ok;
       const clfAdapter = classifierAllowed ? this.adapters.get(vspec.classifierLeg.adapterId) || null : null;
       // A classifier under the Kiro credit guard is asked only while its plan is under the
-      // threshold, like any leg: held back, the request is labelled medium unasked.
+      // threshold, like any leg: held back, the request is labelled medium unasked. A paused
+      // classifier is not asked at all, for the same reason a paused leg is passed by.
       let unavailable = null;
-      if (clfAdapter?.creditGuard && this.creditGuard) {
+      if (clfAdapter && adapterPaused(clfAdapter)) {
+        unavailable = `classifier adapter "${clfAdapter.id}" is paused by its own pauseFile until its sign-in is renewed`;
+      }
+      if (!unavailable && clfAdapter?.creditGuard && this.creditGuard) {
         try {
           const v = await this.creditGuard.check(clfAdapter);
           if (!v.ok) unavailable = `classifier adapter "${clfAdapter.id}" is held back by the kiro credit guard — ${v.detail}`;
         } catch {}
+      }
+      // Nor is one whose account group is closed: the legs of that group are passed by too.
+      if (!unavailable && clfAdapter && this.catalogue?.groupClosedUntil(clfAdapter.id)) {
+        unavailable = `classifier adapter "${clfAdapter.id}" is closed after an account refusal`;
       }
       // The fast path: a rule labels an obvious prompt without asking the classifier.
       const rule = matchVirtualRule(vspec, { promptText, hasTools, hasMedia: messagesCarryMedia(messages) });
@@ -1194,6 +1207,7 @@ export class Gateway {
       baseReason,
       clf,
       skipped: chain.skipped || [],
+      skippedLegs: chain.skippedLegs || [],
       promptText,
     };
   }
@@ -1209,9 +1223,8 @@ export class Gateway {
     return {
       reserve: (est) => this.reserveSpend(adapter, leg.model, scope, est),
       record: (r) => {
-        if (!this.usage) return;
         const upstream = typeof adapter.upstreamModel === 'function' ? adapter.upstreamModel(leg.model) : leg.model;
-        this.usage.record({
+        const row = {
           ts: new Date(this.now()).toISOString(),
           purpose: 'classifier',
           virtual: vspec.name,
@@ -1230,7 +1243,14 @@ export class Gateway {
           ...(r.usage || r.status === 'limited' ? {} : { usageReason: 'the classifier reported no token counts' }),
           ...(r.error ? { error: String(r.error).slice(0, 300) } : {}),
           _leg: { upstreamModel: upstream, costBasis: adapter.costBasis || null },
-        });
+        };
+        // A classifier call counts toward its source's catalogue limits by the same rule as any
+        // other row (noteSourceTokens): a call refused before it answered counts nothing.
+        noteSourceTokens(this.catalogue, row);
+        // A classifier refused for its account closes the group through the same function the
+        // legs use, so the request walks past the closed accounts as medium.
+        if (r.refusal) this._noteAccountRefusal(adapter, { accountRefusal: true, ...r.refusal });
+        this.usage?.record(row);
       },
     };
   }
@@ -1413,6 +1433,7 @@ export class Gateway {
     let chain;
     let quotaSkips = [];
     let virtualState = null;
+    let disabledSkips = [];
     if (isVirtual) {
       const routed = await this.routeVirtual(model, {
         messages,
@@ -1423,6 +1444,7 @@ export class Gateway {
         hasTools: !!tools && tools.spec !== null,
       });
       chain = routed.chain;
+      disabledSkips = routed.skippedLegs;
       ({ chain, skips: quotaSkips } = await this._quotaPass(model, chain, true));
       const first = chain[0] || null;
       virtualState = {
@@ -1466,6 +1488,8 @@ export class Gateway {
       virtualState,
       onVirtual,
       localOnly: Boolean(chain.localOnly),
+      // An alias or virtual model walks a chain; a directly named source is served alone as today.
+      chainRoute: isVirtual || own(this.cfg?.aliases, model),
       requestedModel: model,
       // The legs passed by without being asked (`{ target, reason, detail }`: one that cannot
       // carry the request's tools, one the credit guard holds back), for the usage row.
@@ -1477,6 +1501,7 @@ export class Gateway {
         this._skipLeg(run, { target: s.target }, 'non_local', s.reason);
       }
     }
+    for (const s of disabledSkips) this._skipLeg(run, { target: s.target }, s.reason);
     for (const q of quotaSkips) this._skipLeg(run, q.leg, 'quota', q.reason);
     const args = { messages, maxTokens, maxCompletionTokens, maxOutputTokens, temperature, includeReasoning, signal, effort, harnessId, trace, structured: tools ? null : structured };
     try {
@@ -1540,6 +1565,13 @@ export class Gateway {
     const failed = [];
     for (const leg of chain) {
       const { adapter, model: upstreamModel } = leg;
+      // The account of this leg's group was refused during this walk (or an earlier one): an
+      // alias/virtual route passes by the rest of the group; a directly named source is served.
+      if (run.chainRoute && this.catalogue?.groupClosedUntil(adapter.id)) {
+        this._skipLeg(run, leg, 'account_closed', `${adapter.id} is closed after an account refusal`);
+        lastError = routeError(lastError, accountClosedError(adapter.id));
+        continue;
+      }
       const held = (await this._heldBack(leg, run)) || this._breakerOpen(leg, run, chain);
       if (held) {
         heldBack ||= held;
@@ -1613,10 +1645,14 @@ export class Gateway {
         if (run.virtualState) {
           recordVirtualFallback(run.virtualState, leg, err);
           run.onVirtual?.(snapshotVirtual(run.virtualState));
-          if (!isFallthroughError(err)) throw failed?.length ? withFailedLegs(err, failed) : err;
+          // A closed account group falls through like a local limit: the walk continues to other
+          // groups instead of ending on the provider's 403.
+          if (!isFallthroughError(err) && !(run.chainRoute && err.accountClosedGroup)) throw failed?.length ? withFailedLegs(err, failed) : err;
         }
         if (chain.length === 1) {
-          const finalErr = lastError ? routeError(lastError, err) : err;
+          const finalErr = run.chainRoute && err.accountClosedGroup
+            ? routeError(lastError, accountClosedError(adapter.id))
+            : lastError ? routeError(lastError, err) : err;
           if (run.localOnly && !args.signal?.aborted && !finalErr?.scopeDenied) {
             throw withLocalOnlyCause(
               localOnlyNoLegError(run.requestedModel, finalErr?.message || 'local leg failed', { cause: finalErr }),
@@ -1626,7 +1662,7 @@ export class Gateway {
           }
           throw failed?.length ? withFailedLegs(finalErr, failed) : finalErr;
         }
-        lastError = routeError(lastError, err);
+        lastError = run.chainRoute && err.accountClosedGroup ? routeError(lastError, accountClosedError(adapter.id)) : routeError(lastError, err);
       }
     }
     if (run.virtualState) {
@@ -1734,11 +1770,26 @@ export class Gateway {
   }
 
   /**
-   * The credit guard's word on a leg (src/credit-guard.js): null when it may be asked, else the
-   * 429 a request that names it alone gets — the leg is passed by, the reason recorded.
+   * A leg's own pause file, and then the credit guard's word on it: null when it may be asked,
+   * else the 403 (paused) or 429 (held back) a request that names it alone gets — the leg is
+   * passed by, the reason recorded.
    */
   async _heldBack(leg, run) {
-    if (!leg?.adapter?.creditGuard || !this.creditGuard) return null;
+    const adapter = leg?.adapter;
+    if (adapterPaused(adapter)) {
+      const err = pausedError(adapter);
+      err.leg = legMetaOf(adapter, leg.model);
+      const detail = 'paused by its own pauseFile until its sign-in is renewed';
+      this._skipLeg(run, leg, 'paused', detail);
+      // The path is for the operator's log, never for the client or the usage row.
+      this.log(`adapter "${adapter.id}" is paused (${adapter.pauseFile}); remove that file once its sign-in is renewed`);
+      if (run.virtualState) {
+        recordVirtualFallback(run.virtualState, leg, err);
+        run.onVirtual?.(snapshotVirtual(run.virtualState));
+      }
+      return err;
+    }
+    if (!adapter?.creditGuard || !this.creditGuard) return null;
     let verdict;
     try {
       verdict = await this.creditGuard.check(leg.adapter);
@@ -1964,6 +2015,19 @@ export class Gateway {
     }
   }
 
+  /**
+   * The provider refused the account itself: close the source's group (catalogue.noteAccountRefusal)
+   * and mark the error, so an alias/virtual walk can pass by the rest of that group. A source
+   * without a group is served as today; a directly named source keeps its own refusal either way.
+   */
+  _noteAccountRefusal(adapter, err) {
+    if (!this.catalogue || !adapter || !err?.accountRefusal) return false;
+    const until = this.catalogue.noteAccountRefusal(adapter.id, err.upstreamStatus ?? err.status, err.retryAfter);
+    if (!until) return false;
+    err.accountClosedGroup = true;
+    return true;
+  }
+
   /** A leg's failure as the LlmError the route keeps, logged; rethrown when it must end the route. */
   _legFailed({ adapter, model: upstreamModel }, e, state, signal, next) {
     // Wrapped, a failure keeps what a tool engine marked it with: which engine, and what it spent.
@@ -1980,8 +2044,10 @@ export class Gateway {
             ? 429
             : 502;
     const err = e instanceof LlmError ? e : Object.assign(new LlmError(e.message, { status: inferredStatus, provider: adapter.id }), engineMarks(e));
+    if (e?.answered && !err.answered) err.answered = true;
     err.leg = e?.leg || legMetaOf(adapter, upstreamModel);
     if (e?.upstreamId && !err.upstreamId) err.upstreamId = e.upstreamId;
+    this._noteAccountRefusal(adapter, err);
     this._breakerNote(adapter, err, signal, state);
     if (signal?.aborted) throw err;
     if (state.emitted) {
@@ -2030,6 +2096,14 @@ export class Gateway {
     const textAllowed = !!spec?.historyOnly || spec?.choice?.mode === 'none';
     for (let i = 0; i < chain.length; i++) {
       const leg = chain[i];
+      // The account of this leg's group was refused: an alias/virtual walk passes by the rest of
+      // the group, and an all-closed route answers as a spent day does (402, no retry-after).
+      if (run.chainRoute && this.catalogue?.groupClosedUntil(leg.adapter.id)) {
+        tried.add(i);
+        this._skipLeg(run, leg, 'account_closed', `${leg.adapter.id} is closed after an account refusal`);
+        lastError = routeError(lastError, accountClosedError(leg.adapter.id));
+        continue;
+      }
       if (spec?.historyOnly) {
         tried.add(i);
         if (leg.adapter.kind === 'http' && relaysVerbatim(leg.adapter, face) && relay) {
@@ -2055,8 +2129,9 @@ export class Gateway {
             err.leg = e?.leg || legMetaOf(leg.adapter, leg.model);
             if (e?.upstreamId && !err.upstreamId) err.upstreamId = e.upstreamId;
             this._breakerNote(leg.adapter, err, args.signal);
+            this._noteAccountRefusal(leg.adapter, err);
             if (args.signal?.aborted) throw err;
-            lastError = routeError(lastError, err);
+            lastError = run.chainRoute && err.accountClosedGroup ? routeError(lastError, accountClosedError(leg.adapter.id)) : routeError(lastError, err);
             refused.push({ target: leg.target, status: err.status });
             this.log(`passthrough via ${leg.adapter.id} failed: ${truncate(e.message, 300)}`);
           }
@@ -2123,7 +2198,7 @@ export class Gateway {
             Object.defineProperty(entry, 'error', { value: err, enumerable: false });
             failed.push(entry);
           }
-          lastError = routeError(lastError, err);
+          lastError = run.chainRoute && err.accountClosedGroup ? routeError(lastError, accountClosedError(leg.adapter.id)) : routeError(lastError, err);
           refused.push({ target: leg.target, status: err.status });
         }
         continue;
@@ -2175,12 +2250,13 @@ export class Gateway {
           err.leg = e?.leg || legMetaOf(leg.adapter, leg.model);
           if (e?.upstreamId && !err.upstreamId) err.upstreamId = e.upstreamId;
           this._breakerNote(leg.adapter, err, args.signal);
+          this._noteAccountRefusal(leg.adapter, err);
           if (args.signal?.aborted) throw err;
           if (run.virtualState) {
             recordVirtualFallback(run.virtualState, leg, err);
             run.onVirtual?.(snapshotVirtual(run.virtualState));
           }
-          lastError = routeError(lastError, err);
+          lastError = run.chainRoute && err.accountClosedGroup ? routeError(lastError, accountClosedError(leg.adapter.id)) : routeError(lastError, err);
           refused.push({ target: leg.target, status: err.status });
           this.log(`passthrough via ${leg.adapter.id} failed: ${truncate(e.message, 300)}`);
         }
@@ -2239,7 +2315,7 @@ export class Gateway {
           run.onVirtual?.(snapshotVirtual(run.virtualState));
         }
         if (err.toolMode) failed.push(failedLeg(leg, err));
-        lastError = routeError(lastError, err);
+        lastError = run.chainRoute && err.accountClosedGroup ? routeError(lastError, accountClosedError(leg.adapter.id)) : routeError(lastError, err);
         refused.push({ target: leg.target, status: err.status });
       }
     }
@@ -2308,7 +2384,7 @@ export class Gateway {
    * which engine answered (`toolMode`), why not the one picked first (`fallback`) and, for the MCP
    * bridge, which session answered and how it was reached (`bridge`). `relayed`:
    * an HTTP leg's answer went to the client verbatim (the face's relay wrote it), so there is
-   * nothing here to write.
+   * nothing here to write. `finishReason`: the `done` event's, how the answer ended.
    */
   async collect(opts) {
     let text = '';
@@ -2330,6 +2406,8 @@ export class Gateway {
     let virtual = null;
     let structured = null;
     let failedLegs = null;
+    // How the answer ended (the first `done`): a face tells its client when the provider cut it.
+    let finishReason = null;
     const skippedLegs = [];
     const onSkip = (x) => {
       skippedLegs.push(x);
@@ -2353,6 +2431,7 @@ export class Gateway {
       else if (evt.type === 'effort') effort = evt;
       else if (evt.type === 'session') sessionId = sessionId || evt.id;
       else if (evt.type === 'error') err = evt.message;
+      else if (evt.type === 'done') finishReason ??= evt.finishReason || null;
     }
     if (err && !text && !toolCalls.length) {
       const e = new LlmError(err, { status: 502, provider: leg?.adapter || null });
@@ -2362,7 +2441,7 @@ export class Gateway {
       if (virtual) e.virtualRoute = virtual;
       throw e;
     }
-    return { text, reasoning, usage, usageReason, effort, session: sessionId, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, leg, upstreamId, ...(structured ? { structured } : {}), ...(failedLegs?.length ? { failedLegs } : {}), ...(virtual ? { virtual } : {}), ...(skippedLegs.length ? { skippedLegs } : {}) };
+    return { text, reasoning, usage, usageReason, effort, session: sessionId, retries, cutAt, toolCalls, finishReason, toolMode, fallback, bridge, relayed, leg, upstreamId, ...(structured ? { structured } : {}), ...(failedLegs?.length ? { failedLegs } : {}), ...(virtual ? { virtual } : {}), ...(skippedLegs.length ? { skippedLegs } : {}) };
   }
 }
 
@@ -2492,6 +2571,20 @@ async function* withStructuredOutput(events, spec, adapterId) {
   yield { type: 'structured', healed: result.healed };
   yield { type: 'delta', text: result.text };
   for (const evt of doneEvents) yield evt;
+}
+
+/**
+ * The answer to a request that names a paused adapter alone: a 403, not a rate limit — no
+ * retry-after, because nothing is being spent and waiting does not renew a sign-in. The source
+ * is named; the pause file's path is not (the operator's log has it).
+ */
+function pausedError(adapter) {
+  return new LlmError(`adapter "${adapter.id}": this source is paused until its sign-in is renewed — its pauseFile stops its CLI from starting; remove that file once it is renewed`, {
+    status: 403,
+    type: 'permission_error',
+    provider: adapter.id,
+    retriable: false,
+  });
 }
 
 export function legMetaOf(adapter, upstreamModel = '') {
