@@ -664,7 +664,7 @@ test('redaction: write tools never leak fake secrets, key ref interiors, account
   const execInner = `/usr/bin/security find-generic-password -s ${kcSvc} -a ${kcAcct} -w`;
   const jsonFile = path.join(sb.root, 'creds-706.json');
   const jsonField = 'provider.secretToken706';
-  const cfAccountId = 'aabbccddeeff00112233445566778899';
+  const cfAccountId = 'abcd'.repeat(8);
   const wsContent = 'WS_WRITE_SLICE_SECRET_707_NEVER_LEAK';
 
   writeConfig(sb.configFile, {
