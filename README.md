@@ -1849,7 +1849,8 @@ When the gateway is not running, `keysmith ui` exits with code `3` and suggests 
 ## MCP server
 
 keysmith ships a local **stdio JSON-RPC 2.0** MCP server for inspecting and managing
-configured sources on **this Mac only** (no HTTP listener, no remote access):
+configured sources on **this Mac only** (no HTTP listener unless you turn on
+[MCP over HTTP](#mcp-over-http-remote-clients) below):
 
 ```bash
 keysmith mcp --register            # register "keysmith" in installed local MCP clients (--dry-run previews)
@@ -1890,11 +1891,61 @@ for adding the server by hand.
   file/json/dotenv paths included), `auth.keys[].key`, Cloudflare account id,
   `workspaceFiles` content, or request/response bodies — all responses and errors pass
   through `redact.js` and `src/mcp.js` scrubbing.
-- **Non-goals:** no web UI, no remote access, no key generation, no provider signup, no
+- **Non-goals:** no web UI, no remote access by default, no key generation, no provider signup, no
   new admin HTTP API, and no `aliases`, `virtualModels`, `tunnel`, or `auth.keys`
   management.
 
 Full tool schemas, registration targets, and redaction details: [docs/mcp.md](docs/mcp.md).
+
+### MCP over HTTP (remote clients)
+
+`keysmith serve` can also serve the same tools over MCP **Streamable HTTP** at `POST /mcp`
+(stateless, JSON responses; `GET` and `DELETE` answer 405). It is **off by default**: with
+the switch off `/mcp` is a 404.
+
+Turn it on with either of these (the environment variable wins when set, `0` forces off):
+
+```bash
+KEYSMITH_MCP_HTTP=1 keysmith serve           # e.g. as a container environment variable
+# or in config.json:  { "mcp": { "http": true } }
+```
+
+Auth is the same client keys as the API (`Authorization: Bearer <key>` or `x-api-key`), with
+`auth.keys` configured. `?api_key=` is never accepted on `/mcp`.
+
+| Key | Result |
+| --- | --- |
+| no key, wrong key, disabled or expired key | 401 |
+| valid key whose scope does not name `mcp` (a bare key never reaches it) | 403 |
+| key with `--allow mcp` | read tools only (`tools/list` shows just those); `keysmith_test` is excluded because it calls the provider and spends quota |
+| key with `--allow mcp --admin` | all read tools plus write and reload tools (still need `confirm: true`) |
+
+```bash
+keysmith key add remote-reader --allow mcp
+keysmith key add remote-admin  --allow mcp --admin
+```
+
+`keysmith_reload` and `keysmith_status` use launchd, so on Linux (a container) they return an error.
+
+`mcp` is a reserved scope name; do not name an adapter `mcp`. A key that should also call
+models lists them as usual: `--allow mcp,<adapter>`. Responses go through the same
+redaction as stdio, so key values and secret references are never returned. Optionally set
+`mcp.allowedOrigins` (a list) to refuse browser requests from other origins. Serve it only
+behind HTTPS (a tunnel or reverse proxy); keys travel in a header.
+
+Example client entry (Claude Code style `mcpServers`; the URL is a placeholder):
+
+```json
+{
+  "mcpServers": {
+    "keysmith": {
+      "type": "http",
+      "url": "https://keysmith.example.invalid/mcp",
+      "headers": { "Authorization": "Bearer <your client key>" }
+    }
+  }
+}
+```
 
 ## Development
 

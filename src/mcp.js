@@ -604,6 +604,8 @@ export function createMcpServer({
   serverInfo = SERVER_INFO,
   send = () => {},
   context = {},
+  // Remote callers: `toolAllowed(tool)` false hides the tool from tools/list and refuses its call.
+  toolAllowed = null,
 } = {}) {
   const startupContext = { ...readMcpEnvOverrides(process.env), ...context };
   let version = null;
@@ -660,7 +662,7 @@ export function createMcpServer({
         sendResult(msg.id, {});
         return;
       case 'tools/list':
-        sendResult(msg.id, { tools: registry.list() });
+        sendResult(msg.id, { tools: toolAllowed ? registry.list().filter((t) => toolAllowed(registry.get(t.name))) : registry.list() });
         return;
       case 'tools/call':
         await handleToolCall(msg.id, params);
@@ -679,6 +681,15 @@ export function createMcpServer({
     const tool = registry.get(name);
     if (!tool) {
       sendError(id, INVALID_PARAMS, `unknown tool: ${name}`);
+      return;
+    }
+    if (toolAllowed && !toolAllowed(tool)) {
+      const message = `Tool "${tool.name}" is not permitted for this key (an admin key is required).`;
+      sendResult(id, {
+        content: [{ type: 'text', text: message }],
+        structuredContent: { ok: false, error: 'forbidden', tool: tool.name, message },
+        isError: true,
+      });
       return;
     }
     const rawArgs = params.arguments === undefined || params.arguments === null ? {} : params.arguments;

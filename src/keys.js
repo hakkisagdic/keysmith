@@ -644,6 +644,16 @@ const hint = (wrote, near) => (near ? ` — did you mean ${near}? (a pattern is 
  * nothing out — the mistake a scope exists to prevent. Not a failure: a pattern may name an
  * adapter that is added later. A pattern that does not parse is not here; compileScope refuses it.
  */
+/** The reserved scope name that lets a key reach the remote MCP endpoint (`--allow mcp`). */
+export const MCP_SCOPE = 'mcp';
+
+/** Whether a compiled scope names `mcp` explicitly in its allow list and not in its deny list. */
+export function scopeAllowsMcp(scope) {
+  if (!scope || scope.invalid || !scope.allow) return false;
+  const named = (p) => p.kind === 'adapter' && p.id === MCP_SCOPE;
+  return scope.allow.some(named) && !scope.deny.some(named);
+}
+
 export function unnamedPatterns(cfg, patterns) {
   const adapters = Object.keys(cfg?.adapters || {});
   const aliases = Object.keys(cfg?.aliases || {});
@@ -657,6 +667,7 @@ export function unnamedPatterns(cfg, patterns) {
       continue;
     }
     if (p.kind === 'adapter') {
+      if (p.id === MCP_SCOPE) continue; // reserved: lets a key reach /mcp (scopeAllowsMcp)
       if (Object.hasOwn(cfg?.adapters || {}, p.id)) continue;
       if (virtuals.some((v) => v === p.id || v.startsWith(`${p.id}/`))) continue;
       if (Object.hasOwn(cfg?.aliases || {}, p.id)) problems.push(`"${p.id}" is an alias, not an adapter — alias:${p.id} names it`);
