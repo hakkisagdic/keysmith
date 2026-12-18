@@ -171,6 +171,20 @@ function isObj(v) {
   return v && typeof v === 'object' && !Array.isArray(v);
 }
 
+export function dataPolicyError(policy) {
+  if (policy === undefined) return null;
+  if (!isObj(policy)) return 'dataPolicy must be an object';
+  for (const field of Object.keys(policy)) {
+    if (field !== 'trainsOnData' && field !== 'retentionDays' && field !== 'region') {
+      return `dataPolicy: unknown field ${JSON.stringify(field)}`;
+    }
+  }
+  if (!Object.hasOwn(policy, 'trainsOnData') || typeof policy.trainsOnData !== 'boolean') return 'dataPolicy.trainsOnData must be a boolean';
+  if (!Object.hasOwn(policy, 'retentionDays') || !Number.isFinite(policy.retentionDays)) return 'dataPolicy.retentionDays must be a finite number';
+  if (!Object.hasOwn(policy, 'region') || typeof policy.region !== 'string') return 'dataPolicy.region must be a string';
+  return null;
+}
+
 export function configExists() {
   return fs.existsSync(configPath());
 }

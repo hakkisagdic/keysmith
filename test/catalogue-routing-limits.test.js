@@ -1,14 +1,17 @@
 /** Slice 2 acceptance checks (K2, K3, K5, K6) written from the request; stub upstream only. */
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
 import { HTTP_PROFILES } from '../src/profiles.js';
+import { nextMidnight } from '../src/quota.js';
 
 const KEY = 'sk-s2-' + 'q1w2e3r4t5y6u7i8o9p0';
 const GW = 'ks_s2gatewaykey_0123456789abcdef0123456789ab';
@@ -30,14 +33,15 @@ before(async () => {
 });
 after(() => { up.close(); delete process.env.KEYSMITH_DATA; fs.rmSync(dir, { recursive: true, force: true }); });
 
-async function boot(profile, extraCfg = {}, adapterExtra = {}) {
+async function boot(profile, extraCfg = {}, adapterExtra = {}, daily = {}) {
   hits = []; mode = 'ok';
-  const clock = { t: Date.parse('2026-11-16T10:00:00Z') };
+  const clock = daily.clock || { t: Date.parse('2026-11-16T10:00:00Z') };
   const cfg = { auth: { enabled: true, keys: [GW] }, adapters: { a: { ...structuredClone(HTTP_PROFILES[profile]), baseUrl: `http://127.0.0.1:${up.address().port}/v1`, apiKey: KEY, ...adapterExtra } }, ...extraCfg };
-  const file = path.join(dir, `u-${Math.random().toString(36).slice(2)}.jsonl`);
+  const file = daily.file || path.join(dir, `u-${Math.random().toString(36).slice(2)}.jsonl`);
   const usage = new UsageLog(file, { now: () => clock.t });
   const gw = new Gateway(cfg, { log: () => {}, usage, now: () => clock.t });
-  const srv = createServer(gw, cfg, { usage, log: () => {} });
+  const warnings = [];
+  const srv = createServer(gw, cfg, { usage, log: (line) => { if (line.startsWith('source ')) warnings.push(line); } });
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${srv.address().port}`;
   const post = async (model) => {
@@ -45,7 +49,7 @@ async function boot(profile, extraCfg = {}, adapterExtra = {}) {
     return { status: r.status, headers: r.headers, text: await r.text() };
   };
   const raw = () => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '');
-  return { clock, post, raw, close: () => new Promise((r) => srv.close(r)) };
+  return { clock, post, raw, warnings, close: () => new Promise((r) => srv.close(r)) };
 }
 const cat = (limits) => { const f = path.join(dir, `c-${Math.random().toString(36).slice(2)}.json`); fs.writeFileSync(f, JSON.stringify({ version: 1, sources: [{ id: 's', reach: { keysmith: 'a' }, limits, models: [{ id: 'm1', tier: 'free' }] }] })); return f; };
 
@@ -103,4 +107,78 @@ test('K6: freeOnly rejects a non-free id; accepts after the discovered file chan
     const r = await s.post('a/paid');
     assert.equal(r.status, 200, r.text);
   } finally { await s.close(); }
+});
+
+test('source request warnings persist across restart without restoring the admission count', async () => {
+  const data = fs.mkdtempSync(path.join(dir, 'daily-'));
+  const catalogue = cat({ requestsPerDay: 10, tokensPerDay: 120 });
+  const daily = { file: path.join(data, 'usage.jsonl'), clock: { t: new Date().setHours(12, 0, 0, 0) } };
+  const reset = new Date(nextMidnight(daily.clock.t)).toISOString();
+  const first = await boot('tokenrouter', { catalogue }, {}, daily);
+  try {
+    for (let i = 0; i < 8; i++) assert.equal((await first.post('a/m1')).status, 200);
+  } finally { await first.close(); }
+  assert.deepEqual(first.warnings, [`source "s" is at 80% of its daily cap: 8 of 10 requests used (resets ${reset})`]);
+
+  const restarted = await boot('tokenrouter', { catalogue }, {}, daily);
+  try {
+    for (let i = 0; i < 10; i++) assert.equal((await restarted.post('a/m1')).status, 200);
+    for (let i = 0; i < 2; i++) {
+      const r = await restarted.post('a/m1');
+      assert.equal(r.status, 402);
+      assert.equal(r.headers.get('x-keysmith-limit'), '10 requests/day');
+    }
+    assert.equal(hits.length, 10);
+  } finally { await restarted.close(); }
+  assert.deepEqual(restarted.warnings, [`source "s" is at its daily cap: 10 of 10 requests used (resets ${reset})`]);
+
+  const config = path.join(data, 'config.json');
+  const cli = fileURLToPath(new URL('../src/cli.js', import.meta.url));
+  fs.writeFileSync(config, JSON.stringify({ catalogue, auth: { enabled: false } }));
+  const usage = (...args) => execFileSync(process.execPath, [cli, 'usage', ...args], {
+    env: { ...process.env, KEYSMITH_DATA: data, KEYSMITH_CONFIG: config }, encoding: 'utf8',
+  });
+  const report = JSON.parse(usage('--format', 'json'));
+  assert.equal(report.groups.find((g) => g.model === 'a/m1').requests, 20);
+  assert.equal(report.sourceDaily.length, 1);
+  assert.deepEqual(report.sourceDaily[0].requests, { used: 10, limit: 10, percent: 100 });
+  assert.deepEqual(report.sourceDaily[0].tokens, { used: 90, limit: 120, percent: 75 });
+  assert.equal(report.sourceDaily[0].resetsAt, reset);
+  assert.match(usage(), /s \(a\) +10 \/ 10 requests \(100\.0%\)/);
+  const csv = usage('--format', 'csv');
+  fs.writeFileSync(config, JSON.stringify({ auth: { enabled: false } }));
+  assert.equal(usage('--format', 'csv'), csv);
+});
+
+test('source token warnings use counted usage and repeat after local midnight', async () => {
+  const s = await boot('tokenrouter', { catalogue: cat({ tokensPerDay: 25 }) });
+  const resets = [];
+  try {
+    for (let day = 0; day < 2; day++) {
+      resets.push(new Date(nextMidnight(s.clock.t)).toISOString());
+      for (let i = 0; i < 5; i++) assert.equal((await s.post('a/m1')).status, 200);
+      const refused = await s.post('a/m1');
+      assert.equal(refused.status, 402);
+      assert.equal(refused.headers.get('x-keysmith-limit'), '25 tokens/day');
+      s.clock.t = nextMidnight(s.clock.t);
+    }
+    assert.equal(hits.length, 10);
+  } finally { await s.close(); }
+  assert.deepEqual(s.warnings, resets.flatMap((reset) => [
+    `source "s" is at 80% of its daily cap: 20 of 25 tokens used (resets ${reset})`,
+    `source "s" is at its daily cap: 25 of 25 tokens used (resets ${reset})`,
+  ]));
+});
+
+test('a source token charge that crosses both thresholds logs only at the cap', async () => {
+  const s = await boot('tokenrouter', { catalogue: cat({ tokensPerDay: 4 }) });
+  try { assert.equal((await s.post('a/m1')).status, 200); } finally { await s.close(); }
+  const reset = new Date(nextMidnight(s.clock.t)).toISOString();
+  assert.deepEqual(s.warnings, [`source "s" is at its daily cap: 5 of 4 tokens used (resets ${reset})`]);
+});
+
+test('a catalogue source without a daily limit does not warn', async () => {
+  const s = await boot('tokenrouter', { catalogue: cat({}) });
+  try { assert.equal((await s.post('a/m1')).status, 200); } finally { await s.close(); }
+  assert.deepEqual(s.warnings, []);
 });

@@ -4,7 +4,7 @@ import { HttpAdapter, checkHttpAdapterPolicy } from './http-adapter.js';
 import { CliAdapter, adapterPaused, which } from './cli-adapter.js';
 import { HTTP_PROFILES, httpProfileFor, isLoopbackUrl } from './profiles.js';
 import { LlmError, routeError, truncate } from './util.js';
-import { aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, isLocalOnlyAlias, resolveSecret } from './config.js';
+import { aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, dataPolicyError, isLocalOnlyAlias, resolveSecret } from './config.js';
 import { headerSecrets, redactSecrets, registerSecrets } from './redact.js';
 import { ThoughtSignatures, limitsFrom } from './thought-signatures.js';
 import { RESERVED_MCP_REASON, adapterReach, aliasDecision, globCanStartWith, isReservedMcpName, requestDecision, scopeText, virtualDecision } from './keys.js';
@@ -398,6 +398,7 @@ export class Gateway {
     await this.toolEngines.mcp?.close?.();
     // A classifier call still reading its reply writes its usage row first (bounded by its timeout).
     await this.settleClassifierCalls();
+    await this.catalogue?.dailyQuota?.flush();
   }
 
   /**
@@ -2988,7 +2989,9 @@ export function formatRouteExplain(explanation) {
  * this shell cannot see may well be visible to the gateway, and that is `doctor`'s question.
  */
 export function checkAdapter(id, raw) {
-  const cfg = { ...raw, _rawKeyRef: raw?.apiKey ?? raw?.key ?? null, _apiKey: null };
+  const cfg = adapterConfig(id, raw);
+  cfg._rawKeyRef = cfg.apiKey ?? cfg.key ?? null;
+  cfg._apiKey = null;
   delete cfg.key;
   const kind = kindOf(cfg);
   if (kind === 'http' && raw?.baseUrl) checkHttpAdapterPolicy(id, { ...raw, _rawKeyRef: cfg._rawKeyRef });
@@ -3032,13 +3035,19 @@ function newSessionId() {
   return 'kss_' + randomUUID().replace(/-/g, '').slice(0, 20);
 }
 
+function adapterConfig(id, raw) {
+  const error = dataPolicyError(raw?.dataPolicy);
+  if (error) throw new Error(`adapter "${id}": ${error}`);
+  return { ...raw };
+}
+
 /**
  * Turn a config entry into adapter constructor args:
  *  - resolves the `apiKey` secret reference onto `_apiKey` (never logged)
  *  - accepts `key: "..."` as a shorter alias for `apiKey`
  */
 export function prepareAdapter(id, raw) {
-  const cfg = { ...raw };
+  const cfg = adapterConfig(id, raw);
   const ref = cfg.apiKey ?? cfg.key ?? null;
   cfg._rawKeyRef = ref;
   if (kindOf(cfg) === 'http' && cfg.baseUrl) {

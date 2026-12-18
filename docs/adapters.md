@@ -22,6 +22,7 @@ Three kinds:
 | `kind` | inferred | `cli`, `http`, or `decision` |
 | `priority` | cli 200, http 100 | orders the flat `/v1/models` listing only. **It does not order an alias chain** — declared order wins there, because you wrote the chain. |
 | `disabled` | `false` | keeps the entry, takes it out of service |
+| `dataPolicy` | unknown | optional data-policy label, e.g. `{"trainsOnData":false,"retentionDays":0,"region":"eu"}`. If set, it must contain exactly these three fields: a boolean, a finite number (days), and a region string. `keysmith doctor` shows the label, or `unknown` if omitted. The label is operator-supplied information only; Keysmith does not verify it or use it to route requests. |
 | `timeoutMs` | cli 300000, http 120000 | SIGTERM, then SIGKILL five seconds later; for HTTP it is `AbortSignal.timeout` |
 | `models` | — | explicit catalogue: `["gpt-4.1","gpt-4o"]`, or `{"gpt-4o": {"contextWindow": 128000}}`. Also what an alias leg is checked against at startup — declare the subset you can actually run and a typo in a chain becomes a warning instead of a silent re-route. |
 | `defaultModel` | — | used when the request has no model part (`"cmd"` alone) |
