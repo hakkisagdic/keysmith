@@ -437,7 +437,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
   for (const e of guardCfg.errors) log(`guard.${e.key}: ${e.message}`);
   // One object for the four handlers: secrets, then pii, then injection (guardRequestBody).
   const secretGuardMode = { secrets: guardCfg.secrets, pii: guardCfg.pii, injection: guardCfg.injection };
-  const handleBatch = createBatchHandler({ cfg, gateway, usage, readJson, json, send, guard: (body) => guardRequestBody(body, { guard: secretGuardMode }) });
+  const handleBatch = createBatchHandler({ cfg, gateway, usage, now, readJson, json, send, guard: (body) => guardRequestBody(body, { guard: secretGuardMode }) });
 
   // Whatever one request does, it never takes the process down: launchd would restart it
   // every 10 s for as long as somebody keeps sending the request, and Node's own crash

@@ -62,7 +62,7 @@ function requestRows(body, guard) {
   });
 }
 
-export function createBatchHandler({ cfg, gateway, usage, readJson, guard, json, send }) {
+export function createBatchHandler({ cfg, gateway, usage, now, readJson, guard, json, send }) {
   const busy = new Set();
   const adapterFor = (id) => {
     const adapter = gateway.adapters.get(id);
@@ -92,7 +92,7 @@ export function createBatchHandler({ cfg, gateway, usage, readJson, guard, json,
         const requests = requestRows(body, guard);
         newId = `batch_${randomUUID().replaceAll('-', '')}`;
         const job = await submit(cfg, {
-          name: newId, adapterId: adapter.id, capUsd: body.capUsd, inline: { key, requests, usage, adapter },
+          name: newId, adapterId: adapter.id, capUsd: body.capUsd, inline: { key, requests, usage, adapter, now },
         });
         return json(res, 200, batchObject(job));
       }

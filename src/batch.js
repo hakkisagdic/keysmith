@@ -590,7 +590,7 @@ export async function submit(cfg, { name, file, adapterId, capUsd, keyRef = null
   if (needsLock) {
     const release = acquireBatchLock(batchDir(), !inline);
     let wrote = false;
-    const nowMs = Date.now(); // after the wait for the lock, not before it, and read once
+    const nowMs = (inline?.now ?? Date.now)(); // after the wait for the lock, not before it, and read once
     job.createdAt = new Date(nowMs).toISOString();
     try {
       // The job file is the reservation: it goes down before the checks decide, so a concurrent

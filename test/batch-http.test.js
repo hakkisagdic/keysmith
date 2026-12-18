@@ -239,6 +239,24 @@ test('an in-flight live hold prevents batch submission until the request settles
   await expectStatus(await request(BATCH, { body: batch() }), 200);
 });
 
+test('a live hold survives the UTC month rollover until its request settles', async (t) => {
+  const { request, usage, pauseLive } = await fixture(t);
+  const now = new Date();
+  const rollover = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
+  usage.now = () => rollover - 1;
+  const gate = pauseLive();
+  const live = request(LIVE, { body: { ...message(600), model: `test-upstream/${MODEL}` } });
+  try {
+    await Promise.race([gate.arrived, live.then((response) => assert.fail(`live request ended before upstream arrival: ${response.status}`))]);
+    usage.now = () => rollover;
+    await expectStatus(await request(BATCH, { body: batch() }), 429);
+  } finally {
+    gate.release();
+  }
+  await expectStatus(await live, 200);
+  await expectStatus(await request(BATCH, { body: batch() }), 200);
+});
+
 test('partial usage settlement retains the hold and retries without counting a row twice', async (t) => {
   const { request, usage, calls } = await fixture(t, { budget: 2 });
   const payload = batch(1200);
