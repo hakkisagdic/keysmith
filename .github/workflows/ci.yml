@@ -23,11 +23,14 @@ jobs:
         os: [ubuntu-latest, macos-latest]
         node: ['22', '24']
     steps:
+      # Full history: K8 (test/docs-catalogue-usage.test.js) diffs against the merge base with main.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       # K11 (test/batch-free-list.test.js) diffs the tree against the local branch main. A pull_request or a
-      # dispatched branch checks out only its own ref, so main is fetched; one commit is enough for a tree diff.
+      # dispatched branch checks out only its own ref, so main is fetched into refs/heads/main.
       - if: github.ref != 'refs/heads/main'
-        run: git fetch --no-tags --depth=1 origin +refs/heads/main:refs/heads/main
+        run: git fetch --no-tags origin +refs/heads/main:refs/heads/main
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
