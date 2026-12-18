@@ -15,6 +15,7 @@ import { CatalogueLimiter, accountClosedError, catalogueSettings, loadCatalogue,
 import { CreditGuard, creditGuardError } from './credit-guard.js';
 import { QuotaHint, sourceVerdict } from './quota-view.js';
 import { CircuitBreakerRegistry, countsAsFailure, resolveBreakerConfig, retryAfterMs } from './circuit-breaker.js';
+import { checkPromptCache } from './prompt-cache.js';
 import { MAX_STRUCTURED_CHARS, enforceStructuredOutput, prependStructuredInstruction } from './structured-output.js';
 import { DRIVERS } from './bridge/drivers.js';
 import { resolveEffort, suffixedIds } from './effort.js';
@@ -321,7 +322,7 @@ export class Gateway {
       }
     }
 
-    const rebuilt = [];
+    const updates = [];
     for (const [id, raw] of Object.entries(next)) {
       const prior = own(previous, id) ? previous[id] : undefined;
       if (typeof prior?.complete === 'function') continue;
@@ -331,17 +332,21 @@ export class Gateway {
       }
       const fields = configObject(raw) ? changedAdapterFields(prior, raw) : [];
       const name = JSON.stringify(id);
+      const live = this.adapters.get(id);
+      const cacheOnly = configObject(prior) && live instanceof HttpAdapter && fields.length === 1 && fields[0] === 'promptCache';
       let adapter;
       let error;
       try {
         if (!configObject(raw)) error = 'adapter config must be an object';
-        else if (resolveBreakerConfig(null, { [id]: raw }).error) error = 'invalid circuitBreaker';
+        else if (cacheOnly) {
+          live.promptCache = checkPromptCache(id, raw.promptCache);
+          adapter = live;
+        } else if (resolveBreakerConfig(null, { [id]: raw }).error) error = 'invalid circuitBreaker';
         else adapter = this._buildAdapter(id, raw, { reloading: true });
       } catch (e) {
         error = reloadBuildError(id, e, [...fields, ...Object.keys(raw)]);
       }
       if (!adapter) {
-        const live = this.adapters.has(id);
         if (!live) this.loadErrors[id] = error;
         if (!this._failedReloadBlocks.has(id) || !isDeepStrictEqual(this._failedReloadBlocks.get(id), raw)) {
           log(`adapter ${name} reload refused${live ? ', keeping the previous instance' : ''}: ${error}`);
@@ -352,18 +357,18 @@ export class Gateway {
       this._failedReloadBlocks.delete(id);
       delete this.loadErrors[id];
       effective.set(id, raw);
-      rebuilt.push({ id, adapter, fields, added: !own(previous, id) });
+      updates.push({ id, adapter, fields, cacheOnly, added: !own(previous, id) });
     }
 
-    for (const { id, adapter, fields, added } of rebuilt) {
-      this.adapters.set(id, adapter);
-      const unsafe = adapter.unsafeTools && !adapter.disabled ? '; unsafeTools enabled (direct requests only)' : '';
+    for (const { id, adapter, fields, added, cacheOnly } of updates) {
+      if (!cacheOnly) this.adapters.set(id, adapter);
+      const unsafe = !cacheOnly && adapter.unsafeTools && !adapter.disabled ? '; unsafeTools enabled (direct requests only)' : '';
       const cache = adapter.promptCache && adapter.wire !== 'anthropic' ? '; promptCache requires the anthropic wire' : '';
-      const change = added ? 'added' : 'rebuilt';
+      const change = cacheOnly ? 'updated' : added ? 'added' : 'rebuilt';
       log(`adapter ${JSON.stringify(id)} ${change}${fields.length ? `: ${fields.map((field) => JSON.stringify(field)).join(', ')}` : ''}${unsafe}${cache}`);
     }
     const catalogueChanged = this._attachFirstCatalogue(disk);
-    if (!changed && !rebuilt.length) return catalogueChanged;
+    if (!changed && !updates.length) return catalogueChanged;
     this.cfg.adapters = Object.fromEntries(effective);
     this.breakers.config = resolveBreakerConfig(this.cfg.circuitBreaker, this.cfg.adapters);
     this._virtualCache.clear();

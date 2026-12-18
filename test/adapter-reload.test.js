@@ -76,7 +76,7 @@ async function fixture(t, configure = () => ({})) {
     signal: AbortSignal.timeout(5000),
   });
   return {
-    adapter, chat, dir, gateway, get, logs, startup, write, pending: pending.promise, finishPending: finishPending.resolve,
+    adapter, chat, dir, gateway, get, logs, startup, url, write, pending: pending.promise, finishPending: finishPending.resolve,
     finishStream: () => held.end(`${chunk('old end')}data: [DONE]\n\n`),
   };
 }
@@ -161,6 +161,42 @@ test('K4: SIGHUP rebuilds the changed adapter before another request arrives', {
   await signaled;
   assert.notEqual(gateway.adapters.get('a'), original);
   assert.equal(await answer(await chat('a/m')), 'signaled');
+});
+
+test('SIGHUP updates prompt caching without replacing the HTTP adapter or its upstream', { skip: process.platform === 'win32' }, async (t) => {
+  const upstream = await listen(t, http.createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      id: 'reply', type: 'message', role: 'assistant', model: 'm', stop_reason: 'end_turn',
+      content: [{ type: 'text', text: body.includes('cache_control') ? 'cached' : 'uncached' }],
+      usage: { input_tokens: 5, output_tokens: 1 },
+    }));
+  }));
+  const { gateway, startup, url, write } = await fixture(t, () => ({
+    adapters: { a: { kind: 'http', wire: 'anthropic', baseUrl: upstream, apiKey: false, models: ['m'] } },
+  }));
+  const original = gateway.adapters.get('a');
+  const ask = async () => {
+    const res = await fetch(`${url}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
+      body: JSON.stringify({ model: 'a/m', max_tokens: 8, system: 'word '.repeat(4000), messages: [{ role: 'user', content: 'hi' }] }),
+      signal: AbortSignal.timeout(5000),
+    });
+    const body = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(body));
+    return body.content[0].text;
+  };
+  assert.equal(await ask(), 'uncached');
+  startup.adapters.a.promptCache = { mode: 'on', ttl: '5m' };
+  write(startup);
+  const signaled = once(process, 'SIGHUP', { signal: AbortSignal.timeout(5000) });
+  process.kill(process.pid, 'SIGHUP');
+  await signaled;
+  assert.equal(await ask(), 'cached');
+  assert.ok(gateway.adapters.get('a') === original, 'a prompt-cache-only reload preserves adapter identity');
 });
 
 test('the next request uses the new alias policy and source, including its first catalogue limit', async (t) => {

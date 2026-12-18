@@ -1,4 +1,4 @@
-/** A reload rebuilds changed HTTP adapters, preserving the last good instance on error. */
+/** A cache-only change keeps the HTTP adapter; any other changed field rebuilds it. */
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -65,10 +65,11 @@ test('K6: reload turns promptCache on and off for the next request and applies o
   write({ mode: 'on', ttl: '5m' });
   server.reloadKeys();
   assert.equal(await ask(), true);
-  assert.notEqual(gateway.adapters.get('ca'), adapter, 'the changed block gets a new instance');
+  assert.equal(gateway.adapters.get('ca'), adapter, 'a cache-only change keeps the same instance');
   write(undefined, { baseUrl: `http://127.0.0.1:${upstream.address().port}/other` });
   server.reloadKeys();
   assert.equal(await ask(), false, 'promptCache removed from the file: off');
+  assert.notEqual(gateway.adapters.get('ca'), adapter, 'a transport change gets a new instance');
   assert.equal(urls.at(-1), '/other/messages');
 });
 

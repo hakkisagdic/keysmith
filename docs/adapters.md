@@ -46,7 +46,8 @@ refused with the gateway's own error (`--force` saves it anyway). Credentials ar
 for that check. Adapter and alias names are looked up as the config's own entries, so
 `constructor` or `toString` is no adapter. A running gateway reloads changed adapter blocks
 and aliases (including alias policy) on the next request, or immediately on `SIGHUP`.
-Unchanged adapters keep their instances. Requests already running finish on their original
+Unchanged adapters and HTTP adapters with only a `promptCache` edit keep their instances.
+Requests already running finish on their original
 instances. A rejected block leaves the last working instance in service. Prices and code
 still need a restart.
 

@@ -188,7 +188,8 @@ changes to `auth.keys` (added keys, revocations, scopes, `perDay`/`tokensPerDay`
 `expires`, and `disabled`), `structuredOutput`, `limits.spend`, `aliases`, `aliasPolicy`, and
 adapter changes (including adding or removing an adapter, and enabling or disabling an adapter). They reload
 automatically on the next request, or immediately on `SIGHUP`. Only changed adapter blocks
-are rebuilt. Requests already using an old instance finish on it. If a block fails to build,
+are rebuilt. A change to `promptCache` alone keeps the existing HTTP adapter and its transport.
+Requests already using an old instance finish on it. If a block fails to build,
 the gateway logs the refusal and keeps the previous instance, if one exists.
 Prices, other startup settings, and code updates still need a restart.
 
