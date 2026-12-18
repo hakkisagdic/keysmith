@@ -131,6 +131,7 @@ test('a failed write keeps the previous state and the panel does not expose cred
   const doc = base();
   const fakeKey = 'dummy_provider_credential_fixture';
   doc.adapters.broken = { kind: 'http', apiKey: fakeKey, models: ['old'], disabled: false };
+  doc.adapters['env-source'] = { ...doc.adapters.ollama, apiKeyEnv: 'TEST_FALLBACK_KEY' };
   const p = await panel(t, doc);
   const before = p.disk();
 
@@ -145,6 +146,7 @@ test('a failed write keeps the previous state and the panel does not expose cred
   const list = await p.get('/ui/api/sources');
   const html = await p.get('/ui');
   assert.equal(list.json().sources.find((s) => s.id === 'kilo-gateway').keyRef, 'TEST_PROVIDER_KEY');
+  assert.equal(list.json().sources.find((s) => s.id === 'env-source').keyRef, 'TEST_FALLBACK_KEY');
   assert.equal(list.json().sources.find((s) => s.id === 'broken').keyRef, null);
   for (const { text } of [failed, list, html]) {
     assert.ok(!text.includes(fakeKey) && !text.includes(ADMIN) && !text.includes(p.file));

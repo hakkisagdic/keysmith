@@ -25,6 +25,10 @@ function keyReferenceName(value) {
     ?? null;
 }
 
+function environmentName(value) {
+  return typeof value === 'string' && /^[A-Za-z_]\w*$/.test(value) ? value : null;
+}
+
 export function sourceSettings(ctx) {
   const file = ctx.configFile?.();
   try {
@@ -37,7 +41,7 @@ export function sourceSettings(ctx) {
       const id = redact(source);
       const declared = extractDeclaredModelIds(entry.models);
       const models = declared.map(redact);
-      const keyRef = keyReferenceName(entry.apiKey ?? entry.key);
+      const keyRef = keyReferenceName(entry.apiKey ?? entry.key) ?? environmentName(entry.apiKeyEnv);
       const editable = !!file && SOURCE_ID.test(source) && id === source;
       const basis = sourceCostBasis(source, entry, cfg);
       const kind = kindOf(entry);
