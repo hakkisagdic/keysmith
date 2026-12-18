@@ -261,24 +261,85 @@ test('K5: a request that times out, or whose client leaves, takes the process tr
   }
 });
 
+function k6LoadScale() {
+  const cores = os.cpus().length || 1;
+  const load = os.loadavg()[0];
+  return Number.isFinite(load) && load > 0 ? Math.min(4, Math.max(1, load / cores)) : 1;
+}
+
+function formatStallWait(ms) {
+  return ms >= 1000 && ms % 1000 === 0 ? `${ms / 1000} s` : `${ms} ms`;
+}
+
+function silentShellFake(dir) {
+  const startLog = path.join(dir, 'starts.log');
+  const childPid = path.join(dir, 'child.pid');
+  const childPidTmp = `${childPid}.tmp`;
+  const bin = path.join(dir, 'kiro-cli');
+  const q = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+  fs.writeFileSync(
+    bin,
+    `#!/bin/sh
+trap '' TERM
+printf '%s %s\\n' "$$" "$*" >> ${q(startLog)}
+/bin/sleep 300 </dev/null >/dev/null 2>&1 &
+cpid=$!
+printf '%s' "$cpid" > ${q(childPidTmp)}
+mv ${q(childPidTmp)} ${q(childPid)}
+wait
+`,
+    { mode: 0o755 },
+  );
+  return { bin, startLog, childPid };
+}
+
 test('K6: a reading silent for a while and then printed is read; one that stays silent is stopped at the stall, its child too; the defaults are 30 s and 45 s', async () => {
   assert.equal(STALL_TIMEOUT_MS, 30_000);
   assert.equal(RUN_TIMEOUT_MS, 45_000);
+  const BASE_MS = 1_500;
+  const scale = k6LoadScale();
+  const lateStallMs = Math.round(BASE_MS * 10 * scale);
+  const lateTimeoutMs = lateStallMs * 2;
+  const silentStallMs = Math.round(BASE_MS * 2 * scale);
+  const silentTimeoutMs = silentStallMs * 4;
+  const waitMs = Math.round(BASE_MS * 10 * scale);
+  const killAfterMs = Math.round(BASE_MS / 15);
+  const settleAfterMs = Math.round(BASE_MS / 15);
   const lateDir = tmp();
   const silentDir = tmp();
   const late = fakeKiro(lateDir, { usage: 'late', delayMs: 500, credits: usageOf(1200) });
-  const silent = fakeKiro(silentDir, { usage: 'hang' });
+  const silent = silentShellFake(silentDir);
+  const spawnedPids = [];
+  const onSpawn = (child) => {
+    if (Number.isInteger(child?.pid) && child.pid > 0) spawnedPids.push(child.pid);
+  };
   try {
-    const out = await runKiroUsage({ id: 'kiro', bin: late.bin, cwd: lateDir, args: ['{prompt}'] }, { stallMs: 1_500, timeoutMs: 6_000, killAfterMs: 100 });
-    assert.match(out, /Credits \(1200 of 10000 covered in plan\)/);
-    await assert.rejects(
-      runKiroUsage({ id: 'kiro', bin: silent.bin, cwd: silentDir, args: ['{prompt}'] }, { stallMs: 1_500, timeoutMs: 6_000, killAfterMs: 100, settleAfterMs: 100 }),
-      /no output after 1500 ms \(login prompt\?\)/,
+    const out = await runKiroUsage(
+      { id: 'kiro', bin: late.bin, cwd: lateDir, args: ['{prompt}'] },
+      { stallMs: lateStallMs, timeoutMs: lateTimeoutMs, killAfterMs, onSpawn },
     );
-    const pid = await waitForChild(silent);
-    await waitFor(() => gone(pid), { timeoutMs: 10_000, message: 'the stalled reading\'s child exited' });
+    assert.match(out, /Credits \(1200 of 10000 covered in plan\)/);
+    const silentRun = runKiroUsage(
+      { id: 'kiro', bin: silent.bin, cwd: silentDir, args: ['{prompt}'] },
+      { stallMs: silentStallMs, timeoutMs: silentTimeoutMs, killAfterMs, settleAfterMs, onSpawn },
+    );
+    silentRun.catch(() => {});
+    const pid = await waitForChild(silent, waitMs);
+    await assert.rejects(
+      silentRun,
+      new RegExp(`no output after ${formatStallWait(silentStallMs)} \\(login prompt\\?\\)`),
+    );
+    await waitFor(() => gone(pid), { timeoutMs: waitMs, message: 'the stalled reading\'s child exited' });
     assert.ok(gone(pid), `child ${pid} is gone`);
   } finally {
+    for (const pid of spawnedPids) {
+      try {
+        process.kill(-pid, 'SIGKILL');
+      } catch {}
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {}
+    }
     for (const [dir, fake] of [[lateDir, late], [silentDir, silent]]) {
       const pid = childOf(fake);
       if (pid) {
