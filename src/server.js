@@ -23,7 +23,8 @@ import { toolPath } from './tools/router.js';
 import { isLocalOnlyAlias } from './config.js';
 import { failureOf, legMetaOf, scopeError } from './gateway.js';
 import { handleDecision, handleDecisionModels } from './decision-route.js';
-import { authEnabled, describeScope, hashKey, isKeyExpired, parseKeys, scopeWarnings, targetDecision } from './keys.js';
+import { authEnabled, describeScope, hashKey, isKeyExpired, parseKeys, scopeAllowsMcp, scopeWarnings, targetDecision } from './keys.js';
+import { createMcpHttpHandler, mcpHttpEnabled } from './mcp-http.js';
 import { DailyQuota, MinuteLimiter, overCapMessage, overMinuteMessage, overTokensMessage, rowTokens } from './quota.js';
 import { isAccountRefusal, noteSourceTokens } from './catalogue.js';
 import { requestEffort } from './effort.js';
@@ -417,6 +418,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
     reloadKeys: () => reloadKeys(true),
     quotaToday: (fp) => quota.today(fp),
   });
+  const handleMcp = createMcpHttpHandler({ configFile: cfgFile, cfg });
   const responseStore = createResponseStore({ now });
   const idempotencyStore = createIdempotencyStore({ now });
   let inFlight = 0;
@@ -656,6 +658,20 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
           quota: quotaView,
         }));
       }
+    }
+
+    // Remote MCP (src/mcp-http.js): off means the route does not exist; on means a client key
+    // that names `mcp` in its scope, never the query-string key, never an auth-off gateway.
+    if (route === '/mcp') {
+      if (!mcpHttpEnabled(cfg)) return json(res, 404, errorBody('not found', 'not_found_error', 404, null, faceName));
+      const mcpWho = authOn ? identify(req, keys, new URL('/mcp', 'http://internal'), authOn, null) : null;
+      if (mcpWho === null || mcpWho.disabled || isKeyExpired(mcpWho.expires, now())) {
+        return json(res, 401, errorBody('missing or invalid API key — send `Authorization: Bearer <key>`', 'authentication_error', 401, null, faceName));
+      }
+      if (!scopeAllowsMcp(mcpWho.scope)) {
+        return json(res, 403, errorBody('this key may not use MCP (its scope must allow "mcp")', 'permission_error', 403, null, faceName));
+      }
+      return handleMcp(req, res, mcpWho);
     }
 
     const who = identify(req, keys, url, authOn, cfg);
@@ -3566,6 +3582,7 @@ function identify(req, entries, url, authOn, cfg = null) {
     usdPerMonth: entry.usdPerMonth ?? null,
     expires: entry.expires ?? null,
     disabled: Boolean(entry.disabled),
+    admin: Boolean(entry.admin),
   };
 }
 
