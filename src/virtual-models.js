@@ -23,6 +23,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { flattenMessages } from './util.js';
+import { RESERVED_MCP_REASON, isReservedMcpName } from './keys.js';
 
 export const TIER_ORDER = Object.freeze(['simple', 'medium', 'complex']);
 export const ALL_TIERS = Object.freeze(['simple', 'medium', 'complex', 'congested']);
@@ -508,6 +509,7 @@ export function validateVirtualModels(cfg, { adapters = null, loadErrors = null,
     if (FORBIDDEN_NAMES.has(k)) {
       throw new Error(`invalid virtual model name "${k}"`);
     }
+    if (isReservedMcpName(k)) throw new Error(`invalid virtual model name "${k}": ${RESERVED_MCP_REASON}`);
   }
   const out = new Map();
   for (const [name, raw] of Object.entries(rawMap)) {

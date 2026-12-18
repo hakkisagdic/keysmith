@@ -279,6 +279,10 @@ async function cmdAdd(flags) {
   if (typeof id !== 'string' || !id || /[/\s]/.test(id) || id.startsWith('-') || FORBIDDEN_FIELDS.has(id)) {
     fail(`"${id}" cannot be an adapter id: it becomes the model prefix, so no "/", no spaces, not starting with "-", and not __proto__, prototype or constructor`);
   }
+  {
+    const { RESERVED_MCP_REASON, isReservedMcpName } = await import('./keys.js');
+    if (isReservedMcpName(id)) fail(`"${id}" cannot be an adapter id: ${RESERVED_MCP_REASON}`);
+  }
   const profile = getProfile(name);
   let entry;
   if (profile) {

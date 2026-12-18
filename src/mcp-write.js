@@ -26,6 +26,7 @@ import { SOURCE_FACTS } from './profiles.js';
 import { redactSecrets, registerSecrets } from './redact.js';
 import { sourceEnable, sourceNames } from './source.js';
 import { isPlainObject } from './tools/model.js';
+import { RESERVED_MCP_REASON, isReservedMcpName } from './keys.js';
 
 const ADAPTER_ID_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const SAFE_KEYCHAIN_NAME_RE = /^[A-Za-z0-9._:@/][A-Za-z0-9._:@/-]*$/;
@@ -195,6 +196,7 @@ function validateSourceName(rawSource) {
   if (!ADAPTER_ID_RE.test(source) || FORBIDDEN_IDS.has(source)) {
     return { ok: false, error: `invalid source name "${source}"` };
   }
+  if (isReservedMcpName(source)) return { ok: false, error: `invalid source name "${source}": ${RESERVED_MCP_REASON}` };
   return { ok: true, source };
 }
 
@@ -401,6 +403,7 @@ async function handleSourceAdd(args, ctx) {
       if (!ADAPTER_ID_RE.test(targetId) || FORBIDDEN_IDS.has(targetId)) {
         return toolError(`invalid adapter id "${targetId}"`, {}, extraLiterals, ctx);
       }
+      if (isReservedMcpName(targetId)) return toolError(`invalid adapter id "${targetId}": ${RESERVED_MCP_REASON}`, {}, extraLiterals, ctx);
 
       const rawKeyRef = typeof args?.keyRef === 'string' ? args.keyRef.trim() : '';
       if (!rawKeyRef) {
