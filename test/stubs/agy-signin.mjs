@@ -1,0 +1,41 @@
+import { spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+
+const [mode, marker] = process.argv.slice(2);
+const result = (response) => console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response } }));
+
+switch (mode) {
+  case 'prompt':
+    process.stdout.write('Please sig');
+    setTimeout(() => process.stdout.write('n in to continue:'), 25);
+    setInterval(() => {}, 1000);
+    break;
+  case 'late-prompt':
+    process.stderr.write(`${'é'.repeat(2048)}\nLogin required\n`);
+    process.exitCode = 1;
+    break;
+  case 'late-prompt-success':
+    process.stderr.write(`${'é'.repeat(2048)}\nLogin required\n`);
+    result('Login required is the heading.');
+    break;
+  case 'silent': {
+    const child = spawn(process.execPath, ['-e', `
+      process.on('SIGTERM', () => {
+        require('node:fs').writeFileSync(process.argv[1], 'stopped');
+        process.exit();
+      });
+      process.send('ready');
+      setInterval(() => {}, 1000);
+    `, marker], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+    child.once('message', () => writeFileSync(marker, 'ready'));
+    process.on('SIGTERM', () => {});
+    child.once('exit', () => process.exit());
+    break;
+  }
+  case 'delayed':
+    setTimeout(() => result('The delayed answer.'), 250);
+    break;
+  case 'fallback':
+    console.log('Fallback answer.');
+    break;
+}

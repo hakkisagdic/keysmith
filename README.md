@@ -223,6 +223,8 @@ before it replaces a working entry (`--force` saves it anyway, and says the adap
 load); credentials are not resolved for that check, so a key only launchd can see is fine.
 What an entry has, and the rest of these commands: [Changing an attached adapter](#changing-an-attached-adapter).
 
+For `agy` text and EMULATE runs, a sign-in prompt fails the leg without writing a `pauseFile`, and a silent start is stopped after `firstEventTimeoutMs` (45 seconds by default, `0` to disable).
+
 ## Virtual models: automatic complexity & congestion routing
 
 `virtualModels` lets clients send one model name such as `auto/text` (or `auto/vision`) while
