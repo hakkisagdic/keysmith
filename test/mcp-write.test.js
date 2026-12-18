@@ -403,7 +403,7 @@ test('keysmith_source_enable and keysmith_source_disable toggle disabled with 06
   assert.equal(listBackups(sb.configFile).length, 1);
 
   // Re-enable source.
-  await callTool(server, 'keysmith_source_enable', { source: 'groq', confirm: true }, 3);
+  await callTool(server, 'keysmith_source_enable', { source: 'groq', confirm: true, confirmSource: 'groq' }, 3);
   const enOut = replies[2].result.structuredContent;
   assert.equal(enOut.ok, true);
   assert.equal(enOut.changed, true);
@@ -738,7 +738,7 @@ test('redaction: write tools never leak fake secrets, key ref interiors, account
       1,
     );
     await callTool(server, 'keysmith_source_disable', { source: 'kc_src', confirm: true }, 2);
-    await callTool(server, 'keysmith_source_enable', { source: 'kc_src', confirm: true }, 3);
+    await callTool(server, 'keysmith_source_enable', { source: 'kc_src', confirm: true, confirmSource: 'kc_src' }, 3);
     await callTool(server, 'keysmith_source_enable', { source: 'cli_src', confirm: true }, 4);
     await callTool(server, 'keysmith_source_set_models', { source: 'kc_src', models: ['m1', 'm2'], confirm: true }, 5);
     await callTool(server, 'keysmith_model_approve', { source: 'kc_src', model: 'm3', confirm: true }, 6);
