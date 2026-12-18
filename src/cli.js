@@ -1714,6 +1714,7 @@ async function cmdDoctor(flags) {
     { LEGACY_MAX_CONCURRENT_WARNING },
     { resolveCacheConfig },
     { resolveStructuredConfig },
+    { dataPolicyError },
   ] = await Promise.all([
     buildGateway(cfg),
     import('./secret-guard.js'),
@@ -1727,6 +1728,7 @@ async function cmdDoctor(flags) {
     import('./server.js'),
     import('./response-cache.js'),
     import('./structured-output.js'),
+    import('./config.js'),
   ]);
   const rows = [];
   out(`keysmith ${PKG.version} — config ${rel(configPath())}\n`);
@@ -1736,6 +1738,13 @@ async function cmdDoctor(flags) {
   else if (breakerCfg.enabled || Object.values(breakerCfg.adapters).some((a) => a.enabled)) rows.push(['config', 'circuit breaker', `on: ${breakerCfg.failureThreshold} failures open an adapter for ${Math.round(breakerCfg.cooldownMs / 1000)} s (keysmith status shows the open ones)`]);
 
   for (const [id, raw] of Object.entries(cfg.adapters || {})) {
+    const policy = raw?.dataPolicy;
+    const policyError = dataPolicyError(policy);
+    if (policyError) {
+      rows.push([id, 'config error', policyError]);
+      continue;
+    }
+    rows.push([id, 'dataPolicy', policy === undefined ? 'unknown' : JSON.stringify(policy)]);
     const adapter = gateway.adapters.get(id);
     if (!adapter) {
       rows.push([id, 'load error', gateway.loadError(id) || 'did not construct']);
@@ -1814,7 +1823,7 @@ async function cmdDoctor(flags) {
   for (const [id, state, detail] of rows) {
     // '!' rather than '✗': the route still answers, because the next leg in the chain picks it
     // up. What is broken is the ordering you asked for, and the money you think you are saving.
-    out(`  ${state === 'ok' ? '✓' : state === 'alias warning' || state === 'price warning' || state === 'version warning' || state === 'workspace warning' ? '!' : state === 'disabled' ? '·' : '✗'} ${id.padEnd(w)}  ${state.padEnd(16)} ${detail}`);
+    out(`  ${state === 'ok' ? '✓' : state === 'alias warning' || state === 'price warning' || state === 'version warning' || state === 'workspace warning' ? '!' : state === 'disabled' || state === 'dataPolicy' ? '·' : '✗'} ${id.padEnd(w)}  ${state.padEnd(16)} ${detail}`);
   }
 
   // Failover: which legs carry a tool request (one that cannot is passed by; a route with none
@@ -1945,6 +1954,11 @@ async function cmdBatch(flags) {
     const note = typeof cfg?.batch?.note === 'string' ? cfg.batch.note.trim() : '';
     fail(note ? `batch is off: ${note}` : 'batch is off (set "batch": { "enabled": true } in the config)');
   }
+  const loadLocalJob = (name) => {
+    const job = loadJob(name);
+    if (job.owner) throw new BatchError('use the gateway batch API to operate an HTTP job');
+    return job;
+  };
   try {
     if (sub === 'submit') {
       if (!arg || !flags.adapter || !flags.name) fail('usage: keysmith batch submit <file.jsonl> --adapter A --name N --cap-usd X [--key fp:<8 hex>] [--cache] [--dry-run]');
@@ -1956,7 +1970,7 @@ async function cmdBatch(flags) {
       return out(`submitted ${job.name} (${job.requests} requests, ${job.status}); estimate ${fmtUsd(job.estimateUsd)} of cap ${fmtUsd(job.capUsd)}`);
     }
     if (sub === 'status') {
-      const jobs = arg ? [loadJob(arg)] : listJobs();
+      const jobs = arg ? [loadLocalJob(arg)] : listJobs().filter((job) => !job.owner);
       if (!jobs.length) return out('no batch jobs');
       for (const j of jobs) {
         try { await batchRefresh(cfg, j); } catch (e) { warn(`${j.name}: ${e.message}`); }
@@ -1966,12 +1980,12 @@ async function cmdBatch(flags) {
     }
     if (sub === 'results') {
       if (!arg) fail('usage: keysmith batch results <name>');
-      const r = await fetchResults(cfg, loadJob(arg));
+      const r = await fetchResults(cfg, loadLocalJob(arg));
       return out(`${r.count} results written to ${rel(r.file)}; actual cost ${fmtUsd(r.usd)} (estimate ${fmtUsd(r.job.estimateUsd)})\n${describeJob(r.job)}`);
     }
     if (sub === 'cancel') {
       if (!arg) fail('usage: keysmith batch cancel <name>');
-      return out(describeJob(await batchCancel(cfg, loadJob(arg))));
+      return out(describeJob(await batchCancel(cfg, loadLocalJob(arg))));
     }
     fail('usage: keysmith batch submit|status|results|cancel (keysmith help)');
   } catch (e) {
@@ -2220,11 +2234,13 @@ async function cmdUsage(flags) {
     { UsageLog, entryFilter, formatUsageCsv, formatUsageTable, parseFilterNumber },
     { authEnabled, parseKeys },
     { readRateLimits },
+    { catalogueSettings, loadCatalogue },
   ] = await Promise.all([
     import('./config.js'),
     import('./usage.js'),
     import('./keys.js'),
     import('./ratelimits.js'),
+    import('./catalogue.js'),
   ]);
   const cfg = configExists() ? loadConfig({ mint: false }) : { limits: {}, pricing: {}, adapters: {} };
   const usage = new UsageLog(undefined, { pricing: cfg?.pricing });
@@ -2261,6 +2277,9 @@ async function cmdUsage(flags) {
   const spend = [...usage.spendSummary(cfg?.limits?.spend, { adapters: cfg?.adapters }), ...usage.keySpendSummary(parsedKeys)];
   const daily = authEnabled(cfg) ? usage.dailySummary(parsedKeys) : [];
   const limits = readRateLimits();
+  if (format === 'csv') return out(formatUsageCsv(stats));
+  const cataloguePath = catalogueSettings(cfg).path;
+  const sourceDaily = cataloguePath ? usage.sourceDailySummary(loadCatalogue(cataloguePath, { log: () => {} }).get()) : [];
   const tailEntries = () => usage.tail(Number(flags.tail), entriesFilter);
   if (format === 'json') {
     const entries = flags.tail ? tailEntries() : null;
@@ -2268,6 +2287,7 @@ async function cmdUsage(flags) {
       ...stats,
       ...(spend.length ? { spend } : {}),
       ...(daily.length ? { daily } : {}),
+      ...(sourceDaily.length ? { sourceDaily } : {}),
       ...(Object.keys(limits).length ? { limits } : {}),
       ...(flags.tail ? {
         entries,
@@ -2276,10 +2296,7 @@ async function cmdUsage(flags) {
     };
     return out(JSON.stringify(payload, null, 2));
   }
-  if (format === 'csv') {
-    return out(formatUsageCsv(stats));
-  }
-  out(formatUsageTable(stats, { spend, daily, limits }));
+  out(formatUsageTable(stats, { spend, daily, sourceDaily, limits }));
   if (flags.tail) {
     out('\nrecent:');
     for (const e of tailEntries()) {

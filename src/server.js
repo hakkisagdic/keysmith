@@ -25,12 +25,14 @@ import { failureOf, legMetaOf, scopeError } from './gateway.js';
 import { handleDecision, handleDecisionModels } from './decision-route.js';
 import { authEnabled, describeScope, hashKey, isKeyExpired, parseKeys, scopeAllowsMcp, scopeWarnings, targetDecision } from './keys.js';
 import { createMcpHttpHandler, mcpHttpEnabled } from './mcp-http.js';
+import { batchEnabled, pendingKeyBatchUsd } from './batch.js';
+import { createBatchHandler, isBatchRoute } from './batch-http.js';
 import { DailyQuota, MinuteLimiter, overCapMessage, overMinuteMessage, overTokensMessage, rowTokens } from './quota.js';
 import { isAccountRefusal, noteSourceTokens } from './catalogue.js';
 import { requestEffort } from './effort.js';
 import { checkCreditGuard } from './credit-guard.js';
 import { creditGuardLines, creditGuardRows, recentSkips, skipLines } from './failover-report.js';
-import { TAIL_RING_MAX, RECENT_STATUSES, computeCost, credentialAccount, entryFilter, fmtUsd, parseFilterNumber, parseSpendCaps, parseSpendWindow, parseTag } from './usage.js';
+import { TAIL_RING_MAX, RECENT_STATUSES, UsageLog, computeCost, credentialAccount, entryFilter, fmtUsd, parseFilterNumber, parseSpendCaps, parseSpendWindow, parseTag, utcMonth } from './usage.js';
 import { formatPrometheus, PROMETHEUS_CONTENT_TYPE } from './metrics.js';
 import { cachePlanScope, checkPromptCache } from './prompt-cache.js';
 import { applySecretGuard, findSecrets, guardConfig } from './secret-guard.js';
@@ -121,6 +123,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       throw new Error(`refusing to start with auth.enabled=false on non-loopback host "${cfg.host}"`);
     }
   }
+  if (batchEnabled(cfg)) usage ??= gateway.usage || new UsageLog();
   const now = customNow || (usage?.now ? () => {
     const v = usage.now();
     return v instanceof Date ? v.getTime() : Number(v);
@@ -380,6 +383,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
     if (!usage.log) usage.log = log;
     if (customNow) usage.now = customNow;
   }
+  const sourceDailyQuota = gateway.catalogue?.reportDailyQuota?.(usage ?? gateway.usage, log);
   // Today's requests per key, rebuilt from today's usage rows: a restart does not hand a capped
   // key a fresh day (quota.js).
   const quota = new DailyQuota({ now });
@@ -434,6 +438,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
   for (const e of guardCfg.errors) log(`guard.${e.key}: ${e.message}`);
   // One object for the four handlers: secrets, then pii, then injection (guardRequestBody).
   const secretGuardMode = { secrets: guardCfg.secrets, pii: guardCfg.pii, injection: guardCfg.injection };
+  const handleBatch = createBatchHandler({ cfg, gateway, usage, now, readJson, json, send, guard: (body) => guardRequestBody(body, { guard: secretGuardMode }) });
 
   // Whatever one request does, it never takes the process down: launchd would restart it
   // every 10 s for as long as somebody keeps sending the request, and Node's own crash
@@ -498,10 +503,12 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
   server.on('listening', () => process.on('SIGHUP', onHup));
   server.on('close', () => process.off('SIGHUP', onHup));
   const origClose = server.close.bind(server);
-  server.close = (...args) => {
+  server.close = (callback) => {
     process.off('SIGHUP', onHup);
     wsRelay.closeAll();
-    return origClose(...args);
+    return origClose(typeof callback === 'function' && sourceDailyQuota
+      ? (err) => Promise.resolve(sourceDailyQuota.flush()).then(() => callback(err))
+      : callback);
   };
   server.reloadKeys = () => reloadKeys(true);
 
@@ -519,6 +526,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
     }
     const route = url.pathname.replace(/\/+$/, '') || '/';
     const faceName = faceFromRoute(route);
+    const batchRoute = isBatchRoute(route);
+    if (batchRoute && !batchEnabled(cfg)) return json(res, 404, errorBody('not found', 'not_found_error', 404));
 
     res.setHeader('access-control-allow-headers', 'authorization,content-type,x-keysmith-session,x-keysmith-tag,x-api-key,anthropic-version,uhp-version,idempotency-key,x-harness-id,traceparent,tracestate');
     res.setHeader('access-control-allow-methods', 'GET,POST,OPTIONS');
@@ -674,7 +683,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       return handleMcp(req, res, mcpWho);
     }
 
-    const who = identify(req, keys, url, authOn, cfg);
+    const who = batchRoute && !authOn ? null : identify(req, keys, url, authOn, batchRoute ? null : cfg);
     if (who === null) {
       return json(res, 401, errorBody('missing or invalid API key — send `Authorization: Bearer <key>`', 'authentication_error', 401, null, faceName));
     }
@@ -696,6 +705,10 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
     let countedKeyFp = null;
     const isMeteredPost = req.method === 'POST' && METERED.has(route);
     try {
+      if (batchRoute) {
+        ensureKeyUsable(who);
+        return await handleBatch(req, res, route, who);
+      }
       if (isMeteredPost) {
         const rawMax = cfg?.limits?.maxConcurrent;
         const numMax = rawMax === undefined ? 32 : Number(rawMax);
@@ -1014,6 +1027,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
   }
 
   function overKeyBudgetMessage(capped) {
+    if (capped.pendingUnavailable) return "this key's monthly budget cannot be checked because batch accounting is unavailable";
     if (capped.error) {
       return `this key's monthly budget of ${fmtUsd(capped.cap)} cannot be checked because the usage log is unreadable (${capped.error}) (resets ${capped.resetAt})`;
     }
@@ -1025,7 +1039,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
     if (res?._keysmith) res._keysmith.done = true;
     const message = overKeyBudgetMessage(capped);
     if (firstInMinute(who.fp, 'usdPerMonth')) {
-      log(`key fp:${who.fp}${who.label ? ` (${who.label})` : ''} reached its monthly budget of ${fmtUsd(capped.cap)}: refused until ${capped.resetAt}`);
+      const reason = capped.pendingUnavailable ? 'batch accounting is unavailable' : `reached its monthly budget of ${fmtUsd(capped.cap)}: refused until ${capped.resetAt}`;
+      log(`key fp:${who.fp}${who.label ? ` (${who.label})` : ''}: ${reason}`);
       recordLimitedRow(stamped, route, req, message, 'rate_limit_error', 429, 'usdPerMonth');
     }
     const e = new LlmError(message, { status: 429, type: 'rate_limit_error' });
@@ -1064,10 +1079,21 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
     });
   }
 
+  function checkKeyBudget(who, extraUsd = 0) {
+    const nowMs = now();
+    let pendingUsd;
+    try {
+      pendingUsd = pendingKeyBatchUsd(who.fp, nowMs);
+    } catch {
+      return { cap: who.usdPerMonth, pendingUnavailable: true, retryAfter: 60 };
+    }
+    return usage.checkKeySpendCap(who.fp, who.usdPerMonth, { extraUsd, pendingUsd, month: utcMonth(nowMs) });
+  }
+
   function reserveKeySpend({ who, route, req, res, stamped, scope, holdSpend, requested = '', chain = null, adapter = null, upstreamModel = '', estArgs = null, tools = null, tokens = null }) {
     if (!who?.fp || who.usdPerMonth == null || !usage?.checkKeySpendCap) return;
     const est = estimateKeySpend({ scope, requested, chain, adapter, upstreamModel, estArgs, tools, tokens });
-    const capped = usage.checkKeySpendCap(who.fp, who.usdPerMonth, { extraUsd: est });
+    const capped = checkKeyBudget(who, est);
     if (capped) refuseKeyBudget(who, capped, route, stamped, req, res, { undoMeter: true });
     if (est > 0 && typeof usage.reserveKeySpend === 'function' && typeof holdSpend === 'function') {
       holdSpend(usage.reserveKeySpend(who.fp, est));
@@ -1114,7 +1140,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       }
     }
     if (meteredPost && who.usdPerMonth != null && usage?.checkKeySpendCap) {
-      const capped = usage.checkKeySpendCap(who.fp, who.usdPerMonth);
+      const capped = checkKeyBudget(who);
       if (capped) refuseKeyBudget(who, capped, route, stamped, req, null);
     }
     const m = minute.admit(who.fp, who.perMinute ?? null);
@@ -3486,13 +3512,13 @@ function abortSignal(req, res) {
   return c.signal;
 }
 
-async function readJson(req) {
+async function readJson(req, limit = MAX_BODY) {
   const chunks = [];
   let size = 0;
   for await (const c of req) {
     size += c.length;
     req._bytesIn = size;
-    if (size > MAX_BODY) throw new LlmError('request body too large', { status: 413 });
+    if (size > limit) throw new LlmError('request body too large', { status: 413 });
     chunks.push(c);
     if (req.method === 'HEAD') break;
   }
