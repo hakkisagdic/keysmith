@@ -868,11 +868,11 @@ export class CliAdapter {
     let stderr = '';
     let killed = null;
     let abortError = null;
-    const stop = (why, err = null) => {
+    const stop = (why, err = null, options) => {
       if (killed) return;
       killed = why;
       if (err) abortError = err;
-      terminate(child, why);
+      stopGroup(child, options);
     };
     const startupLimit = 4096;
     let startupBytes = startupLimit;
@@ -891,7 +891,7 @@ export class CliAdapter {
       const n = Math.min(startupBytes, bytes.length);
       startupBytes -= n;
       if (n && scan(bytes.subarray(0, n).toString('latin1'))) {
-        stop('sign-in required', signInError());
+        stop('sign-in required', signInError(), { killGraceMs: 250 });
         return;
       }
       if (n < bytes.length) sawSignInPrompt = scan(bytes.subarray(n).toString('latin1'));

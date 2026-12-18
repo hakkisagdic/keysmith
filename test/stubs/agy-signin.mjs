@@ -6,6 +6,7 @@ const result = (response) => console.log(JSON.stringify({ event: 'result', resul
 
 switch (mode) {
   case 'prompt':
+    process.on('SIGTERM', () => {});
     process.stdout.write('Please sig');
     setTimeout(() => process.stdout.write('n in to continue:'), 25);
     setInterval(() => {}, 1000);
