@@ -657,6 +657,7 @@ const NETWORK_CALL_SPECS = [
   { file: 'src/cli-adapter.js', call: 'fetch(', anchor: 'await fetch(url', free: 'org probe' },
   { file: 'src/cli.js', call: 'fetch(', anchor: '/healthz', count: 2, free: 'health probe' },
   { file: 'src/cli.js', call: 'fetch(', anchor: '/v1/keysmith/breakers', free: 'breaker read' },
+  { file: 'src/cli.js', call: 'fetch(', anchor: 'http://127.0.0.1:${rec.port}/v1/keysmith/leg-latency', free: 'loopback latency report read' },
   { file: 'src/cli.js', call: 'fetch(', anchor: 'await fetch(url', free: 'models read' },
   { file: 'src/cli.js', call: 'fetch(', anchor: 'priceUrl', free: 'price list read' },
   { file: 'src/decision-route.js', call: 'fetch(', anchor: 'await fetch(targetUrl', model: true, by: 'K9' },
