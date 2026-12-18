@@ -647,6 +647,21 @@ const hint = (wrote, near) => (near ? ` — did you mean ${near}? (a pattern is 
 /** The reserved scope name that lets a key reach the remote MCP endpoint (`--allow mcp`). */
 export const MCP_SCOPE = 'mcp';
 
+/**
+ * Whether `name` (an adapter id, or a virtual model name or its part before the first `/`) is
+ * the reserved `mcp`. The scope pattern `mcp` opens /mcp, and the same pattern names an adapter
+ * `mcp` and the virtual models `mcp` and `mcp/*`: a key allowed to reach one would reach the
+ * other. So no adapter and no virtual model may carry the name; the gateway refuses to load them.
+ */
+export function isReservedMcpName(name) {
+  const s = String(name ?? '');
+  const slash = s.indexOf('/');
+  return (slash > 0 ? s.slice(0, slash) : s) === MCP_SCOPE;
+}
+
+/** Why a name is refused, the same words at every door (config load, `adapter add`, the MCP write tools). */
+export const RESERVED_MCP_REASON = `"${MCP_SCOPE}" is reserved: the scope "mcp" lets a key reach the /mcp endpoint, so no adapter or virtual model may be named "mcp" (or "mcp/…"); rename it`;
+
 /** Whether a compiled scope names `mcp` explicitly in its allow list and not in its deny list. */
 export function scopeAllowsMcp(scope) {
   if (!scope || scope.invalid || !scope.allow) return false;

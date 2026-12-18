@@ -6,7 +6,7 @@ import { LlmError, routeError, truncate } from './util.js';
 import { aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, isLocalOnlyAlias, resolveSecret } from './config.js';
 import { headerSecrets, redactSecrets, registerSecrets } from './redact.js';
 import { ThoughtSignatures, limitsFrom } from './thought-signatures.js';
-import { adapterReach, aliasDecision, globCanStartWith, requestDecision, scopeText, virtualDecision } from './keys.js';
+import { RESERVED_MCP_REASON, adapterReach, aliasDecision, globCanStartWith, isReservedMcpName, requestDecision, scopeText, virtualDecision } from './keys.js';
 import { describeUnsupported, relaysVerbatim, toolEvents, toolPath, toolSkipReason } from './tools/router.js';
 import { addUsage } from './tools/emulate.js';
 import { McpBridge } from './bridge/index.js';
@@ -193,6 +193,7 @@ export class Gateway {
     }
     for (const [id, raw] of Object.entries(cfg.adapters || {})) {
       try {
+        if (isReservedMcpName(id)) throw new Error(RESERVED_MCP_REASON);
         if (raw && typeof raw.complete === 'function') {
           if (!raw.id) raw.id = id;
           this.adapters.set(id, raw);
