@@ -1714,6 +1714,7 @@ async function cmdDoctor(flags) {
     { LEGACY_MAX_CONCURRENT_WARNING },
     { resolveCacheConfig },
     { resolveStructuredConfig },
+    { dataPolicyError },
   ] = await Promise.all([
     buildGateway(cfg),
     import('./secret-guard.js'),
@@ -1727,6 +1728,7 @@ async function cmdDoctor(flags) {
     import('./server.js'),
     import('./response-cache.js'),
     import('./structured-output.js'),
+    import('./config.js'),
   ]);
   const rows = [];
   out(`keysmith ${PKG.version} — config ${rel(configPath())}\n`);
@@ -1736,6 +1738,13 @@ async function cmdDoctor(flags) {
   else if (breakerCfg.enabled || Object.values(breakerCfg.adapters).some((a) => a.enabled)) rows.push(['config', 'circuit breaker', `on: ${breakerCfg.failureThreshold} failures open an adapter for ${Math.round(breakerCfg.cooldownMs / 1000)} s (keysmith status shows the open ones)`]);
 
   for (const [id, raw] of Object.entries(cfg.adapters || {})) {
+    const policy = raw?.dataPolicy;
+    const policyError = dataPolicyError(policy);
+    if (policyError) {
+      rows.push([id, 'config error', policyError]);
+      continue;
+    }
+    rows.push([id, 'dataPolicy', policy === undefined ? 'unknown' : JSON.stringify(policy)]);
     const adapter = gateway.adapters.get(id);
     if (!adapter) {
       rows.push([id, 'load error', gateway.loadError(id) || 'did not construct']);
@@ -1814,7 +1823,7 @@ async function cmdDoctor(flags) {
   for (const [id, state, detail] of rows) {
     // '!' rather than '✗': the route still answers, because the next leg in the chain picks it
     // up. What is broken is the ordering you asked for, and the money you think you are saving.
-    out(`  ${state === 'ok' ? '✓' : state === 'alias warning' || state === 'price warning' || state === 'version warning' || state === 'workspace warning' ? '!' : state === 'disabled' ? '·' : '✗'} ${id.padEnd(w)}  ${state.padEnd(16)} ${detail}`);
+    out(`  ${state === 'ok' ? '✓' : state === 'alias warning' || state === 'price warning' || state === 'version warning' || state === 'workspace warning' ? '!' : state === 'disabled' || state === 'dataPolicy' ? '·' : '✗'} ${id.padEnd(w)}  ${state.padEnd(16)} ${detail}`);
   }
 
   // Failover: which legs carry a tool request (one that cannot is passed by; a route with none
