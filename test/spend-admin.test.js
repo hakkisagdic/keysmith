@@ -324,6 +324,20 @@ test('creating a window needs both endpoints and rejects a partial edit before s
   assert.deepEqual(read().limits.spend.other, { usd: 8, since: '2027-01-01', until: '2027-02-01' });
 });
 
+test('an unrelated live PID does not change two-cap selection', async () => {
+  write(baseDoc({ adapters: { other: 5 }, other: 10 }));
+  const fakeBin = path.join(dir, 'bin');
+  fs.mkdirSync(fakeBin);
+  fs.writeFileSync(path.join(fakeBin, 'ps'), '#!/usr/bin/env node\nprocess.stdout.write("node unrelated.js\\n");\n', { mode: 0o755 });
+  env = { ...env, PATH: `${fakeBin}:${process.env.PATH}` };
+  fs.writeFileSync(path.join(dataDir, 'keysmith.pid'), JSON.stringify({ pid: process.pid, config: cfgFile }));
+
+  const res = await cli('spend', 'set', 'other', '100');
+  assert.equal(res.status, 0, res.stderr);
+  assert.deepEqual(read().limits.spend, { adapters: { other: 100 }, other: 10 });
+  assert.doesNotMatch(res.stderr, /in-flight reservations/);
+});
+
 test('a two-entry set takes a dated backup and signals a running gateway', async () => {
   const { spawn } = await import('node:child_process');
   write(baseDoc({ adapters: { other: 5 }, other: 10 }));

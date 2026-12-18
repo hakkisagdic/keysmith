@@ -1209,13 +1209,18 @@ async function isKeysmithServeProcess(pid) {
   }
 }
 
-async function signalRunningGateway() {
+async function runningGatewayPid() {
   const rec = readPid();
-  if (!rec || !alive(rec.pid)) return false;
-  if (!rec.config || path.resolve(rec.config) !== path.resolve(configPath())) return false;
-  if (!(await isKeysmithServeProcess(rec.pid))) return false;
+  if (!Number.isInteger(rec?.pid) || rec.pid <= 0 || !alive(rec.pid)) return null;
+  if (typeof rec.config !== 'string' || !rec.config || path.resolve(rec.config) !== path.resolve(configPath())) return null;
+  return await isKeysmithServeProcess(rec.pid) ? rec.pid : null;
+}
+
+async function signalRunningGateway() {
+  const pid = await runningGatewayPid();
+  if (pid === null) return false;
   try {
-    process.kill(rec.pid, 'SIGHUP');
+    process.kill(pid, 'SIGHUP');
     return true;
   } catch {
     return false;
@@ -2357,10 +2362,8 @@ async function cmdSpend(flags) {
     if (sub === 'set') {
       admin.parseUsd(flags._[2]);
       const { UsageLog } = await import('./usage.js');
+      const live = (await runningGatewayPid()) !== null;
       change = admin.applySpendChange(file, (doc) => {
-        const gateway = readPid();
-        const live = Number.isInteger(gateway?.pid) && gateway.pid > 0 && alive(gateway.pid) &&
-          (typeof gateway.config !== 'string' || !gateway.config || path.resolve(gateway.config) === path.resolve(file));
         const now = Date.now();
         const usage = new UsageLog(undefined, { pricing: doc?.pricing, now: () => now });
         const spend = admin.spendEntryRows(doc, source, usage);
