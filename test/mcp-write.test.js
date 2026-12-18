@@ -274,7 +274,7 @@ test('keysmith_source_add writes Keychain exec reference, 0600 backup/files, val
   assert.equal(JSON.stringify(replies[2]).includes('tok_fakeGroqResolvedKey123456'), false);
 
   // 3. Add cloudflare with custom alias (`as`), custom `keyAccount`, 32-hex `accountId`, and explicit `models`.
-  const cfAccount = '0123456789abcdef0123456789abcdef';
+  const cfAccount = crypto.randomBytes(16).toString('hex');
   await callTool(
     server,
     'keysmith_source_add',
@@ -664,7 +664,7 @@ test('redaction: write tools never leak fake secrets, key ref interiors, account
   const execInner = `/usr/bin/security find-generic-password -s ${kcSvc} -a ${kcAcct} -w`;
   const jsonFile = path.join(sb.root, 'creds-706.json');
   const jsonField = 'provider.secretToken706';
-  const cfAccountId = 'abcd'.repeat(8);
+  const cfAccountId = crypto.randomBytes(16).toString('hex');
   const wsContent = 'WS_WRITE_SLICE_SECRET_707_NEVER_LEAK';
 
   writeConfig(sb.configFile, {
