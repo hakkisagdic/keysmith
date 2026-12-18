@@ -8,8 +8,22 @@ switch (mode) {
   case 'prompt':
     process.on('SIGTERM', () => {});
     process.stdout.write('Please sig');
-    setTimeout(() => process.stdout.write('n in to continue:'), 25);
+    setTimeout(() => process.stdout.write('n in to continue:\n'), 25);
     setInterval(() => {}, 1000);
+    break;
+  case 'prompt-at-eof':
+    process.stdout.write('Please sign in to continue:');
+    break;
+  case 'split-success':
+    process.stderr.write('Authentication');
+    setTimeout(() => {
+      process.stderr.write(' succeeded\n');
+      result('Signed in.');
+    }, 100);
+    break;
+  case 'boundary-success':
+    process.stderr.write(`${'x'.repeat(4090)}\nLogin successful\n`);
+    result('Signed in.');
     break;
   case 'late-prompt':
     process.stderr.write(`${'é'.repeat(2048)}\nLogin required\n`);

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +19,38 @@ const agyConfig = (mode, overrides = {}) => ({
   parser: CLI_PROFILES.agy.parser,
   timeoutMs: 6_000,
   ...overrides,
+});
+
+test('agy completes when an authentication success line spans chunks or the startup byte limit', async (t) => {
+  for (const mode of ['split-success', 'boundary-success']) {
+    await t.test(mode, async () => {
+      const gateway = new Gateway({ adapters: { agy: agyConfig(mode) } }, { log: () => {} });
+      try {
+        assert.equal((await gateway.collect({ model: 'agy/m', messages })).text, 'Signed in.');
+      } finally {
+        await gateway.close();
+      }
+    });
+  }
+});
+
+test('a raw agy adapter does not return its sign-in prompt as completion text', async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'ks-agy-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, 'agy');
+  symlinkSync(process.execPath, bin);
+  for (const mode of ['prompt', 'prompt-at-eof']) {
+    await t.test(mode, async () => {
+      const gateway = new Gateway({
+        adapters: { agy: agyConfig(mode, { bin, parser: 'raw' }) },
+      }, { log: () => {} });
+      try {
+        await assert.rejects(gateway.collect({ model: 'agy/m', messages }), { status: 401, message: 'agy: sign-in required' });
+      } finally {
+        await gateway.close();
+      }
+    });
+  }
 });
 
 test('an agy sign-in prompt fails over in under five seconds and records why without creating a pause file', async (t) => {

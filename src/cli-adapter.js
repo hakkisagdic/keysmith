@@ -593,6 +593,11 @@ export class CliAdapter {
             continue;
           }
           if (isText && !emitted) {
+            const signIn = run.signInError();
+            if (signIn) {
+              await run.done;
+              throw signIn;
+            }
             emitted = true;
             yield* held.splice(0);
           }
@@ -874,31 +879,42 @@ export class CliAdapter {
       if (err) abortError = err;
       stopGroup(child, options);
     };
-    const startupLimit = 4096;
-    let startupBytes = startupLimit;
+    let startupBytes = AGY_STARTUP_BYTES;
     let sawSignInPrompt = false;
-    const scanStdout = this._isAgy ? agyPromptScanner() : null;
-    const scanStderr = this._isAgy ? agyPromptScanner() : null;
     const signInError = () => Object.assign(new LlmError(`${this.id}: sign-in required`, {
       status: 401,
       type: 'authentication_error',
       provider: this.id,
       code: 'cli_sign_in_required',
     }), { fallbackReason: 'sign-in required' });
-    const scanAgy = (chunk, scan) => {
-      if (!scan || killed || sawSignInPrompt) return;
-      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      const n = Math.min(startupBytes, bytes.length);
-      startupBytes -= n;
-      if (n && scan(bytes.subarray(0, n).toString('latin1'))) {
-        stop('sign-in required', signInError(), { killGraceMs: 250 });
-        return;
-      }
-      if (n < bytes.length) sawSignInPrompt = scan(bytes.subarray(n).toString('latin1'));
+    const watchAgy = (stream) => {
+      if (!this._isAgy) return;
+      const scan = agyPromptScanner();
+      let tailInStartup = true;
+      const stopForSignIn = () => stop('sign-in required', signInError(), { killGraceMs: 250 });
+      stream.on('data', (chunk) => {
+        if (killed) return;
+        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const n = Math.min(startupBytes, bytes.length);
+        startupBytes -= n;
+        // The byte boundary is not a line ending. Keep the same scanner for both pieces.
+        tailInStartup = n === bytes.length;
+        if (n && scan(bytes.subarray(0, n).toString('latin1'))) {
+          stopForSignIn();
+        } else if (!tailInStartup && !sawSignInPrompt) {
+          sawSignInPrompt = scan(bytes.subarray(n).toString('latin1'));
+        }
+      });
+      stream.on('end', () => {
+        if (killed || (!tailInStartup && sawSignInPrompt) || !scan('\n')) return;
+        if (tailInStartup) stopForSignIn();
+        else sawSignInPrompt = true;
+      });
     };
     child.stderr.setEncoding('utf8');
+    watchAgy(child.stderr);
+    watchAgy(child.stdout);
     child.stderr.on('data', (c) => {
-      scanAgy(c, scanStderr);
       stderr += c;
       if (stderr.length > 64_000) stderr = keepTail(stderr, 32_000);
       if (this._isOpencode && !killed && /can only be used from within OpenCode/i.test(stderr)) {
@@ -929,7 +945,6 @@ export class CliAdapter {
           }, firstEventMs)
         : null;
     child.stdout.on('data', (c) => {
-      scanAgy(c, scanStdout);
       if (!sawFirstEvent && String(c).trim()) {
         sawFirstEvent = true;
         if (firstEventTimer) clearTimeout(firstEventTimer);
@@ -958,12 +973,20 @@ export class CliAdapter {
         resolve({ code: killed ? -1 : code, stderr: killed ? `${stderr}\n(${killed})`.trim() : stderr, killed: !!killed, abortError: failure });
       });
     });
-    return { stdout: child.stdout, done, stop, cwd: runCwd, timedOut: () => timedOut };
+    return {
+      stdout: child.stdout,
+      done,
+      stop,
+      cwd: runCwd,
+      timedOut: () => timedOut,
+      signInError: () => abortError?.code === 'cli_sign_in_required' ? abortError : null,
+    };
   }
 }
 
 // An agy sign-in prompt is a CLI diagnostic, not a word in a JSON model response.
 const AGY_SIGN_IN_PROMPT = /^[ \t]*(?:(?:agy|error):[ \t]*)?(?:(?:please|you (?:must|need to))[ \t]+)?(?:sign[ -]?in|log[ -]?in|authenticate|authentication)(?=[ \t]*(?::|[.!]?$)|[ \t]+(?:required|to|with|first|before)\b)/i;
+const AGY_STARTUP_BYTES = 4096;
 
 function agyPromptScanner() {
   let line = '';
@@ -971,8 +994,8 @@ function agyPromptScanner() {
     const parts = text.split(/[\r\n]/);
     for (let i = 0; i < parts.length; i++) {
       if (i) line = '';
-      line += parts[i].slice(0, 4096 - line.length);
-      if (AGY_SIGN_IN_PROMPT.test(line)) return true;
+      line += parts[i].slice(0, AGY_STARTUP_BYTES + 1 - line.length);
+      if (i < parts.length - 1 && line.length <= AGY_STARTUP_BYTES && AGY_SIGN_IN_PROMPT.test(line)) return true;
     }
     return false;
   };
