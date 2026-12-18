@@ -1553,8 +1553,8 @@ When a source has two entries in `limits.spend` (for example `adapters.openai` a
 `openai`), `set` changes the entry with the least room now and reports what the other still
 allows. It uses recorded spend for each entry's own period. An exhausted, closed, or future
 window has zero room. Use `--entry adapters|top` when the entries tie or the room cannot be
-determined. With two entries and a running gateway, `--entry` is required because the CLI cannot
-read the gateway's in-flight reservations; the reported room uses only recorded spend. Writing
+determined. With a running gateway, the reported room does not include its in-flight
+reservations. Writing
 `limits.spend.adapters.<id>` warns that machine-admin's `keysmith_promo_tavan.py` rewrites it.
 `clear` still refuses such a source: reduce it to one by hand first. Lowering a cap to or under the month's spend prints a
 warning, because that source then stops at once (HTTP `429` `rate_limit_error` with `retry-after`,

@@ -2362,17 +2362,12 @@ async function cmdSpend(flags) {
     if (sub === 'set') {
       admin.parseUsd(flags._[2]);
       const { UsageLog } = await import('./usage.js');
-      const live = (await runningGatewayPid()) !== null;
       change = admin.applySpendChange(file, (doc) => {
         const now = Date.now();
         const usage = new UsageLog(undefined, { pricing: doc?.pricing, now: () => now });
         const spend = admin.spendEntryRows(doc, source, usage);
-        if (live && flags.entry === undefined && spend.size > 1) {
-          throw new SpendAdminError('cannot determine room while the gateway is running: its in-flight spend is not in the log; pass --entry adapters|top');
-        }
         const next = admin.setSpend(doc, source, flags._[2], { entry: flags.entry, spend, since: flags.since, until: flags.until });
         next.result.rows = admin.spendEntryRows(next.doc, source, usage);
-        if (live && next.result.others.length) next.warnings.push({ message: '! reported room uses recorded spend, without the running gateway’s in-flight reservations' });
         return next;
       });
     } else {
@@ -2395,6 +2390,7 @@ async function cmdSpend(flags) {
         : `window cap ${result.usd.toFixed(2)} USD (since ${win.since} until ${win.until})`;
     out(`${source}: ${label}${result.was != null ? ` (was ${result.was.toFixed(2)})` : ''} — changed ${result.path}`);
     for (const other of result.others) out(spendAllowance(other, result.rows.get(other), admin.spendRoom));
+    if (result.others.length && (await runningGatewayPid()) !== null) warn('! reported room uses recorded spend, without the running gateway’s in-flight reservations');
     if (row?.windowStatus === 'invalid') warn(`! the window of this cap is not valid: the gateway refuses metered requests to ${source} until it is fixed`);
     else if (row?.error) warn(`! the usage log for this ${row.windowStatus ? 'window' : 'month'} could not be read: the gateway refuses metered requests to ${source} until it can be read`);
     else if (row?.windowStatus === 'closed' || row?.windowStatus === 'not open') warn(`! this window is ${row.windowStatus === 'closed' ? 'closed' : 'not open yet'}: it allows nothing now`);

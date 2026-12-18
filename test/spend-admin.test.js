@@ -338,9 +338,10 @@ test('an unrelated live PID does not change two-cap selection', async () => {
   assert.doesNotMatch(res.stderr, /in-flight reservations/);
 });
 
-test('a two-entry set takes a dated backup and signals a running gateway', async () => {
+test('automatic two-cap selection takes a dated backup and signals a running gateway', async () => {
   const { spawn } = await import('node:child_process');
-  write(baseDoc({ adapters: { other: 5 }, other: 10 }));
+  const window = { usd: 100, since: '2090-01-01', until: '2090-02-01' };
+  write(baseDoc({ adapters: { other: window }, other: 10 }));
   const original = fs.readFileSync(cfgFile);
   // Identify the signal receiver as the gateway without starting a second HTTP server.
   const fakeBin = path.join(dir, 'bin');
@@ -354,14 +355,9 @@ test('a two-entry set takes a dated backup and signals a running gateway', async
     fs.writeFileSync(path.join(dataDir, 'keysmith.pid'), JSON.stringify({ pid: child.pid, port: 9, at: new Date().toISOString(), config: cfgFile }));
     let hup = '';
     child.stdout.on('data', (text) => { hup += text; });
-    const refused = await cli('spend', 'set', 'other', '100');
-    assert.equal(refused.status, 2, refused.stderr);
-    assert.match(refused.stderr, /in-flight spend is not in the log; pass --entry adapters\|top/);
-    assert.deepEqual(fs.readFileSync(cfgFile), original);
-    assert.equal(backups().length, 0);
-
-    const res = await cli('spend', 'set', 'other', '100', '--entry', 'adapters');
+    const res = await cli('spend', 'set', 'other', '150');
     assert.equal(res.status, 0, res.stderr);
+    assert.deepEqual(read().limits.spend, { adapters: { other: { ...window, usd: 150 } }, other: 10 });
     assert.match(res.stderr, /reported room uses recorded spend/);
     if (!hup) await once(child.stdout, 'data', { signal: AbortSignal.timeout(5000) });
     assert.equal(hup, 'HUP\n', 'the running gateway got SIGHUP');
@@ -488,9 +484,6 @@ test('a closed window binds even if its unspent budget was larger than the month
 test('an override reports that the other entry allows nothing before its window opens', async () => {
   const window = { usd: 100, since: '2090-01-01', until: '2090-02-01' };
   write(baseDoc({ adapters: { other: window }, other: 10 }));
-  const automatic = await cli('spend', 'set', 'other', '150');
-  assert.equal(automatic.status, 0, automatic.stderr);
-  assert.deepEqual(read().limits.spend, { adapters: { other: { ...window, usd: 150 } }, other: 10 });
   const res = await cli('spend', 'set', 'other', '20', '--entry', 'top');
   assert.equal(res.status, 0, res.stderr);
   assert.match(res.stdout, /limits\.spend\.adapters\.other: its window is not open yet, so it allows nothing now/);
