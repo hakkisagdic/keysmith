@@ -1,5 +1,5 @@
 /**
- * Live config reload for `limits.spend` and `adapters.<id>.disabled: true` on the next request,
+ * Live config reload for `limits.spend` and `adapters.<id>.disabled` on the next request,
  * without restarting the gateway.
  */
 import { after, before, test } from 'node:test';
@@ -176,7 +176,7 @@ test('unparseable window or invalid cap keeps the previous cap and logs the reas
   );
 });
 
-test('disabled: true stops the adapter on the next request; disabled: false does not re-enable', async () => {
+test('disabled: true stops the adapter on the next request; disabled: false re-enables it', async () => {
   // Confirm b (disabled at start) is refused, and a with cap 20 is open.
   const bStart = await chat('b/m1');
   assert.equal(bStart.status, 503);
@@ -193,20 +193,15 @@ test('disabled: true stops the adapter on the next request; disabled: false does
   assert.match(aStopped.body.error.message, /adapter "a" is disabled/);
   const disableLogs = logs.slice(beforeDisable);
   assert.equal(
-    disableLogs.filter((l) => /adapter "a" disabled via config reload/.test(l)).length,
+    disableLogs.filter((l) => l === 'adapter "a" rebuilt: "disabled"').length,
     1,
     `expected one disable log line for a, got: ${JSON.stringify(disableLogs)}`,
   );
 
-  // Setting disabled: false on disk for b (disabled at start) and a (disabled via reload) does not serve either.
+  // Re-enable both b (disabled at start) and a (disabled via reload).
   writeConfig(docWith({ spend: { adapters: { a: 20 } }, aDisabled: false, bDisabled: false }));
-  const bStillOff = await chat('b/m1');
-  assert.equal(bStillOff.status, 503);
-  assert.match(bStillOff.body.error.message, /adapter "b" is disabled/);
-
-  const aStillOff = await chat('a/m1');
-  assert.equal(aStillOff.status, 503);
-  assert.match(aStillOff.body.error.message, /adapter "a" is disabled/);
+  assert.equal((await chat('b/m1')).status, 200);
+  assert.equal((await chat('a/m1')).status, 200);
 });
 
 test('status notice and README list limits.spend and disabling an adapter as live-reloaded', async () => {

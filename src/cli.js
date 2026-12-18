@@ -389,7 +389,7 @@ async function cmdAdd(flags) {
   cfg.adapters[id] = entry;
   saveConfig(cfg);
   out(`added adapter "${id}" (${entry.kind}) → ${rel(configPath())}\n  models will appear as ${id}/<model>`);
-  await noteRestart(`adapter "${id}"`);
+  noteLiveReload(`adapter "${id}"`);
 }
 
 function looksLikeRef(v) {
@@ -405,7 +405,7 @@ async function cmdRemove(flags) {
   const { saveConfig } = await import('./config.js');
   saveConfig(cfg);
   out(`removed "${id}"`);
-  await noteRestart(`removing "${id}"`);
+  noteLiveReload(`the removal of "${id}"`);
 }
 
 /** Names `keysmith` refuses for a field, an adapter or an alias: they would reach Object.prototype, not the config. */
@@ -492,8 +492,7 @@ async function cmdSet(flags) {
   if (field === 'explicitOnly' && !next.explicitOnly && next.unsafeTools) {
     out(`! "${id}" stays out of aliases anyway: unsafeTools implies explicit-only`);
   }
-  // What the gateway would refuse to load is refused here, before it replaces a working entry:
-  // after the next restart the adapter, its routes and every alias leg on it would be gone.
+  // Validate the replacement before it is saved, without resolving its credentials.
   try {
     checkAdapter(id, next);
     if ((field === 'apiKey' || field === 'key') && !flags.unset) await checkKeyRef(value);
@@ -509,12 +508,11 @@ async function cmdSet(flags) {
   if (imageOff) out(`  and image out of ${id}.media → ${JSON.stringify(next.media)}`);
   if (engineOff) out(`  and ${id}.toolMode ${engineOff} → off: a CLI marked unsafeTools takes no tool request (after unsafeTools false: keysmith set ${id} toolMode ${engineOff})`);
   if (unsafe) out(`! "${id}": ${unsafe}, with --allow-unsafe-tools. It can run commands and edit files on this machine${next.disabled ? ' once it is enabled' : ''}; it is still never an alias leg.`);
-  // `disabled true` is read from the file on the next request (server.js reloadDisabledAdapters);
-  // `disabled false` and `--unset` are not, so they still wait for a restart.
+  // Preserve the immediate reload for changes that already signal the running process.
   if (field === 'promptCache' || field === 'creditGuardThreshold' || (field === 'disabled' && !flags.unset && value === true)) {
     if (!(await signalRunningGateway())) noteLiveReload(`${id}.${field}`);
   } else {
-    await noteRestart(`${id}.${field}`);
+    noteLiveReload(`${id}.${field}`);
   }
 }
 
@@ -773,7 +771,7 @@ async function cmdUpgrade(flags) {
   for (const [id, plan] of plans) cfg.adapters[id] = plan.next;
   saveConfig(cfg);
   out(`\nupgraded ${plans.map(([id]) => id).join(', ')} → ${rel(configPath())}`);
-  await noteRestart(`upgrading ${plans.map(([id]) => id).join(', ')}`);
+  noteLiveReload(`the upgrade to ${plans.map(([id]) => id).join(', ')}`);
 }
 
 /** `keysmith enable|disable <adapter>`: `keysmith set <adapter> disabled false|true`, with its checks. */
@@ -882,7 +880,7 @@ async function cmdAlias(flags) {
     }
     saveConfig(cfg);
     out(`removed alias "${name}"`);
-    return await noteRestart(`removing alias "${name}"`);
+    return noteLiveReload(`the removal of alias "${name}"`);
   }
 
   const effectiveAllowExplicit = flags.noAllowExplicitOnly ? false : flags.allowExplicitOnly ? true : aliasAllowsExplicitOnly(cfg, name);
@@ -933,7 +931,7 @@ async function cmdAlias(flags) {
   // said now rather than discovered as a slow failover later.
   const { gateway } = await buildGateway(cfg);
   for (const p of gateway.aliasIssues[name] || []) warn(`! ${p}`);
-  await noteRestart(`alias "${name}"`);
+  noteLiveReload(`alias "${name}"`);
 }
 
 async function checkAliasLeg(cfg, leg, flags) {
@@ -1075,7 +1073,7 @@ async function cmdServe(flags) {
     fail(e.message);
   }
   const { gateway, usage, log } = await buildGateway(cfg, { deferAdapterChecks: true });
-  const server = createServer(gateway, cfg, { usage, log, tunnelActive: !!flags.tunnel });
+  const server = createServer(gateway, cfg, { usage, log, logRoutingReload: warn, tunnelActive: !!flags.tunnel });
 
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -1546,10 +1544,7 @@ async function staleCode(rec) {
 }
 
 /**
- * The gateway reads adapters, aliases, prices and most top-level settings once, at start.
- * An alias set since then is a 404, and an adapter turned back on stays disabled.
- * (`auth.keys`, `promptCache`, `creditGuardThreshold`, `structuredOutput`, `limits.spend` and
- * disabling an adapter reload automatically on the next request.)
+ * A newer config file can contain changes to settings that only take effect at startup.
  */
 async function staleConfig(rec) {
   const started = Date.parse(rec?.at || '');
@@ -1561,7 +1556,7 @@ async function staleConfig(rec) {
     return null;
   }
   if (changed <= started) return null;
-  return `${rel(configPath())} changed ${new Date(changed).toISOString()}, after this gateway started (${rec.at}): it still serves the old config for adapters, aliases, prices and other settings (auth.keys, promptCache, creditGuardThreshold, structuredOutput, limits.spend and disabling an adapter reload automatically on the next request) — restart it if you changed anything else (${await restartCommand(rec)})`;
+  return `${rel(configPath())} changed ${new Date(changed).toISOString()}, after this gateway started (${rec.at}): auth.keys, structuredOutput, limits.spend, aliases and adapter changes (including enabling or disabling an adapter) reload automatically on the next request — restart it if you changed prices or other startup settings (${await restartCommand(rec)})`;
 }
 
 async function restartCommand(rec = readPid()) {
@@ -1580,10 +1575,7 @@ async function restartCommand(rec = readPid()) {
 }
 
 /**
- * Said after `add`, `remove`, `set` (fields other than `promptCache`, `creditGuardThreshold` and `disabled true`),
- * `alias`, `price set` and `config set` (keys other than `structuredOutput.mode`) save the config
- * while a gateway runs: what they changed is not what it serves until it restarts — in the safe
- * direction too (`remove warp`).
+ * Tell the operator how to apply a setting that is only read at startup.
  */
 async function noteRestart(what) {
   const rec = readPid();
@@ -1592,9 +1584,7 @@ async function noteRestart(what) {
 }
 
 /**
- * Said after a live-reloaded config change (`auth.keys`, `promptCache`, `creditGuardThreshold`,
- * `structuredOutput`, `disabled true`) when a gateway pidfile exists but SIGHUP was not delivered: the gateway
- * still reloads the file automatically on the next request without a restart.
+ * Tell the operator when a live change takes effect if no SIGHUP was delivered.
  */
 function noteLiveReload(what) {
   const rec = readPid();

@@ -145,7 +145,7 @@ export function checkHttpAdapterPolicy(id, cfg = {}) {
 }
 
 export class HttpAdapter {
-  constructor(id, cfg) {
+  constructor(id, cfg, { warnPromptCache = true } = {}) {
     this.id = id;
     this.kind = 'http';
     this.wire = cfg.wire || 'openai';
@@ -237,7 +237,7 @@ export class HttpAdapter {
     // Prompt caching (src/prompt-cache.js): off unless set; only the anthropic wire carries cache_control.
     this.promptCache = checkPromptCache(id, cfg.promptCache);
     this.cacheStats = { requests: 0, breakpoints: 0, estTokens: 0 };
-    if (this.promptCache && this.wire !== 'anthropic') {
+    if (warnPromptCache && this.promptCache && this.wire !== 'anthropic') {
       process.stderr.write(`keysmith: adapter "${id}" sets promptCache but its wire is ${this.wire}: only the anthropic wire carries cache_control, so nothing is cached (switch its wire to "anthropic")\n`);
     }
     if (cfg.healthPath != null) {

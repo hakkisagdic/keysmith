@@ -42,7 +42,7 @@ test('K4: enable tokenrouter writes a keyless exec reference, freeOnly, discover
   const { run, cfg, config, catFile, dir } = setup(t);
   const r = run('source', 'enable', 'tokenrouter', '--key-ref', 'svc-tr');
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /restart the gateway/);
+  assert.match(r.stdout, /reloads this source on the next request/);
   const c = cfg();
   const a = c.adapters.tokenrouter;
   assert.match(a.apiKey, /^\{exec:\/usr\/bin\/security find-generic-password -s svc-tr -a keysmith -w\}$/);

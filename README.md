@@ -185,19 +185,14 @@ Every leg must be an HTTP adapter whose `baseUrl` is loopback (`127.0.0.1`, `loc
 
 A running gateway checks `config.json` on every request (`mtime`, `size`, `inode`) and picks up
 changes to `auth.keys` (added keys, revocations, scopes, `perDay`/`tokensPerDay`/`perMinute`/`parallel`/`usdPerMonth` caps,
-`expires`, and `disabled`), `promptCache` on running HTTP adapters, `creditGuardThreshold` on
-running Kiro adapters, `structuredOutput`, `limits.spend`, and disabling an adapter (`disabled: true`;
-re-enabling still needs a restart) automatically on the next request (`SIGHUP` forces
-a reload immediately, and `key add|scope|revoke` also send `SIGHUP`). No restart is needed for
-those. Everything else — adding or removing adapters, other adapter fields, `aliases`, `pricing`,
-other top-level settings, and code updates — is read when the gateway starts: `add`, `remove`,
-`set` (other fields), `alias`, `price set` and `config set` (other keys) print the restart command
-(`launchctl kickstart -k gui/$UID/dev.keysmith.gateway` under launchd, `keysmith stop && keysmith
-start` otherwise) while a gateway runs, and `keysmith status` notes when the config or code is
-newer than the gateway. Until that restart, a new alias is a 404 and an adapter turned back on stays
-disabled.
+`expires`, and `disabled`), `structuredOutput`, `limits.spend`, `aliases`, `aliasPolicy`, and
+adapter changes (including adding or removing an adapter, and enabling or disabling an adapter). They reload
+automatically on the next request, or immediately on `SIGHUP`. Only changed adapter blocks
+are rebuilt. Requests already using an old instance finish on it. If a block fails to build,
+the gateway logs the refusal and keeps the previous instance, if one exists.
+Prices, other startup settings, and code updates still need a restart.
 
-Which is also why a typo in a chain is invisible at request time: a leg naming an adapter
+Failover can hide a typo in a chain: a leg naming an adapter
 you do not have gets skipped, and a leg naming a model the adapter never heard of gets
 rejected upstream and failover'd — both look like a slightly slow provider, while quietly
 answering from a route you did not choose and did not price. So keysmith reads every alias

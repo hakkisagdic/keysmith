@@ -28,11 +28,10 @@ import { createMcpHttpHandler, mcpHttpEnabled } from './mcp-http.js';
 import { DailyQuota, MinuteLimiter, overCapMessage, overMinuteMessage, overTokensMessage, rowTokens } from './quota.js';
 import { isAccountRefusal, noteSourceTokens } from './catalogue.js';
 import { requestEffort } from './effort.js';
-import { checkCreditGuard } from './credit-guard.js';
 import { creditGuardLines, creditGuardRows, recentSkips, skipLines } from './failover-report.js';
 import { TAIL_RING_MAX, RECENT_STATUSES, computeCost, credentialAccount, entryFilter, fmtUsd, parseFilterNumber, parseSpendCaps, parseSpendWindow, parseTag } from './usage.js';
 import { formatPrometheus, PROMETHEUS_CONTENT_TYPE } from './metrics.js';
-import { cachePlanScope, checkPromptCache } from './prompt-cache.js';
+import { cachePlanScope } from './prompt-cache.js';
 import { applySecretGuard, findSecrets, guardConfig } from './secret-guard.js';
 import { applyPiiGuard, hasPii, scanInjection } from './pii-guard.js';
 import { ResponseCache, keyFor, resolveCacheConfig, shapeFor } from './response-cache.js';
@@ -112,7 +111,7 @@ const METERED = new Set(['/v1/chat/completions', '/v1/messages', '/v1/messages/c
 export const LEGACY_MAX_CONCURRENT_WARNING =
   'limits.maxConcurrent is 4 (the legacy value written by older keysmith init and examples/config.json): treating it as 32; set any other integer in config.json (e.g. 5 or 32) to enforce an explicit limit';
 
-export function createServer(gateway, cfg, { usage, log: write = () => {}, now: customNow = null, tunnelActive = false } = {}) {
+export function createServer(gateway, cfg, { usage, log: write = () => {}, logRoutingReload = write, now: customNow = null, tunnelActive = false } = {}) {
   if (!authEnabled(cfg)) {
     if (tunnelActive || hasTunnelConfigured(cfg)) {
       throw new Error('refusing to start with auth.enabled=false while a tunnel is configured');
@@ -158,51 +157,6 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       lastSize = st.size;
       lastIno = st.ino;
     } catch {}
-  }
-
-  /**
-   * A reload re-reads one adapter setting besides auth.keys: `promptCache`, assigned in place on
-   * the http adapters that are already running. Nothing else of an adapter changes (a new
-   * baseUrl or model list needs a restart), an adapter the file no longer names is left as it
-   * is, and a value that does not validate keeps the old one.
-   */
-  function reloadPromptCache(disk) {
-    const rawAdapters = disk?.adapters && typeof disk.adapters === 'object' && !Array.isArray(disk.adapters) ? disk.adapters : null;
-    if (!rawAdapters || !gateway?.adapters?.entries) return;
-    for (const [id, adapter] of gateway.adapters.entries()) {
-      const raw = Object.hasOwn(rawAdapters, id) ? rawAdapters[id] : null;
-      if (!raw || typeof raw !== 'object' || !adapter || adapter.kind !== 'http' || !('cacheStats' in adapter)) continue;
-      let next;
-      try { next = checkPromptCache(id, raw.promptCache); } catch (e) {
-        log(`promptCache reload refused for "${id}", keeping the previous value: ${e.message}`);
-        continue;
-      }
-      if (JSON.stringify(next) === JSON.stringify(adapter.promptCache)) continue;
-      adapter.promptCache = next;
-      log(`promptCache reloaded for "${id}": ${next ? `${next.mode}, ttl ${next.ttl}` : 'off'}`);
-    }
-  }
-
-  /**
-   * A reload also re-reads `creditGuardThreshold` of the adapters that already carry a credit
-   * guard, and only that field (`adapter.creditGuard`). A value that does not validate keeps the
-   * old guard and logs one line.
-   */
-  function reloadCreditGuards(disk) {
-    const rawAdapters = disk?.adapters && typeof disk.adapters === 'object' && !Array.isArray(disk.adapters) ? disk.adapters : null;
-    if (!rawAdapters || !gateway?.adapters?.entries) return;
-    for (const [id, adapter] of gateway.adapters.entries()) {
-      const raw = Object.hasOwn(rawAdapters, id) ? rawAdapters[id] : null;
-      if (!raw || typeof raw !== 'object' || !adapter?.creditGuard) continue;
-      let next;
-      try { next = checkCreditGuard(id, raw, adapter.bin); } catch (e) {
-        log(`creditGuardThreshold reload refused for "${id}", keeping the previous value: ${e.message}`);
-        continue;
-      }
-      if (!next || JSON.stringify(next) === JSON.stringify(adapter.creditGuard)) continue;
-      adapter.creditGuard = next;
-      log(`creditGuardThreshold reloaded for "${id}": ${next.off ? 'off' : `${next.threshold * 100}%`}`);
-    }
   }
 
   function reloadStructuredOutput(disk) {
@@ -288,27 +242,6 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
     log(`limits.spend reloaded: ${changes.join(', ')}`);
   }
 
-  /**
-   * One-way stop on reload: any served adapter set `disabled: true` on disk stops being served
-   * on the next request. Re-enabling (`disabled: false`) still requires a gateway restart.
-   */
-  function reloadDisabledAdapters(disk) {
-    const rawAdapters = disk?.adapters && typeof disk.adapters === 'object' && !Array.isArray(disk.adapters) ? disk.adapters : null;
-    if (!rawAdapters || !gateway?.adapters?.entries) return;
-    for (const [id, adapter] of gateway.adapters.entries()) {
-      const raw = Object.hasOwn(rawAdapters, id) ? rawAdapters[id] : null;
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !adapter) continue;
-      if (raw.disabled === true && !adapter.disabled) {
-        adapter.disabled = true;
-        if (cfg?.adapters?.[id] && typeof cfg.adapters[id] === 'object') cfg.adapters[id].disabled = true;
-        if (gateway?.cfg && gateway.cfg !== cfg && gateway.cfg?.adapters?.[id] && typeof gateway.cfg.adapters[id] === 'object') {
-          gateway.cfg.adapters[id].disabled = true;
-        }
-        log(`adapter "${id}" disabled via config reload`);
-      }
-    }
-  }
-
   function reloadKeys(force = false) {
     let st = null;
     try {
@@ -324,11 +257,15 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
         lastFailedMtimeMs = 0;
         lastFailedSize = 0;
         lastFailedIno = 0;
-        reloadPromptCache(disk);
-        reloadCreditGuards(disk);
         reloadStructuredOutput(disk);
+        if (gateway?.reloadRouting?.(disk, (m) => logRoutingReload(redactSecrets(m)))) {
+          if (gateway.cfg !== cfg) {
+            const { adapters, aliases, aliasPolicy, catalogue } = gateway.cfg;
+            Object.assign(cfg, { adapters, aliases, aliasPolicy, catalogue });
+          }
+          responseCache?.clear();
+        }
         reloadSpendLimits(disk);
-        reloadDisabledAdapters(disk);
         if (disk && typeof disk === 'object' && !Array.isArray(disk)) {
           const nextAuth = disk.auth && typeof disk.auth === 'object' && !Array.isArray(disk.auth)
             ? { ...disk.auth, enabled: disk.auth.enabled === false ? false : true }
@@ -1654,6 +1591,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
     const cacheModel = upstreamHarness ? `${requested}\0${upstreamHarness}` : requested;
     const cacheBody = cacheable && cacheModel !== body.model ? { ...body, model: cacheModel } : body;
     const cacheKey = cacheable ? keyFor({ callerHash: caller, body: cacheBody }) : null;
+    const cacheGeneration = responseCache?.generation;
     let semanticMeta = null;
     if (cacheKey && semanticCache) {
       const text = lastUserText(cacheBody);
@@ -1722,7 +1660,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
     // Store only a finished answer: no tool calls, not a cut-off (a call that ended the run, or the
     // provider's limit or filter), and under the size cap. set() clones; the semantic entry is the
     // same one. The header is miss only when this answer is now in the cache.
-    const cacheHeader = cacheKey && calls.length === 0 && !cutAt && !cut && responseCache.set(cacheKey, payload, semanticMeta) ? 'miss' : null;
+    const cacheHeader = cacheKey && cacheGeneration === responseCache.generation && calls.length === 0 && !cutAt && !cut && responseCache.set(cacheKey, payload, semanticMeta) ? 'miss' : null;
     meta.done = true;
     json(res, 200, payload, sid, cacheHeader ? { 'x-keysmith-cache': cacheHeader } : null);
     const rowFailed = mergeFailedLegs(out.failed, failedLegs);
