@@ -24,6 +24,10 @@ jobs:
         node: ['22', '24']
     steps:
       - uses: actions/checkout@v4
+      # K11 (test/batch-free-list.test.js) diffs the tree against the local branch main. A pull_request or a
+      # dispatched branch checks out only its own ref, so main is fetched; one commit is enough for a tree diff.
+      - if: github.ref != 'refs/heads/main'
+        run: git fetch --no-tags --depth=1 origin +refs/heads/main:refs/heads/main
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
