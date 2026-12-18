@@ -8,6 +8,7 @@
 
 ### Added
 
+- Add a server container for Coolify (`Dockerfile`, `deploy/coolify/docker-compose.yml`, `deploy/server/`): serves only the free `tokenrouter` HTTP sources, config rendered from environment variables at start (client keys hashed), limits 0.5 CPU / 512 MB.
 - Add Gemini Live WebSocket relay (`GET /v1/live/gemini?model=<id>`) in `src/ws-relay.js`, `src/server.js`, `src/profiles.js` (`HTTP_PROFILES.google.live`), and `src/http-adapter.js` (`live`, `liveUrl` with loopback-only plain `ws://`): enforces direct loopback, Bearer/`x-api-key` auth (never query keys), key scopes and `perMinute`/`tokensPerDay`/`perDay` metering before upgrade, validates `setup.model` against `?model=` before opening the upstream socket, injects `x-goog-api-key` server-side with zero runtime dependencies and no WebSocket extensions, relays frames byte-for-byte, and records one usage row per session (`ok`, `client_gone`, `upstream_error`, `refused`) with `bytesIn`, `bytesOut`, and per-turn `usageMetadata` token counts.
 
 - Add `POST /v1/messages/count_tokens` verbatim passthrough (`handleCountTokens` in `src/server.js`, `HttpAdapter.rawCountTokens` / `pickCountTokensFields` in `src/http-adapter.js`): forwards `model`, `messages`, `system`, `tools`, `tool_choice`, and `thinking` to the first HTTP leg on the `anthropic` wire, enforces key scoping, secret guard, and `perMinute`/`perDay` request metering without writing token/cost usage rows, keeps upstream 4xx without failover, and fails over on 5xx or network errors.
