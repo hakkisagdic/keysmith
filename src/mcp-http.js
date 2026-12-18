@@ -55,7 +55,11 @@ async function readBody(req) {
 export function createMcpHttpHandler({ configFile = null, cfg = null } = {}) {
   let loaded = null;
   const ensureTools = () => (loaded ??= loadBuiltInTools(defaultRegistry));
-  const toolAllowedFor = (admin) => (tool) => Boolean(tool) && (admin || (!tool.write && !ADMIN_ONLY_READ_TOOLS.has(tool.name)));
+  const toolAllowedFor = ({ admin, requireDataPolicy }) => (tool) => {
+    if (!tool) return false;
+    if (ADMIN_ONLY_READ_TOOLS.has(tool.name)) return Boolean(admin && !requireDataPolicy);
+    return admin || !tool.write;
+  };
 
   return async function handleMcp(req, res, who) {
     const allowedOrigins = Array.isArray(cfg?.mcp?.allowedOrigins) ? cfg.mcp.allowedOrigins : null;
@@ -86,7 +90,7 @@ export function createMcpHttpHandler({ configFile = null, cfg = null } = {}) {
       registry: defaultRegistry,
       configFile,
       send: (m) => out.push(m),
-      toolAllowed: toolAllowedFor(Boolean(who?.admin)),
+      toolAllowed: toolAllowedFor(who),
     });
     const messages = Array.isArray(parsed) ? parsed : [parsed];
     if (!messages.length) return reply(res, 400, rpcError(INVALID_REQUEST, 'empty batch'));

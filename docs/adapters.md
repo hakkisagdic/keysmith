@@ -22,7 +22,7 @@ Three kinds:
 | `kind` | inferred | `cli`, `http`, or `decision` |
 | `priority` | cli 200, http 100 | orders the flat `/v1/models` listing only. **It does not order an alias chain** — declared order wins there, because you wrote the chain. |
 | `disabled` | `false` | keeps the entry, takes it out of service |
-| `dataPolicy` | unknown | optional data-policy label, e.g. `{"trainsOnData":false,"retentionDays":0,"region":"eu"}`. If set, it must contain exactly these three fields: a boolean, a finite number (days), and a region string. `keysmith doctor` shows the label, or `unknown` if omitted. The label is operator-supplied information only; Keysmith does not verify it or use it to route requests. |
+| `dataPolicy` | unknown | optional data-policy label, e.g. `{"trainsOnData":false,"retentionDays":0,"region":"eu"}`. If set, it must contain exactly these three fields: a boolean, a finite number (days), and a region string. `keysmith doctor` shows the label, or `unknown` if omitted. Keysmith trusts the operator's label; it does not verify provider practices. |
 | `timeoutMs` | cli 300000, http 120000 | SIGTERM, then SIGKILL five seconds later; for HTTP it is `AbortSignal.timeout` |
 | `models` | — | explicit catalogue: `["gpt-4.1","gpt-4o"]`, or `{"gpt-4o": {"contextWindow": 128000}}`. Also what an alias leg is checked against at startup — declare the subset you can actually run and a typo in a chain becomes a warning instead of a silent re-route. |
 | `defaultModel` | — | used when the request has no model part (`"cmd"` alone) |
@@ -49,6 +49,26 @@ scopes and caps), `promptCache`, `creditGuardThreshold`, and `structuredOutput` 
 the next request (or immediately on `SIGHUP`), without a restart; adapter add/remove, other
 adapter fields, aliases, prices, and code still need a restart, and `add`, `remove`, `set` (other
 fields), and `alias` print the restart command while one runs.
+
+### Require a data policy
+
+Set `requireDataPolicy` on an object in `auth.keys` or in a chat, Messages, Responses,
+embeddings, token-counting, or decision request body. For example:
+`"requireDataPolicy": {"trainsOnData": false, "retentionDays": 7, "region": "eu"}`.
+Supply at least one field. Training and region are exact matches; retention is a
+nonnegative maximum in days. Both the key and request requirements must hold.
+
+Keysmith filters candidate sources without reordering the remaining legs. If no
+candidate meets the policy, Keysmith returns HTTP 403 with code `policy_unsatisfied`
+before making a provider call. Policy-bearing virtual requests use local rules or
+the default tier without contacting the classifier. Keysmith does not forward
+`requireDataPolicy` to providers.
+
+Sources without a label do not match by default. Only the operator can allow them
+by setting `routing.allowUnknownDataPolicy` to `true`. This does not override
+conflicting requirements or a known mismatch. Requests without a policy keep
+their normal routing. Batch submissions from policy-bearing keys are refused.
+For Live WebSocket requests, set the policy on the key, not in the setup frame.
 
 ### Alias legs are checked against these fields, not against traffic
 

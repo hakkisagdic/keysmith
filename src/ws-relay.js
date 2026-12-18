@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
+import { dataPolicyAllows } from './data-policy.js';
 import { HTTP_PROFILES, httpProfileFor } from './profiles.js';
 import { isKeyExpired, requestDecision } from './keys.js';
 import { redactSecrets, registerSecrets } from './redact.js';
@@ -480,6 +481,9 @@ export function attachWsRelay(server, deps) {
       recordSession('refused', { ms: 0, bytesIn: 0, bytesOut: 0, tokens: null });
       return rejectUpgrade(socket, 403, scopeDec.reason || 'forbidden by key scope');
     }
+    if (who.requireDataPolicy && !dataPolicyAllows(cfg, found.id, [who.requireDataPolicy])) {
+      return rejectUpgrade(socket, 403, 'policy_unsatisfied: no eligible source satisfies requireDataPolicy');
+    }
 
     try {
       gateway.checkSpend(found.adapter, model, who.scope, { sent: true });
@@ -723,6 +727,9 @@ function runSession({ clientSocket, clientHead, found, model, now, log, recordSe
       parsed = JSON.parse(Buffer.concat(setupChunks).toString('utf8'));
     } catch {
       return closeSetupInvalid(1008, 'first message must be JSON with setup.model', 'refused');
+    }
+    if (parsed && (Object.hasOwn(parsed, 'requireDataPolicy') || (parsed.setup && Object.hasOwn(parsed.setup, 'requireDataPolicy')))) {
+      return closeSetupInvalid(1008, 'use a key with requireDataPolicy for Live WebSocket requests', 'refused');
     }
     const rawSetupModel = parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.setup?.model === 'string'
       ? parsed.setup.model.trim()
