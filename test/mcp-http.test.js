@@ -12,8 +12,9 @@ const READ_KEY = fake('ks-mcp-read-key');
 const ADMIN_KEY = fake('ks-mcp-admin-key');
 const PLAIN_KEY = fake('ks-plain-key');
 const OTHER_KEY = fake('ks-scoped-nomcp-key');
-const ADAPTER_SECRET = fake(['sk', 'upstream', 'secret'].join('-')); // prefix assembled at run time
+const ADAPTER_SECRET = 'FAKE-ADAPTER-SECRET-' + crypto.randomBytes(12).toString('hex');
 
+const LOGS = [];
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-mcp-http-'));
 const configFile = path.join(root, 'config.json');
 const dataDir = path.join(root, 'data');
@@ -46,7 +47,7 @@ async function start(extra) {
   const cfg = makeCfg(extra);
   fs.writeFileSync(configFile, JSON.stringify({ ...cfg, _path: undefined }, null, 2), { mode: 0o600 });
   const gateway = new Gateway(cfg);
-  const srv = createServer(gateway, cfg, { log: () => {} });
+  const srv = createServer(gateway, cfg, { log: (m) => LOGS.push(String(m)) });
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   return {
     base: `http://127.0.0.1:${srv.address().port}`,
@@ -147,7 +148,6 @@ test('mcp http: keysmith_test (spends provider quota) is admin only', async () =
 });
 
 test('mcp http: no secret value in any response', async () => {
-  assert.ok(ADAPTER_SECRET.startsWith(['sk', ''].join('-')));
   const ks = await start(ON);
   try {
     const seen = [];
@@ -161,6 +161,11 @@ test('mcp http: no secret value in any response', async () => {
       ]) seen.push((await rpc(ks.base, key, method, params)).text);
     }
     seen.push((await rpc(ks.base, ADMIN_KEY, 'tools/call', { name: 'keysmith_source_disable', arguments: { source: 'demo', confirm: true } })).text);
+    // The configured adapter secret echoed back in an error message (the tool is handed it as a
+    // source name, and says "unknown source ...") must come back masked, not as the full value.
+    const echo = await rpc(ks.base, ADMIN_KEY, 'tools/call', { name: 'keysmith_source_disable', arguments: { source: ADAPTER_SECRET, confirm: true } });
+    assert.match(echo.text, /unknown source/);
+    seen.push(echo.text, ...LOGS);
     for (const t of seen) {
       for (const secret of [ADAPTER_SECRET, READ_KEY, ADMIN_KEY, PLAIN_KEY, OTHER_KEY]) assert.ok(!t.includes(secret), 'secret leaked');
     }
