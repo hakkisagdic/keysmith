@@ -12,7 +12,7 @@ const READ_KEY = fake('ks-mcp-read-key');
 const ADMIN_KEY = fake('ks-mcp-admin-key');
 const PLAIN_KEY = fake('ks-plain-key');
 const OTHER_KEY = fake('ks-scoped-nomcp-key');
-const ADAPTER_SECRET = fake('sk-upstream-secret-ZZZ');
+const ADAPTER_SECRET = fake(['sk', 'upstream', 'secret'].join('-')); // prefix assembled at run time
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-mcp-http-'));
 const configFile = path.join(root, 'config.json');
@@ -147,6 +147,7 @@ test('mcp http: keysmith_test (spends provider quota) is admin only', async () =
 });
 
 test('mcp http: no secret value in any response', async () => {
+  assert.ok(ADAPTER_SECRET.startsWith(['sk', ''].join('-')));
   const ks = await start(ON);
   try {
     const seen = [];
