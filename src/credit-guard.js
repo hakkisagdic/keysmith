@@ -522,6 +522,11 @@ export class CreditGuard {
     }
   }
 
+  _stampIsRacy(stamp) {
+    const mtimeMs = Number(String(stamp).split(':')[1]);
+    return !Number.isFinite(mtimeMs) || Date.now() - mtimeMs < 2_000;
+  }
+
   /**
    * What other processes kept in the state file since this one last looked, merged in: per login
    * the newer reading (by when it was read) and the newer attempt (with its error). `force` reads
@@ -530,7 +535,12 @@ export class CreditGuard {
   _sync({ force = false } = {}) {
     if (!this.statePath) return;
     const stamp = this._stamp();
-    if (!stamp || (!force && stamp === this._fileStamp)) return;
+    if (!stamp) return;
+    // An unchanged stamp is only trusted once the file is a little old. On Linux a write takes the
+    // kernel's coarse clock (a few ms) and a rewrite reuses a just-freed inode, so two writes in the
+    // same tick, of the same size, carry the same stamp ("racily clean", as git calls it): inside
+    // that window the file is read again.
+    if (!force && stamp === this._fileStamp && !this._stampIsRacy(stamp)) return;
     const logins = this._readFile();
     this._fileStamp = stamp;
     if (!logins) return;

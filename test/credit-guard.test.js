@@ -478,6 +478,33 @@ test('CreditGuard: one /usage per ten minutes per login across processes — an 
   }
 });
 
+test('CreditGuard: a state file rewritten inside the file clock\'s tick (same inode, mtime and size, as on Linux) is still read', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-cg-racy-'));
+  try {
+    const statePath = path.join(dir, 'credit-guard.json');
+    const t = Date.parse('2026-11-12T10:00:00Z');
+    const mk = (used) => new CreditGuard({ now: () => t, statePath, run: async () => usageOf(used) });
+    const a = mk(3000);
+    const b = mk(4000);
+    const kiro = kiroLike('kiro');
+    await a.refresh(kiro);
+    await b.refresh(kiro); // b saw a's attempt: runs nothing, but has read the file
+    const [key] = [...a.entries.keys()];
+    // Another process rewrites the reading; the stamp a took of the file does not change.
+    const doc = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    doc.logins[key].reading = { used: 4000, limit: doc.logins[key].reading.limit, resetsOn: null };
+    doc.logins[key].at = t + 1;
+    fs.writeFileSync(statePath, JSON.stringify(doc, null, 2));
+    const frozen = `${fs.statSync(statePath).ino}:${Date.now()}:1`;
+    a._stamp = () => frozen;
+    a._fileStamp = frozen;
+    a._sync();
+    assert.equal(a.entries.get(key).reading.used, 4000, 'a file this young is read again even when its stamp looks unchanged');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('CreditGuard: with a state file the reading outlives the process — a restart inside ten minutes runs nothing; status reads it without a guard', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-cg-'));
   try {
