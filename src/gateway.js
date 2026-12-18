@@ -262,6 +262,7 @@ export class Gateway {
     await this.toolEngines.mcp?.close?.();
     // A classifier call still reading its reply writes its usage row first (bounded by its timeout).
     await this.settleClassifierCalls();
+    await this.catalogue?.dailyQuota?.flush();
   }
 
   /**

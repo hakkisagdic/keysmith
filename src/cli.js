@@ -2220,11 +2220,13 @@ async function cmdUsage(flags) {
     { UsageLog, entryFilter, formatUsageCsv, formatUsageTable, parseFilterNumber },
     { authEnabled, parseKeys },
     { readRateLimits },
+    { catalogueSettings, loadCatalogue },
   ] = await Promise.all([
     import('./config.js'),
     import('./usage.js'),
     import('./keys.js'),
     import('./ratelimits.js'),
+    import('./catalogue.js'),
   ]);
   const cfg = configExists() ? loadConfig({ mint: false }) : { limits: {}, pricing: {}, adapters: {} };
   const usage = new UsageLog(undefined, { pricing: cfg?.pricing });
@@ -2261,6 +2263,9 @@ async function cmdUsage(flags) {
   const spend = [...usage.spendSummary(cfg?.limits?.spend, { adapters: cfg?.adapters }), ...usage.keySpendSummary(parsedKeys)];
   const daily = authEnabled(cfg) ? usage.dailySummary(parsedKeys) : [];
   const limits = readRateLimits();
+  if (format === 'csv') return out(formatUsageCsv(stats));
+  const cataloguePath = catalogueSettings(cfg).path;
+  const sourceDaily = cataloguePath ? usage.sourceDailySummary(loadCatalogue(cataloguePath, { log: () => {} }).get()) : [];
   const tailEntries = () => usage.tail(Number(flags.tail), entriesFilter);
   if (format === 'json') {
     const entries = flags.tail ? tailEntries() : null;
@@ -2268,6 +2273,7 @@ async function cmdUsage(flags) {
       ...stats,
       ...(spend.length ? { spend } : {}),
       ...(daily.length ? { daily } : {}),
+      ...(sourceDaily.length ? { sourceDaily } : {}),
       ...(Object.keys(limits).length ? { limits } : {}),
       ...(flags.tail ? {
         entries,
@@ -2276,10 +2282,7 @@ async function cmdUsage(flags) {
     };
     return out(JSON.stringify(payload, null, 2));
   }
-  if (format === 'csv') {
-    return out(formatUsageCsv(stats));
-  }
-  out(formatUsageTable(stats, { spend, daily, limits }));
+  out(formatUsageTable(stats, { spend, daily, sourceDaily, limits }));
   if (flags.tail) {
     out('\nrecent:');
     for (const e of tailEntries()) {
