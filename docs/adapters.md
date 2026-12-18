@@ -1088,6 +1088,17 @@ keysmith route explain auto/text "Explain the difference between TCP and UDP"
 keysmith route explain auto/text "Design a lock-free ring buffer" --json
 ```
 
+### Rolling leg latency
+
+`keysmith status`, `keysmith doctor` and the operator status page show p50 and p95 in
+milliseconds for each `adapter/model` used for a completion. The figures use up to 100
+completed attempts per leg, including upstream failures. Skipped legs, cache hits and
+classifier calls do not add samples. Legs with no samples have no figures.
+
+The gateway keeps the 256 most recently sampled legs in memory. A restart clears the window;
+the usage log does not refill it. These figures do not change which leg runs first.
+With authentication enabled, the live report requires an unscoped key.
+
 ## Prompt caching (`promptCache`)
 
 On an adapter whose wire is `anthropic`, `"promptCache": { "mode": "on", "ttl": "5m" }` makes keysmith put

@@ -1397,6 +1397,7 @@ async function cmdStatus() {
       }
     }
     if (rec && alive(rec.pid)) {
+      lines.push(...await legLatencyLines(cfg, rec));
       const stale = await staleCode(rec);
       if (stale) lines.push(`code    : ${stale}`);
       const changed = await staleConfig(rec);
@@ -1426,6 +1427,35 @@ async function liveBreakers(cfg, port) {
     return Array.isArray(body?.breakers) ? body.breakers : null;
   } catch {
     return null;
+  }
+}
+
+async function legLatencyLines(cfg, rec) {
+  if (!Number.isInteger(rec?.pid) || rec.pid <= 0 || !alive(rec.pid)
+    || typeof rec.config !== 'string' || path.resolve(rec.config) !== path.resolve(configPath())) return [];
+  const unavailable = ['latency : live report unavailable'];
+  if (!Number.isInteger(rec.port) || rec.port <= 0 || rec.port > 65535) return unavailable;
+  const { authEnabled, isKeyExpired, parseKeys } = await import('./keys.js');
+  let key;
+  if (authEnabled(cfg)) {
+    const { entries } = parseKeys(Array.isArray(cfg.auth?.keys) ? cfg.auth.keys : []);
+    key = entries.find((e) => e.key && !e.scope && !e.disabled && !isKeyExpired(e.expires))?.key;
+    if (!key) return unavailable;
+  }
+  try {
+    const r = await fetch(`http://127.0.0.1:${rec.port}/v1/keysmith/leg-latency`, {
+      headers: key ? { authorization: `Bearer ${key}` } : {},
+      redirect: 'error',
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!r.ok) return unavailable;
+    const { legs } = await r.json();
+    if (!Array.isArray(legs)) return unavailable;
+    if (!legs.length) return ['latency : no leg samples since startup'];
+    return legs.map(({ target, count, p50Ms, p95Ms }) =>
+      `latency : ${target} — p50 ${p50Ms} ms / p95 ${p95Ms} ms (${count} ${count === 1 ? 'sample' : 'samples'})`);
+  } catch {
+    return unavailable;
   }
 }
 
@@ -1825,6 +1855,8 @@ async function cmdDoctor(flags) {
     // up. What is broken is the ordering you asked for, and the money you think you are saving.
     out(`  ${state === 'ok' ? '✓' : state === 'alias warning' || state === 'price warning' || state === 'version warning' || state === 'workspace warning' ? '!' : state === 'disabled' || state === 'dataPolicy' ? '·' : '✗'} ${id.padEnd(w)}  ${state.padEnd(16)} ${detail}`);
   }
+
+  for (const line of await legLatencyLines(cfg, readPid())) out(`  ${line}`);
 
   // Failover: which legs carry a tool request (one that cannot is passed by; a route with none
   // fails a tool request out loud), what the credit guard holds back, what was passed by lately.

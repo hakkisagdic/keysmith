@@ -663,6 +663,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
             : null,
           keyIssues: scope ? [] : keyIssues,
           failover: scope ? null : failoverOverview(gateway, usage),
+          legLatency: scope ? null : gateway.legLatencySnapshot?.(),
           responseCache: responseCache ? responseCache.stats() : null,
           quota: quotaView,
         }));
@@ -800,6 +801,10 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
       if (route === '/v1/keysmith/breakers/reset' && req.method === 'POST') {
         if (scope) throw new LlmError('the circuit breakers are for an unscoped key', { status: 403, type: 'permission_error' });
         return json(res, 200, { reset: gateway.breakers.reset(url.searchParams.get('adapter') || null) });
+      }
+      if (route === '/v1/keysmith/leg-latency' && req.method === 'GET') {
+        if (scope) throw new LlmError('leg latency is for an unscoped key', { status: 403, type: 'permission_error' });
+        return json(res, 200, gateway.legLatencySnapshot(), null, { 'cache-control': 'no-store' });
       }
       if (route === '/v1/keysmith/usage' && req.method === 'GET') {
         const rawTail = url.searchParams.get('tail');

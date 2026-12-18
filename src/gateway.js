@@ -14,6 +14,7 @@ import { CatalogueLimiter, accountClosedError, catalogueSettings, loadCatalogue,
 import { CreditGuard, creditGuardError } from './credit-guard.js';
 import { QuotaHint, sourceVerdict } from './quota-view.js';
 import { CircuitBreakerRegistry, countsAsFailure, resolveBreakerConfig, retryAfterMs } from './circuit-breaker.js';
+import { LegLatency } from './leg-latency.js';
 import { MAX_STRUCTURED_CHARS, enforceStructuredOutput, prependStructuredInstruction } from './structured-output.js';
 import { DRIVERS } from './bridge/drivers.js';
 import { resolveEffort, suffixedIds } from './effort.js';
@@ -136,6 +137,8 @@ export class DecisionAdapter {
  * slash-free by construction.
  */
 export class Gateway {
+  #legLatency = new LegLatency();
+
   constructor(cfg, { log = () => {}, usage = null, deferAdapterChecks = false, loadProbe = null, now = null, adapters = null, creditGuard = null, quotaHint = null } = {}) {
     this.cfg = cfg;
     this.usage = usage;
@@ -247,6 +250,10 @@ export class Gateway {
     this._warnedExecMigration = false;
     const hasExecAdapter = Object.values(cfg.adapters || {}).some((raw) => isExecCredentialAdapter(raw));
     this._warnExecMigrationOnce({ checkDisk: hasExecAdapter });
+  }
+
+  legLatencySnapshot() {
+    return this.#legLatency.snapshot();
   }
 
   _warnExecMigrationOnce({ checkDisk = false } = {}) {
@@ -1875,6 +1882,30 @@ export class Gateway {
     this.breakers.recordFailure(adapter.id, { status, retryAfterMs: retryAfterMs(err?.retryAfter, this.now()) });
   }
 
+  #startLegLatency({ adapter, model }, signal) {
+    const started = this.now();
+    let finished = false;
+    return (err) => {
+      if (finished) return;
+      finished = true;
+      if (!signal?.aborted && !err?.localFailure && !err?.clientError && !err?.scopeDenied) {
+        this.#legLatency.record(`${adapter.id}/${model}`, this.now() - started);
+      }
+    };
+  }
+
+  async #timedRelay(leg, relay, signal) {
+    const finishLatency = this.#startLegLatency(leg, signal);
+    try {
+      const relayed = await relay(leg);
+      if (relayed) finishLatency();
+      return relayed;
+    } catch (err) {
+      finishLatency(err);
+      throw err;
+    }
+  }
+
   /**
    * One leg's events on their way to a face. Throws when the leg fails before any text or call of
    * its answer went out (`state.emitted` says whether one did). `sessions`: a tool leg resumes no
@@ -1900,8 +1931,11 @@ export class Gateway {
     yield { type: 'leg', leg: legMetaOf(adapter, upstreamModel) };
     let seenUsage = null;
     let seenUpstreamId = null;
+    const finishLatency = this.#startLegLatency({ adapter, model: upstreamModel }, run.signal);
     try {
       for await (const evt of events) {
+        // Streaming faces can stop iterating at the terminal event without draining the generator.
+        if (evt.type === 'done' || evt.type === 'error') finishLatency();
         if (evt.type === 'usage' && evt.usage) seenUsage = addUsage(seenUsage, evt.usage);
         if (evt.type === 'upstream' && evt.upstreamId) seenUpstreamId = evt.upstreamId;
         if (evt.type === 'effort') {
@@ -1986,12 +2020,14 @@ export class Gateway {
         }
         yield evt;
       }
+      finishLatency();
       // The upstream answered to the end.
       if (!state.breakerNoted) {
         state.breakerNoted = true;
         this.breakers.recordSuccess(adapter.id);
       }
     } catch (e) {
+      finishLatency(e);
       if (e && typeof e === 'object') {
         if (seenUsage && !e.usage) e.usage = seenUsage;
         if (seenUpstreamId && !e.upstreamId) e.upstreamId = seenUpstreamId;
@@ -2118,7 +2154,7 @@ export class Gateway {
           try {
             releaseSpend = this.reserveSpend(leg.adapter, leg.model, run.scope, this.estimateTokens(leg.adapter, leg.model, args, tools));
             run.holdSpend(releaseSpend);
-            if (await relay(leg)) {
+            if (await this.#timedRelay(leg, relay, args.signal)) {
               this.breakers.recordSuccess(leg.adapter.id);
               yield { type: 'relayed', target: leg.target };
               return;
@@ -2233,7 +2269,7 @@ export class Gateway {
             run.virtualState.latency = Math.max(0, Date.now() - run.virtualState.t0);
             run.onVirtual?.(snapshotVirtual(run.virtualState));
           }
-          if (await relay(leg)) {
+          if (await this.#timedRelay(leg, relay, args.signal)) {
             this.breakers.recordSuccess(leg.adapter.id);
             if (run.virtualState) {
               run.virtualState.latency = Math.max(0, Date.now() - run.virtualState.t0);
