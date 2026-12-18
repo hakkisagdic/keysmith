@@ -1235,7 +1235,7 @@ keysmith key add ada --allow agy,alias:argon --out ~/.config/ada/keysmith.key
 
 ## Batch jobs: work that can wait, at half the price
 
-Off unless the config says `"batch": { "enabled": true }`; a gateway that is already running is not touched by any of this (it is a CLI command, nothing is served).
+Off by default. The CLI and gateway batch routes are available only when `batch.enabled` is `true`. Restart the gateway to apply a change to this flag.
 
 ```
 keysmith batch submit jobs.jsonl --adapter anthropic --name eval-1 --cap-usd 5 [--key fp:<8 hex>|<label>] [--cache]
@@ -1263,6 +1263,55 @@ keysmith batch status eval-ref-1          # repeat until ended (most batches tak
 keysmith batch results eval-ref-1
 keysmith usage --by tag                   # batch/eval-ref-1 carries the real cost
 ```
+
+### Batch HTTP API
+
+Use a gateway API key with `"permissions": ["batch"]` in its `auth.keys` entry. `admin: true`
+and an adapter named in `allow` do not grant batch access. The adapter and model must also pass
+the key's normal `allow` and `deny` rules. Send the key as a bearer token or `x-api-key`.
+A key needs `usdPerMonth` to submit a job.
+
+`POST /v1/batches` takes inline requests, not an uploaded file or file ID:
+
+```json
+{
+  "adapter": "my-anthropic-adapter",
+  "endpoint": "/v1/messages",
+  "completion_window": "24h",
+  "capUsd": 0.25,
+  "requests": [
+    {
+      "custom_id": "row-1",
+      "method": "POST",
+      "url": "/v1/messages",
+      "body": {
+        "model": "my-priced-model",
+        "max_tokens": 100,
+        "messages": [{ "role": "user", "content": "Summarize the example." }]
+      }
+    }
+  ]
+}
+```
+
+- Name a configured, enabled Anthropic-wire adapter and a priced upstream model. Requests are
+  text-only Messages requests without tools. Each `custom_id` must be unique within the job and
+  contain 1–64 letters, digits, `_`, or `-`. The JSON request body has a 1 MiB limit and accepts
+  1–1,000 rows. The completion window defaults to `24h`.
+- Submission returns a `batch` object with a gateway-generated `id`. Use `GET /v1/batches/{id}`
+  for status, `POST /v1/batches/{id}/cancel` to cancel, and `GET /v1/batches/{id}/results` to
+  retrieve finished results (provider Messages Batch JSONL, up to 32 MiB). Only the submitting
+  key can operate the job. The gateway saves job metadata for status and accounting, not request
+  or result payload files. Use HTTP for HTTP jobs and the CLI for CLI jobs. There is no `/v1/files`
+  flow and unmodified OpenAI SDK file-based submission is not supported.
+- A missing or invalid positive `capUsd` returns `400`. A key without permission or a submitter
+  without a configured monthly budget gets `403`. Other batch-enabled keys see `404` for a job
+  they do not own. If the estimate would exceed the key's remaining budget, the gateway returns
+  `429` without submitting to the provider.
+- Live requests and HTTP batches on the same gateway process use the same key budget. Pending
+  batch estimates and in-flight live estimates hold room in that budget. Fetch results for
+  finished or cancelled jobs to replace the pending estimate with metered usage. An unconfirmed
+  submission can still hold its estimate; check the job ID in the error before retrying.
 
 ## Circuit breaker per adapter
 

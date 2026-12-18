@@ -1405,6 +1405,7 @@ export class UsageLog {
     this.log = typeof log === 'function' ? log : null;
     this._currentMonth = null;
     this._spendState = null;
+    this._reservedByKey = new Map();
     this._pastSpend = new Map(); // month -> spend state of a month before the current one (windowed caps)
     this._dailyState = null;
     this._readErrors = new Map(); // file -> public message (no directory path or username)
@@ -1581,7 +1582,6 @@ export class UsageLog {
       byDay: new Map(), // YYYY-MM-DD -> emptySpendBuckets(): what a windowed cap sums
       reservedByAdapter: new Map(),
       reservedByAccount: new Map(),
-      reservedByKey: new Map(),
       adaptersSeen: new Set(),
       accountsSeen: new Set(),
       readError: null,
@@ -2308,7 +2308,24 @@ export class UsageLog {
     return out;
   }
 
-  record(entry) {
+  /** Read settled row IDs without assuming that retries append in timestamp order. */
+  batchUsageIds(tag, month) {
+    const ids = new Set();
+    const needle = JSON.stringify(tag);
+    for (const file of new Set([this.monthFile(month), this.file])) {
+      const read = forEachLine(file, (line) => {
+        if (!line.includes(needle)) return;
+        try {
+          const row = JSON.parse(line);
+          if (row?.batch === true && row.tag === tag) ids.add(row.id);
+        } catch {}
+      });
+      if (!read.ok && !read.missing) return null;
+    }
+    return ids;
+  }
+
+  record(entry, { requireWrite = false } = {}) {
     try {
       const ts = typeof entry?.ts === 'string' && entry.ts ? entry.ts : this._nowDate().toISOString();
       const month = utcMonth(ts);
@@ -2365,7 +2382,10 @@ export class UsageLog {
         st = null;
       }
 
-      if (writeError) warnUsageLogNotWritten(writeError);
+      if (writeError) {
+        if (requireWrite) return false;
+        warnUsageLogNotWritten(writeError);
+      }
 
       const rowMs = Date.parse(ts);
       if (st) this._noteFileTimestamp(targetFile, rowMs, st);
@@ -2388,8 +2408,10 @@ export class UsageLog {
           this._tailFile = { file: this.file, ino: st.ino, offset: st.size };
         }
       }
+      if (requireWrite) return true;
     } catch {
       // Usage logging must never break a completion.
+      if (requireWrite) return false;
     }
   }
 
@@ -2817,7 +2839,7 @@ export class UsageLog {
    * Check whether key `fp` has reached its monthly `usdPerMonth` budget (including in-flight holds).
    * Returns null when allowed, or a refusal descriptor when spent or unreadable.
    */
-  checkKeySpendCap(fp, cap, { extraUsd = 0, month = null, strict = false } = {}) {
+  checkKeySpendCap(fp, cap, { extraUsd = 0, pendingUsd = 0, month = null, strict = false } = {}) {
     if (!fp || cap == null) return null;
     const key = String(fp).startsWith('fp:') ? String(fp) : `fp:${fp}`;
     const nowMs = this._nowDate().getTime();
@@ -2838,11 +2860,11 @@ export class UsageLog {
       };
     }
     const spent = state.byKey.get(key) || 0;
-    const reserved = state.reservedByKey.get(key) || 0;
+    const reserved = roundUsd((this._reservedByKey.get(key) || 0) + pendingUsd);
     const effective = roundUsd(spent + reserved);
     const extra = Number(extraUsd) > 0 ? Number(extraUsd) : 0;
     const overNow = Math.round(effective * 1e9) >= Math.round(cap * 1e9);
-    // Requests only count the estimate when it shares the room with a live hold (a lone request
+    // Requests only count the estimate when it shares the room with another hold (a lone request
     // is answered: its own reservation is not a second one). Batch jobs ask for the strict
     // reading: a job that would not fit next to what is already spent is refused.
     const overWithExtra = extra > 0 && Math.round(roundUsd(effective + extra) * 1e9) > Math.round(cap * 1e9);
@@ -2856,23 +2878,22 @@ export class UsageLog {
 
   /**
    * Reserve estimated in-flight metered spend for key `fp` while a request executes.
+   * The charge is recorded at completion, so the hold survives a UTC month rollover.
    * Returns an idempotent `release()` function to call in `finally`.
    */
-  reserveKeySpend(fp, estUsd, { month = null } = {}) {
+  reserveKeySpend(fp, estUsd) {
     if (!fp || !(estUsd > 0)) return () => {};
     const key = String(fp).startsWith('fp:') ? String(fp) : `fp:${fp}`;
-    const m = month || utcMonth(this._nowDate());
-    const state = this._ensureSpendMonth(m);
-    if (state.readError) return () => {};
     const est = roundUsd(estUsd);
-    state.reservedByKey.set(key, roundUsd((state.reservedByKey.get(key) || 0) + est));
+    const holds = this._reservedByKey;
+    holds.set(key, roundUsd((holds.get(key) || 0) + est));
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      const next = roundUsd((state.reservedByKey.get(key) || 0) - est);
-      if (next > 0) state.reservedByKey.set(key, next);
-      else state.reservedByKey.delete(key);
+      const next = roundUsd((holds.get(key) || 0) - est);
+      if (next > 0) holds.set(key, next);
+      else holds.delete(key);
     };
   }
 
@@ -2887,7 +2908,7 @@ export class UsageLog {
     }
     return {
       spent: state.byKey.get(key) || 0,
-      reserved: state.reservedByKey.get(key) || 0,
+      reserved: this._reservedByKey.get(key) || 0,
       month: m,
       resetAt,
       error: null,
@@ -2932,7 +2953,7 @@ export class UsageLog {
         };
       }
       const key = `fp:${k.fp}`;
-      const spent = roundUsd((state.byKey.get(key) || 0) + (state.reservedByKey.get(key) || 0));
+      const spent = roundUsd((state.byKey.get(key) || 0) + (this._reservedByKey.get(key) || 0));
       const remaining = roundUsd(Math.max(0, k.cap - spent));
       const exceeded = Math.round(spent * 1e9) >= Math.round(k.cap * 1e9);
       return {

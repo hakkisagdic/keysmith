@@ -39,13 +39,17 @@ import { fingerprint } from './redact.js';
  * fingerprint.
  */
 
-const ENTRY_FIELDS = new Set(['key', 'keyHash', 'label', 'allow', 'deny', 'perDay', 'tokensPerDay', 'perMinute', 'parallel', 'usdPerMonth', 'expires', 'disabled', 'admin']);
+const ENTRY_FIELDS = new Set(['key', 'keyHash', 'label', 'allow', 'deny', 'permissions', 'perDay', 'tokensPerDay', 'perMinute', 'parallel', 'usdPerMonth', 'expires', 'disabled', 'admin']);
 
 /** A key string out of an `auth.keys` entry, or null. */
 export function keyOf(entry) {
   if (typeof entry === 'string') return entry || null;
   if (entry && typeof entry === 'object' && !Array.isArray(entry) && typeof entry.key === 'string' && entry.key) return entry.key;
   return null;
+}
+
+export function scopeAllowsBatch(scope) {
+  return !scope?.invalid && scope?.permissions?.includes('batch') === true;
 }
 
 /** SHA-256 hex digest of a key string. */
@@ -167,13 +171,13 @@ function patternList(value, field) {
 
 /**
  * The scope an `auth.keys` entry carries: null when it carries none (a bare key, or an object
- * with neither list), otherwise `{ allow: Pattern[] | null, deny: Pattern[], invalid: null }`.
+ * with neither list nor permissions), otherwise a compiled scope.
  * Throws on what cannot be read; parseKeys turns that into a scope that reaches nothing.
  */
 export function compileScope(entry) {
   if (typeof entry === 'string') return null;
   for (const field of Object.keys(entry)) {
-    if (!ENTRY_FIELDS.has(field)) throw new Error(`unknown field "${field}" (a key entry has key, keyHash, label, allow, deny, perDay, tokensPerDay, perMinute, parallel, usdPerMonth, expires, disabled, admin)`);
+    if (!ENTRY_FIELDS.has(field)) throw new Error(`unknown field "${field}" (a key entry has ${[...ENTRY_FIELDS].join(', ')})`);
   }
   if (entry.label != null && typeof entry.label !== 'string') throw new Error('"label" must be a string');
   perDayOf(entry);
@@ -186,8 +190,12 @@ export function compileScope(entry) {
   adminOf(entry);
   const allow = entry.allow === undefined ? null : patternList(entry.allow, 'allow');
   const deny = entry.deny === undefined ? [] : patternList(entry.deny, 'deny');
-  if (!allow && !deny.length) return null;
-  return { allow, deny, invalid: null };
+  const permissions = entry.permissions === undefined ? [] : entry.permissions;
+  if (!Array.isArray(permissions) || permissions.some((p) => p !== 'batch')) {
+    throw new Error('"permissions" must be a list of supported permissions ("batch")');
+  }
+  if (!allow && !deny.length && !permissions.length) return null;
+  return { allow, deny, ...(permissions.length ? { permissions: ['batch'] } : {}), invalid: null };
 }
 
 const NOTHING = (why) => ({ allow: [], deny: [], invalid: why });
@@ -572,11 +580,15 @@ export function adapterReach(scope, id) {
   return allowAll && !denies.length ? 'all' : 'some';
 }
 
-/** The lists as written, for a listing: `{ allow, deny }`, `null` for an unscoped key. */
+/** The scope as written, or `null` for an unscoped key. */
 export function scopeText(scope) {
   if (!scope) return null;
   if (scope.invalid) return { invalid: scope.invalid };
-  return { ...(scope.allow ? { allow: scope.allow.map((p) => p.text) } : {}), ...(scope.deny.length ? { deny: scope.deny.map((p) => p.text) } : {}) };
+  return {
+    ...(scope.allow ? { allow: scope.allow.map((p) => p.text) } : {}),
+    ...(scope.deny.length ? { deny: scope.deny.map((p) => p.text) } : {}),
+    ...(scope.permissions?.length ? { permissions: [...scope.permissions] } : {}),
+  };
 }
 
 /** One line: `unscoped — every adapter and alias`, `allow: agy, alias:argon · deny: claude-api`. */
@@ -586,6 +598,7 @@ export function describeScope(scope) {
   const parts = [];
   if (scope.allow) parts.push(scope.allow.length ? `allow: ${scope.allow.map((p) => p.text).join(', ')}` : 'allow: (nothing)');
   if (scope.deny.length) parts.push(`deny: ${scope.deny.map((p) => p.text).join(', ')}`);
+  if (scope.permissions?.length) parts.push(`permissions: ${scope.permissions.join(', ')}`);
   return parts.join(' · ');
 }
 

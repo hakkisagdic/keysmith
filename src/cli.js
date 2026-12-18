@@ -1944,6 +1944,11 @@ async function cmdBatch(flags) {
     const note = typeof cfg?.batch?.note === 'string' ? cfg.batch.note.trim() : '';
     fail(note ? `batch is off: ${note}` : 'batch is off (set "batch": { "enabled": true } in the config)');
   }
+  const loadLocalJob = (name) => {
+    const job = loadJob(name);
+    if (job.owner) throw new BatchError('use the gateway batch API to operate an HTTP job');
+    return job;
+  };
   try {
     if (sub === 'submit') {
       if (!arg || !flags.adapter || !flags.name) fail('usage: keysmith batch submit <file.jsonl> --adapter A --name N --cap-usd X [--key fp:<8 hex>] [--cache] [--dry-run]');
@@ -1955,7 +1960,7 @@ async function cmdBatch(flags) {
       return out(`submitted ${job.name} (${job.requests} requests, ${job.status}); estimate ${fmtUsd(job.estimateUsd)} of cap ${fmtUsd(job.capUsd)}`);
     }
     if (sub === 'status') {
-      const jobs = arg ? [loadJob(arg)] : listJobs();
+      const jobs = arg ? [loadLocalJob(arg)] : listJobs().filter((job) => !job.owner);
       if (!jobs.length) return out('no batch jobs');
       for (const j of jobs) {
         try { await batchRefresh(cfg, j); } catch (e) { warn(`${j.name}: ${e.message}`); }
@@ -1965,12 +1970,12 @@ async function cmdBatch(flags) {
     }
     if (sub === 'results') {
       if (!arg) fail('usage: keysmith batch results <name>');
-      const r = await fetchResults(cfg, loadJob(arg));
+      const r = await fetchResults(cfg, loadLocalJob(arg));
       return out(`${r.count} results written to ${rel(r.file)}; actual cost ${fmtUsd(r.usd)} (estimate ${fmtUsd(r.job.estimateUsd)})\n${describeJob(r.job)}`);
     }
     if (sub === 'cancel') {
       if (!arg) fail('usage: keysmith batch cancel <name>');
-      return out(describeJob(await batchCancel(cfg, loadJob(arg))));
+      return out(describeJob(await batchCancel(cfg, loadLocalJob(arg))));
     }
     fail('usage: keysmith batch submit|status|results|cancel (keysmith help)');
   } catch (e) {
