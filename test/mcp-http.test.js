@@ -6,11 +6,13 @@ import path from 'node:path';
 import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
 
-const READ_KEY = 'ks-mcp-read-key-0123456789abcdef';
-const ADMIN_KEY = 'ks-mcp-admin-key-0123456789abcdef';
-const PLAIN_KEY = 'ks-plain-key-0123456789abcdef';
-const OTHER_KEY = 'ks-scoped-nomcp-key-0123456789abcdef';
-const ADAPTER_SECRET = 'sk-upstream-secret-ZZZ-0123456789abcdef';
+import crypto from 'node:crypto';
+const fake = (prefix) => `${prefix}-${crypto.randomBytes(12).toString('hex')}`;
+const READ_KEY = fake('ks-mcp-read-key');
+const ADMIN_KEY = fake('ks-mcp-admin-key');
+const PLAIN_KEY = fake('ks-plain-key');
+const OTHER_KEY = fake('ks-scoped-nomcp-key');
+const ADAPTER_SECRET = fake('sk-upstream-secret-ZZZ');
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-mcp-http-'));
 const configFile = path.join(root, 'config.json');
