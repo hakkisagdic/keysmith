@@ -13,7 +13,7 @@ import { getProfile, SOURCE_FACTS } from '../src/profiles.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const SECRET = 'FAKE-source-test';
-const ACCOUNT = '0123456789abcdef0123456789abcdef';
+const ACCOUNT = crypto.randomBytes(16).toString('hex');
 const sha = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
 
 /** A `security` stand-in: knows the services listed in $KS_KNOWN, prints nothing, never a value. */
