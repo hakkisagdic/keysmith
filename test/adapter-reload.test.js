@@ -187,6 +187,23 @@ test('the next request uses the new alias policy and source, including its first
   assert.match((await limited.json()).error.message, /requests per minute/);
 });
 
+test('attaching the first catalogue limits to an existing source ID takes effect on its first request', async (t) => {
+  const { chat, dir, gateway, startup, write } = await fixture(t);
+  const original = gateway.adapters.get('a');
+  const catalogue = path.join(dir, 'catalogue.json');
+  fs.writeFileSync(catalogue, JSON.stringify({
+    version: 1, sources: [{ reach: { keysmith: 'a' }, limits: { requestsPerMinute: 1 } }],
+  }));
+  startup.catalogue = catalogue;
+  write(startup);
+
+  assert.equal(await answer(await chat('a/m')), 'initial');
+  assert.equal(gateway.adapters.get('a'), original);
+  const limited = await chat('a/m');
+  assert.equal(limited.status, 429);
+  assert.match((await limited.json()).error.message, /requests per minute/);
+});
+
 test('a completion started before reload cannot put an old answer back in the response cache', async (t) => {
   const { adapter, chat, finishPending, get, pending, startup, write } = await fixture(t, (_dir, adapter) => ({
     adapters: { a: adapter('pending') },

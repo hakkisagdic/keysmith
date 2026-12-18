@@ -355,28 +355,33 @@ export class Gateway {
       rebuilt.push({ id, adapter, fields, added: !own(previous, id) });
     }
 
-    // A first source attachment can create the catalogue itself. Existing catalogue
-    // readers already follow file edits; do not replace them and their rate counters.
-    if (!this.catalogue && rebuilt.some(({ added, adapter }) => added && adapter instanceof HttpAdapter)) {
-      const path = catalogueSettings(disk).path;
-      if (path) {
-        this.catalogue = this._buildCatalogue(path);
-        this.cfg.catalogue = disk.catalogue;
-      }
-    }
     for (const { id, adapter, fields, added } of rebuilt) {
-      if (adapter instanceof HttpAdapter) adapter.limiter = this.catalogue;
       this.adapters.set(id, adapter);
       const unsafe = adapter.unsafeTools && !adapter.disabled ? '; unsafeTools enabled (direct requests only)' : '';
       const cache = adapter.promptCache && adapter.wire !== 'anthropic' ? '; promptCache requires the anthropic wire' : '';
       const change = added ? 'added' : 'rebuilt';
       log(`adapter ${JSON.stringify(id)} ${change}${fields.length ? `: ${fields.map((field) => JSON.stringify(field)).join(', ')}` : ''}${unsafe}${cache}`);
     }
-    if (!changed && !rebuilt.length) return false;
+    const catalogueChanged = this._attachFirstCatalogue(disk);
+    if (!changed && !rebuilt.length) return catalogueChanged;
     this.cfg.adapters = Object.fromEntries(effective);
     this.breakers.config = resolveBreakerConfig(this.cfg.circuitBreaker, this.cfg.adapters);
     this._virtualCache.clear();
     this._ensureBridge();
+    return true;
+  }
+
+  _attachFirstCatalogue(disk) {
+    // Existing readers already follow file edits and must keep their rate counters.
+    if (this.catalogue) return false;
+    const catalogue = this._buildCatalogue(catalogueSettings(disk).path);
+    if (!catalogue) return false;
+    const sources = catalogue.catalogue.get();
+    const httpAdapters = [...this.adapters.values()].filter((adapter) => adapter instanceof HttpAdapter);
+    if (!httpAdapters.some((adapter) => sources.has(adapter.id))) return false;
+    this.catalogue = catalogue;
+    this.cfg.catalogue = disk.catalogue;
+    for (const adapter of httpAdapters) adapter.limiter = catalogue;
     return true;
   }
 
