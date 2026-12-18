@@ -1917,13 +1917,15 @@ Auth is the same client keys as the API (`Authorization: Bearer <key>` or `x-api
 | --- | --- |
 | no key, wrong key, disabled or expired key | 401 |
 | valid key whose scope does not name `mcp` (a bare key never reaches it) | 403 |
-| key with `--allow mcp` | read tools only (`tools/list` shows just those) |
-| key with `--allow mcp --admin` | read tools plus write and reload tools (still need `confirm: true`) |
+| key with `--allow mcp` | read tools only (`tools/list` shows just those); `keysmith_test` is excluded because it calls the provider and spends quota |
+| key with `--allow mcp --admin` | all read tools plus write and reload tools (still need `confirm: true`) |
 
 ```bash
 keysmith key add remote-reader --allow mcp
 keysmith key add remote-admin  --allow mcp --admin
 ```
+
+`keysmith_reload` and `keysmith_status` use launchd, so on Linux (a container) they return an error.
 
 `mcp` is a reserved scope name; do not name an adapter `mcp`. A key that should also call
 models lists them as usual: `--allow mcp,<adapter>`. Responses go through the same

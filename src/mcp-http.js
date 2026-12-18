@@ -4,7 +4,7 @@
  * The same tool registry and the same redaction as the stdio server (src/mcp.js); what differs is
  * who may call: the server (src/server.js) checks the client key, then this handler decides by
  * the key's scope (keys.js scopeAllowsMcp) and admin flag. Read tools need a key that names `mcp`
- * in `allow`; write and reload tools (`write: true`) need an `admin` key on top.
+ * in `allow`; write and reload tools (`write: true`) and `keysmith_test` (it calls the provider) need an `admin` key on top.
  *
  * Off unless `mcp.http: true` in the config or KEYSMITH_MCP_HTTP=1 in the environment.
  */
@@ -12,6 +12,8 @@ import { PROTOCOL_VERSIONS } from './bridge/mcp.js';
 import { createMcpServer, defaultRegistry, INVALID_REQUEST, loadBuiltInTools, PARSE_ERROR } from './mcp.js';
 import { redactSecrets } from './redact.js';
 
+// Read tools that still reach the upstream provider and spend its quota: admin keys only.
+const ADMIN_ONLY_READ_TOOLS = new Set(['keysmith_test']);
 const MAX_MCP_BODY = 1024 * 1024;
 
 export function mcpHttpEnabled(cfg, env = process.env) {
@@ -53,7 +55,7 @@ async function readBody(req) {
 export function createMcpHttpHandler({ configFile = null, cfg = null } = {}) {
   let loaded = null;
   const ensureTools = () => (loaded ??= loadBuiltInTools(defaultRegistry));
-  const toolAllowedFor = (admin) => (tool) => Boolean(tool) && (!tool.write || admin);
+  const toolAllowedFor = (admin) => (tool) => Boolean(tool) && (admin || (!tool.write && !ADMIN_ONLY_READ_TOOLS.has(tool.name)));
 
   return async function handleMcp(req, res, who) {
     const allowedOrigins = Array.isArray(cfg?.mcp?.allowedOrigins) ? cfg.mcp.allowedOrigins : null;

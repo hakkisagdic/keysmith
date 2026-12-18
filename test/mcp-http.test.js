@@ -131,6 +131,21 @@ test('mcp http: read key is refused a write tool, admin key may call it', async 
   } finally { await ks.close(); }
 });
 
+test('mcp http: keysmith_test (spends provider quota) is admin only', async () => {
+  const ks = await start(ON);
+  try {
+    const list = await rpc(ks.base, READ_KEY, 'tools/list', {});
+    assert.ok(!list.json.result.tools.some((t) => t.name === 'keysmith_test'));
+    const refused = await rpc(ks.base, READ_KEY, 'tools/call', { name: 'keysmith_test', arguments: { source: 'demo' } });
+    assert.equal(refused.json.result.isError, true);
+    assert.equal(refused.json.result.structuredContent.error, 'forbidden');
+    const adminList = await rpc(ks.base, ADMIN_KEY, 'tools/list', {});
+    assert.ok(adminList.json.result.tools.some((t) => t.name === 'keysmith_test'));
+    const ok = await rpc(ks.base, ADMIN_KEY, 'tools/call', { name: 'keysmith_test', arguments: { source: 'demo' } });
+    assert.notEqual(ok.json.result.structuredContent?.error, 'forbidden');
+  } finally { await ks.close(); }
+});
+
 test('mcp http: no secret value in any response', async () => {
   const ks = await start(ON);
   try {
