@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { newApiKey } from '../src/config.js';
 import { Gateway } from '../src/gateway.js';
+import { parseKeys } from '../src/keys.js';
 import { LegLatency } from '../src/leg-latency.js';
 import { createServer } from '../src/server.js';
 import { LlmError } from '../src/util.js';
@@ -97,7 +98,9 @@ test('status and doctor read one live snapshot without exposing it to a scoped k
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const operator = newApiKey();
   const scoped = newApiKey();
-  const auth = { keys: [operator, { key: scoped, scope: { allow: ['source'] } }] };
+  const auth = { keys: [operator, { key: scoped, allow: ['source'] }] };
+  const { entries } = parseKeys(auth.keys);
+  assert.equal(entries.find((entry) => entry.key === scoped)?.scope?.invalid, null, 'fixture must have a valid scope');
   const cfgPath = path.join(dir, 'config.json');
   await fs.writeFile(cfgPath, JSON.stringify({ auth }), { mode: 0o600 });
   let time = 0;
