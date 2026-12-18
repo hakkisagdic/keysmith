@@ -69,6 +69,7 @@ before(async () => {
         adapters: { a: 10 },
       },
     },
+    pricing: { 'a/m1': { input: 1, output: 1 } },
   };
   fs.writeFileSync(cfgFile, JSON.stringify(cfg));
 

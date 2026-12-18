@@ -976,3 +976,69 @@ test('(i) no provider key, keysmith key, or query string ever appears in logs or
   assert.ok(!logText.includes('?model='), 'server logs must not log query strings');
   assert.ok(!logText.includes('api_key='), 'server logs must not log api_key query strings');
 });
+
+test('K10 (round 6): the live usage row names the model the stub received, and a scoped key at a $0 cap is refused before any connection', async (t) => {
+  const local = [];
+  const wsRig = async (cfg) => {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-ws-k10-'));
+    const file = path.join(d, 'usage.jsonl');
+    const u = new UsageLog(file);
+    const g = new Gateway(cfg, { usage: u, log: () => {} });
+    const s = createServer(g, cfg, { usage: u, log: () => {} });
+    await new Promise((r) => s.listen(0, '127.0.0.1', r));
+    local.push(async () => {
+      await new Promise((r) => s.close(r));
+      await g.close?.();
+      fs.rmSync(d, { recursive: true, force: true });
+    });
+    return {
+      base: `http://127.0.0.1:${s.address().port}`,
+      rows: () => fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [],
+    };
+  };
+  t.after(async () => { for (const fn of local.reverse()) await fn(); });
+
+  const priced = { input: 1, output: 1, cacheRead: 0.1, cacheWrite: 1, cacheWrite1h: 2 };
+  const KEY_LIVE = 'ks_' + crypto.randomBytes(24).toString('base64url');
+  const KEY_SCOPED = 'ks_' + crypto.randomBytes(24).toString('base64url');
+  const googleLive = { ...structuredClone(HTTP_PROFILES.google), profile: 'google', baseUrl: `http://127.0.0.1:${stubPort}/v1beta/openai`, liveUrl: `ws://127.0.0.1:${stubPort}` };
+
+  const live = await wsRig({
+    auth: { enabled: true, keys: [{ key: KEY_LIVE, label: 'live' }] },
+    adapters: { livep: { ...googleLive, apiKey: crypto.randomBytes(12).toString('hex'), modelMap: { 'live-client-priced': 'mapped-unpriced' } } },
+    limits: { spend: { livep: 5 } },
+    pricing: { 'livep/live-client-priced': priced },
+  });
+
+  let received = null;
+  nextStubBehavior = async (conn) => {
+    const setup = await conn.waitMessage(0);
+    received = JSON.parse(setup.data.toString('utf8'));
+    conn.sendText(JSON.stringify({ setupComplete: {} }));
+  };
+  const sent = await wsClientConnect(live.base, '/v1/live/gemini?model=live-client-priced', { headers: { Authorization: `Bearer ${KEY_LIVE}` } });
+  assert.equal(sent.upgraded, true);
+  sent.conn.sendText(JSON.stringify({ setup: { model: 'live-client-priced' } }));
+  assert.deepEqual(JSON.parse((await sent.conn.waitMessage(0)).data.toString('utf8')), { setupComplete: {} });
+  sent.conn.sendClose(1000, 'done');
+  await sent.conn.waitSocketClosed();
+  await waitFor(() => live.rows().length === 1, 'the live usage row');
+  const row = live.rows().at(-1);
+  assert.equal(row.model, 'live-client-priced');
+  assert.equal(row.model, received.setup.model, 'the row names the model the stub received');
+  assert.notEqual(row.model, 'mapped-unpriced', 'the map target did not name the row');
+
+  const beforeUpgrades = seenUpgrades.length;
+  const zero = await wsRig({
+    auth: { enabled: true, keys: [{ key: KEY_SCOPED, label: 'scoped', allow: ['livezero'] }] },
+    adapters: { livezero: { ...googleLive, apiKey: crypto.randomBytes(12).toString('hex') } },
+    limits: { spend: { livezero: 0 } },
+    pricing: { 'livezero/live-zero-client': priced },
+  });
+  const refused = await wsClientConnect(zero.base, '/v1/live/gemini?model=live-zero-client', { headers: { Authorization: `Bearer ${KEY_SCOPED}` } });
+  assert.equal(refused.upgraded, false);
+  assert.equal(refused.status, 429);
+  assert.match(refused.body, /spend cap reached for adapter "livezero"/);
+  assert.doesNotMatch(refused.body, /spent \$/);
+  assert.equal(seenUpgrades.length, beforeUpgrades, 'the stub saw no connection');
+});

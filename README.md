@@ -1252,7 +1252,9 @@ keysmith batch cancel eval-1
 - Only an adapter on the `anthropic` wire takes a batch; any other is refused with a message. Gemini batches are not built.
 - Before anything is sent, keysmith estimates the most the batch can cost (every input token at the batch rate, every request answering with its full `max_tokens`, characters / 3.5 as tokens, rounded up) and refuses when it is above `--cap-usd`. A model with no entry in `pricing` is refused too: a cap cannot be checked without a price.
 - `--key` applies that key's allow/deny list, expiry, disabled switch and daily cap (`perDay`) to the batch, as a live request would. Without `--key` the owner of the config submits, unscoped.
-- A job name sends once: the job file under the data dir (`batch/<name>.json`) is created before the request goes out, so a second `submit` of the name sends nothing.
+- A job name sends once: the job file under the data dir (`batch/<name>.json`) is created before the request goes out, so a second `submit` of the name sends nothing. When `limits.spend` or a key's `perDay`/`usdPerMonth` applies, concurrent submits take `batch/.submit.lock` one at a time, so two of them cannot both see the same empty set of earlier estimates; the lock is held only across the check and the write, never the network, and a lock left by a dead process is taken over (a live one is waited for up to 30 s).
+- If the send has no clear answer (network error, timeout, 5xx, unreadable 2xx), the job is saved as `unanswered`, not `failed`, and its estimate stays held for 24 hours, the longest a batch runs, and then until the month in which they ended is over (under a windowed cap: until that window ends): a second submit is refused while it could still have been taken, and `status`, `results` and `cancel` say the job has no upstream id yet. A 4xx does not count: the job is saved as `failed` and the next submit may go.
+- A job that was taken holds its estimate under every cap that covers it until `batch results` has written its rows, whatever its date: fetch the results of finished and canceled jobs, or the cap stays partly filled. A job whose results are no longer kept upstream holds it until its file is removed from `batch/`.
 - Cost: every result is billed at the entry's `batchFactor` (0.5 unless set) of the live price (a 1-hour cache write at the entry's `cacheWrite1h`, 2x the base input rate without one); `usage.jsonl` gets one row per request with `batch: true`, and `batch results` prints the real total beside the estimate. Requests that errored, expired or were canceled are not billed and get a zero row. Whether promotional credit pays for batches is not in Anthropic's documentation: the first small job shows it on the Console.
 - `--cache` puts one 1-hour `cache_control` mark on the system prompt when it is long enough to be cached (512 tokens for the 5.x models, up to 4,096 for others) and nothing carries a mark yet. Cache hits inside a batch are best-effort.
 - Anthropic keeps batch data for 29 days and zero data retention does not apply: send nothing secret or personal.
@@ -1530,6 +1532,25 @@ refusing, and another when what it says changes (another month, its window close
 not one per refused request. A request already in flight when the cap is crossed finishes. An unreadable month file is
 logged and surfaced on the status page, `keysmith doctor` and `keysmith status`, and makes its
 caps fail closed; `keysmith usage` and the status page show each cap beside its current spend.
+
+A capped metered HTTP source refuses a model the price table cannot name before anything goes
+upstream. Such a row would be written as `unpriced` ($0) and never move toward its cap, so the
+request is answered with HTTP `400` (`invalid_request_error`, `retriable: false`, no
+`retry-after`) as `<model>: its price is not known, and <source> has a spend cap, so it is closed
+for this model; add a price (pricing) to open it`, and the refusal is recorded. Subscription
+sources, CLI adapters and adapters that report each answer's cost (`reportsCost`) are exempt,
+because a cap can count what they spend; a dated name the table matches by a glob (say
+`claude-haiku-4-5-20251001`) is priced and passes.
+
+A decision source (`kind: "decision"`) and a metered `traycer` source are refused whole when
+`limits.spend` names them, because their answers do not land in a row a cap can count: HTTP
+`400` (`invalid_request_error`, `retriable: false`) as `<source> has a spend cap that cannot
+count what it answers, so it is closed`. A subscription-backed source is exempt — a decision
+source paid by subscription, and Traycer's default `costBasis: "subscription"` (`usd: 0`), whose
+answer is an answer rather than an unpriced metered row. `keysmith batch submit` checks the same
+cap before it writes a job file: the job's estimate counts with earlier jobs not yet in the
+usage log (jobs that are `unanswered` still hold theirs), and a `--key` with `usdPerMonth` is
+checked too.
 
 **The Kiro credit guard.** Kiro reports no token counts, so a spend cap never sees what a kiro
 leg spends. Every adapter that runs `kiro-cli` (`kiro`, `kiro-emu`, whatever its id) is guarded

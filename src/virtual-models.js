@@ -1038,6 +1038,8 @@ export function buildVirtualCandidateList(vspec, { label = 'medium', congested =
 export function isFallthroughError(err) {
   if (!err) return false;
   if (err.code === 'foreign_tool') return false;
+  // A capped source that cannot price this model: this leg is closed, the next one may answer.
+  if (err.spendUnpriced) return true;
   const status = Number(err.status || err.statusCode || 0);
   if (status === 429 || status === 408 || status === 500 || status === 502 || status === 503 || status === 504) {
     return true;

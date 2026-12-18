@@ -164,6 +164,7 @@ test('K4: a source lowered under this month\'s spend is refused with 429, Retry-
   const nowMs = Date.parse('2026-12-08T12:00:00Z');
   const doc = baseDoc({ adapters: { 'kilo-gateway': 50 } });
   doc.adapters['kilo-gateway'].baseUrl = baseUrl;
+  doc.pricing = { 'kilo-gateway/m1': { input: 1, output: 1 } };
   write(doc);
   const usageFile = path.join(dataDir, 'usage.jsonl');
   fs.writeFileSync(usageFile, `${JSON.stringify({ ts: '2026-12-08T10:00:00.000Z', adapter: 'kilo-gateway', kind: 'http', model: 'kilo-gateway/m1', status: 'ok', ms: 1, cost: { usd: 5, basis: 'metered' } })}\n`, { mode: 0o600 });

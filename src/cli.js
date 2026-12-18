@@ -1937,7 +1937,10 @@ async function cmdBatch(flags) {
     { expand },
     { fmtUsd },
   ] = await Promise.all([import('./batch.js'), import('./config.js'), import('./usage.js')]);
-  if (!batchEnabled(cfg)) fail('batch is off (set "batch": { "enabled": true } in the config)');
+  if (!batchEnabled(cfg)) {
+    const note = typeof cfg?.batch?.note === 'string' ? cfg.batch.note.trim() : '';
+    fail(note ? `batch is off: ${note}` : 'batch is off (set "batch": { "enabled": true } in the config)');
+  }
   try {
     if (sub === 'submit') {
       if (!arg || !flags.adapter || !flags.name) fail('usage: keysmith batch submit <file.jsonl> --adapter A --name N --cap-usd X [--key fp:<8 hex>] [--cache] [--dry-run]');

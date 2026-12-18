@@ -144,6 +144,7 @@ export async function handleDecision(req, res, gateway, { usage = null, scope = 
   res._keysmith = meta;
 
   const chosen = selectDecisionSource(gateway, rawModel, scope);
+  if (typeof gateway.checkSpend === 'function') gateway.checkSpend(chosen, rawModel, scope);
   const leg = legMetaOf(chosen, rawModel || '');
   meta.leg = leg;
 
