@@ -1697,6 +1697,18 @@ local `429`. Counters live in memory (the month's tokens
 are seeded from the usage file at start). A usage row gets `source` and `tier` when the
 catalogue knows the model; without a catalogue the rows are unchanged.
 
+For `requestsPerDay` and `tokensPerDay`, the gateway log warns once per source and limit at
+80% and once at the cap each local day. A charge that crosses both thresholds logs only the
+cap warning. The line names the source, used amount, limit and reset time, never a key or
+fingerprint. Warnings do not change which requests are refused. The usage log's source quota
+sidecar remembers today's warnings across restarts.
+
+`keysmith usage` shows the local day's quota counters in **source daily caps**, with used
+amounts, limits and percentages. `keysmith usage --format json` reports them in `sourceDaily`.
+The counters are published in the background. As in the limiter, a restart resets source
+request counts and re-seeds token counts from the usage log. Historical totals and CSV do
+not include these quota records.
+
 ### Recording external usage
 
 Work done outside the gateway can be counted next to it, with no server running:

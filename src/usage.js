@@ -1881,6 +1881,56 @@ export class UsageLog {
     return path.join(path.dirname(this.file), `.${path.basename(this.file)}.daily`);
   }
 
+  _sourceQuotaSidecarFile() {
+    return path.join(path.dirname(this.file), `.${path.basename(this.file)}.source-quota`);
+  }
+
+  sourceQuotaSnapshot(day) {
+    try {
+      const snapshot = JSON.parse(fs.readFileSync(this._sourceQuotaSidecarFile(), 'utf8'));
+      if (snapshot.day === day && Array.isArray(snapshot.sources)) {
+        return new Map(snapshot.sources.filter((row) => Array.isArray(row) && typeof row[0] === 'string' && row[1] && typeof row[1] === 'object'));
+      }
+    } catch {}
+    return new Map();
+  }
+
+  /** Store operational counters separately so they never become billable or historical usage rows. */
+  async writeSourceQuotaSnapshot(day, sources) {
+    const file = this._sourceQuotaSidecarFile();
+    const tmp = `${file}.${crypto.randomUUID()}.tmp`;
+    const snapshot = redactSecrets(JSON.stringify({ day, sources: [...sources] })) + '\n';
+    await fs.promises.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+    try {
+      await fs.promises.writeFile(tmp, snapshot, { mode: FILE_MODE, flag: 'wx' });
+      await fs.promises.rename(tmp, file);
+    } catch (err) {
+      await fs.promises.unlink(tmp).catch(() => {});
+      throw err;
+    }
+  }
+
+  sourceDailySummary(catalogue) {
+    const now = this._nowDate().getTime();
+    const day = dayOf(now);
+    const snapshot = this.sourceQuotaSnapshot(day);
+    const resetsAt = new Date(nextMidnight(now)).toISOString();
+    const meter = (used, limit) => limit > 0 ? { used, limit, percent: used * 100 / limit } : null;
+    let tokenSeed;
+    const rows = [];
+    for (const [adapter, { source, limits }] of catalogue) {
+      const { requestsPerDay, tokensPerDay } = limits;
+      if (!requestsPerDay && !tokensPerDay) continue;
+      const counts = snapshot.get(adapter);
+      const requests = meter(counts?.requests ?? 0, requestsPerDay);
+      // Before its first use, the limiter would seed the token counter from today's usage rows.
+      if (tokensPerDay && counts?.tokens == null) tokenSeed ??= this.dayTokensByAdapter();
+      const tokens = meter(counts?.tokens ?? (Object.hasOwn(tokenSeed ?? {}, adapter) ? tokenSeed[adapter] : 0), tokensPerDay);
+      rows.push({ source, adapter, day, resetsAt, ...(requests ? { requests } : {}), ...(tokens ? { tokens } : {}) });
+    }
+    return rows;
+  }
+
   _readDailySidecar(day = null) {
     const p = this._dailySidecarFile();
     try {
@@ -4085,7 +4135,7 @@ export function formatUsageCsv(report) {
   return lines.join('\n');
 }
 
-export function formatUsageTable(report, { spend = [], daily = [], limits = null } = {}) {
+export function formatUsageTable(report, { spend = [], daily = [], sourceDaily = [], limits = null } = {}) {
   const dims = report.by || ['model'];
   const t = report.totals || report;
   const lines = [];
@@ -4162,6 +4212,16 @@ export function formatUsageTable(report, { spend = [], daily = [], limits = null
         d.expires ? (d.expired ? `(${d.expires})` : `expires ${d.expires}`) : '',
       ].filter(Boolean).join(' · ');
       lines.push(`  ${labelOf(d).padEnd(w)}  ${[reqText, tokText].filter(Boolean).join(' · ')}  ${status}${extra ? ` · ${extra}` : ''}`);
+    }
+  }
+  if (sourceDaily.length) {
+    lines.push('', `source daily caps (${sourceDaily[0].day}, resets at local midnight):`);
+    for (const { source, adapter, requests, tokens } of sourceDaily) {
+      const name = source === adapter ? source : `${source} (${adapter})`;
+      const parts = [];
+      if (requests) parts.push(`${requests.used} / ${requests.limit} requests (${requests.percent.toFixed(1)}%)`);
+      if (tokens) parts.push(`${tokens.used} / ${tokens.limit} tokens (${tokens.percent.toFixed(1)}%)`);
+      lines.push(`  ${name}  ${parts.join(' · ')}`);
     }
   }
   const limitLines = formatRateLimitLines(limits);

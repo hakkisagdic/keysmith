@@ -383,6 +383,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
     if (!usage.log) usage.log = log;
     if (customNow) usage.now = customNow;
   }
+  const sourceDailyQuota = gateway.catalogue?.reportDailyQuota?.(usage ?? gateway.usage, log);
   // Today's requests per key, rebuilt from today's usage rows: a restart does not hand a capped
   // key a fresh day (quota.js).
   const quota = new DailyQuota({ now });
@@ -502,10 +503,12 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, now: 
   server.on('listening', () => process.on('SIGHUP', onHup));
   server.on('close', () => process.off('SIGHUP', onHup));
   const origClose = server.close.bind(server);
-  server.close = (...args) => {
+  server.close = (callback) => {
     process.off('SIGHUP', onHup);
     wsRelay.closeAll();
-    return origClose(...args);
+    return origClose(typeof callback === 'function' && sourceDailyQuota
+      ? (err) => Promise.resolve(sourceDailyQuota.flush()).then(() => callback(err))
+      : callback);
   };
   server.reloadKeys = () => reloadKeys(true);
 
