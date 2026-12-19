@@ -164,8 +164,13 @@ test('an agy sign-in prompt fails over in under five seconds and records why wit
   assert.equal(response.status, 200);
   assert.equal((await response.json()).choices[0].message.content.trim(), 'Fallback answer.');
   assert.ok(performance.now() - start < 5_000);
-  const [failed] = usage.tail(1)[0].failedLegs;
-  assert.deepEqual([failed.target, failed.status, failed.failure], ['agy/m', 401, 'sign-in required']);
+  // The whole failed-leg list: one leg, every field (the stamp's leg identity, its unknown usage, no cost).
+  assert.deepEqual(usage.tail(1)[0].failedLegs, [{
+    target: 'agy/m', status: 401, failure: 'sign-in required',
+    adapter: 'agy', account: null, kind: 'cli', upstreamModel: 'm',
+    usage: { input: 0, output: 0 }, usageReason: 'agy reported no token counts for this run (parser agy-stream-json)',
+    cost: { usd: 0, basis: 'unpriced' },
+  }]);
   assert.equal(existsSync(pauseFile), false);
 });
 
