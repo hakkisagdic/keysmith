@@ -2553,7 +2553,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
   const upstream = await adapter.rawChat(upstreamBody, { caller, signal: gone });
   if (!upstream.ok) {
     const t = await upstream.text().catch(() => '');
-    throw upstreamError(adapter.id, upstream, t, { keepStatus: true });
+    throw upstreamError(adapter.id, upstream, t, { keepStatus: true, reportsCost: adapter.reportsCost });
   }
   const sse = /text\/event-stream/i.test(upstream.headers.get('content-type') || '');
   if (res.headersSent) {
@@ -2621,7 +2621,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
       try { flushSseEvents(true); } catch {}
     }
     endBrokenRelay(res, e, { sse });
-    const u = extractRelayedUsage(rawText);
+    const u = extractRelayedUsage(rawText, adapter.reportsCost);
     const relayedReason = u?.unknown || uReason;
     const effectiveU = u?.unknown ? null : u;
     const row = {
@@ -2640,7 +2640,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
     return true;
   }
   res.end();
-  const u = extractRelayedUsage(rawText);
+  const u = extractRelayedUsage(rawText, adapter.reportsCost);
   const relayedReason = u?.unknown || uReason;
   const effectiveU = u?.unknown ? null : u;
   const row = {
@@ -2793,7 +2793,7 @@ function stripInjectedUsageSseEvent(eventBlock) {
   }
 }
 
-function extractRelayedUsage(rawText) {
+function extractRelayedUsage(rawText, reportsCost) {
   if (!rawText) return undefined;
   let u = null;
   let unknownReason = null;
@@ -2819,7 +2819,9 @@ function extractRelayedUsage(rawText) {
       raw.cache_creation_input_tokens,
       raw.cacheWrite,
     ].some((v) => typeof v === 'number' && Number.isFinite(v));
-    if (!hasTokenNumber) return;
+    const costUsd = reportsCost && raw.cost != null ? Number(raw.cost) : NaN;
+    const hasCost = Number.isFinite(costUsd) && costUsd >= 0;
+    if (!hasTokenNumber && !hasCost) return;
     const cacheRead = raw.prompt_tokens_details?.cached_tokens || raw.cached_tokens || raw.cache_read_input_tokens || raw.cacheRead || 0;
     const cacheWrite = raw.prompt_tokens_details?.cache_creation_tokens || raw.cache_creation_input_tokens || raw.cacheWrite || 0;
     const rawInput =
@@ -2832,10 +2834,11 @@ function extractRelayedUsage(rawText) {
           );
     const w1h = raw.cache_creation?.ephemeral_1h_input_tokens;
     u = mergeUsage(u, {
-      input: rawInput,
-      output: raw.completion_tokens ?? raw.output_tokens ?? raw.output ?? 0,
+      input: hasTokenNumber ? rawInput : null,
+      output: hasTokenNumber ? (raw.completion_tokens ?? raw.output_tokens ?? raw.output ?? 0) : null,
       cacheRead,
       cacheWrite,
+      ...(hasCost ? { costUsd } : {}),
       ...(typeof w1h === 'number' && Number.isFinite(w1h) && w1h > 0 ? { cacheWrite1h: w1h } : {}),
     });
   };
@@ -3079,11 +3082,6 @@ function extractW3cTrace(req, res) {
 
 /* ---------------------------------------------------------------------- plumbing */
 
-/**
- * A row's `usage` with what the tool legs that failed before the answer spent added to it
- * (gateway._toolRoute's `state.failed`), and those legs named (`failedLegs`). Added, not merged:
- * mergeUsage keeps the larger of two reports of one run, and these are other runs.
- */
 function mergeFailedLegs(a, b) {
   if (!a?.length) return b?.length ? b : null;
   if (!b?.length) return a;
@@ -3184,16 +3182,13 @@ function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
   const tag = isLocalOnly ? 'local-only' : (rest.tag !== undefined ? rest.tag : parseTag(req?.headers?.['x-keysmith-tag']));
   const ownUsage = _ownUsage !== undefined ? _ownUsage : rest.usage;
   const costBasis = leg?.costBasis || null;
-  const cost = isLocalOnly
+  const failedLegs = rest.failedLegs?.map((failure) => stampFailedLeg(failure, cfg?.pricing, isLocalOnly));
+  const ownCost = isLocalOnly
     ? { usd: 0, basis: 'local' }
-    : (rest.cost || stampCost(rest, ownUsage, {
-      adapter,
-      upstreamModel,
-      kind,
-      costBasis,
-      pricing: cfg?.pricing,
-      gateway,
-    }));
+    : (rest.cost || costForUsage(ownUsage, { adapter, model: rest.model, upstreamModel, kind, costBasis, pricing: cfg?.pricing }, rest.usageReason));
+  const cost = failedLegs?.length && !isLocalOnly
+    ? addFailedCosts(ownCost, failedLegs)
+    : ownCost;
 
   const virtualFields = v
     ? {
@@ -3216,6 +3211,7 @@ function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
   const plan = cachePlanScope.getStore()?.plan;
   const base = {
     ...rest,
+    ...(failedLegs?.length ? { failedLegs, ownUsage: ownUsage ?? null, ownCost } : {}),
     ...virtualFields,
     ...(plan && rest.cachePlan === undefined ? { cachePlan: plan } : {}),
     ...(req?._guard && rest.guard === undefined ? req._guard : {}),
@@ -3244,59 +3240,38 @@ function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
   };
 }
 
-/**
- * Price a row's tokens by the leg that spent them: the answering (or failing) leg's own tokens
- * (`ownUsage`) at its own adapter and basis, and each failed tool leg in `failedLegs` at its own
- * adapter's basis (resolved via `gateway.resolveLegMeta`: `metered` for an HTTP leg that bills per
- * token such as `harnessrouter`, `subscription` with `listUsd` for a CLI or a subscription wire
- * such as `traycer`). When the answering leg's count is unknown (`ownCost.usd === null`), the
- * row's cost stays `{usd: null, basis: 'unpriced', reason}` while failed legs are priced on their
- * own.
- */
-function stampCost(rest, ownUsage, { adapter, upstreamModel, kind, costBasis = null, pricing, gateway = null }) {
-  const isUnknown =
-    Boolean(rest.usageReason) ||
-    Boolean(ownUsage?.reason) ||
-    ('usage' in rest && rest.usage === null) ||
-    (rest.status === 'ok' && 'usage' in rest && ownUsage === null) ||
-    Boolean(ownUsage && typeof ownUsage === 'object' && (ownUsage.input === null || ownUsage.output === null));
-  const ownCost = computeCost({
-    usage: isUnknown ? null : (ownUsage ?? { input: 0, output: 0 }),
-    usageReason: rest.usageReason || ownUsage?.reason || null,
-    adapter,
-    model: rest.model,
-    upstreamModel,
-    kind,
-    costBasis,
-    pricing,
+function costForUsage(usage, source, usageReason = null) {
+  if (Number.isFinite(usage?.costUsd) && usage.costUsd >= 0 && (source.costBasis === 'metered' || (!source.costBasis && source.kind === 'http'))) {
+    return { usd: usage.costUsd, basis: 'metered', reported: true };
+  }
+  return computeCost({
+    ...source,
+    usage: usageReason || usage?.reason ? null : (usage === undefined ? { input: 0, output: 0 } : usage),
+    usageReason: usageReason || usage?.reason || null,
   });
-  if (!rest.failedLegs?.length) return ownCost;
+}
+
+function stampFailedLeg({ leg, usage, ...failure }, pricing, localOnly) {
+  const unknown = !Number.isFinite(usage?.input) || !Number.isFinite(usage?.output) || !!usage?.reason;
+  const { adapter, account, kind, model: upstreamModel, costBasis } = leg;
+  const cost = localOnly ? { usd: 0, basis: 'local' } : costForUsage(usage ?? null, {
+    adapter, model: failure.target, upstreamModel, kind, costBasis, pricing,
+  });
+  return {
+    ...failure, adapter, account, kind, upstreamModel,
+    usage: unknown ? { input: 0, output: 0 } : usage,
+    ...(unknown ? { usageReason: 'the failed source did not report token counts' } : {}),
+    cost: cost.usd === null ? { usd: 0, basis: 'unpriced' } : cost,
+  };
+}
+
+/** Keep the request-wide cost for legacy readers; source counters use each leg's own cost. */
+function addFailedCosts(ownCost, failedLegs) {
   const round = (n) => Math.round(n * 1e8) / 1e8;
   let meteredUsd = ownCost.basis === 'metered' ? (ownCost.usd || 0) : 0;
   let hasMeteredFailed = false;
   let listUsd = ownCost.listUsd;
-  for (const f of rest.failedLegs) {
-    if (!f?.usage) continue;
-    const fLeg = gateway?.resolveLegMeta?.(f.target) || null;
-    const slash = String(f.target || '').indexOf('/');
-    const fAdapter = fLeg?.adapter || (slash < 0 ? f.target : f.target.slice(0, slash)) || adapter;
-    const fModel = fLeg?.model || (slash < 0 ? '' : f.target.slice(slash + 1)) || null;
-    const fKind = fLeg?.kind || 'cli';
-    const fCostBasis = fLeg?.costBasis || null;
-    const fAccount = fLeg?.account ?? null;
-    const fc = computeCost({
-      usage: f.usage,
-      adapter: fAdapter,
-      model: f.target || rest.model,
-      upstreamModel: fModel,
-      kind: fKind,
-      costBasis: fCostBasis,
-      pricing,
-    });
-    if (fc.basis === 'metered' || fc.listUsd > 0) {
-      f.cost = fc;
-      if (fAccount) f.account = fAccount;
-    }
+  for (const { cost: fc } of failedLegs) {
     if (fc.basis === 'metered') {
       hasMeteredFailed = true;
       meteredUsd = round(meteredUsd + (fc.usd || 0));

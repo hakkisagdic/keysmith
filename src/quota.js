@@ -138,6 +138,13 @@ export class DailyQuota {
   }
 }
 
+function reportedLegTokens(leg) {
+  const u = leg?.usage;
+  return !leg?.usageReason && !u?.reason && Number.isFinite(u?.input) && Number.isFinite(u?.output) && u.input >= 0 && u.output >= 0
+    ? u.input + u.output
+    : 0;
+}
+
 /**
  * What one usage row spent, in tokens: `usage.input + usage.output` when the row reports both as
  * numbers; otherwise (usage null, absent or unknown) `max(1, ceil((bytesIn + bytesOut) / 4))`,
@@ -145,8 +152,18 @@ export class DailyQuota {
  */
 export function rowTokens(row) {
   if (!row || typeof row !== 'object') return { tokens: 0, estimated: false };
+  const own = requestTokens(row, Object.hasOwn(row, 'ownUsage') ? row.ownUsage : row.usage);
+  if (Object.hasOwn(row, 'ownUsage')) {
+    return {
+      tokens: own.tokens + (Array.isArray(row.failedLegs) ? row.failedLegs : []).reduce((n, leg) => n + reportedLegTokens(leg), 0),
+      estimated: own.estimated,
+    };
+  }
+  return own;
+}
+
+function requestTokens(row, u) {
   if (row.cache === 'hit' || row.cache === 'hit-semantic') return { tokens: 0, estimated: false };
-  const u = row.usage;
   if (u && typeof u === 'object' && !u.reason && Number.isFinite(u.input) && Number.isFinite(u.output) && u.input >= 0 && u.output >= 0) {
     const tokens = u.input + u.output;
     // A cut answer's first usage frame can carry a placeholder 0/0 (Anthropic's message_start):
@@ -169,6 +186,16 @@ export function rowTokens(row) {
 export function sourceTokens(row) {
   const out = new Map();
   if (!row || typeof row !== 'object' || row.status === 'limited') return out;
+  if (Object.hasOwn(row, 'ownUsage')) {
+    const add = (id, tokens) => {
+      if (id && tokens > 0) out.set(id, (out.get(id) || 0) + tokens);
+    };
+    for (const leg of Array.isArray(row.failedLegs) ? row.failedLegs : []) add(failedLegSource(leg), reportedLegTokens(leg));
+    if (row.status === 'ok' || row.answered === true || reportedLegTokens({ usage: row.ownUsage, usageReason: row.usageReason }) > 0) {
+      add(row.adapter, requestTokens(row, row.ownUsage).tokens);
+    }
+    return out;
+  }
   const answered =
     row.status === 'ok' ||
     row.answered === true ||

@@ -121,6 +121,8 @@ test('a relay failure with reported cost but no tokens fills only its own spend 
   const { chat, hits, usage, reopen } = await fixture(t);
   const tools = [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }];
   assert.equal((await chat('paidroute', { tools })).status, 200);
+  const paidGroup = usage.query({ by: ['adapter'], fromDays: true }).groups.find((g) => g.adapter === 'paid');
+  assert.deepEqual([paidGroup.input, paidGroup.meteredUsd], [null, 0.02]);
   assert.equal((await chat('paid/m', { tools })).status, 429);
   assert.equal((await chat('answer/m')).status, 200);
   assert.deepEqual(hits, ['paid', 'answer', 'answer']);

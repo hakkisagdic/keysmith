@@ -942,7 +942,7 @@ export class HttpAdapter {
         if (!res.ok) {
           const text = await res.text().catch(() => '');
           cleanup();
-          throw upstreamError(this.id, res, text, { catalogue: this.limiter?.catalogue });
+          throw upstreamError(this.id, res, text, { catalogue: this.limiter?.catalogue, reportsCost: this.reportsCost });
         }
         // Reset the idle clock on every upstream chunk too, so a comment or a keepalive is
         // traffic, not silence (a chunk can carry no complete event).
@@ -1777,7 +1777,7 @@ async function* iterate(body) {
  * provider directly. Anything else is a 502 from the gateway's point of view — except on
  * the tool-call relay (`keepStatus`), which answers with whatever status the provider did.
  */
-export function upstreamError(id, res, text, { keepStatus = false, catalogue = null } = {}) {
+export function upstreamError(id, res, text, { keepStatus = false, catalogue = null, reportsCost = false } = {}) {
   const status = res.status;
   const kept = keepStatus || status === 401 || status === 403 || status === 429 || status === 503;
   const err = new LlmError(`${id} ${status}: ${describeErrorBody(text)}`, {
@@ -1803,6 +1803,27 @@ export function upstreamError(id, res, text, { keepStatus = false, catalogue = n
   if (retryAfter) err.retryAfter = retryAfter;
   const upstreamId = upstreamIdFromHeaders(res.headers);
   if (upstreamId) err.upstreamId = upstreamId;
+  try {
+    const { usage } = JSON.parse(text) || {};
+    if (usage && usage.keysmith_usage !== 'unknown') {
+      const input = usage.prompt_tokens ?? usage.input_tokens;
+      const output = usage.completion_tokens ?? usage.output_tokens;
+      const hasTokens = Number.isFinite(input) && input >= 0 || Number.isFinite(output) && output >= 0;
+      const costUsd = reportsCost && usage.cost != null ? Number(usage.cost) : NaN;
+      const hasCost = Number.isFinite(costUsd) && costUsd >= 0;
+      if (hasTokens || hasCost) {
+        const cacheRead = usage.prompt_tokens_details?.cached_tokens ?? usage.cache_read_input_tokens ?? 0;
+        const cacheWrite = usage.prompt_tokens_details?.cache_creation_tokens ?? usage.cache_creation_input_tokens ?? 0;
+        err.usage = {
+          input: hasTokens ? (input || 0) + (usage.prompt_tokens == null ? cacheRead + cacheWrite : 0) : null,
+          output: hasTokens ? output || 0 : null,
+          cacheRead,
+          cacheWrite,
+          ...(hasCost ? { costUsd } : {}),
+        };
+      }
+    }
+  } catch {}
   return err;
 }
 
