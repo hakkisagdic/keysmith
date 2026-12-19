@@ -185,17 +185,21 @@ test('an SSE error can report spend even when its token counts are unknown', asy
 });
 
 test('a fallback that starts answering and then times out counts both sources once', async (t) => {
-  const { chat, hits, usage, reopen } = await fixture(t);
-  const { status, body } = await chat('stalledroute', { stream: true });
-  assert.equal(status, 200);
-  assert.match(body, /partial answer[\s\S]*idle limit/);
-  assert.deepEqual(hits, ['closed', 'stalled']);
-  const [row] = usage.readAll();
-  assert.deepEqual([row.status, row.adapter, row.usage.input, row.usage.output, row.cost.usd], ['error', 'stalled', 13, 5, 0.01]);
-  const rebuilt = reopen();
-  assert.deepEqual(rebuilt.dayTokensByAdapter(), { closed: 10, stalled: 8 });
-  assert.equal(rebuilt.spendFor({ adapter: 'closed' }), 0.007);
-  assert.equal(rebuilt.spendFor({ adapter: 'stalled' }), 0.003);
+  for (const stream of [false, true]) {
+    await t.test(stream ? 'streamed' : 'collected', async (t) => {
+      const { chat, hits, usage, reopen } = await fixture(t);
+      const { status, body } = await chat('stalledroute', { stream });
+      assert.equal(status, stream ? 200 : 504);
+      assert.match(stream ? body : body.error.message, stream ? /partial answer[\s\S]*idle limit/ : /idle limit/);
+      assert.deepEqual(hits, ['closed', 'stalled']);
+      const [row] = usage.readAll();
+      assert.deepEqual([row.status, row.adapter, row.usage.input, row.usage.output, row.cost.usd], ['error', 'stalled', 13, 5, 0.01]);
+      const rebuilt = reopen();
+      assert.deepEqual(rebuilt.dayTokensByAdapter(), { closed: 10, stalled: 8 });
+      assert.equal(rebuilt.spendFor({ adapter: 'closed' }), 0.007);
+      assert.equal(rebuilt.spendFor({ adapter: 'stalled' }), 0.003);
+    });
+  }
 });
 
 test('cost-only SSE usage remains unknown when its error is a separate frame', async (t) => {

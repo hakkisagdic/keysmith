@@ -3097,13 +3097,13 @@ function failedMarks(failed, usage) {
  * null when nothing was said either way (an upstream that sent no usage: the zeros of before).
  */
 function faceUsage(u, reason) {
-  return u || (reason ? { unknown: reason } : null);
+  return reason && u?.input == null && u?.output == null ? { unknown: reason } : (u ?? null);
 }
 
 /** A row's `usage` (failedMarks), and `usageReason` when the answering leg reported none and said why. */
 function usageMarks(failed, u, reason) {
   const m = failedMarks(failed, u);
-  if (u == null && reason) {
+  if (reason && u?.input == null && u?.output == null) {
     return { ...m, ...(m.usage == null ? { usage: null } : {}), usageReason: reason };
   }
   return m;
@@ -3135,8 +3135,8 @@ function mergeUsage(a, b) {
     return out;
   }
   const out = {
-    input: Math.max(a.input || 0, b.input || 0),
-    output: Math.max(a.output || 0, b.output || 0),
+    input: a.input == null && b.input == null ? null : Math.max(a.input || 0, b.input || 0),
+    output: a.output == null && b.output == null ? null : Math.max(a.output || 0, b.output || 0),
     cacheRead: Math.max(a.cacheRead || 0, b.cacheRead || 0),
     cacheWrite: Math.max(a.cacheWrite || 0, b.cacheWrite || 0),
     ...(a.cacheWrite1h || b.cacheWrite1h ? { cacheWrite1h: Math.max(a.cacheWrite1h || 0, b.cacheWrite1h || 0) } : {}),

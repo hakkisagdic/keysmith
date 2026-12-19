@@ -2823,8 +2823,8 @@ function mergeUsage(a, b) {
   }
   // Upstreams sometimes report per-request-usage and cumulative totals; keep the max.
   const out = {
-    input: Math.max(a.input || 0, b.input || 0),
-    output: Math.max(a.output || 0, b.output || 0),
+    input: a.input == null && b.input == null ? null : Math.max(a.input || 0, b.input || 0),
+    output: a.output == null && b.output == null ? null : Math.max(a.output || 0, b.output || 0),
     cacheRead: Math.max(a.cacheRead || 0, b.cacheRead || 0),
     cacheWrite: Math.max(a.cacheWrite || 0, b.cacheWrite || 0),
     ...(a.cacheWrite1h || b.cacheWrite1h ? { cacheWrite1h: Math.max(a.cacheWrite1h || 0, b.cacheWrite1h || 0) } : {}),
@@ -2894,7 +2894,7 @@ function copyFailedLeg(entry) {
  * Each run was spent, and a 502 row with no usage would say it was not.
  */
 function withFailedLegs(e, failed) {
-  if (!e || typeof e !== 'object') return e;
+  if (!e || typeof e !== 'object' || Object.hasOwn(e, '_ownUsage')) return e;
   let ownError = e.code === 'local_only_no_leg' && e.cause ? e.cause : e;
   const terminal = failed.at(-1);
   // Backoff precedence and a synthetic account-closed refusal can mask the last attempt on the wire.
