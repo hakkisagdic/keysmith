@@ -15,8 +15,9 @@ const CLOSED_TOKENS = { prompt_tokens: 7, completion_tokens: 3, cost: 0.007 };
 const ERROR = { error: { message: 'fixture failure' } };
 const ANSWER = { choices: [{ message: { role: 'assistant', content: 'fixture answer' }, finish_reason: 'stop' }] };
 const TOOLS = [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }];
+const sse = (events) => events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('');
 
-async function fixture(t, { relayCost = null } = {}) {
+async function fixture(t, { relayCost = null, paidFrames = [{ ...ERROR, usage: { cost: 0.02 } }] } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fallback-usage-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const start = async (server) => {
@@ -52,12 +53,16 @@ async function fixture(t, { relayCost = null } = {}) {
       return;
     }
     res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (source === 'stalled') {
+      res.write(sse([{ usage: ANSWER_TOKENS }, { choices: [{ delta: { content: 'partial answer' } }] }]));
+      return;
+    }
     let events = [reply];
     if (source === 'daily') events = [{ usage: DAILY_TOKENS }, ERROR];
-    if (source === 'sse-paid') events = [{ ...ERROR, usage: { cost: 0.02 } }];
-    res.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n');
+    if (source === 'sse-paid') events = paidFrames;
+    res.end(sse(events) + 'data: [DONE]\n\n');
   }));
-  const sources = ['daily', 'unknown', 'paid', 'backoff', 'answer', 'unmetered-answer', 'sse-paid', 'closed', 'closed-peer', 'solo-closed', 'priced-relay'];
+  const sources = ['daily', 'unknown', 'paid', 'backoff', 'answer', 'unmetered-answer', 'sse-paid', 'closed', 'closed-peer', 'solo-closed', 'priced-relay', 'stalled'];
   const catalogue = path.join(dir, 'catalogue.json');
   fs.writeFileSync(catalogue, JSON.stringify({
     version: 1,
@@ -76,6 +81,7 @@ async function fixture(t, { relayCost = null } = {}) {
     adapters: Object.fromEntries(sources.map((id) => [id, {
       kind: 'http', wire: 'openai', baseUrl: `${upstream}/${id}/v1`, apiKey: false,
       reportsCost: true, models: ['m'],
+      ...(id === 'stalled' ? { streamIdleMs: 200 } : {}),
     }])),
     aliases: {
       mixed: ['unknown/m', 'daily/m', 'answer/m'],
@@ -85,6 +91,7 @@ async function fixture(t, { relayCost = null } = {}) {
       sseroute: ['sse-paid/m', 'answer/m'],
       closedroute: ['unknown/m', 'closed/m', 'closed-peer/m'],
       closedsolo: ['solo-closed/m'],
+      stalledroute: ['closed/m', 'stalled/m'],
     },
     pricing: { 'priced-relay/m': { input: 1000, output: 500 } },
     limits: { spend: { paid: 0.02, answer: 0.01 } },
@@ -99,7 +106,7 @@ async function fixture(t, { relayCost = null } = {}) {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model, messages: [{ role: 'user', content: 'fixture prompt' }], ...extra }),
     });
-    return { status: res.status, body: await res.json(), retryAfter: res.headers.get('retry-after') };
+    return { status: res.status, body: await (extra.stream && res.ok ? res.text() : res.json()), retryAfter: res.headers.get('retry-after') };
   };
   return { chat, hits, usage, reopen: () => new UsageLog(usageFile, { now }) };
 }
@@ -174,6 +181,50 @@ test('an SSE error can report spend even when its token counts are unknown', asy
   const [failed] = usage.readAll()[0].failedLegs;
   assert.ok(failed.usageReason);
   assert.deepEqual(failed.usage, { input: 0, output: 0 });
+  assert.equal(reopen().spendFor({ adapter: 'sse-paid' }), 0.02);
+});
+
+test('a fallback that starts answering and then times out counts both sources once', async (t) => {
+  const { chat, hits, usage, reopen } = await fixture(t);
+  const { status, body } = await chat('stalledroute', { stream: true });
+  assert.equal(status, 200);
+  assert.match(body, /partial answer[\s\S]*idle limit/);
+  assert.deepEqual(hits, ['closed', 'stalled']);
+  const [row] = usage.readAll();
+  assert.deepEqual([row.status, row.adapter, row.usage.input, row.usage.output, row.cost.usd], ['error', 'stalled', 13, 5, 0.01]);
+  const rebuilt = reopen();
+  assert.deepEqual(rebuilt.dayTokensByAdapter(), { closed: 10, stalled: 8 });
+  assert.equal(rebuilt.spendFor({ adapter: 'closed' }), 0.007);
+  assert.equal(rebuilt.spendFor({ adapter: 'stalled' }), 0.003);
+});
+
+test('cost-only SSE usage remains unknown when its error is a separate frame', async (t) => {
+  const { chat, usage, reopen } = await fixture(t, { paidFrames: [{ usage: { cost: 0.02 } }, ERROR] });
+  assert.equal((await chat('sseroute')).status, 200);
+  const [failed] = usage.readAll()[0].failedLegs;
+  assert.ok(failed.usageReason);
+  assert.equal(reopen().spendFor({ adapter: 'sse-paid' }), 0.02);
+});
+
+test('invalid counts and a total alone do not make a paid SSE failure known', async (t) => {
+  const { chat, usage, reopen } = await fixture(t, {
+    paidFrames: [{ ...ERROR, usage: { cost: 0.02, prompt_tokens: '42', completion_tokens: -1, total_tokens: 40 } }],
+  });
+  assert.equal((await chat('sseroute')).status, 200);
+  assert.ok(usage.readAll()[0].failedLegs[0].usageReason);
+  assert.equal(reopen().spendFor({ adapter: 'sse-paid' }), 0.02);
+});
+
+test('a successful SSE answer keeps reported spend with explicitly unknown counts', async (t) => {
+  const { chat, usage, reopen } = await fixture(t, {
+    paidFrames: [ANSWER, { usage: { keysmith_usage: 'unknown', cost: 0.01 } }, { usage: { keysmith_usage: 'unknown', cost: 0.02 } }],
+  });
+  const { status, body } = await chat('sse-paid/m');
+  assert.equal(status, 200);
+  assert.equal(body.usage.keysmith_usage, 'unknown');
+  const [row] = usage.readAll();
+  assert.equal(row.usage, null);
+  assert.ok(row.usageReason);
   assert.equal(reopen().spendFor({ adapter: 'sse-paid' }), 0.02);
 });
 
