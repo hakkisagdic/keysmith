@@ -1630,7 +1630,14 @@ async function* parseOpenaiStream(body, { reportsCost = false } = {}) {
     if (choice?.finish_reason) finishReason = choice.finish_reason;
     // Redacted here, at the source: a provider that rejects its key mid-stream quotes it, and
     // this message is written to clients, logs and the usage log further on.
-    if (d.error) yield { type: 'error', message: redactSecrets(typeof d.error === 'string' ? d.error : d.error.message || JSON.stringify(d.error)) };
+    if (d.error) {
+      const costUsd = d.usage?.keysmith_usage === 'unknown' ? reportedCostUsd(d.usage, reportsCost) : null;
+      yield {
+        type: 'error',
+        message: redactSecrets(typeof d.error === 'string' ? d.error : d.error.message || JSON.stringify(d.error)),
+        ...(costUsd === null ? {} : { usage: { input: null, output: null, costUsd } }),
+      };
+    }
   }
   yield { type: 'done', finishReason };
 }
@@ -1812,9 +1819,8 @@ export function upstreamError(id, res, text, { keepStatus = false, catalogue = n
       const cacheRead = count(usage.prompt_tokens_details?.cached_tokens ?? usage.cache_read_input_tokens);
       const cacheWrite = count(usage.prompt_tokens_details?.cache_creation_tokens ?? usage.cache_creation_input_tokens);
       const hasTokens = usage.keysmith_usage !== 'unknown' && [input, output, cacheRead, cacheWrite].some((n) => n !== null);
-      const cost = usage.cost;
-      const costUsd = reportsCost && (typeof cost === 'number' || (typeof cost === 'string' && cost.trim())) ? Number(cost) : NaN;
-      const hasCost = Number.isFinite(costUsd) && costUsd >= 0;
+      const costUsd = reportedCostUsd(usage, reportsCost);
+      const hasCost = costUsd !== null;
       if (hasTokens || hasCost) {
         const cacheWrite1h = count(usage.cache_creation?.ephemeral_1h_input_tokens);
         err.usage = {
@@ -1829,6 +1835,13 @@ export function upstreamError(id, res, text, { keepStatus = false, catalogue = n
     }
   } catch {}
   return err;
+}
+
+function reportedCostUsd(usage, reportsCost) {
+  const cost = usage?.cost;
+  if (!reportsCost || (typeof cost !== 'number' && !(typeof cost === 'string' && cost.trim()))) return null;
+  const usd = Number(cost);
+  return Number.isFinite(usd) && usd >= 0 ? usd : null;
 }
 
 /**

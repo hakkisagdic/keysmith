@@ -41,10 +41,12 @@ async function fixture(t) {
       return;
     }
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    const events = source === 'daily' ? [{ usage: DAILY_TOKENS }, ERROR] : [reply];
+    let events = [reply];
+    if (source === 'daily') events = [{ usage: DAILY_TOKENS }, ERROR];
+    if (source === 'sse-paid') events = [{ ...ERROR, usage: { cost: 0.02, keysmith_usage: 'unknown' } }];
     res.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n');
   }));
-  const sources = ['daily', 'unknown', 'paid', 'backoff', 'answer', 'unmetered-answer'];
+  const sources = ['daily', 'unknown', 'paid', 'backoff', 'answer', 'unmetered-answer', 'sse-paid'];
   const catalogue = path.join(dir, 'catalogue.json');
   fs.writeFileSync(catalogue, JSON.stringify({
     version: 1,
@@ -64,6 +66,7 @@ async function fixture(t) {
       dailyroute: ['daily/m', 'unmetered-answer/m'],
       paidroute: ['paid/m', 'answer/m'],
       failedroute: ['backoff/m', 'daily/m'],
+      sseroute: ['sse-paid/m', 'answer/m'],
     },
     limits: { spend: { paid: 0.02, answer: 0.01 } },
   };
@@ -143,4 +146,12 @@ test('a relay failure with reported cost but no tokens fills only its own spend 
   const rebuilt = reopen();
   assert.equal(rebuilt.checkSpendCap({ paid: 0.02 }, { id: 'paid' }).spent, 0.02);
   assert.equal(rebuilt.checkSpendCap({ answer: 0.006 }, { id: 'answer' }).spent, 0.006);
+});
+
+test('an SSE error can report spend even when its token counts are unknown', async (t) => {
+  const { chat, reopen } = await fixture(t);
+  const { status, body } = await chat('sseroute');
+  assert.equal(status, 200);
+  assert.equal(body.usage.total_tokens, 8);
+  assert.equal(reopen().spendFor({ adapter: 'sse-paid' }), 0.02);
 });

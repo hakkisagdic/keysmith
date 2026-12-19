@@ -2174,7 +2174,8 @@ export class Gateway {
             return;
           }
           const errObj = new LlmError(message, { status: evt.status || 502, provider: adapter.id });
-          if (seenUsage) errObj.usage = seenUsage;
+          const failureUsage = mergeUsage(seenUsage, evt.usage);
+          if (failureUsage) errObj.usage = failureUsage;
           if (seenUpstreamId) errObj.upstreamId = seenUpstreamId;
           errObj.leg = legMetaOf(adapter, upstreamModel);
           throw errObj;
@@ -2727,7 +2728,8 @@ async function* withStructuredOutput(events, spec, adapterId) {
       if (evt.type === 'upstream' && evt.upstreamId) seenUpstreamId = evt.upstreamId;
       if (evt.type === 'error') {
         const err = new LlmError(redactSecrets(evt.message), { status: evt.status || 502, provider: adapterId });
-        if (seenUsage) err.usage = seenUsage;
+        const failureUsage = mergeUsage(seenUsage, evt.usage);
+        if (failureUsage) err.usage = failureUsage;
         if (seenUpstreamId) err.upstreamId = seenUpstreamId;
         throw err;
       }
