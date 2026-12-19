@@ -11,10 +11,12 @@ import { UsageLog } from '../src/usage.js';
 const NOW = Date.parse('2026-12-05T12:00:00Z');
 const DAILY_TOKENS = { prompt_tokens: 20, completion_tokens: 5 };
 const ANSWER_TOKENS = { prompt_tokens: 6, completion_tokens: 2, cost: 0.003 };
+const CLOSED_TOKENS = { prompt_tokens: 7, completion_tokens: 3, cost: 0.007 };
 const ERROR = { error: { message: 'fixture failure' } };
 const ANSWER = { choices: [{ message: { role: 'assistant', content: 'fixture answer' }, finish_reason: 'stop' }] };
+const TOOLS = [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }];
 
-async function fixture(t) {
+async function fixture(t, { relayCost = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fallback-usage-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const start = async (server) => {
@@ -29,12 +31,21 @@ async function fixture(t) {
     let raw = '';
     for await (const chunk of req) raw += chunk;
     const { stream } = JSON.parse(raw);
+    if (source === 'closed' || source === 'closed-peer' || source === 'solo-closed') {
+      res.writeHead(403, { 'content-type': 'application/json', 'retry-after': '60' });
+      res.end(JSON.stringify({ ...ERROR, usage: CLOSED_TOKENS }));
+      return;
+    }
     if (source === 'unknown' || source === 'paid' || source === 'backoff') {
       res.writeHead(source === 'backoff' ? 429 : 502, { 'content-type': 'application/json' });
       res.end(JSON.stringify(source === 'unknown' ? ERROR : { ...ERROR, usage: { cost: 0.02, keysmith_usage: 'unknown' } }));
       return;
     }
-    const reply = { ...ANSWER, ...(source === 'answer' ? { usage: ANSWER_TOKENS } : {}) };
+    const reply = {
+      ...ANSWER,
+      ...(source === 'answer' ? { usage: ANSWER_TOKENS } : {}),
+      ...(source === 'priced-relay' ? { usage: { ...ANSWER_TOKENS, cost: relayCost } } : {}),
+    };
     if (!stream) {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify(reply));
@@ -43,16 +54,21 @@ async function fixture(t) {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     let events = [reply];
     if (source === 'daily') events = [{ usage: DAILY_TOKENS }, ERROR];
-    if (source === 'sse-paid') events = [{ ...ERROR, usage: { cost: 0.02, keysmith_usage: 'unknown' } }];
+    if (source === 'sse-paid') events = [{ ...ERROR, usage: { cost: 0.02 } }];
     res.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n');
   }));
-  const sources = ['daily', 'unknown', 'paid', 'backoff', 'answer', 'unmetered-answer', 'sse-paid'];
+  const sources = ['daily', 'unknown', 'paid', 'backoff', 'answer', 'unmetered-answer', 'sse-paid', 'closed', 'closed-peer', 'solo-closed', 'priced-relay'];
   const catalogue = path.join(dir, 'catalogue.json');
   fs.writeFileSync(catalogue, JSON.stringify({
     version: 1,
-    sources: ['daily', 'unmetered-answer'].map((id) => ({
-      id, reach: { keysmith: id }, limits: { tokensPerDay: id === 'daily' ? 25 : 1 },
-    })),
+    sources: [
+      ...['daily', 'unmetered-answer'].map((id) => ({
+        id, reach: { keysmith: id }, limits: { tokensPerDay: id === 'daily' ? 25 : 1 },
+      })),
+      ...['closed', 'closed-peer', 'solo-closed'].map((id) => ({
+        id, reach: { keysmith: id }, group: id === 'solo-closed' ? 'solo' : 'shared',
+      })),
+    ],
   }));
   const cfg = {
     auth: { enabled: false },
@@ -67,7 +83,10 @@ async function fixture(t) {
       paidroute: ['paid/m', 'answer/m'],
       failedroute: ['backoff/m', 'daily/m'],
       sseroute: ['sse-paid/m', 'answer/m'],
+      closedroute: ['unknown/m', 'closed/m', 'closed-peer/m'],
+      closedsolo: ['solo-closed/m'],
     },
+    pricing: { 'priced-relay/m': { input: 1000, output: 500 } },
     limits: { spend: { paid: 0.02, answer: 0.01 } },
   };
   const usageFile = path.join(dir, 'usage.jsonl');
@@ -80,7 +99,7 @@ async function fixture(t) {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model, messages: [{ role: 'user', content: 'fixture prompt' }], ...extra }),
     });
-    return { status: res.status, body: await res.json() };
+    return { status: res.status, body: await res.json(), retryAfter: res.headers.get('retry-after') };
   };
   return { chat, hits, usage, reopen: () => new UsageLog(usageFile, { now }) };
 }
@@ -132,11 +151,10 @@ test('the daily limiter and restart seed count the failed source and the unknown
 
 test('a relay failure with reported cost but no tokens fills only its own spend cap', async (t) => {
   const { chat, hits, usage, reopen } = await fixture(t);
-  const tools = [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }];
-  assert.equal((await chat('paidroute', { tools })).status, 200);
+  assert.equal((await chat('paidroute', { tools: TOOLS })).status, 200);
   const paidGroup = usage.query({ by: ['adapter'], fromDays: true }).groups.find((g) => g.adapter === 'paid');
   assert.deepEqual([paidGroup.input, paidGroup.meteredUsd], [null, 0.02]);
-  assert.equal((await chat('paid/m', { tools })).status, 429);
+  assert.equal((await chat('paid/m', { tools: TOOLS })).status, 429);
   assert.equal((await chat('answer/m')).status, 200);
   assert.deepEqual(hits, ['paid', 'answer', 'answer']);
   const [row] = usage.readAll();
@@ -149,9 +167,48 @@ test('a relay failure with reported cost but no tokens fills only its own spend 
 });
 
 test('an SSE error can report spend even when its token counts are unknown', async (t) => {
-  const { chat, reopen } = await fixture(t);
+  const { chat, usage, reopen } = await fixture(t);
   const { status, body } = await chat('sseroute');
   assert.equal(status, 200);
   assert.equal(body.usage.total_tokens, 8);
+  const [failed] = usage.readAll()[0].failedLegs;
+  assert.ok(failed.usageReason);
+  assert.deepEqual(failed.usage, { input: 0, output: 0 });
   assert.equal(reopen().spendFor({ adapter: 'sse-paid' }), 0.02);
+});
+
+test('a one-leg alias keeps the closed account as its only billed source', async (t) => {
+  const { chat, hits, usage } = await fixture(t);
+  const reply = await chat('closedsolo');
+  assert.equal(reply.status, 402);
+  assert.equal(reply.retryAfter, null);
+  assert.deepEqual(hits, ['solo-closed']);
+  const [row] = usage.readAll();
+  assert.equal(row.adapter, 'solo-closed');
+  assert.equal(row.failedLegs, undefined);
+  assert.deepEqual([row.usage.input, row.usage.output, row.cost.usd], [7, 3, 0.007]);
+});
+
+test('a closed tool-relay account is charged once and a skipped peer is not charged', async (t) => {
+  const { chat, hits, usage } = await fixture(t);
+  const reply = await chat('closedroute', { tools: TOOLS });
+  assert.equal(reply.status, 402);
+  assert.equal(reply.retryAfter, null);
+  assert.deepEqual(hits, ['unknown', 'closed']);
+  const [row] = usage.readAll();
+  assert.equal(row.adapter, 'closed');
+  assert.deepEqual(row.failedLegs.map((leg) => leg.adapter), ['unknown']);
+  assert.deepEqual([row.ownUsage.input, row.ownUsage.output, row.ownCost.usd], [7, 3, 0.007]);
+});
+
+test('non-numeric relay cost does not override the price for known tokens', async (t) => {
+  for (const cost of [' ', false]) {
+    await t.test(JSON.stringify(cost), async (t) => {
+      const { chat, usage } = await fixture(t, { relayCost: cost });
+      assert.equal((await chat('priced-relay/m', { tools: TOOLS })).status, 200);
+      const [row] = usage.readAll();
+      assert.equal(row.cost.usd, 0.007);
+      assert.equal(row.cost.reported, undefined);
+    });
+  }
 });
