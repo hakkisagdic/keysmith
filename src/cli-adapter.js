@@ -515,9 +515,8 @@ export class CliAdapter {
         // session, usage and error must not reach the client if a second run replaces it.
         // The first text delta proves there is an answer, so the held events go out in order.
         const held = [];
-        // Before any text has been emitted, hold the parser's `done` until after the post-loop
-        // checks (retry, blocked tool call, non-zero exit code). Otherwise a streamed face that
-        // stops reading on `done` closes the generator before the exit-code error can run.
+        // A face may stop reading at `done`. Hold it until post-loop checks if there is no
+        // answer yet, or if agy can still report a sign-in failure after text.
         let pendingDone = null;
         let carriedSent = false;
         let cut = null; // the tool call the answer was ended at
@@ -584,7 +583,7 @@ export class CliAdapter {
             carriedSent = true;
           }
           const isText = evt.type === 'delta' && !!evt.text;
-          if (evt.type === 'done' && !emitted) {
+          if (evt.type === 'done' && (!emitted || this._isAgy)) {
             pendingDone = evt;
             continue;
           }
@@ -593,8 +592,9 @@ export class CliAdapter {
             continue;
           }
           if (isText && !emitted) {
-            const signIn = run.signInError();
-            if (signIn) {
+            // Raw already buffers stdout to EOF. Check the exit before treating it as an answer.
+            const signIn = this._isAgy && this.parser === 'raw' ? (await run.done).abortError : run.signInError();
+            if (signIn?.code === 'cli_sign_in_required') {
               await run.done;
               throw signIn;
             }
@@ -604,6 +604,7 @@ export class CliAdapter {
           yield evt;
         }
         const outcome = await run.done;
+        if (outcome.abortError?.code === 'cli_sign_in_required') throw outcome.abortError;
         const denial = held.find((e) => e.type === 'error' && e.code === 'tool_denied');
         if (retryable && !emitted && denial && !signal?.aborted && deadline - Date.now() > MIN_RETRY_BUDGET_MS) {
           carried = maxUsage(held.filter((e) => e.type === 'usage').map((e) => e.usage));

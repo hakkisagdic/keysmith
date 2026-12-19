@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +8,7 @@ import { CliAdapter } from '../src/cli-adapter.js';
 import { Gateway } from '../src/gateway.js';
 import { CLI_PROFILES } from '../src/profiles.js';
 import { createServer } from '../src/server.js';
+import { emulate } from '../src/tools/emulate.js';
 import { UsageLog } from '../src/usage.js';
 
 const stub = fileURLToPath(new URL('./stubs/agy-signin.mjs', import.meta.url));
@@ -39,17 +40,68 @@ test('a raw agy adapter does not return its sign-in prompt as completion text', 
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const bin = path.join(dir, 'agy');
   symlinkSync(process.execPath, bin);
-  for (const mode of ['prompt', 'prompt-at-eof']) {
+  for (const mode of ['prompt', 'prompt-at-eof', 'late-prompt-after-text']) {
     await t.test(mode, async () => {
       const gateway = new Gateway({
         adapters: { agy: agyConfig(mode, { bin, parser: 'raw' }) },
       }, { log: () => {} });
       try {
-        await assert.rejects(gateway.collect({ model: 'agy/m', messages }), { status: 401, message: 'agy: sign-in required' });
+        const output = [];
+        await assert.rejects(async () => {
+          for await (const evt of gateway.complete({ model: 'agy/m', messages })) {
+            if (evt.type === 'delta') output.push(evt.text);
+          }
+        }, { status: 401, message: 'agy: sign-in required' });
+        assert.deepEqual(output, []);
       } finally {
         await gateway.close();
       }
     });
+  }
+});
+
+test('agy EMULATE keeps the 401 and does not retry after receiving reply text', async (t) => {
+  for (const mode of ['prompt-after-text', 'late-prompt-after-text']) {
+    await t.test(mode, async () => {
+      const adapter = new CliAdapter('agy', agyConfig(mode));
+      const events = [];
+      const run = emulate(adapter, {
+        model: 'm',
+        spec: { tools: [], choice: { mode: 'auto' } },
+        messages: [{ role: 'user', text: 'Hello' }],
+        minRetryBudgetMs: 0,
+      });
+      await assert.rejects(async () => {
+        for await (const evt of run) events.push(evt);
+      }, { status: 401, code: 'cli_sign_in_required', fallbackReason: 'sign-in required' });
+      assert.deepEqual(events, []);
+    });
+  }
+});
+
+test('agy reports a sign-in failure instead of ending a partial answer successfully', async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'ks-agy-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const marker = path.join(dir, 'received');
+  const gateway = new Gateway({
+    adapters: {
+      agy: agyConfig('prompt-after-text', { args: [stub, 'prompt-after-text', marker] }),
+      backup: { kind: 'cli', bin: process.execPath, args: [stub, 'fallback'] },
+    },
+    aliases: { route: ['agy/m', 'backup/m'] },
+  }, { log: () => {} });
+  try {
+    const events = [];
+    await assert.rejects(async () => {
+      for await (const evt of gateway.complete({ model: 'route', messages })) {
+        events.push(evt);
+        if (evt.type === 'delta') writeFileSync(marker, '');
+        if (evt.type === 'done') break;
+      }
+    }, { status: 401, code: 'cli_sign_in_required', fallbackReason: 'sign-in required' });
+    assert.deepEqual(events.filter((evt) => evt.type === 'delta').map((evt) => evt.text), ['{"final":"Unconfirmed answer."}']);
+  } finally {
+    await gateway.close();
   }
 });
 

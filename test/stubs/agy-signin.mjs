@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 
 const [mode, marker] = process.argv.slice(2);
 const result = (response) => console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response } }));
@@ -32,6 +32,24 @@ switch (mode) {
   case 'late-prompt-success':
     process.stderr.write(`${'é'.repeat(2048)}\nLogin required\n`);
     result('Login required is the heading.');
+    break;
+  case 'prompt-after-text':
+    result('{"final":"Unconfirmed answer."}');
+    if (marker) {
+      const check = setInterval(() => {
+        if (!existsSync(marker)) return;
+        clearInterval(check);
+        process.stderr.write('Login required\n');
+      }, 10);
+    } else {
+      setTimeout(() => process.stderr.write('Login required\n'), 100);
+    }
+    setInterval(() => {}, 1000);
+    break;
+  case 'late-prompt-after-text':
+    result('Diagnostic text, not a tool reply.');
+    process.stderr.write(`${'x'.repeat(4096)}\nLogin required\n`);
+    process.exitCode = 1;
     break;
   case 'silent': {
     const child = spawn(process.execPath, ['-e', `
