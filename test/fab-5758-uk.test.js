@@ -1,8 +1,11 @@
 /**
  * FAB-5758-UK: no run is written to the daily limit as 0 tokens unless it reported 0.
- *  - A harness that reports only a total (Goose's `{type:'complete', total_tokens}`) is not output
- *    tokens. A row that stores the total counts it; through the server the stamp drops it and the row
- *    counts the byte estimate (see below); a total of 0, or none, is the byte estimate.
+ *  - A harness that reports only a total (Goose's `{type:'complete', total_tokens}`, or zero
+ *    placeholders beside a total) is not output tokens and has no price. The row keeps the total
+ *    (`usage.total` unstamped, `reportedTotal` beside the unknown split through the server's stamp, on
+ *    the row and on a failed leg) and the daily limit counts it; a total of 0, or none, is the byte estimate.
+ *  - A fallback row whose terminal leg was refused before answering counts that leg as nothing, in
+ *    rowTokens and in sourceTokens alike.
  *  - Gemini CLI's `stats.models[*].tokens.input` is `prompt - cached` (uiTelemetry.ts); `prompt` is the
  *    whole input, the cache included, and it is what keysmith's canonical `input` means.
  * Through the real path: stub CLIs print each stream, the server stamps and records the row, and the
@@ -12,12 +15,13 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
-import { DailyQuota, rowTokens } from '../src/quota.js';
+import { DailyQuota, rowTokens, sourceTokens } from '../src/quota.js';
 import { fingerprint } from '../src/redact.js';
 import { harnessJson } from '../src/parsers.js';
 
@@ -34,12 +38,21 @@ const GEMINI_OUTPUT = 215 + 716;
 const GEMINI_CACHED = 10656;
 
 const mint = () => 'ks_' + crypto.randomBytes(24).toString('base64url');
-const KEYS = { reader: mint(), goose: mint(), goose0: mint(), goosenone: mint(), gemini: mint() };
+const KEYS = {
+  reader: mint(), goose: mint(), goose0: mint(), goosenone: mint(), gemini: mint(), zeros: mint(),
+  totalhttp: mint(), failtotal: mint(), goosefailtotal: mint(), refusedlast: mint(),
+};
+const CAPPED = ['goose', 'goose0', 'goosenone', 'gemini', 'zeros', 'totalhttp', 'failtotal', 'goosefailtotal', 'refusedlast'];
+/** Zero placeholders beside a positive total: the split is "nothing", the total is what was spent. */
+const ZEROS = { type: 'result', usage: { input_tokens: 0, output_tokens: 0, total_tokens: 512 } };
+/** An OpenAI-compatible upstream's total-only usage: zero placeholders and a total. */
+const HTTP_TOTAL = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 512 };
+const HTTP_ANSWER = { prompt_tokens: 6, completion_tokens: 2 };
 const GOOSE_TEXT = [
   { type: 'message', message: { id: 'msg_1', role: 'assistant', content: [{ type: 'text', text: 'Goose answer' }] } },
 ];
 
-let dir, server, base, gateway, usageLog;
+let dir, server, base, gateway, usageLog, upstream;
 
 async function* lines(list) {
   for (const l of list) yield typeof l === 'string' ? l : JSON.stringify(l);
@@ -50,21 +63,52 @@ async function all(gen) {
   return out;
 }
 
-function stubCli(name, printed) {
+function stubCli(name, printed, code = 0) {
   const file = path.join(dir, name);
   const text = printed.map((l) => JSON.stringify(l)).join('\n') + '\n';
-  fs.writeFileSync(file, `#!/usr/bin/env node\nprocess.stdout.write(${JSON.stringify(text)});\n`, { mode: 0o755 });
+  const exit = code ? `process.stderr.write('fixture failure\\n');\nprocess.exitCode = ${code};\n` : '';
+  fs.writeFileSync(file, `#!/usr/bin/env node\nprocess.stdout.write(${JSON.stringify(text)});\n${exit}`, { mode: 0o755 });
   return file;
 }
 
-const cli = (name, printed) => ({
-  kind: 'cli', bin: stubCli(name, printed), args: ['{prompt}'], parser: 'harness-json', models: ['m'], cwd: path.join(dir, `ws-${name}`),
+const cli = (name, printed, code = 0) => ({
+  kind: 'cli', bin: stubCli(name, printed, code), args: ['{prompt}'], parser: 'harness-json', models: ['m'], cwd: path.join(dir, `ws-${name}`),
 });
 
 before(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-fab-5758-uk-'));
+  // A fake OpenAI-compatible upstream: `total` answers with a total-only usage, `fail` fails with one,
+  // `answer` answers with a split, `refuse` refuses before answering and reports nothing.
+  upstream = http.createServer(async (req, res) => {
+    const source = req.url.split('/')[1];
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const { stream } = JSON.parse(raw || '{}');
+    if (source === 'fail' || source === 'refuse') {
+      res.writeHead(502, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'fixture failure' }, ...(source === 'fail' ? { usage: HTTP_TOTAL } : {}) }));
+      return;
+    }
+    const usage = source === 'total' ? HTTP_TOTAL : HTTP_ANSWER;
+    const answer = { choices: [{ index: 0, message: { role: 'assistant', content: 'fixture answer' }, finish_reason: 'stop' }], usage };
+    if (!stream) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(answer));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const frames = [
+      { choices: [{ index: 0, delta: { role: 'assistant', content: 'fixture answer' }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+      { choices: [], usage },
+    ];
+    res.end(frames.map((f) => `data: ${JSON.stringify(f)}\n\n`).join('') + 'data: [DONE]\n\n');
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const up = `http://127.0.0.1:${upstream.address().port}`;
+  const httpAdapter = (id) => ({ kind: 'http', wire: 'openai', baseUrl: `${up}/${id}/v1`, apiKey: false, models: ['m'] });
   const cfg = {
-    auth: { enabled: true, keys: [KEYS.reader, ...['goose', 'goose0', 'goosenone', 'gemini'].map((id) => ({ key: KEYS[id], label: id, tokensPerDay: 10_000_000 }))] },
+    auth: { enabled: true, keys: [KEYS.reader, ...CAPPED.map((id) => ({ key: KEYS[id], label: id, tokensPerDay: 10_000_000 }))] },
     limits: { streamHoldMs: 200, streamKeepaliveMs: 0 },
     adapters: {
       goose: cli('goose', [...GOOSE_TEXT, { type: 'complete', total_tokens: 512 }]),
@@ -72,8 +116,17 @@ before(async () => {
       goosenone: cli('goosenone', [...GOOSE_TEXT, { type: 'complete' }]),
       // One line, as the harness-json parser reads a run's stdout line by line.
       gemini: cli('gemini', [GEMINI]),
+      zeros: cli('zeros', [...GOOSE_TEXT, ZEROS]),
+      // Goose reports its total, then fails before any answer: a failed total-only CLI leg.
+      goosefail: cli('goosefail', [{ type: 'complete', total_tokens: 512 }], 1),
+      total: httpAdapter('total'),
+      fail: httpAdapter('fail'),
+      answer: httpAdapter('answer'),
+      refuse: httpAdapter('refuse'),
     },
-    aliases: {},
+    aliases: {
+      totalhttp: ['total/m'], failtotal: ['fail/m', 'answer/m'], goosefailtotal: ['goosefail/m', 'answer/m'], refusedlast: ['fail/m', 'refuse/m'],
+    },
   };
   gateway = new Gateway(cfg, { log: () => {} });
   usageLog = new UsageLog(path.join(dir, 'usage.jsonl'));
@@ -85,18 +138,22 @@ before(async () => {
 after(async () => {
   await gateway.close();
   await new Promise((r) => server.close(r));
+  await new Promise((r) => upstream.close(r));
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-/** One chat completion as key `id` to adapter `id`; the row it wrote and the key's daily count, live and re-seeded. */
-async function run(id) {
+/**
+ * One chat completion as key `id` to model `model` (adapter `id` by default); the row it wrote and the
+ * key's daily count, live and re-seeded.
+ */
+async function run(id, { model = `${id}/m`, status = 200 } = {}) {
   const res = await fetch(`${base}/v1/chat/completions`, {
     method: 'POST',
     headers: { authorization: `Bearer ${KEYS[id]}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ model: `${id}/m`, messages: [{ role: 'user', content: 'hi' }] }),
+    body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }] }),
   });
   const text = await res.text();
-  assert.equal(res.status, 200, text);
+  assert.equal(res.status, status, text);
   const fp = fingerprint(KEYS[id]);
   const row = usageLog.tail(20).filter((r) => r.key === `fp:${fp}`).at(-1);
   assert.ok(row, `a row for ${id}`);
@@ -118,19 +175,80 @@ test('Goose total-only: the parser does not turn the total into output tokens', 
 
 /*
  * Through the server the stamp (src/server.js `stamp`, the canonical check of src/reported-usage.js)
- * calls a total-only report unknown and writes the row with `usage: null` and a `usageReason`: the
- * total is not in the row, so the daily limit counts the byte estimate, never 0. Counting the 512
- * itself on this path needs the stamp to keep the total, outside this slice's files.
+ * calls a total-only report's split unknown (`usage: null`, a `usageReason`, no price) and keeps the
+ * total beside it (`reportedTotal`): the daily limit counts the 512, not the byte estimate, never 0.
  */
-test('Goose total-only through the server: the row is not output 512 and counts against the daily limit, never 0', async () => {
-  const { row, stored, live, seeded } = await run('goose');
-  assert.notEqual(row.usage?.output, 512, 'the recorded row does not say output 512');
-  assert.ok(row.usageReason, 'the split is unknown');
-  const estimate = Math.max(1, Math.ceil(((row.bytesIn || 0) + (row.bytesOut || 0)) / 4));
-  assert.deepEqual(rowTokens(row), { tokens: estimate, estimated: true }, 'the stamped row');
-  assert.deepEqual(rowTokens(stored), { tokens: estimate, estimated: true }, 'the row as stored');
-  assert.deepEqual(live, { tokens: estimate, estimated: true }, 'the live daily count');
-  assert.deepEqual(seeded, { tokens: estimate, tokensEstimated: true }, 'the daily count after a restart');
+function assertTotalOnlyRow({ row, stored, live, seeded }, what) {
+  assert.deepEqual(live, { tokens: 512, estimated: false }, `${what}: the live daily count`);
+  assert.deepEqual(seeded, { tokens: 512, tokensEstimated: false }, `${what}: the daily count after a restart`);
+  assert.deepEqual(rowTokens(row), { tokens: 512, estimated: false }, `${what}: the stamped row`);
+  assert.deepEqual(rowTokens(stored), { tokens: 512, estimated: false }, `${what}: the row as stored`);
+  assert.equal(stored.reportedTotal, 512, `${what}: the stored row keeps the total`);
+  assert.notEqual(row.usage?.output, 512, `${what}: the recorded row does not say output 512`);
+  assert.ok(row.usageReason, `${what}: the split is unknown`);
+  assert.equal(row.cost?.usd ?? null, null, `${what}: a total has no price`);
+}
+
+test('Goose total-only through the server: the row is not output 512, has no price, and counts 512 against the daily limit', async () => {
+  assertTotalOnlyRow(await run('goose'), 'goose');
+});
+
+// Finding 1 (agy, src/server.js stamp): the real HTTP path, a fake OpenAI-compatible upstream.
+test('HTTP upstream total-only through the server: the daily limit counts 512, nothing dropped, no byte estimate', async () => {
+  assertTotalOnlyRow(await run('totalhttp', { model: 'totalhttp' }), 'http');
+});
+
+// Finding 2 (agy, src/server.js stampFailedLeg): a failed leg's total-only report.
+test('a failed total-only leg counts its total in rowTokens and sourceTokens, live and after a restart', async () => {
+  for (const [id, failed] of [['goosefailtotal', 'goosefail'], ['failtotal', 'fail']]) {
+    const { row, stored, live, seeded } = await run(id, { model: id });
+    assert.equal(row.adapter, 'answer', `${id}: the answering leg`);
+    assert.equal(row.failedLegs?.length, 1, `${id}: one failed leg`);
+    const tokens = 512 + HTTP_ANSWER.prompt_tokens + HTTP_ANSWER.completion_tokens;
+    assert.deepEqual(rowTokens(stored), { tokens, estimated: false }, `${id}: rowTokens`);
+    assert.deepEqual(sourceTokens(stored), new Map([[failed, 512], ['answer', 8]]), `${id}: sourceTokens`);
+    assert.deepEqual(live, { tokens, estimated: false }, `${id}: the live daily count`);
+    assert.deepEqual(seeded, { tokens, tokensEstimated: false }, `${id}: the daily count after a restart`);
+    const [leg] = stored.failedLegs;
+    assert.equal(leg.adapter, failed);
+    assert.ok(leg.usageReason, `${id}: the failed leg's split is unknown`);
+    assert.notEqual(leg.usage?.output, 512, `${id}: the failed leg is not output 512`);
+    assert.equal(leg.cost.basis, 'unpriced', `${id}: a total has no price`);
+    assert.equal(leg.reportedTotal, 512, `${id}: the failed leg keeps its total`);
+  }
+});
+
+// Finding 3 (agy, src/parsers.js normaliseUsage): zero placeholders beside a positive total.
+test('zero placeholders beside a total: the total survives to the stored row and the daily count, unstamped and through the server', async () => {
+  const { row, seeded } = await recordUnstamped([...GOOSE_TEXT, ZEROS], 'c3c3c3c3');
+  assert.deepEqual(seeded, { tokens: 512, tokensEstimated: false }, 'unstamped: the daily count after a restart');
+  assert.deepEqual(rowTokens(row), { tokens: 512, estimated: false }, 'unstamped: the stored row');
+  assert.equal(row.usage?.total, 512, 'the stored row keeps the total');
+  const usage = (await all(harnessJson(lines([...GOOSE_TEXT, ZEROS])))).find((e) => e.type === 'usage')?.usage;
+  assert.ok(usage, 'a usage event');
+  assert.notEqual(usage.output, 512, 'the total is not output');
+  assert.equal(JSON.parse(JSON.stringify(usage)).total, 512, 'the total is stored with the usage');
+  assertTotalOnlyRow(await run('zeros'), 'zeros through the server');
+});
+
+// Finding 4 (agy, src/quota.js rowTokens): a terminal leg refused before answering counts nothing in both.
+test('a fallback row whose terminal leg was refused before answering: rowTokens equals the sum of sourceTokens', async () => {
+  const row = {
+    status: 'error', adapter: 'b', bytesIn: 400, bytesOut: 400, ownUsage: null, usage: { input: 10, output: 5 },
+    failedLegs: [{ target: 'a/m', adapter: 'a', status: 502, usage: { input: 10, output: 5 } }],
+  };
+  const sum = (m) => [...m.values()].reduce((n, x) => n + x, 0);
+  assert.deepEqual(rowTokens(row), { tokens: 15, estimated: false }, 'the refused terminal leg adds no byte estimate');
+  assert.equal(sum(sourceTokens(row)), rowTokens(row).tokens, 'the per-source sum equals the row total');
+  // The same row through the server: a failed total-only leg, then a terminal leg refused before answering.
+  const { row: served, stored, live, seeded } = await run('refusedlast', { model: 'refusedlast', status: 502 });
+  assert.equal(served.status, 'error');
+  assert.notEqual(served.answered, true, 'the terminal leg did not answer');
+  assert.equal(served.failedLegs?.length, 1, 'one failed leg before the terminal one');
+  assert.deepEqual(rowTokens(stored), { tokens: 512, estimated: false }, 'rowTokens: the failed leg\'s total only');
+  assert.equal(sum(sourceTokens(stored)), 512, 'the per-source sum equals the row total');
+  assert.deepEqual(live, { tokens: 512, estimated: false }, 'the live daily count');
+  assert.deepEqual(seeded, { tokens: 512, tokensEstimated: false }, 'the daily count after a restart');
 });
 
 /** A run's parser usage written as `keysmith chat` writes it: UsageLog.record, no server stamp. */

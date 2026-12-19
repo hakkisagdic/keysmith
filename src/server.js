@@ -3102,6 +3102,9 @@ function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
   const ownUsage = _ownUsage !== undefined ? _ownUsage : rest.usage;
   const normalized = ownUsage == null ? { usage: ownUsage, usageReason: null } : normalizeReportedUsage(ownUsage, { canonical: true });
   const usageReason = rest.usageReason || normalized.usageReason;
+  // A total-only report stays unknown (unpriced, never output), but the total it spent is kept on the row for
+  // the daily token count (src/quota.js `rowTokens`): dropping it would count the byte estimate instead.
+  const reportedTotal = usageReason && normalized.total > 0 ? normalized.total : null;
   const costBasis = leg?.costBasis || null;
   const failedLegs = rest.failedLegs?.map((failure) => stampFailedLeg(failure, cfg?.pricing, isLocalOnly));
   const costSource = { adapter, model: rest.model, upstreamModel, kind, costBasis, pricing: cfg?.pricing };
@@ -3134,7 +3137,7 @@ function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
   const plan = cachePlanScope.getStore()?.plan;
   const base = {
     ...rest,
-    ...(usageReason ? { usageReason, ...(!failedLegs?.length ? { usage: null } : {}) } : {}),
+    ...(usageReason ? { usageReason, ...(reportedTotal ? { reportedTotal } : {}), ...(!failedLegs?.length ? { usage: null } : {}) } : {}),
     ...(failedLegs?.length ? {
       failedLegs,
       ownUsage: usageReason ? null : (normalized.usage ?? null),
@@ -3184,6 +3187,8 @@ function stampFailedLeg({ leg, usage, usageReason, ...failure }, pricing, localO
     ...failure, adapter, account, kind, upstreamModel,
     usage: reason ? { input: 0, output: 0 } : normalized.usage,
     ...(reason ? { usageReason: reason } : {}),
+    // A failed total-only leg: unpriced, but its total counts against the daily limit (src/quota.js).
+    ...(reason && normalized.total > 0 ? { reportedTotal: normalized.total } : {}),
     cost: cost.usd === null ? { usd: 0, basis: 'unpriced' } : cost,
   };
 }

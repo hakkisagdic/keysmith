@@ -152,32 +152,56 @@ function reportedTokens(usage, reason) {
   return usage.input + usage.output;
 }
 
+/**
+ * The total a total-only report spent, kept beside an unknown (unpriced) split by the server's stamp
+ * (`reportedTotal`, src/server.js): it counts against the daily limit; a total of 0 or none reports nothing.
+ */
+function keptTotal(n) {
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/** The tokens a row's own (terminal) leg reported: its counts, else the total its stamp kept. */
+function ownReported(row, usage) {
+  return reportedTokens(usage, row.usageReason) ?? keptTotal(row.reportedTotal);
+}
+
 function reportedLegTokens(leg) {
-  return reportedTokens(leg?.usage, leg?.usageReason) ?? 0;
+  return reportedTokens(leg?.usage, leg?.usageReason) ?? keptTotal(leg?.reportedTotal) ?? 0;
+}
+
+/**
+ * Whether a fallback row's own (terminal) leg counts: it answered (`ok`, the `answered` mark) or
+ * reported tokens. A terminal leg refused before answering counts nothing; rowTokens and
+ * sourceTokens share this rule, so a row's per-source split adds up to its total.
+ */
+function ownLegCounts(row) {
+  return row.status === 'ok' || row.answered === true || ownReported(row, row.ownUsage) > 0;
 }
 
 /**
  * What one usage row spent, in tokens: `usage.input + usage.output` when the row reports both as
- * numbers; the stored `usage.total` of a total-only report (input and output 0, a total beside them);
+ * numbers; the stored `usage.total` of a total-only report (input and output 0, a total beside them),
+ * or the `reportedTotal` the server's stamp keeps beside a total-only report's unknown split;
+ * a fallback row's terminal leg refused before answering counts nothing (as in sourceTokens);
  * otherwise (usage null, absent or unknown, a total-only report without a total above 0)
  * `max(1, ceil((bytesIn + bytesOut) / 4))`, marked `estimated`. A cache hit costs 0. Bytes
  * over-count tool-heavy JSON, the safe direction.
  */
 export function rowTokens(row) {
   if (!row || typeof row !== 'object') return { tokens: 0, estimated: false };
-  const own = requestTokens(row, Object.hasOwn(row, 'ownUsage') ? row.ownUsage : row.usage);
   if (Object.hasOwn(row, 'ownUsage')) {
+    const own = ownLegCounts(row) ? requestTokens(row, row.ownUsage) : { tokens: 0, estimated: false };
     return {
       tokens: own.tokens + (Array.isArray(row.failedLegs) ? row.failedLegs : []).reduce((n, leg) => n + reportedLegTokens(leg), 0),
       estimated: own.estimated,
     };
   }
-  return own;
+  return requestTokens(row, row.usage);
 }
 
 function requestTokens(row, u) {
   if (row.cache === 'hit' || row.cache === 'hit-semantic') return { tokens: 0, estimated: false };
-  const tokens = reportedTokens(u, row.usageReason);
+  const tokens = ownReported(row, u);
   if (tokens !== null) {
     // A cut answer's first usage frame can carry a placeholder 0/0 (Anthropic's message_start):
     // the start of an answer is not a report of nothing spent. A whole `ok` row's 0/0 is real,
@@ -204,15 +228,13 @@ export function sourceTokens(row) {
       if (id && tokens > 0) out.set(id, (out.get(id) || 0) + tokens);
     };
     for (const leg of Array.isArray(row.failedLegs) ? row.failedLegs : []) add(failedLegSource(leg), reportedLegTokens(leg));
-    if (row.status === 'ok' || row.answered === true || reportedTokens(row.ownUsage, row.usageReason) > 0) {
-      add(row.adapter, requestTokens(row, row.ownUsage).tokens);
-    }
+    if (ownLegCounts(row)) add(row.adapter, requestTokens(row, row.ownUsage).tokens);
     return out;
   }
   const answered =
     row.status === 'ok' ||
     row.answered === true ||
-    reportedTokens(row.usage, row.usageReason) !== null;
+    ownReported(row, row.usage) !== null;
   if (!answered) return out;
   const total = rowTokens(row).tokens;
   if (!(total > 0)) return out;

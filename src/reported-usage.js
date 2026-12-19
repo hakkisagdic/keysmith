@@ -36,7 +36,10 @@ export function normalizeReportedUsage(raw, { reportsCost = false, canonical = f
       && !totalOnly && !CANONICAL_DETAILS.some((field) => malformed(raw[field]))) {
       return { usage: raw, usageReason: null };
     }
-    return unknownUsage(tokenCount(raw?.costUsd), raw?.reason ? reportedReason(raw) : UNKNOWN_COUNTS);
+    const result = unknownUsage(tokenCount(raw?.costUsd), raw?.reason ? reportedReason(raw) : UNKNOWN_COUNTS);
+    // The split stays unknown (no cost from a total), but the total a total-only report spent is carried
+    // beside it, as the non-canonical branch does, for the daily token count (src/quota.js).
+    return totalOnly && !raw.reason && tokenCount(raw.total) !== null ? { ...result, total: raw.total } : result;
   }
   if (!raw || typeof raw !== 'object') return { usage: null, usageReason: null };
   const costUsd = reportedCostUsd(raw, reportsCost);
@@ -86,6 +89,9 @@ export function normalizeReportedUsage(raw, { reportsCost = false, canonical = f
   if (write1h > 0) usage.cacheWrite1h = write1h;
   if (reasoning > 0) usage.reasoning = reasoning;
   if (raw.prompt_tokens != null && !addCache) Object.defineProperty(usage, 'cacheInclusive', { value: true, enumerable: false });
-  if (raw.total_tokens != null) Object.defineProperty(usage, 'total', { value: raw.total_tokens, enumerable: false });
+  // A total beside a split is kept hidden (never stored); beside an all-zero split it is the only count the
+  // report gives, so it is stored with the row and the daily count reads it (src/quota.js `reportedTokens`).
+  if (raw.total_tokens > 0 && usage.input === 0 && usage.output === 0) usage.total = raw.total_tokens;
+  else if (raw.total_tokens != null) Object.defineProperty(usage, 'total', { value: raw.total_tokens, enumerable: false });
   return { usage, usageReason: null };
 }
