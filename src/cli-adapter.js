@@ -970,8 +970,8 @@ export class CliAdapter {
         if (firstEventTimer) clearTimeout(firstEventTimer);
         signal?.removeEventListener('abort', onAbort);
         cleanupCwd?.();
-        const failure = !killed && code > 0 && sawSignInPrompt ? signInError() : abortError;
-        resolve({ code: killed ? -1 : code, stderr: killed ? `${stderr}\n(${killed})`.trim() : stderr, killed: !!killed, abortError: failure });
+        if (!killed && code > 0 && sawSignInPrompt) abortError = signInError();
+        resolve({ code: killed ? -1 : code, stderr: killed ? `${stderr}\n(${killed})`.trim() : stderr, killed: !!killed, abortError });
       });
     });
     return {

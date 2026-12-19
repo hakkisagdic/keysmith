@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { CliAdapter } from '../src/cli-adapter.js';
 import { Gateway } from '../src/gateway.js';
@@ -103,6 +104,33 @@ test('agy reports a sign-in failure instead of ending a partial answer successfu
   } finally {
     await gateway.close();
   }
+});
+
+test('agy fails over without emitting a delta when sign-in failure is known before the first delta', async (t) => {
+  const gateway = new Gateway({
+    adapters: {
+      agy: agyConfig('late-prompt-after-text'),
+      backup: { kind: 'cli', bin: process.execPath, args: [stub, 'fallback'] },
+    },
+    aliases: { route: ['agy/m', 'backup/m'] },
+  }, { log: () => {} });
+  t.after(() => gateway.close());
+  const adapter = gateway.adapters.get('agy');
+  const spawnStream = adapter._spawnStream.bind(adapter);
+  adapter._spawnStream = async (opts) => {
+    const run = await spawnStream(opts);
+    // Keep stdout readable while forcing close to precede parsing.
+    const stdout = run.stdout.pipe(new PassThrough());
+    await run.done;
+    return { ...run, stdout };
+  };
+
+  await assert.rejects(gateway.collect({ model: 'agy/m', messages }), {
+    status: 401, code: 'cli_sign_in_required', fallbackReason: 'sign-in required',
+  });
+  const result = await gateway.collect({ model: 'route', messages });
+  assert.equal(result.text, 'Fallback answer.');
+  assert.deepEqual(result.failedLegs, [{ target: 'agy/m', status: 401, failure: 'sign-in required' }]);
 });
 
 test('an agy sign-in prompt fails over in under five seconds and records why without creating a pause file', async (t) => {
