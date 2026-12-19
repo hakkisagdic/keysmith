@@ -18,7 +18,8 @@ import { addUsage } from './tools/emulate.js';
 import { loginPage, statusPage } from './status-page.js';
 import { createUiHandler } from './ui/shell.js';
 import { redactSecrets, registerSecrets } from './redact.js';
-import { pickChatRelayFields, reportedCostUsd, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
+import { pickChatRelayFields, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
+import { normalizeReportedUsage } from './reported-usage.js';
 import { toolPath } from './tools/router.js';
 import { isLocalOnlyAlias } from './config.js';
 import { dataPolicyAllows, dataPolicyRefusal, readDataPolicy } from './data-policy.js';
@@ -2620,9 +2621,6 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
       try { flushSseEvents(true); } catch {}
     }
     endBrokenRelay(res, e, { sse });
-    const u = extractRelayedUsage(rawText, adapter.reportsCost);
-    const relayedReason = u?.unknown || uReason;
-    const effectiveU = u?.unknown ? null : u;
     const row = {
       model: requested,
       ms: Date.now() - t0,
@@ -2632,16 +2630,13 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
       toolMode: 'passthrough',
       _leg: leg,
       ...(upstreamId ? { upstreamId } : {}),
-      ...usageMarks(out.failed, effectiveU ?? (relayedReason ? null : undefined), relayedReason),
+      ...relayedUsageMarks(out.failed, rawText, adapter.reportsCost, uReason),
       ...marks({ retries }),
     };
     record(usage, { ...row, status: 'error', ...(answered ? { answered: true } : {}), error: redactSecrets(e.message || String(e)) });
     return true;
   }
   res.end();
-  const u = extractRelayedUsage(rawText, adapter.reportsCost);
-  const relayedReason = u?.unknown || uReason;
-  const effectiveU = u?.unknown ? null : u;
   const row = {
     model: requested,
     ms: Date.now() - t0,
@@ -2651,7 +2646,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
     toolMode: 'passthrough',
     _leg: leg,
     ...(upstreamId ? { upstreamId } : {}),
-    ...usageMarks(out.failed, effectiveU ?? (relayedReason ? null : undefined), relayedReason),
+    ...relayedUsageMarks(out.failed, rawText, adapter.reportsCost, uReason),
     ...marks({ retries }),
   };
   // A provider can answer 200 and then put its error inside the stream: the row says so.
@@ -2698,8 +2693,6 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
   let rawText = '';
   let answered = false;
   const row = (status, extra = {}) => {
-    const u = extractRelayedUsage(rawText, adapter.reportsCost);
-    const effectiveU = u?.unknown ? null : u;
     record(usage, {
       model: requested,
       status,
@@ -2710,7 +2703,7 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
       toolMode: 'passthrough',
       _leg: leg,
       ...(upstreamId ? { upstreamId } : {}),
-      ...usageMarks(out.failed, effectiveU, effectiveU ? null : (u?.unknown || null)),
+      ...relayedUsageMarks(out.failed, rawText, adapter.reportsCost),
       ...marks({ retries }),
       ...extra,
     });
@@ -2792,67 +2785,33 @@ function stripInjectedUsageSseEvent(eventBlock) {
   }
 }
 
+function relayedUsageMarks(failed, rawText, reportsCost, missingReason = null) {
+  const { usage, usageReason } = extractRelayedUsage(rawText, reportsCost);
+  const reason = usageReason ?? missingReason;
+  return usageMarks(failed, usage ?? (reason ? null : undefined), reason);
+}
+
 function extractRelayedUsage(rawText, reportsCost) {
-  if (!rawText) return undefined;
-  let u = null;
-  let unknownReason = null;
+  let merged = null;
+  let usageReason = null;
   const pull = (obj) => {
-    const raw = obj?.usage || obj?.message?.usage;
-    if (!raw || typeof raw !== 'object') return;
-    if (raw.keysmith_usage === 'unknown') {
-      unknownReason ||= typeof raw.reason === 'string' && raw.reason ? raw.reason : 'upstream reported unknown token counts';
-      return;
-    }
-    const hasTokenNumber = [
-      raw.prompt_tokens,
-      raw.input_tokens,
-      raw.input,
-      raw.completion_tokens,
-      raw.output_tokens,
-      raw.output,
-      raw.prompt_tokens_details?.cached_tokens,
-      raw.cached_tokens,
-      raw.cache_read_input_tokens,
-      raw.cacheRead,
-      raw.prompt_tokens_details?.cache_creation_tokens,
-      raw.cache_creation_input_tokens,
-      raw.cacheWrite,
-    ].some((v) => typeof v === 'number' && Number.isFinite(v));
-    const costUsd = reportedCostUsd(raw, reportsCost);
-    const hasCost = costUsd !== null;
-    if (!hasTokenNumber && !hasCost) return;
-    const cacheRead = raw.prompt_tokens_details?.cached_tokens || raw.cached_tokens || raw.cache_read_input_tokens || raw.cacheRead || 0;
-    const cacheWrite = raw.prompt_tokens_details?.cache_creation_tokens || raw.cache_creation_input_tokens || raw.cacheWrite || 0;
-    const rawInput =
-      raw.prompt_tokens != null
-        ? Math.max(0, Number(raw.prompt_tokens) || 0)
-        : Math.max(
-            0,
-            (Number(raw.input_tokens ?? raw.input ?? 0) || 0) +
-              (raw.cache_read_input_tokens != null || raw.cache_creation_input_tokens != null ? cacheRead + cacheWrite : 0),
-          );
-    const w1h = raw.cache_creation?.ephemeral_1h_input_tokens;
-    u = mergeUsage(u, {
-      input: hasTokenNumber ? rawInput : null,
-      output: hasTokenNumber ? (raw.completion_tokens ?? raw.output_tokens ?? raw.output ?? 0) : null,
-      cacheRead,
-      cacheWrite,
-      ...(hasCost ? { costUsd } : {}),
-      ...(typeof w1h === 'number' && Number.isFinite(w1h) && w1h > 0 ? { cacheWrite1h: w1h } : {}),
-    });
+    const result = normalizeReportedUsage(obj?.usage || obj?.message?.usage, { reportsCost });
+    // The relay sends the upstream bytes, so it needs no non-enumerable wire hints.
+    if (result.usage) merged = mergeUsage(merged, { ...result.usage });
+    usageReason ||= result.usageReason;
   };
   const trimmed = rawText.trim();
   if (trimmed.startsWith('{')) {
     try { pull(JSON.parse(trimmed)); } catch {}
-    return u || (unknownReason ? { unknown: unknownReason } : undefined);
+  } else {
+    for (const line of rawText.split('\n')) {
+      if (!line.startsWith('data:')) continue;
+      const data = line.slice(5).trim();
+      if (!data || data === '[DONE]') continue;
+      try { pull(JSON.parse(data)); } catch {}
+    }
   }
-  for (const line of rawText.split('\n')) {
-    if (!line.startsWith('data:')) continue;
-    const data = line.slice(5).trim();
-    if (!data || data === '[DONE]') continue;
-    try { pull(JSON.parse(data)); } catch {}
-  }
-  return u || (unknownReason ? { unknown: unknownReason } : undefined);
+  return { usage: merged, usageReason };
 }
 
 /** How much of a provider's error message a relay's usage row keeps. */
@@ -3112,10 +3071,12 @@ function usageMarks(failed, u, reason) {
 /** What an error that ends a request says it spent (emulate.js, gateway._toolRoute, partial streams), for its row. */
 function errorMarks(e, meta = null) {
   const usage = (e && typeof e === 'object' ? e.usage : null) || meta?.partialUsage || null;
+  const usageReason = e?.usageReason;
   if ((!e || typeof e !== 'object') && !usage) return {};
   const failure = failureOf(e);
   return {
-    ...(usage ? { usage } : {}),
+    ...(usage || usageReason ? { usage } : {}),
+    ...(usageReason ? { usageReason } : {}),
     ...(e && typeof e === 'object' && e._ownUsage !== undefined ? { _ownUsage: e._ownUsage } : {}),
     ...(e && typeof e === 'object' ? marks({ retries: e.retries || 0, toolMode: e.toolMode || null, fallback: e.fallback || null }) : {}),
     // Why the engine failed, as a code (the bridge's: `foreign_tool` for the tripwire): the
@@ -3246,16 +3207,17 @@ function costForUsage(usage, source, usageReason = null) {
   });
 }
 
-function stampFailedLeg({ leg, usage, ...failure }, pricing, localOnly) {
-  const unknown = !Number.isFinite(usage?.input) || !Number.isFinite(usage?.output) || !!usage?.reason;
+function stampFailedLeg({ leg, usage, usageReason, ...failure }, pricing, localOnly) {
+  const normalized = normalizeReportedUsage(usage, { canonical: true });
+  const reason = usageReason ?? normalized.usageReason;
   const { adapter, account, kind, model: upstreamModel, costBasis } = leg;
-  const cost = localOnly ? { usd: 0, basis: 'local' } : costForUsage(usage ?? null, {
+  const cost = localOnly ? { usd: 0, basis: 'local' } : costForUsage(normalized.usage, {
     adapter, model: failure.target, upstreamModel, kind, costBasis, pricing,
-  });
+  }, reason);
   return {
     ...failure, adapter, account, kind, upstreamModel,
-    usage: unknown ? { input: 0, output: 0 } : usage,
-    ...(unknown ? { usageReason: 'the failed source did not report token counts' } : {}),
+    usage: reason ? { input: 0, output: 0 } : normalized.usage,
+    ...(reason ? { usageReason: reason } : {}),
     cost: cost.usd === null ? { usd: 0, basis: 'unpriced' } : cost,
   };
 }

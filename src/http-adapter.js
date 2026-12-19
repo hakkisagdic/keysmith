@@ -9,6 +9,7 @@ import { dataDir } from './config.js';
 import { cachePlanScope, checkPromptCache, planCache } from './prompt-cache.js';
 import { getProfile, isLoopbackUrl, resolveHttpHealthTarget } from './profiles.js';
 import { noteRateLimits } from './ratelimits.js';
+import { normalizeReportedUsage } from './reported-usage.js';
 
 export const DEFAULT_HEALTH_TIMEOUT_MS = 15_000;
 
@@ -1589,34 +1590,10 @@ async function* parseOpenaiStream(body, { reportsCost = false } = {}) {
     const text = choice?.delta?.content ?? choice?.message?.content;
     if (typeof text === 'string' && text) yield { type: 'delta', text };
     if (choice?.delta?.reasoning_content) yield { type: 'reasoning', text: choice.delta.reasoning_content };
-    const raw = d.usage;
-    if (raw) {
-      const costUsd = reportedCostUsd(raw, reportsCost);
-      const unknown = raw.keysmith_usage === 'unknown';
-      const prompt = reportedTokenCount(raw.prompt_tokens);
-      const rawInput = prompt ?? reportedTokenCount(raw.input_tokens ?? raw.input);
-      const output = reportedTokenCount(raw.completion_tokens ?? raw.output_tokens ?? raw.output);
-      const cacheRead = reportedTokenCount(raw.prompt_tokens_details?.cached_tokens ?? raw.cached_tokens ?? raw.cache_read_input_tokens ?? raw.cacheRead);
-      const cacheWrite = reportedTokenCount(raw.prompt_tokens_details?.cache_creation_tokens ?? raw.cache_creation_input_tokens ?? raw.cacheWrite);
-      const hasCounts = [rawInput, output, cacheRead, cacheWrite].some((n) => n !== null);
-      if (unknown || !hasCounts) {
-        if (unknown || costUsd !== null) {
-          yield {
-            type: 'usage_unknown',
-            reason: unknown && typeof raw.reason === 'string' && raw.reason ? raw.reason : 'upstream reported unknown token counts',
-          };
-        }
-        if (costUsd !== null) yield { type: 'usage', usage: { input: null, output: null, costUsd } };
-      } else {
-        const addCache = prompt === null && (raw.cache_read_input_tokens != null || raw.cache_creation_input_tokens != null);
-        const input = (rawInput ?? 0) + (addCache ? (cacheRead ?? 0) + (cacheWrite ?? 0) : 0);
-        const u = { input, output: output ?? 0, cacheRead: cacheRead ?? 0, cacheWrite: cacheWrite ?? 0 };
-        if (costUsd !== null) u.costUsd = costUsd;
-        if (prompt !== null) Object.defineProperty(u, 'cacheInclusive', { value: true, enumerable: false });
-        const total = reportedTokenCount(raw.total_tokens);
-        if (total !== null) Object.defineProperty(u, 'total', { value: total, enumerable: false });
-        yield { type: 'usage', usage: u };
-      }
+    if (d.usage) {
+      const { usage, usageReason } = normalizeReportedUsage(d.usage, { reportsCost });
+      if (usageReason) yield { type: 'usage_unknown', reason: usageReason };
+      if (usage) yield { type: 'usage', usage };
     }
     if (choice?.finish_reason) finishReason = choice.finish_reason;
     // Redacted here, at the source: a provider that rejects its key mid-stream quotes it, and
@@ -1629,10 +1606,6 @@ async function* parseOpenaiStream(body, { reportsCost = false } = {}) {
     }
   }
   yield { type: 'done', finishReason };
-}
-
-function reportedTokenCount(n) {
-  return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
 /**
@@ -1804,36 +1777,11 @@ export function upstreamError(id, res, text, { keepStatus = false, catalogue = n
   const upstreamId = upstreamIdFromHeaders(res.headers);
   if (upstreamId) err.upstreamId = upstreamId;
   try {
-    const { usage } = JSON.parse(text) || {};
-    if (usage && typeof usage === 'object') {
-      const input = reportedTokenCount(usage.prompt_tokens ?? usage.input_tokens);
-      const output = reportedTokenCount(usage.completion_tokens ?? usage.output_tokens);
-      const cacheRead = reportedTokenCount(usage.prompt_tokens_details?.cached_tokens ?? usage.cache_read_input_tokens);
-      const cacheWrite = reportedTokenCount(usage.prompt_tokens_details?.cache_creation_tokens ?? usage.cache_creation_input_tokens);
-      const hasTokens = usage.keysmith_usage !== 'unknown' && [input, output, cacheRead, cacheWrite].some((n) => n !== null);
-      const costUsd = reportedCostUsd(usage, reportsCost);
-      const hasCost = costUsd !== null;
-      if (hasTokens || hasCost) {
-        const cacheWrite1h = reportedTokenCount(usage.cache_creation?.ephemeral_1h_input_tokens);
-        err.usage = {
-          input: hasTokens ? (input ?? 0) + (usage.prompt_tokens == null ? (cacheRead ?? 0) + (cacheWrite ?? 0) : 0) : null,
-          output: hasTokens ? output ?? 0 : null,
-          cacheRead: hasTokens ? cacheRead ?? 0 : 0,
-          cacheWrite: hasTokens ? cacheWrite ?? 0 : 0,
-          ...(hasTokens && cacheWrite1h > 0 ? { cacheWrite1h } : {}),
-          ...(hasCost ? { costUsd } : {}),
-        };
-      }
-    }
+    const { usage, usageReason } = normalizeReportedUsage(JSON.parse(text)?.usage, { reportsCost });
+    if (usage) err.usage = { ...usage };
+    if (usageReason) err.usageReason = usageReason;
   } catch {}
   return err;
-}
-
-export function reportedCostUsd(usage, reportsCost) {
-  const cost = usage?.cost;
-  if (!reportsCost || (typeof cost !== 'number' && !(typeof cost === 'string' && cost.trim()))) return null;
-  const usd = Number(cost);
-  return Number.isFinite(usd) && usd >= 0 ? usd : null;
 }
 
 /**

@@ -2876,6 +2876,7 @@ function failedLeg(leg, err) {
     ...(err.fallback ? { fallback: err.fallback } : {}),
     ...(err.retries ? { retries: err.retries } : {}),
     ...(err.usage ? { usage: err.usage } : {}),
+    ...(err.usageReason ? { usageReason: err.usageReason } : {}),
   };
   Object.defineProperties(entry, {
     leg: { value: err.leg || legMetaOf(leg.adapter, leg.model) },
@@ -2904,6 +2905,7 @@ function withFailedLegs(e, failed) {
     ownError = terminal.error;
     e.leg = terminal.leg;
     e.upstreamId = ownError.upstreamId;
+    e.usageReason = ownError.usageReason;
   }
   const others = failed.filter((f) => f.error !== ownError);
   if (!others.length && !useTerminal) return e;
