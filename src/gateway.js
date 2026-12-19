@@ -2166,7 +2166,7 @@ export class Gateway {
         }
         if (
           evt.type === 'delta' || evt.type === 'tool_call' ||
-          (evt.type === 'reasoning' && adapter.kind === 'cli' && run.streamsReasoning)
+          (evt.type === 'reasoning' && run.streamsReasoning)
         ) {
           state.emitted = true;
         }
