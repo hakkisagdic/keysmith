@@ -1550,14 +1550,8 @@ function wantsResponseCache(req) {
 
 /** Token counts off a cached chat completion, for a hit's usage row. The row's cost is 0. */
 function usageFromCachedCompletion(payload) {
-  const u = payload?.usage;
-  if (!u || typeof u !== 'object' || u.keysmith_usage === 'unknown') return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  return {
-    input: Number(u.prompt_tokens) || 0,
-    output: Number(u.completion_tokens) || 0,
-    cacheRead: Number(u.prompt_tokens_details?.cached_tokens) || 0,
-    cacheWrite: 0,
-  };
+  const { usage } = normalizeReportedUsage(payload?.usage);
+  return usage ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 }
 
 async function readModelBody(req, res, { route, gateway, guard, scope, usage, keyPolicy }) {
@@ -2410,7 +2404,7 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
       retryAfter: r.headers?.get?.('retry-after'),
     });
   }
-  const embUsage = r.ok ? extractEmbeddingsUsage(text) : undefined;
+  const embUsage = extractEmbeddingsUsage(text, adapter.reportsCost);
   meta.done = true;
   res.writeHead(r.status, { 'content-type': 'application/json' });
   // A refusal is the provider's error body, which can quote the key it refused; vectors are
@@ -2421,7 +2415,7 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
       model: body.model,
       status: r.ok ? 'ok' : 'error',
       ms: Date.now() - t0,
-      ...(embUsage?.unknown ? { usage: null, usageReason: embUsage.unknown } : embUsage ? { usage: embUsage } : {}),
+      ...usageMarks(null, embUsage?.usage ?? undefined, embUsage?.usageReason),
       stream: false,
       client: req.headers['user-agent'],
       via: '/v1/embeddings',
@@ -2439,36 +2433,10 @@ function hasOpenaiToolHistory(body) {
   return messages.some((m) => (Array.isArray(m?.tool_calls) && m.tool_calls.length > 0) || m?.role === 'tool');
 }
 
-function extractEmbeddingsUsage(rawText) {
+function extractEmbeddingsUsage(rawText, reportsCost) {
   if (!rawText) return undefined;
   try {
-    const parsed = JSON.parse(rawText);
-    const raw = parsed?.usage;
-    if (!raw || typeof raw !== 'object') return undefined;
-    if (raw.keysmith_usage === 'unknown') {
-      return { unknown: typeof raw.reason === 'string' && raw.reason ? raw.reason : 'upstream reported unknown token counts' };
-    }
-    const rawInput = raw.prompt_tokens ?? raw.input_tokens ?? raw.input ?? raw.total_tokens;
-    const cacheRead = raw.prompt_tokens_details?.cached_tokens || raw.cached_tokens || raw.cache_read_input_tokens || raw.cacheRead || 0;
-    const cacheWrite = raw.prompt_tokens_details?.cache_creation_tokens || raw.cache_creation_input_tokens || raw.cacheWrite || 0;
-    const output = raw.completion_tokens ?? raw.output_tokens ?? raw.output ?? 0;
-    if (![rawInput, cacheRead, cacheWrite, output].some((v) => typeof v === 'number' && Number.isFinite(v))) {
-      return undefined;
-    }
-    const input =
-      raw.prompt_tokens != null
-        ? Math.max(0, Number(raw.prompt_tokens) || 0)
-        : Math.max(
-            0,
-            (Number(rawInput) || 0) +
-              (raw.cache_read_input_tokens != null || raw.cache_creation_input_tokens != null ? (Number(cacheRead) || 0) + (Number(cacheWrite) || 0) : 0),
-          );
-    return {
-      input,
-      output: Number(output) || 0,
-      cacheRead: Number(cacheRead) || 0,
-      cacheWrite: Number(cacheWrite) || 0,
-    };
+    return normalizeReportedUsage(JSON.parse(rawText)?.usage, { reportsCost });
   } catch {
     return undefined;
   }
@@ -3056,16 +3024,13 @@ function failedMarks(failed, usage) {
  * null when nothing was said either way (an upstream that sent no usage: the zeros of before).
  */
 function faceUsage(u, reason) {
-  return reason && u?.input == null && u?.output == null ? { unknown: reason } : (u ?? null);
+  return reason ? { unknown: reason } : (u ?? null);
 }
 
 /** A row's `usage` (failedMarks), and `usageReason` when the answering leg reported none and said why. */
 function usageMarks(failed, u, reason) {
-  const m = failedMarks(failed, u);
-  if (reason && u?.input == null && u?.output == null) {
-    return { ...m, ...(m.usage == null ? { usage: null } : {}), usageReason: reason };
-  }
-  return m;
+  const own = reason ? (Number.isFinite(u?.costUsd) ? { input: null, output: null, costUsd: u.costUsd } : null) : u;
+  return { ...failedMarks(failed, own), ...(reason ? { usageReason: reason } : {}) };
 }
 
 /** What an error that ends a request says it spent (emulate.js, gateway._toolRoute, partial streams), for its row. */
@@ -3135,11 +3100,13 @@ function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
   const isLocalOnly = Boolean(rest.model && isLocalOnlyAlias(cfg || gateway?.cfg, rest.model));
   const tag = isLocalOnly ? 'local-only' : (rest.tag !== undefined ? rest.tag : parseTag(req?.headers?.['x-keysmith-tag']));
   const ownUsage = _ownUsage !== undefined ? _ownUsage : rest.usage;
+  const normalized = ownUsage == null ? { usage: ownUsage, usageReason: null } : normalizeReportedUsage(ownUsage, { canonical: true });
+  const usageReason = rest.usageReason || normalized.usageReason;
   const costBasis = leg?.costBasis || null;
   const failedLegs = rest.failedLegs?.map((failure) => stampFailedLeg(failure, cfg?.pricing, isLocalOnly));
   const costSource = { adapter, model: rest.model, upstreamModel, kind, costBasis, pricing: cfg?.pricing };
-  const ownCost = isLocalOnly ? { usd: 0, basis: 'local' } : (rest.cost || costForUsage(ownUsage, costSource, rest.usageReason));
-  const legacyOwnCost = !isLocalOnly && ownUsage === null && rest.usage !== null && !rest.usageReason && !(rest.status === 'ok' && 'usage' in rest) && !rest.cost
+  const ownCost = isLocalOnly ? { usd: 0, basis: 'local' } : (rest.cost || costForUsage(normalized.usage, costSource, usageReason));
+  const legacyOwnCost = !isLocalOnly && ownUsage === null && rest.usage !== null && !usageReason && !(rest.status === 'ok' && 'usage' in rest) && !rest.cost
     ? costForUsage(undefined, costSource)
     : ownCost;
   const cost = failedLegs?.length && !isLocalOnly
@@ -3167,7 +3134,13 @@ function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
   const plan = cachePlanScope.getStore()?.plan;
   const base = {
     ...rest,
-    ...(failedLegs?.length ? { failedLegs, ownUsage: ownUsage ?? null, ownCost } : {}),
+    ...(usageReason ? { usageReason, ...(!failedLegs?.length ? { usage: null } : {}) } : {}),
+    ...(failedLegs?.length ? {
+      failedLegs,
+      ownUsage: usageReason ? null : (normalized.usage ?? null),
+      ownCost,
+      usage: failedLegs.reduce((total, failure) => failure.usageReason ? total : addUsage(total, failure.usage), usageReason ? null : (normalized.usage ?? null)),
+    } : {}),
     ...virtualFields,
     ...(plan && rest.cachePlan === undefined ? { cachePlan: plan } : {}),
     ...(req?._guard && rest.guard === undefined ? req._guard : {}),
@@ -3197,19 +3170,12 @@ function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
 }
 
 function costForUsage(usage, source, usageReason = null) {
-  if (Number.isFinite(usage?.costUsd) && usage.costUsd >= 0 && (source.costBasis === 'metered' || (!source.costBasis && source.kind === 'http'))) {
-    return { usd: usage.costUsd, basis: 'metered', reported: true };
-  }
-  return computeCost({
-    ...source,
-    usage: usageReason || usage?.reason ? null : (usage === undefined ? { input: 0, output: 0 } : usage),
-    usageReason: usageReason || usage?.reason || null,
-  });
+  return computeCost({ ...source, usage, usageReason });
 }
 
 function stampFailedLeg({ leg, usage, usageReason, ...failure }, pricing, localOnly) {
   const normalized = normalizeReportedUsage(usage, { canonical: true });
-  const reason = usageReason ?? normalized.usageReason;
+  const reason = usageReason ?? (usage == null ? 'the failed source did not report token counts' : normalized.usageReason);
   const { adapter, account, kind, model: upstreamModel, costBasis } = leg;
   const cost = localOnly ? { usd: 0, basis: 'local' } : costForUsage(normalized.usage, {
     adapter, model: failure.target, upstreamModel, kind, costBasis, pricing,

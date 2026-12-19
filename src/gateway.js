@@ -1825,7 +1825,7 @@ export class Gateway {
           throw e;
         }
         const err = this._legFailed(attempted || leg, e, state, args.signal, chain.length > 1 ? 'trying next candidate' : 'giving up');
-        if (attempted && !err.localLimit) failed.push(failedLeg(attempted, err));
+        if (attempted && isAttemptFailure(err)) failed.push(failedLeg(attempted, err));
         if (run.virtualState) {
           recordVirtualFallback(run.virtualState, leg, err);
           run.onVirtual?.(snapshotVirtual(run.virtualState));
@@ -2103,6 +2103,7 @@ export class Gateway {
     }
     yield { type: 'leg', leg: legMetaOf(adapter, upstreamModel) };
     let seenUsage = null;
+    let seenUsageReason = null;
     let seenUpstreamId = null;
     const finishLatency = this.#startLegLatency({ adapter, model: upstreamModel }, run.signal);
     try {
@@ -2110,6 +2111,7 @@ export class Gateway {
         // Streaming faces can stop iterating at the terminal event without draining the generator.
         if (evt.type === 'done' || evt.type === 'error') finishLatency();
         if (evt.type === 'usage' && evt.usage) seenUsage = mergeUsage(seenUsage, evt.usage);
+        if (evt.type === 'usage_unknown') seenUsageReason ||= evt.reason;
         if (evt.type === 'upstream' && evt.upstreamId) seenUpstreamId = evt.upstreamId;
         if (evt.type === 'effort') {
           effort = evt;
@@ -2179,6 +2181,7 @@ export class Gateway {
           const errObj = new LlmError(message, { status: evt.status || 502, provider: adapter.id });
           const failureUsage = mergeUsage(seenUsage, evt.usage);
           if (failureUsage) errObj.usage = failureUsage;
+          if (evt.usageReason) errObj.usageReason = evt.usageReason;
           if (seenUpstreamId) errObj.upstreamId = seenUpstreamId;
           errObj.leg = legMetaOf(adapter, upstreamModel);
           throw errObj;
@@ -2206,6 +2209,7 @@ export class Gateway {
       finishLatency(e);
       if (e && typeof e === 'object') {
         if (seenUsage && !e.usage) e.usage = seenUsage;
+        if (seenUsageReason && !e.usageReason) e.usageReason = seenUsageReason;
         if (seenUpstreamId && !e.upstreamId) e.upstreamId = seenUpstreamId;
         if (!e.leg) e.leg = legMetaOf(adapter, upstreamModel);
       }
@@ -2337,7 +2341,7 @@ export class Gateway {
             this.breakers.release(leg.adapter.id);
           } catch (e) {
             releaseSpend();
-            const err = e instanceof LlmError ? e : new LlmError(`${leg.adapter.id}: ${e.message}`, { status: /abort|timeout/i.test(e.message ?? '') ? 504 : 502, provider: leg.adapter.id });
+            const err = e instanceof LlmError ? e : Object.assign(new LlmError(`${leg.adapter.id}: ${e.message}`, { status: /abort|timeout/i.test(e.message ?? '') ? 504 : 502, provider: leg.adapter.id }), engineMarks(e));
             err.leg = e?.leg || legMetaOf(leg.adapter, leg.model);
             if (e?.upstreamId && !err.upstreamId) err.upstreamId = e.upstreamId;
             this._breakerNote(leg.adapter, err, args.signal);
@@ -2402,7 +2406,7 @@ export class Gateway {
             throw e;
           }
           const err = this._legFailed(attempted || leg, e, st, args.signal, i + 1 < chain.length ? 'trying next candidate' : 'giving up');
-          if (attempted && !err.localLimit) failed.push(failedLeg(attempted, err));
+          if (attempted && isAttemptFailure(err)) failed.push(failedLeg(attempted, err));
           lastError = run.chainRoute && err.accountClosedGroup ? routeError(lastError, accountClosedError(leg.adapter.id)) : routeError(lastError, err);
           refused.push({ target: leg.target, status: err.status });
         }
@@ -2453,7 +2457,7 @@ export class Gateway {
           this.breakers.release(leg.adapter.id);
         } catch (e) {
           releaseSpend();
-          const err = e instanceof LlmError ? e : new LlmError(`${leg.adapter.id}: ${e.message}`, { status: /abort|timeout/i.test(e.message ?? '') ? 504 : 502, provider: leg.adapter.id });
+          const err = e instanceof LlmError ? e : Object.assign(new LlmError(`${leg.adapter.id}: ${e.message}`, { status: /abort|timeout/i.test(e.message ?? '') ? 504 : 502, provider: leg.adapter.id }), engineMarks(e));
           err.leg = e?.leg || legMetaOf(leg.adapter, leg.model);
           if (e?.upstreamId && !err.upstreamId) err.upstreamId = e.upstreamId;
           this._breakerNote(leg.adapter, err, args.signal);
@@ -2647,6 +2651,7 @@ export class Gateway {
     if (err?.message && (cliFailure || !(text || toolCalls.length))) {
       const e = new LlmError(err.message, { status: cliFailure ? err.status || 502 : 502, provider: leg?.adapter || null });
       if (usage) e.usage = usage;
+      if (usageReason) e.usageReason = usageReason;
       if (leg) e.leg = leg;
       if (upstreamId) e.upstreamId = upstreamId;
       if (virtual) e.virtualRoute = virtual;
@@ -2721,6 +2726,7 @@ async function* withEffort(events, planned) {
  */
 async function* withStructuredOutput(events, spec, adapterId) {
   let seenUsage = null;
+  let seenUsageReason = null;
   let seenUpstreamId = null;
   let text = '';
   let oversized = false;
@@ -2729,11 +2735,13 @@ async function* withStructuredOutput(events, spec, adapterId) {
   try {
     for await (const evt of events) {
       if (evt.type === 'usage' && evt.usage) seenUsage = mergeUsage(seenUsage, evt.usage);
+      if (evt.type === 'usage_unknown') seenUsageReason ||= evt.reason;
       if (evt.type === 'upstream' && evt.upstreamId) seenUpstreamId = evt.upstreamId;
       if (evt.type === 'error') {
         const err = new LlmError(redactSecrets(evt.message), { status: evt.status || 502, provider: adapterId });
         const failureUsage = mergeUsage(seenUsage, evt.usage);
         if (failureUsage) err.usage = failureUsage;
+        if (evt.usageReason) err.usageReason = evt.usageReason;
         if (seenUpstreamId) err.upstreamId = seenUpstreamId;
         throw err;
       }
@@ -2758,6 +2766,7 @@ async function* withStructuredOutput(events, spec, adapterId) {
   } catch (e) {
     if (e && typeof e === 'object') {
       if (seenUsage && !e.usage) e.usage = seenUsage;
+      if (seenUsageReason && !e.usageReason) e.usageReason = seenUsageReason;
       if (seenUpstreamId && !e.upstreamId) e.upstreamId = seenUpstreamId;
     }
     throw e;
@@ -2776,6 +2785,7 @@ async function* withStructuredOutput(events, spec, adapterId) {
     err.invalidOutput = true;
     err.fallbackReason = 'invalid_output';
     if (seenUsage) err.usage = seenUsage;
+    if (seenUsageReason) err.usageReason = seenUsageReason;
     if (seenUpstreamId) err.upstreamId = seenUpstreamId;
     throw err;
   }
@@ -2844,7 +2854,7 @@ function mergeUsage(a, b) {
  */
 function engineMarks(e) {
   const out = {};
-  for (const k of ['toolMode', 'fallback', 'usage', 'retries', 'fallbackReason', 'noFallback', 'routeEnd']) if (e && typeof e === 'object' && e[k] != null) out[k] = e[k];
+  for (const k of ['toolMode', 'fallback', 'usage', 'usageReason', 'retries', 'fallbackReason', 'noFallback', 'routeEnd', 'localFailure', 'localLimit']) if (e && typeof e === 'object' && e[k] != null) out[k] = e[k];
   return out;
 }
 

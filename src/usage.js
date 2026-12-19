@@ -8,6 +8,7 @@ import { FILE_MODE, ensurePrivateDir, openPrivateLog } from './logfiles.js';
 import { fingerprint, redactSecrets } from './redact.js';
 import { capState, dayOf, nextMidnight, rowTokens, sourceTokens, startOfDay } from './quota.js';
 import { formatRateLimitLines } from './ratelimits.js';
+import { normalizeReportedUsage } from './reported-usage.js';
 
 /**
  * Append-only JSONL usage & audit log.
@@ -868,27 +869,26 @@ export function computeCost(opts = {}) {
     costBasis = null,
     pricing = null,
   } = opts || {};
-  const isUnknown =
-    Boolean(usageReason) ||
-    Boolean(reason) ||
-    ('usage' in (opts || {}) && opts.usage === null) ||
-    Boolean(usage && typeof usage === 'object' && (usage.input === null || usage.output === null));
+  const normalized = usage == null ? null : normalizeReportedUsage(usage, { canonical: true });
+  const basis = costBasis || (kind === 'cli' ? 'subscription' : kind === 'http' ? 'metered' : null);
+  // A trusted reported cost can be used even without a token split.
+  if (basis === 'metered' && Number.isFinite(normalized?.usage?.costUsd) && normalized.usage.costUsd >= 0) {
+    return { usd: normalized.usage.costUsd, basis: 'metered', reported: true };
+  }
+  const why = usageReason || reason || normalized?.usageReason;
+  const isUnknown = Boolean(why) || opts?.usage === null;
   if (isUnknown) {
-    const why = usageReason ?? reason ?? usage?.reason ?? null;
     return { usd: null, basis: 'unpriced', ...(why ? { reason: String(why) } : {}) };
   }
-  const basis = costBasis || (kind === 'cli' ? 'subscription' : kind === 'http' ? 'metered' : null);
   if (basis === 'subscription') {
     const rates = matchPrice(pricing, adapter, model, { upstreamModel, anyAdapter: true });
     return rates
-      ? { usd: 0, basis: 'subscription', listUsd: tokensToUsd(usage, rates) }
+      ? { usd: 0, basis: 'subscription', listUsd: tokensToUsd(normalized?.usage, rates) }
       : { usd: 0, basis: 'subscription' };
   }
   if (basis === 'metered') {
-    // The provider's own figure (`usage.cost`, adapter `reportsCost`) beats tokens x a price table.
-    if (usage && Number.isFinite(usage.costUsd) && usage.costUsd >= 0) return { usd: usage.costUsd, basis: 'metered', reported: true };
     const rates = matchPrice(pricing, adapter, model, { upstreamModel, anyAdapter: false });
-    if (rates) return { usd: tokensToUsd(usage, rates), basis: 'metered' };
+    if (rates) return { usd: tokensToUsd(normalized?.usage, rates), basis: 'metered' };
   }
   return { usd: 0, basis: 'unpriced' };
 }
@@ -2364,7 +2364,7 @@ export class UsageLog {
       delete withCost._ownUsage;
       if (!withCost.cost && (withCost.kind || withCost.adapter || withCost.model)) {
         withCost.cost = computeCost({
-          usage: isUnknown ? null : (ownUsage ?? { input: 0, output: 0 }),
+          usage: ownUsage ?? (isUnknown ? null : { input: 0, output: 0 }),
           usageReason: withCost.usageReason || ownUsage?.reason || null,
           adapter: withCost.adapter,
           model: withCost.model,

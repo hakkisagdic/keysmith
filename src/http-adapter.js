@@ -963,7 +963,7 @@ export class HttpAdapter {
         const events = isUhp
           ? parseUhpStream({ headers: res.headers, body: bodyStream, json: () => res.json() }, { expectTools: !!(tools && tools.length), adapter: this })
           : isAnthropic
-            ? parseAnthropicStream(bodyStream)
+            ? parseAnthropicStream(bodyStream, { reportsCost: this.reportsCost })
             : parseOpenaiStream(bodyStream, { reportsCost: this.reportsCost });
         let sawUsage = false;
         let firstEvent = true;
@@ -1172,7 +1172,6 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
   let sessionSent = false;
   let anyDelta = false;
   let anyReasoning = false;
-  let usageSent = false;
   const functionCalls = new Map();
   const resultedCalls = new Set();
 
@@ -1191,10 +1190,9 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
       if (Array.isArray(ignored) && ignored.includes('tools')) {
         if (adapter) adapter._uhpToolsIgnored = true;
         if (expectTools) {
-          const uEvt = extractUhpUsage(resp?.usage || d.usage, adapterId);
           const err = new LlmError(`${adapterId}: upstream ignored tools field`, { status: 502, provider: adapter?.id });
           err.fallbackReason = 'uhp_tools_ignored';
-          if (uEvt?.usage) err.usage = uEvt.usage;
+          attachUhpUsage(err, resp?.usage ?? d.usage, adapter?.reportsCost);
           throw err;
         }
       }
@@ -1269,21 +1267,13 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
         } catch {}
         yield { type: 'tool_call', id: cid, name: fc.name, arguments: rawArgs, args };
       }
-      const uEvt = extractUhpUsage(resp.usage || d.usage, adapterId);
-      if (uEvt) {
-        usageSent = true;
-        yield uEvt;
-      }
+      yield* usageEvents(extractUhpUsage(resp.usage ?? d.usage, adapter?.reportsCost));
       yield { type: 'done', finishReason: clientCalls.length ? 'tool_calls' : uhpFinish(resp) };
       return;
     } else if (type === 'response.failed' || type === 'error') {
       const errObj = d.response?.error || d.error;
       const msg = typeof errObj === 'string' ? errObj : errObj?.message || 'uhp stream error';
-      const uEvt = extractUhpUsage(d.response?.usage || d.usage, adapterId);
-      if (uEvt && !usageSent) {
-        usageSent = true;
-        yield uEvt;
-      }
+      yield* usageEvents(extractUhpUsage(d.response?.usage ?? d.usage, adapter?.reportsCost));
       yield { type: 'error', message: redactSecrets(msg) };
       yield { type: 'done', finishReason: 'stop' };
       return;
@@ -1308,10 +1298,9 @@ function* eventsFromUhpResponse(resp, { expectTools = false, adapter = null } = 
   if (Array.isArray(ignored) && ignored.includes('tools')) {
     if (adapter) adapter._uhpToolsIgnored = true;
     if (expectTools) {
-      const uEvt = extractUhpUsage(resp?.usage, adapterId);
       const err = new LlmError(`${adapterId}: upstream ignored tools field`, { status: 502, provider: adapter?.id });
       err.fallbackReason = 'uhp_tools_ignored';
-      if (uEvt?.usage) err.usage = uEvt.usage;
+      attachUhpUsage(err, resp?.usage, adapter?.reportsCost);
       throw err;
     }
   }
@@ -1319,8 +1308,7 @@ function* eventsFromUhpResponse(resp, { expectTools = false, adapter = null } = 
   if (resp.status === 'failed' || resp.error) {
     const errObj = resp.error;
     const msg = typeof errObj === 'string' ? errObj : errObj?.message || 'uhp response failed';
-    const uEvt = extractUhpUsage(resp.usage, adapterId);
-    if (uEvt) yield uEvt;
+    yield* usageEvents(extractUhpUsage(resp.usage, adapter?.reportsCost));
     yield { type: 'error', message: redactSecrets(msg) };
     yield { type: 'done', finishReason: 'stop' };
     return;
@@ -1354,8 +1342,7 @@ function* eventsFromUhpResponse(resp, { expectTools = false, adapter = null } = 
     } catch {}
     yield { type: 'tool_call', id: cid, name: fc.name, arguments: rawArgs, args };
   }
-  const uEvt = extractUhpUsage(resp.usage, adapterId);
-  if (uEvt) yield uEvt;
+  yield* usageEvents(extractUhpUsage(resp.usage, adapter?.reportsCost));
   yield { type: 'done', finishReason: clientCalls.length ? 'tool_calls' : uhpFinish(resp) };
 }
 
@@ -1369,70 +1356,23 @@ function uhpFinish(resp) {
   return resp.incomplete_details?.reason === 'content_filter' ? 'content_filter' : 'length';
 }
 
-/**
- * Extract canonical usage or unknown-usage marker from a UHP `/v1/responses` usage object.
- * Preserves unknown usage (`keysmith_usage === 'unknown'`, or explicit null token counts)
- * as `{ type: 'usage_unknown', reason }` so `usage.jsonl` never writes 0 for unknown counts and
- * downstream faces format unknown counts according to `protocols.js` wire conformance rules.
- */
-function extractUhpUsage(u, adapterId = 'uhp') {
-  if (!u || typeof u !== 'object') return null;
-  if (u.keysmith_usage === 'unknown') {
-    return {
-      type: 'usage_unknown',
-      reason: typeof u.reason === 'string' && u.reason ? u.reason : `${adapterId} reported unknown token counts`,
-    };
+function extractUhpUsage(raw, reportsCost) {
+  const result = normalizeReportedUsage(raw, { reportsCost });
+  if (!result.usageReason && result.usage && (raw.input_tokens != null || raw.prompt_tokens != null)) {
+    Object.defineProperty(result.usage, 'cacheInclusive', { value: true, enumerable: false });
   }
-  const hasInput = typeof u.input_tokens === 'number' || typeof u.prompt_tokens === 'number';
-  const hasOutput = typeof u.output_tokens === 'number' || typeof u.completion_tokens === 'number';
-  const hasTotal = typeof u.total_tokens === 'number';
-  if (!hasInput && !hasOutput && !hasTotal) {
-    if (u.input_tokens === null || u.output_tokens === null || u.total_tokens === null || typeof u.reason === 'string') {
-      return {
-        type: 'usage_unknown',
-        reason: typeof u.reason === 'string' && u.reason ? u.reason : `${adapterId} reported null token counts`,
-      };
-    }
-    return null;
-  }
-  const cacheRead =
-    u.input_tokens_details?.cached_tokens ||
-    u.prompt_tokens_details?.cached_tokens ||
-    u.cached_tokens ||
-    u.cache_read_tokens ||
-    u.cache_read_input_tokens ||
-    u.cacheRead ||
-    0;
-  const cacheWrite =
-    u.input_tokens_details?.cache_write_tokens ||
-    u.prompt_tokens_details?.cache_creation_tokens ||
-    u.cache_write_tokens ||
-    u.cache_creation_input_tokens ||
-    u.cacheWrite ||
-    0;
-  const reasoning = u.output_tokens_details?.reasoning_tokens || u.reasoning_tokens || 0;
-  const rawInput = u.input_tokens ?? u.prompt_tokens ?? 0;
-  const hasDetailsCache =
-    u.input_tokens_details?.cached_tokens != null ||
-    u.prompt_tokens_details?.cached_tokens != null ||
-    u.cached_tokens != null ||
-    u.cache_read_tokens != null ||
-    u.cacheRead != null;
-  const addAnthropicCache = !hasDetailsCache && (u.cache_read_input_tokens != null || u.cache_creation_input_tokens != null);
-  const usage = {
-    input: rawInput + (addAnthropicCache ? cacheRead + cacheWrite : 0),
-    output: u.output_tokens ?? u.completion_tokens ?? 0,
-    cacheRead,
-    cacheWrite,
-    ...(u.cache_creation?.ephemeral_1h_input_tokens ? { cacheWrite1h: u.cache_creation.ephemeral_1h_input_tokens } : {}),
-    ...(reasoning ? { reasoning } : {}),
-    ...(hasTotal && !hasInput && !hasOutput ? { total: u.total_tokens } : {}),
-  };
-  if (hasInput) Object.defineProperty(usage, 'cacheInclusive', { value: true, enumerable: false });
-  return {
-    type: 'usage',
-    usage,
-  };
+  return result;
+}
+
+function attachUhpUsage(err, raw, reportsCost) {
+  const { usage, usageReason } = extractUhpUsage(raw, reportsCost);
+  if (usage) err.usage = usage;
+  if (usageReason) err.usageReason = usageReason;
+}
+
+function* usageEvents({ usage, usageReason }) {
+  if (usageReason) yield { type: 'usage_unknown', reason: usageReason };
+  if (usage) yield { type: 'usage', usage };
 }
 
 /**
@@ -1590,11 +1530,7 @@ async function* parseOpenaiStream(body, { reportsCost = false } = {}) {
     const text = choice?.delta?.content ?? choice?.message?.content;
     if (typeof text === 'string' && text) yield { type: 'delta', text };
     if (choice?.delta?.reasoning_content) yield { type: 'reasoning', text: choice.delta.reasoning_content };
-    if (d.usage) {
-      const { usage, usageReason } = normalizeReportedUsage(d.usage, { reportsCost });
-      if (usageReason) yield { type: 'usage_unknown', reason: usageReason };
-      if (usage) yield { type: 'usage', usage };
-    }
+    if (d.usage) yield* usageEvents(normalizeReportedUsage(d.usage, { reportsCost }));
     if (choice?.finish_reason) finishReason = choice.finish_reason;
     // Redacted here, at the source: a provider that rejects its key mid-stream quotes it, and
     // this message is written to clients, logs and the usage log further on.
@@ -1618,7 +1554,7 @@ function anthropicFinish(stopReason) {
   return 'stop';
 }
 
-async function* parseAnthropicStream(body) {
+async function* parseAnthropicStream(body, { reportsCost = false } = {}) {
   let finishReason = 'stop';
   for await (const data of sseEvents(body)) {
     let d;
@@ -1632,54 +1568,23 @@ async function* parseAnthropicStream(body) {
         if (d.delta?.type === 'text_delta' && d.delta.text) yield { type: 'delta', text: d.delta.text };
         else if (d.delta?.type === 'thinking_delta' && d.delta.thinking) yield { type: 'reasoning', text: d.delta.thinking };
         break;
-      case 'message_start': {
-        const u = d.message?.usage;
-        // Anthropic's input_tokens is the uncached input alone: `input` is everything charged as
-        // input, the cache read and written included (parsers.js, the usage convention).
-        if (u?.keysmith_usage === 'unknown') {
-          yield {
-            type: 'usage_unknown',
-            reason: typeof u.reason === 'string' && u.reason ? u.reason : 'upstream reported unknown token counts',
-          };
-        } else if (u) {
-          const cacheRead = u.cache_read_input_tokens || 0;
-          const cacheWrite = u.cache_creation_input_tokens || 0;
-          yield { type: 'usage', usage: { input: (u.input_tokens || 0) + cacheRead + cacheWrite, output: u.output_tokens || 0, cacheRead, cacheWrite, ...(u.cache_creation?.ephemeral_1h_input_tokens ? { cacheWrite1h: u.cache_creation.ephemeral_1h_input_tokens } : {}) } };
-        }
+      case 'message_start':
+        yield* usageEvents(normalizeReportedUsage(d.message?.usage, { reportsCost }));
         break;
-      }
       case 'message_delta':
         if (d.delta?.stop_reason) finishReason = anthropicFinish(d.delta.stop_reason);
-        if (d.usage?.keysmith_usage === 'unknown') {
-          yield {
-            type: 'usage_unknown',
-            reason: typeof d.usage.reason === 'string' && d.usage.reason ? d.usage.reason : 'upstream reported unknown token counts',
-          };
-        } else if (d.usage) {
-          const cacheRead = d.usage.cache_read_input_tokens || 0;
-          const cacheWrite = d.usage.cache_creation_input_tokens || 0;
-          yield { type: 'usage', usage: { input: (d.usage.input_tokens || 0) + cacheRead + cacheWrite, output: d.usage.output_tokens || 0, cacheRead, cacheWrite } };
-        }
+        yield* usageEvents(normalizeReportedUsage(d.usage, { reportsCost }));
         break;
       case 'message': {
         for (const b of d.content || []) {
           if (b?.type === 'text' && b.text) yield { type: 'delta', text: b.text };
         }
-        const u = d.usage;
-        if (u?.keysmith_usage === 'unknown') {
-          yield {
-            type: 'usage_unknown',
-            reason: typeof u.reason === 'string' && u.reason ? u.reason : 'upstream reported unknown token counts',
-          };
-        } else if (u) {
-          const cacheRead = u.cache_read_input_tokens || 0;
-          const cacheWrite = u.cache_creation_input_tokens || 0;
-          yield { type: 'usage', usage: { input: (u.input_tokens || 0) + cacheRead + cacheWrite, output: u.output_tokens || 0, cacheRead, cacheWrite, ...(u.cache_creation?.ephemeral_1h_input_tokens ? { cacheWrite1h: u.cache_creation.ephemeral_1h_input_tokens } : {}) } };
-        }
+        yield* usageEvents(normalizeReportedUsage(d.usage, { reportsCost }));
         yield { type: 'done', finishReason: anthropicFinish(d.stop_reason) };
         return;
       }
       case 'error':
+        yield* usageEvents(normalizeReportedUsage(d.usage, { reportsCost }));
         yield { type: 'error', message: redactSecrets(d.error?.message || 'anthropic stream error') };
         break;
       case 'message_stop':

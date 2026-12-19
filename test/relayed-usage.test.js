@@ -74,6 +74,7 @@ async function fixture(t, report, { reportsCost = true } = {}) {
         : ['uhp', 'uhp-json', 'tools-ignored'].includes(id) ? 'uhp'
           : ['messages', 'anthropic-delta', 'anthropic-message', 'anthropic-refusal', 'invalid-failure'].includes(id) ? 'anthropic' : 'openai',
       baseUrl: `${upstream}/${id}/v1`, apiKey: false, models: [id === 'traycer' ? 'gpt-fixture' : 'm'], reportsCost,
+      ...(id === 'traycer' ? { costBasis: 'metered' } : {}),
       ...(id === 'broken-chat' ? { streamIdleMs: 200 } : {}),
     }])),
     aliases: {
@@ -84,7 +85,7 @@ async function fixture(t, report, { reportsCost = true } = {}) {
       'local-fallback': ['local-failure/m', 'structured-answer/m'],
       'ignored-fallback': ['tools-ignored/m', 'answer/m'],
     },
-    structuredOutput: { enabled: true },
+    structuredOutput: { mode: 'heal' },
     pricing: Object.fromEntries(['anthropic-refusal', 'invalid-failure', 'messages', 'embeddings'].map((id) => [`${id}/m`, { input: 1000, output: 1000 }])),
   };
   const file = path.join(dir, 'usage.jsonl');

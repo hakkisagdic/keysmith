@@ -1,7 +1,17 @@
+import { redactSecrets } from './redact.js';
+
 const UNKNOWN_COUNTS = 'upstream reported unknown token counts';
 
 function tokenCount(value) {
   return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+const present = (value) => value != null;
+const malformed = (value) => present(value) && tokenCount(value) === null;
+const CANONICAL_DETAILS = ['cacheRead', 'cacheWrite', 'cacheWrite1h', 'reasoning', 'total'];
+
+function reportedReason(raw) {
+  return typeof raw.reason === 'string' && raw.reason ? redactSecrets(raw.reason) : UNKNOWN_COUNTS;
 }
 
 function reportedCostUsd(raw, reportsCost) {
@@ -18,43 +28,62 @@ function unknownUsage(costUsd, reason) {
 }
 
 /** Keep the cost and the token-count status independent. Canonical usage already includes cache in input. */
-export function normalizeReportedUsage(raw, { reportsCost = false, canonical = false } = {}) {
+export function normalizeReportedUsage(raw, { reportsCost = false, canonical = false, cacheExclusive } = {}) {
   if (canonical) {
-    if (!raw?.reason && tokenCount(raw?.input) !== null && tokenCount(raw?.output) !== null) {
+    if (!raw?.reason && tokenCount(raw?.input) !== null && tokenCount(raw?.output) !== null
+      && !CANONICAL_DETAILS.some((field) => malformed(raw[field]))) {
       return { usage: raw, usageReason: null };
     }
-    return unknownUsage(tokenCount(raw?.costUsd), 'the failed source did not report token counts');
+    return unknownUsage(tokenCount(raw?.costUsd), raw?.reason ? reportedReason(raw) : UNKNOWN_COUNTS);
   }
   if (!raw || typeof raw !== 'object') return { usage: null, usageReason: null };
   const costUsd = reportedCostUsd(raw, reportsCost);
   if (raw.keysmith_usage === 'unknown') {
-    return unknownUsage(costUsd, typeof raw.reason === 'string' && raw.reason ? raw.reason : UNKNOWN_COUNTS);
+    return unknownUsage(costUsd, reportedReason(raw));
   }
 
-  const inputValue = raw.input_tokens ?? raw.input;
-  const outputValue = raw.completion_tokens ?? raw.output_tokens ?? raw.output;
-  const readValue = raw.prompt_tokens_details?.cached_tokens ?? raw.cached_tokens ?? raw.cache_read_input_tokens ?? raw.cacheRead;
-  const writeValue = raw.prompt_tokens_details?.cache_creation_tokens ?? raw.cache_creation_input_tokens ?? raw.cacheWrite;
-  const prompt = tokenCount(raw.prompt_tokens);
-  const rawInput = prompt ?? tokenCount(inputValue);
-  const output = tokenCount(outputValue);
-  const cacheRead = tokenCount(readValue);
-  const cacheWrite = tokenCount(writeValue);
-  if ([rawInput, output, cacheRead, cacheWrite].every((value) => value === null)) {
-    const hasReport = [raw.prompt_tokens, inputValue, outputValue, readValue, writeValue, raw.total_tokens].some((value) => value != null);
-    return hasReport || costUsd !== null ? unknownUsage(costUsd, UNKNOWN_COUNTS) : { usage: null, usageReason: null };
+  const inclusiveRead = [
+    raw.input_tokens_details?.cached_tokens, raw.prompt_tokens_details?.cached_tokens,
+    raw.cached_tokens, raw.cache_read_tokens,
+  ];
+  const inclusiveWrite = [
+    raw.input_tokens_details?.cache_write_tokens, raw.prompt_tokens_details?.cache_creation_tokens, raw.cache_write_tokens,
+  ];
+  const inputs = [raw.prompt_tokens, raw.input_tokens, raw.input];
+  const outputs = [raw.completion_tokens, raw.output_tokens, raw.output];
+  const reads = [...inclusiveRead, raw.cache_read_input_tokens, raw.cacheRead];
+  const writes = [...inclusiveWrite, raw.cache_creation_input_tokens, raw.cacheWrite];
+  const write1h = raw.cache_creation?.ephemeral_1h_input_tokens ?? raw.cacheWrite1h;
+  const reasoningCounts = [
+    raw.output_tokens_details?.reasoning_tokens, raw.completion_tokens_details?.reasoning_tokens,
+    raw.reasoning_tokens, raw.reasoning,
+  ];
+  const split = [...inputs, ...outputs, ...reads, ...writes];
+  if ([...split, raw.cache_creation?.ephemeral_5m_input_tokens, raw.cache_creation?.ephemeral_1h_input_tokens,
+    raw.cacheWrite1h, ...reasoningCounts, raw.total_tokens].some(malformed)) {
+    return unknownUsage(costUsd, reportedReason(raw));
+  }
+  if (!split.some(present)) {
+    const total = raw.total_tokens;
+    const hasReport = [...split, write1h, ...reasoningCounts, total].some((value) => value !== undefined) || raw.reason;
+    if (!hasReport && costUsd === null) return { usage: null, usageReason: null };
+    const result = unknownUsage(costUsd, reportedReason(raw));
+    return total != null ? { ...result, total } : result;
   }
 
-  // Anthropic input excludes cache; OpenAI prompt_tokens already includes it.
-  const addCache = prompt === null && (raw.cache_read_input_tokens != null || raw.cache_creation_input_tokens != null);
-  const input = (rawInput ?? 0) + (addCache ? (cacheRead ?? 0) + (cacheWrite ?? 0) : 0);
-  if (tokenCount(input) === null) return unknownUsage(costUsd, UNKNOWN_COUNTS);
-  const usage = { input, output: output ?? 0, cacheRead: cacheRead ?? 0, cacheWrite: cacheWrite ?? 0 };
+  const cacheRead = reads.find(present) ?? 0;
+  const cacheWrite = writes.find(present) ?? 0;
+  const reasoning = reasoningCounts.find(present);
+  // Anthropic input excludes cache. OpenAI/Responses input already includes it.
+  const addCache = cacheExclusive ?? (raw.prompt_tokens == null && ![...inclusiveRead, ...inclusiveWrite].some(present)
+    && (raw.cache_read_input_tokens != null || raw.cache_creation_input_tokens != null));
+  const input = (inputs.find(present) ?? 0) + (addCache ? cacheRead + cacheWrite : 0);
+  if (tokenCount(input) === null) return unknownUsage(costUsd, reportedReason(raw));
+  const usage = { input, output: outputs.find(present) ?? 0, cacheRead, cacheWrite };
   if (costUsd !== null) usage.costUsd = costUsd;
-  const cacheWrite1h = tokenCount(raw.cache_creation?.ephemeral_1h_input_tokens);
-  if (cacheWrite1h > 0) usage.cacheWrite1h = cacheWrite1h;
-  if (prompt !== null) Object.defineProperty(usage, 'cacheInclusive', { value: true, enumerable: false });
-  const total = tokenCount(raw.total_tokens);
-  if (total !== null) Object.defineProperty(usage, 'total', { value: total, enumerable: false });
+  if (write1h > 0) usage.cacheWrite1h = write1h;
+  if (reasoning > 0) usage.reasoning = reasoning;
+  if (raw.prompt_tokens != null && !addCache) Object.defineProperty(usage, 'cacheInclusive', { value: true, enumerable: false });
+  if (raw.total_tokens != null) Object.defineProperty(usage, 'total', { value: raw.total_tokens, enumerable: false });
   return { usage, usageReason: null };
 }
