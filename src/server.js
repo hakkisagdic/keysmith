@@ -18,7 +18,7 @@ import { addUsage } from './tools/emulate.js';
 import { loginPage, statusPage } from './status-page.js';
 import { createUiHandler } from './ui/shell.js';
 import { redactSecrets, registerSecrets } from './redact.js';
-import { pickChatRelayFields, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
+import { pickChatRelayFields, reportedCostUsd, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
 import { toolPath } from './tools/router.js';
 import { isLocalOnlyAlias } from './config.js';
 import { dataPolicyAllows, dataPolicyRefusal, readDataPolicy } from './data-policy.js';
@@ -2818,8 +2818,8 @@ function extractRelayedUsage(rawText, reportsCost) {
       raw.cache_creation_input_tokens,
       raw.cacheWrite,
     ].some((v) => typeof v === 'number' && Number.isFinite(v));
-    const costUsd = reportsCost && raw.cost != null ? Number(raw.cost) : NaN;
-    const hasCost = Number.isFinite(costUsd) && costUsd >= 0;
+    const costUsd = reportedCostUsd(raw, reportsCost);
+    const hasCost = costUsd !== null;
     if (!hasTokenNumber && !hasCost) return;
     const cacheRead = raw.prompt_tokens_details?.cached_tokens || raw.cached_tokens || raw.cache_read_input_tokens || raw.cacheRead || 0;
     const cacheWrite = raw.prompt_tokens_details?.cache_creation_tokens || raw.cache_creation_input_tokens || raw.cacheWrite || 0;

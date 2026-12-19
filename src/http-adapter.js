@@ -1589,40 +1589,40 @@ async function* parseOpenaiStream(body, { reportsCost = false } = {}) {
     const text = choice?.delta?.content ?? choice?.message?.content;
     if (typeof text === 'string' && text) yield { type: 'delta', text };
     if (choice?.delta?.reasoning_content) yield { type: 'reasoning', text: choice.delta.reasoning_content };
-    if (d.usage) {
-      if (d.usage.keysmith_usage === 'unknown') {
-        yield {
-          type: 'usage_unknown',
-          reason: typeof d.usage.reason === 'string' && d.usage.reason ? d.usage.reason : 'upstream reported unknown token counts',
-        };
+    const raw = d.usage;
+    if (raw) {
+      const costUsd = reportedCostUsd(raw, reportsCost);
+      const unknown = raw.keysmith_usage === 'unknown';
+      if (unknown || (d.error && !hasOpenaiTokenCounts(raw))) {
+        if (unknown) {
+          yield {
+            type: 'usage_unknown',
+            reason: typeof raw.reason === 'string' && raw.reason ? raw.reason : 'upstream reported unknown token counts',
+          };
+        }
+        if (d.error && costUsd !== null) yield { type: 'usage', usage: { input: null, output: null, costUsd } };
       } else {
         const cacheRead =
-          d.usage.prompt_tokens_details?.cached_tokens ||
-          d.usage.cached_tokens ||
-          d.usage.cache_read_input_tokens ||
-          d.usage.cacheRead ||
+          raw.prompt_tokens_details?.cached_tokens ||
+          raw.cached_tokens ||
+          raw.cache_read_input_tokens ||
+          raw.cacheRead ||
           0;
         const cacheWrite =
-          d.usage.prompt_tokens_details?.cache_creation_tokens ||
-          d.usage.cache_creation_input_tokens ||
-          d.usage.cacheWrite ||
+          raw.prompt_tokens_details?.cache_creation_tokens ||
+          raw.cache_creation_input_tokens ||
+          raw.cacheWrite ||
           0;
-        const hasPromptTokens = d.usage.prompt_tokens != null;
-        const promptTokens = hasPromptTokens ? Number(d.usage.prompt_tokens) || 0 : null;
+        const hasPromptTokens = raw.prompt_tokens != null;
         const input = hasPromptTokens
-          ? promptTokens
-          : (Number(d.usage.input_tokens ?? d.usage.input ?? 0) || 0) +
-            (d.usage.cache_read_input_tokens != null || d.usage.cache_creation_input_tokens != null ? cacheRead + cacheWrite : 0);
-        const u = {
-          input,
-          output: d.usage.completion_tokens ?? d.usage.output_tokens ?? d.usage.output ?? 0,
-          cacheRead,
-          cacheWrite,
-        };
-        if (reportsCost && d.usage.cost != null && Number.isFinite(Number(d.usage.cost)) && Number(d.usage.cost) >= 0) u.costUsd = Number(d.usage.cost);
+          ? Number(raw.prompt_tokens) || 0
+          : (Number(raw.input_tokens ?? raw.input ?? 0) || 0) +
+            (raw.cache_read_input_tokens != null || raw.cache_creation_input_tokens != null ? cacheRead + cacheWrite : 0);
+        const u = { input, output: raw.completion_tokens ?? raw.output_tokens ?? raw.output ?? 0, cacheRead, cacheWrite };
+        if (costUsd !== null) u.costUsd = costUsd;
         if (hasPromptTokens) Object.defineProperty(u, 'cacheInclusive', { value: true, enumerable: false });
-        if (d.usage.total_tokens != null) {
-          Object.defineProperty(u, 'total', { value: Number(d.usage.total_tokens) || 0, enumerable: false });
+        if (raw.total_tokens != null) {
+          Object.defineProperty(u, 'total', { value: Number(raw.total_tokens) || 0, enumerable: false });
         }
         yield { type: 'usage', usage: u };
       }
@@ -1631,15 +1631,23 @@ async function* parseOpenaiStream(body, { reportsCost = false } = {}) {
     // Redacted here, at the source: a provider that rejects its key mid-stream quotes it, and
     // this message is written to clients, logs and the usage log further on.
     if (d.error) {
-      const costUsd = d.usage?.keysmith_usage === 'unknown' ? reportedCostUsd(d.usage, reportsCost) : null;
       yield {
         type: 'error',
         message: redactSecrets(typeof d.error === 'string' ? d.error : d.error.message || JSON.stringify(d.error)),
-        ...(costUsd === null ? {} : { usage: { input: null, output: null, costUsd } }),
       };
     }
   }
   yield { type: 'done', finishReason };
+}
+
+function hasOpenaiTokenCounts(raw) {
+  return [
+    raw.prompt_tokens ?? raw.input_tokens ?? raw.input,
+    raw.completion_tokens ?? raw.output_tokens ?? raw.output,
+    raw.total_tokens,
+    raw.prompt_tokens_details?.cached_tokens ?? raw.cached_tokens ?? raw.cache_read_input_tokens ?? raw.cacheRead,
+    raw.prompt_tokens_details?.cache_creation_tokens ?? raw.cache_creation_input_tokens ?? raw.cacheWrite,
+  ].some((n) => n != null);
 }
 
 /**
@@ -1837,7 +1845,7 @@ export function upstreamError(id, res, text, { keepStatus = false, catalogue = n
   return err;
 }
 
-function reportedCostUsd(usage, reportsCost) {
+export function reportedCostUsd(usage, reportsCost) {
   const cost = usage?.cost;
   if (!reportsCost || (typeof cost !== 'number' && !(typeof cost === 'string' && cost.trim()))) return null;
   const usd = Number(cost);

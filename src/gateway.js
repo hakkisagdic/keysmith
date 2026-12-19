@@ -2897,16 +2897,18 @@ function withFailedLegs(e, failed) {
   if (!e || typeof e !== 'object') return e;
   let ownError = e.code === 'local_only_no_leg' && e.cause ? e.cause : e;
   const terminal = failed.at(-1);
-  // The wire can keep an earlier 429 or 503; usage still names the last attempted source.
-  if (terminal?.error && terminal.error !== ownError && failed.some((f) => f.error === ownError)) {
+  // Backoff precedence and a synthetic account-closed refusal can mask the last attempt on the wire.
+  const useTerminal = terminal?.error && terminal.error !== ownError
+    && (ownError.accountClosed || failed.some((f) => f.error === ownError));
+  if (useTerminal) {
     ownError = terminal.error;
     e.leg = terminal.leg;
     e.upstreamId = ownError.upstreamId;
   }
   const others = failed.filter((f) => f.error !== ownError);
-  if (!others.length) return e;
+  if (!others.length && !useTerminal) return e;
   e._ownUsage = ownError.usage ?? null;
-  e.failedLegs = others.map(copyFailedLeg);
+  if (others.length) e.failedLegs = others.map(copyFailedLeg);
   e.usage = others.reduce((u, f) => addUsage(u, f.usage), e._ownUsage) ?? undefined;
   const retries = others.reduce((n, f) => n + (f.retries || 0), ownError.retries || 0);
   if (retries) e.retries = retries;
