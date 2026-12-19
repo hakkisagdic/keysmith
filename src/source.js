@@ -257,7 +257,7 @@ export async function sourceEnable(cfgFile, name, flags = {}) {
     if (flags.dryRun) return { lines: [...lines, '(dry run: nothing written)'] };
     const backup = backupFile(cfgFile, 'source');
     writeJsonAtomic(cfgFile, doc);
-    lines.push(`backup ${backup}`, 'restart the gateway for this to take effect (keysmith stop && keysmith start); address it as ' + `${id}/<model>`);
+    lines.push(`backup ${backup}`, `the gateway reloads this source on the next request; address it as ${id}/<model>`);
     return { lines };
   }
   if (getPath(doc, 'discovery.enabled') !== true) { setPath(doc, 'discovery.enabled', true); lines.push('+ discovery.enabled  true'); }
@@ -278,7 +278,7 @@ export async function sourceEnable(cfgFile, name, flags = {}) {
   writeJsonAtomic(cat.file, catalogue);
   const backup = backupFile(cfgFile, 'source');
   writeJsonAtomic(cfgFile, doc);
-  lines.push(`backup ${backup}`, `restart the gateway for this to take effect (keysmith stop && keysmith start); then keysmith discover ${id}`);
+  lines.push(`backup ${backup}`, `the gateway reloads this source on the next request; list free models with keysmith discover ${id}`);
   return { lines };
 }
 
@@ -300,9 +300,11 @@ export function sourceDisable(cfgFile, name, flags = {}) {
     } else catalogue = null;
   }
   if (flags.dryRun) return { lines: [...lines, '(dry run: nothing written)'] };
-  if (catalogue) { backupFile(cat, 'source'); writeJsonAtomic(cat, catalogue); }
+  if (catalogue) backupFile(cat, 'source');
   lines.push(`backup ${backupFile(cfgFile, 'source')}`);
   writeJsonAtomic(cfgFile, doc);
-  lines.push('restart the gateway for this to take effect (keysmith stop && keysmith start)');
+  // Remove the route before its catalogue limits so there is no uncapped window.
+  if (catalogue) writeJsonAtomic(cat, catalogue);
+  lines.push('the gateway drops this source on the next request');
   return { lines };
 }

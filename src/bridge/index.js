@@ -184,6 +184,7 @@ export class McpBridge {
     if (s.caller !== caller) return { kind: 'new', why: 'no live session', late: false };
     const differs =
       s.adapterId !== adapter.id || s.target !== target ? 'the target changed'
+      : s.adapter !== adapter ? 'the adapter changed'
       : (s.effort || null) !== (effort || null) ? 'the effort changed'
       : s.toolsHash !== toolsHash(spec.tools) ? 'the tools changed'
       : s.prefixHash !== prefixHash(tail.before) ? 'the system or user turns changed'
@@ -296,6 +297,7 @@ export class McpBridge {
         limits,
         prefix: (server) => driver.prefix(server),
       });
+      s.adapter = adapter;
       // The cleanup first: a spawn that fails after the session's files were written leaves none.
       const opened = s;
       s.onClose(async () => {

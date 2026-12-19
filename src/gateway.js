@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { HttpAdapter, checkHttpAdapterPolicy } from './http-adapter.js';
 import { CliAdapter, adapterPaused, which } from './cli-adapter.js';
 import { HTTP_PROFILES, httpProfileFor, isLoopbackUrl } from './profiles.js';
@@ -14,6 +15,7 @@ import { CatalogueLimiter, accountClosedError, catalogueSettings, loadCatalogue,
 import { CreditGuard, creditGuardError } from './credit-guard.js';
 import { QuotaHint, sourceVerdict } from './quota-view.js';
 import { CircuitBreakerRegistry, countsAsFailure, resolveBreakerConfig, retryAfterMs } from './circuit-breaker.js';
+import { checkPromptCache } from './prompt-cache.js';
 import { MAX_STRUCTURED_CHARS, enforceStructuredOutput, prependStructuredInstruction } from './structured-output.js';
 import { DRIVERS } from './bridge/drivers.js';
 import { resolveEffort, suffixedIds } from './effort.js';
@@ -37,6 +39,23 @@ import {
 import { kindOf, own } from './util.js';
 
 export { kindOf, own };
+
+const configObject = (value) => value != null && typeof value === 'object' && !Array.isArray(value);
+
+function changedAdapterFields(previous, next) {
+  const fields = new Set([...Object.keys(previous || {}), ...Object.keys(next)]);
+  return [...fields].filter((field) => !isDeepStrictEqual(previous?.[field], next[field]));
+}
+
+function reloadBuildError(id, error, fields) {
+  // Constructor errors can quote values from the rejected block, including credentials.
+  const message = error.message || '';
+  if (message === RESERVED_MCP_REASON) return message;
+  if (/^(apiKey reference:|no credentials\b|header )/.test(message)) return 'could not resolve adapter credentials';
+  const prefix = `adapter "${id}": `;
+  const field = message.startsWith(prefix) && message.slice(prefix.length).match(/^[\w]+/)?.[0];
+  return field && fields.includes(field) ? `invalid ${field}` : 'invalid adapter configuration';
+}
 
 export {
   LlmError,
@@ -156,16 +175,7 @@ export class Gateway {
     this.breakers = new CircuitBreakerRegistry({ config: resolveBreakerConfig(cfg?.circuitBreaker, cfg?.adapters), now: this.now, log: this.log });
     if (this.usage && !this.usage.log) this.usage.log = this.log;
     // Catalogue limits (src/catalogue.js): only built when `catalogue` names a file; null otherwise, and every hook is skipped.
-    const catPath = catalogueSettings(cfg).path;
-    this.catalogue = catPath
-      ? new CatalogueLimiter({
-          catalogue: loadCatalogue(catPath, { log: this.log }),
-          now: this.now,
-          seedMonthTokens: (id) => this.usage?.monthTokensByAdapter?.()?.[id] ?? 0,
-          seedDayTokens: (id) => this.usage?.dayTokensByAdapter?.()?.[id] ?? 0,
-          log: this.log,
-        })
-      : null;
+    this.catalogue = this._buildCatalogue(catalogueSettings(cfg).path);
     this._virtualCache = new Map();
     const rawAdaptersMap = new Map();
     const origSet = rawAdaptersMap.set.bind(rawAdaptersMap);
@@ -174,8 +184,9 @@ export class Gateway {
       return origSet(k, v);
     };
     this.adapters = rawAdaptersMap;
-    this.loadErrors = {}; // adapter id -> why it never constructed; doctor and /status must say so
-    this.sessions = new Map(); // x-keysmith-session id -> {adapter, upstream session}
+    this.loadErrors = Object.create(null); // adapter id -> why it never constructed; doctor and /status must say so
+    this._failedReloadBlocks = new Map();
+    this.sessions = new Map(); // x-keysmith-session id -> {adapter instance, upstream session}
     this.inFlight = 0;
     // Upstream URL -> the one thought-signature store every adapter on it shares, so a
     // failover leg to a second key on the same endpoint can put back what the first leg saw.
@@ -199,25 +210,7 @@ export class Gateway {
           this.adapters.set(id, raw);
           continue;
         }
-        const prepared = prepareAdapter(id, raw);
-        // From here on every log line, usage row and error message takes this key out, the
-        // way it takes out the gateway's own (redact.js). A credential that lives in
-        // headers or mediaHeaders is registered the same way; the headers sent upstream
-        // stay exactly what the adapter was given.
-        registerSecrets([prepared._apiKey]);
-        registerSecrets(headerSecrets(prepared.headers));
-        registerSecrets(headerSecrets(prepared.mediaHeaders));
-        const kind = kindOf(prepared);
-        if (kind === 'http' && prepared.thoughtSignatures) prepared._signatureStore = this._signatureStore(prepared);
-        // Whether a media URL a request sends is fetched (public addresses only) or refused: the gateway's call, not an adapter's.
-        prepared._fetchMedia = cfg.fetchMedia !== false;
-        const adapter =
-          kind === 'cli'
-            ? new CliAdapter(id, prepared)
-            : kind === 'decision'
-              ? new DecisionAdapter(id, prepared)
-              : new HttpAdapter(id, prepared);
-        if (adapter instanceof HttpAdapter) adapter.limiter = this.catalogue;
+        const adapter = this._buildAdapter(id, raw);
         this.adapters.set(id, adapter);
         if (adapter.unsafeTools && !adapter.disabled) this.log(`adapter "${id}" can run commands and edit files (unsafeTools) and is enabled: it answers requests that name it, never an alias`);
         if (adapter.kind === 'cli' && !adapter.disabled && !deferAdapterChecks) {
@@ -242,11 +235,159 @@ export class Gateway {
     // The bridge exists when a CLI with toolMode mcp or auto has a driver for it (a `bridge.args`,
     // and the driver it names: agy, opencode, codex, qoder). Nothing listens until the first
     // request that takes it, or `serve`'s start().
-    const bridged = [...this.adapters.values()].some((a) => a.kind === 'cli' && (a.toolMode === 'mcp' || a.toolMode === 'auto') && DRIVERS.some((d) => d.supports(a)));
-    if (bridged) this.toolEngines.mcp = new McpBridge({ limits: cfg.limits?.bridge, log: this.log, adapters: () => [...this.adapters.values()] });
+    this._ensureBridge();
     this._warnedExecMigration = false;
     const hasExecAdapter = Object.values(cfg.adapters || {}).some((raw) => isExecCredentialAdapter(raw));
     this._warnExecMigrationOnce({ checkDisk: hasExecAdapter });
+  }
+
+  _buildCatalogue(path) {
+    return path ? new CatalogueLimiter({
+      catalogue: loadCatalogue(path, { log: this.log }),
+      now: this.now,
+      seedMonthTokens: (id) => this.usage?.monthTokensByAdapter?.()?.[id] ?? 0,
+      seedDayTokens: (id) => this.usage?.dayTokensByAdapter?.()?.[id] ?? 0,
+      log: this.log,
+    }) : null;
+  }
+
+  _buildAdapter(id, raw, { reloading = false } = {}) {
+    if (isReservedMcpName(id)) throw new Error(RESERVED_MCP_REASON);
+    if (!configObject(raw)) throw new Error('adapter config must be an object');
+    const prepared = prepareAdapter(id, raw);
+    registerSecrets([prepared._apiKey]);
+    registerSecrets(headerSecrets(prepared.headers));
+    registerSecrets(headerSecrets(prepared.mediaHeaders));
+    prepared._fetchMedia = this.cfg.fetchMedia !== false;
+    const kind = kindOf(prepared);
+    if (kind === 'cli') return new CliAdapter(id, prepared);
+    if (kind === 'decision') return new DecisionAdapter(id, prepared);
+    if (reloading) {
+      const baseUrl = prepared.baseUrl;
+      if (typeof baseUrl !== 'string' || !URL.canParse(baseUrl) || !['http:', 'https:'].includes(new URL(baseUrl).protocol)) {
+        throw new Error(`adapter "${id}": baseUrl must be an HTTP(S) URL`);
+      }
+    }
+    if (prepared.thoughtSignatures) prepared._signatureStore = this._signatureStore(prepared);
+    const adapter = new HttpAdapter(id, prepared, { warnPromptCache: !reloading });
+    adapter.limiter = this.catalogue;
+    return adapter;
+  }
+
+  _ensureBridge() {
+    if (this.toolEngines.mcp) return;
+    const bridged = [...this.adapters.values()].some((a) => a.kind === 'cli' && (a.toolMode === 'mcp' || a.toolMode === 'auto') && DRIVERS.some((d) => d.supports(a)));
+    if (bridged) this.toolEngines.mcp = new McpBridge({ limits: this.cfg.limits?.bridge, log: this.log, adapters: () => [...this.adapters.values()] });
+  }
+
+  /** Replace routing entries, not the instances already held by active requests. */
+  reloadRouting(disk, log = this.log) {
+    if (!configObject(disk)) return false;
+    const adaptersChanged = this._reloadAdapters(disk, log);
+    const aliases = disk.aliases ?? {};
+    const aliasPolicy = disk.aliasPolicy ?? {};
+    if (!configObject(aliases) || !configObject(aliasPolicy)) {
+      log('aliases reload refused: aliases and aliasPolicy must be objects');
+      return adaptersChanged;
+    }
+    if (isDeepStrictEqual(this.cfg.aliases ?? {}, aliases) && isDeepStrictEqual(this.cfg.aliasPolicy ?? {}, aliasPolicy)) {
+      return adaptersChanged;
+    }
+    this.cfg.aliases = aliases;
+    this.cfg.aliasPolicy = aliasPolicy;
+    return true;
+  }
+
+  _reloadAdapters(disk, log) {
+    const next = Object.hasOwn(disk, 'adapters') ? disk.adapters : {};
+    if (!configObject(next)) {
+      log('adapters reload refused: adapters must be an object');
+      return false;
+    }
+    const previous = this.cfg.adapters ?? {};
+    const effective = new Map(Object.entries(previous));
+    let changed = false;
+    for (const id of effective.keys()) {
+      if (own(next, id) || typeof previous[id]?.complete === 'function') continue;
+      effective.delete(id);
+      this.adapters.delete(id);
+      delete this.loadErrors[id];
+      log(`adapter ${JSON.stringify(id)} removed`);
+      changed = true;
+    }
+    for (const id of this._failedReloadBlocks.keys()) {
+      if (!own(next, id)) {
+        this._failedReloadBlocks.delete(id);
+        delete this.loadErrors[id];
+      }
+    }
+
+    const updates = [];
+    for (const [id, raw] of Object.entries(next)) {
+      const prior = own(previous, id) ? previous[id] : undefined;
+      if (typeof prior?.complete === 'function') continue;
+      if (this.adapters.has(id) && isDeepStrictEqual(prior, raw)) {
+        this._failedReloadBlocks.delete(id);
+        continue;
+      }
+      const fields = configObject(raw) ? changedAdapterFields(prior, raw) : [];
+      const name = JSON.stringify(id);
+      const live = this.adapters.get(id);
+      const cacheOnly = configObject(prior) && live instanceof HttpAdapter && fields.length === 1 && fields[0] === 'promptCache';
+      let adapter;
+      let error;
+      try {
+        if (!configObject(raw)) error = 'adapter config must be an object';
+        else if (cacheOnly) {
+          live.promptCache = checkPromptCache(id, raw.promptCache);
+          adapter = live;
+        } else if (resolveBreakerConfig(null, { [id]: raw }).error) error = 'invalid circuitBreaker';
+        else adapter = this._buildAdapter(id, raw, { reloading: true });
+      } catch (e) {
+        error = reloadBuildError(id, e, [...fields, ...Object.keys(raw)]);
+      }
+      if (!adapter) {
+        if (!live) this.loadErrors[id] = error;
+        if (!this._failedReloadBlocks.has(id) || !isDeepStrictEqual(this._failedReloadBlocks.get(id), raw)) {
+          log(`adapter ${name} reload refused${live ? ', keeping the previous instance' : ''}: ${error}`);
+        }
+        this._failedReloadBlocks.set(id, raw);
+        continue;
+      }
+      this._failedReloadBlocks.delete(id);
+      delete this.loadErrors[id];
+      effective.set(id, raw);
+      updates.push({ id, adapter, fields, cacheOnly, added: !own(previous, id) });
+    }
+
+    for (const { id, adapter, fields, added, cacheOnly } of updates) {
+      if (!cacheOnly) this.adapters.set(id, adapter);
+      const unsafe = !cacheOnly && adapter.unsafeTools && !adapter.disabled ? '; unsafeTools enabled (direct requests only)' : '';
+      const cache = adapter.promptCache && adapter.wire !== 'anthropic' ? '; promptCache requires the anthropic wire' : '';
+      const change = cacheOnly ? 'updated' : added ? 'added' : 'rebuilt';
+      log(`adapter ${JSON.stringify(id)} ${change}${fields.length ? `: ${fields.map((field) => JSON.stringify(field)).join(', ')}` : ''}${unsafe}${cache}`);
+    }
+    const catalogueChanged = this._attachFirstCatalogue(disk);
+    if (!changed && !updates.length) return catalogueChanged;
+    this.cfg.adapters = Object.fromEntries(effective);
+    this.breakers.config = resolveBreakerConfig(this.cfg.circuitBreaker, this.cfg.adapters);
+    this._virtualCache.clear();
+    this._ensureBridge();
+    return true;
+  }
+
+  _attachFirstCatalogue(disk) {
+    // Existing readers already follow file edits and must keep their rate counters.
+    if (this.catalogue) return false;
+    const catalogue = this._buildCatalogue(catalogueSettings(disk).path);
+    if (!catalogue) return false;
+    const sources = catalogue.catalogue.get();
+    const httpAdapters = [...this.adapters.values()].filter((adapter) => adapter instanceof HttpAdapter);
+    if (!httpAdapters.some((adapter) => sources.has(adapter.id))) return false;
+    this.catalogue = catalogue;
+    this.cfg.catalogue = disk.catalogue;
+    for (const adapter of httpAdapters) adapter.limiter = catalogue;
+    return true;
   }
 
   _warnExecMigrationOnce({ checkDisk = false } = {}) {
@@ -1579,7 +1720,7 @@ export class Gateway {
         heldBack ||= held;
         continue;
       }
-      const canResume = !!run.known && run.known.upstreamSession && adapterOf(run.known.target) === adapter.id && !!adapter.resumable;
+      const canResume = !!run.known && run.known.upstreamSession && run.known.adapter.deref() === adapter && !!adapter.resumable;
       // Outside the try: a leg that throws after part of its answer went out (text, or a tool
       // call the client may already be running) is not restarted on the next leg either.
       const state = { emitted: false };
@@ -1976,7 +2117,7 @@ export class Gateway {
         if (evt.type === 'session') {
           if (!sessions) continue;
           if (evt.id) {
-            this._remember(run.sessionKey || run.publicId, { target: `${adapter.id}/${upstreamModel}`, upstreamSession: evt.id });
+            this._remember(run.sessionKey || run.publicId, { adapter: new WeakRef(adapter), upstreamSession: evt.id });
             if (!run.reportedSession) {
               run.reportedSession = true;
               yield { type: 'session', id: run.publicId, resumed: canResume };
@@ -2145,7 +2286,7 @@ export class Gateway {
           continue;
         }
         if (state) state.mode = null;
-        const canResume = !!run.known && run.known.upstreamSession && adapterOf(run.known.target) === leg.adapter.id && !!leg.adapter.resumable;
+        const canResume = !!run.known && run.known.upstreamSession && run.known.adapter.deref() === leg.adapter && !!leg.adapter.resumable;
         const st = { emitted: false };
         let releaseSpend = () => {};
         try {

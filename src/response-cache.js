@@ -194,6 +194,7 @@ export function ResponseCache({ maxEntries = CACHE_DEFAULTS.maxEntries, ttlMs = 
   this._hits = 0;
   this._semanticHits = 0;
   this._misses = 0;
+  this.generation = 0;
 }
 
 ResponseCache.prototype._at = function _at() {
@@ -331,6 +332,8 @@ ResponseCache.prototype.set = function set(key, payload, meta = null) {
 };
 
 ResponseCache.prototype.clear = function clear() {
+  // A response started before a routing change must not refill the cleared cache.
+  this.generation++;
   this._map.clear();
   this._shapes.clear();
 };

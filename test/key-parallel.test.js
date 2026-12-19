@@ -29,7 +29,7 @@ function assertNoKey(text, key, where) {
   }
 }
 
-function sandbox(keys) {
+function sandbox(keys, upBaseUrl = 'http://127.0.0.1:1/v1') {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-parallel-cli-'));
   const config = path.join(home, '.config', 'keysmith', 'config.json');
   const data = path.join(home, '.local', 'share', 'keysmith');
@@ -42,7 +42,7 @@ function sandbox(keys) {
       port: 0,
       auth: { enabled: true, keys },
       adapters: {
-        up: { kind: 'http', wire: 'openai', baseUrl: 'http://127.0.0.1:1/v1', apiKey: false, models: ['m'] },
+        up: { kind: 'http', wire: 'openai', baseUrl: upBaseUrl, apiKey: false, models: ['m'] },
       },
       aliases: {},
     }),
@@ -451,7 +451,7 @@ test('K4: key scope --parallel 2 on a running server applies on next request wit
   const up = await createSlowUpstream(t);
   const K = mint();
   const fp = fingerprint(K);
-  const sb = sandbox([{ key: K, label: 'live', parallel: 1 }]);
+  const sb = sandbox([{ key: K, label: 'live', parallel: 1 }], up.baseUrl);
   t.after(sb.cleanup);
 
   const gw = await startGateway(t, {

@@ -159,9 +159,12 @@ test('K5: mistral note says 429 / no free rate / left out, in enable and in sour
   assert.ok(ls.stdout.split('\n').some((l) => l.startsWith('tokenrouter')));
 });
 
-test('K6: real SIGHUP on a separate-port gateway toggles promptCache, nothing else, invalid keeps old', async (t) => {
+test('K6: real SIGHUP toggles promptCache, switches a changed upstream, and keeps the last good block on error', async (t) => {
   const bodies = [];
-  const up = await serve(t, (q, r) => { let b = ''; q.on('data', (d) => { b += d; }); q.on('end', () => { bodies.push(b); json(r, { id: 'm', type: 'message', role: 'assistant', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 5, output_tokens: 1 } }); }); });
+  const hits = [];
+  const upstream = (name) => serve(t, (q, r) => { let b = ''; q.on('data', (d) => { b += d; }); q.on('end', () => { hits.push(name); bodies.push(b); json(r, { id: 'm', type: 'message', role: 'assistant', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 5, output_tokens: 1 } }); }); });
+  const up = await upstream('original');
+  const next = await upstream('replacement');
   const free = await serve(t, () => {}); // reserve a port number
   const gwPort = free + 1000 > 65000 ? free - 1000 : free + 1000;
   const mk = (pc, extra = {}) => ({ host: '127.0.0.1', port: gwPort, auth: { enabled: false, keys: [] }, aliases: {}, adapters: { ca: { kind: 'http', wire: 'anthropic', baseUrl: `http://127.0.0.1:${up}/v1`, apiKey: 'literal-test', models: ['claude-sonnet-5-5'], ...(pc === undefined ? {} : { promptCache: pc }), ...extra } } });
@@ -182,12 +185,16 @@ test('K6: real SIGHUP on a separate-port gateway toggles promptCache, nothing el
   assert.equal(await ask(), false);
   await reload(mk({ mode: 'on', ttl: '5m' }));
   assert.equal(await ask(), true, 'on after SIGHUP');
-  await reload(mk({ mode: 'on', ttl: '5m' }, { baseUrl: 'http://127.0.0.1:1/changed' }));
-  assert.equal(await ask(), true, 'baseUrl change not applied (upstream still reached)');
+  assert.equal(hits.at(-1), 'original');
+  await reload(mk({ mode: 'on', ttl: '5m' }, { baseUrl: `http://127.0.0.1:${next}/v1` }));
+  assert.equal(await ask(), true, 'promptCache remains enabled on the replacement');
+  assert.equal(hits.at(-1), 'replacement', 'baseUrl changes take effect on reload');
   await reload(mk({ mode: 'bogus' }));
   assert.equal(await ask(), true, 'invalid keeps old');
-  await reload(mk());
+  assert.equal(hits.at(-1), 'replacement', 'the rejected block leaves the working upstream in place');
+  await reload(mk(undefined, { baseUrl: `http://127.0.0.1:${next}/v1` }));
   assert.equal(await ask(), false, 'off after SIGHUP');
+  assert.equal(hits.at(-1), 'replacement');
 });
 
 test('K11: the public tree carries no private path, address or key', () => {
