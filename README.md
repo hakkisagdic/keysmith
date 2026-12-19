@@ -185,19 +185,15 @@ Every leg must be an HTTP adapter whose `baseUrl` is loopback (`127.0.0.1`, `loc
 
 A running gateway checks `config.json` on every request (`mtime`, `size`, `inode`) and picks up
 changes to `auth.keys` (added keys, revocations, scopes, `perDay`/`tokensPerDay`/`perMinute`/`parallel`/`usdPerMonth` caps,
-`expires`, and `disabled`), `promptCache` on running HTTP adapters, `creditGuardThreshold` on
-running Kiro adapters, `structuredOutput`, `limits.spend`, and disabling an adapter (`disabled: true`;
-re-enabling still needs a restart) automatically on the next request (`SIGHUP` forces
-a reload immediately, and `key add|scope|revoke` also send `SIGHUP`). No restart is needed for
-those. Everything else — adding or removing adapters, other adapter fields, `aliases`, `pricing`,
-other top-level settings, and code updates — is read when the gateway starts: `add`, `remove`,
-`set` (other fields), `alias`, `price set` and `config set` (other keys) print the restart command
-(`launchctl kickstart -k gui/$UID/dev.keysmith.gateway` under launchd, `keysmith stop && keysmith
-start` otherwise) while a gateway runs, and `keysmith status` notes when the config or code is
-newer than the gateway. Until that restart, a new alias is a 404 and an adapter turned back on stays
-disabled.
+`expires`, and `disabled`), `structuredOutput`, `limits.spend`, `aliases`, `aliasPolicy`, and
+adapter changes (including adding or removing an adapter, and enabling or disabling an adapter). They reload
+automatically on the next request, or immediately on `SIGHUP`. Only changed adapter blocks
+are rebuilt. A change to `promptCache` alone keeps the existing HTTP adapter and its transport.
+Requests already using an old instance finish on it. If a block fails to build,
+the gateway logs the refusal and keeps the previous instance, if one exists.
+Prices, other startup settings, and code updates still need a restart.
 
-Which is also why a typo in a chain is invisible at request time: a leg naming an adapter
+Failover can hide a typo in a chain: a leg naming an adapter
 you do not have gets skipped, and a leg naming a model the adapter never heard of gets
 rejected upstream and failover'd — both look like a slightly slow provider, while quietly
 answering from a route you did not choose and did not price. So keysmith reads every alias
@@ -1548,8 +1544,15 @@ kilo-gateway` removes it. The source is an adapter id from the config; an unknow
 negative amount or one that is not a number exits 2 and leaves the file as it was. A change makes
 a dated `config.json.bak-…` backup (0600) first, writes the file atomically and sends SIGHUP to
 the running gateway, which also picks the file up on the next request. A window on an existing cap
-is kept: `set` changes only its amount. A source whose cap is written in two places of `limits.spend`
-(for example `adapters.openai` and a flat `openai`) makes `set` and `clear` exit 2: reduce it to one by hand first. Lowering a cap to or under the month's spend prints a
+is kept unless `--since` or `--until` changes that endpoint. A new window needs both UTC days.
+When a source has two entries in `limits.spend` (for example `adapters.openai` and a flat
+`openai`), `set` changes the entry with the least room now and reports what the other still
+allows. It uses recorded spend for each entry's own period. An exhausted, closed, or future
+window has zero room. Use `--entry adapters|top` when the entries tie or the room cannot be
+determined. With a running gateway, the reported room does not include its in-flight
+reservations. Writing
+`limits.spend.adapters.<id>` warns that machine-admin's `keysmith_promo_tavan.py` rewrites it.
+`clear` still refuses such a source: reduce it to one by hand first. Lowering a cap to or under the month's spend prints a
 warning, because that source then stops at once (HTTP `429` `rate_limit_error` with `retry-after`,
 no model call). Each change appends one line `{ ts, kind: "spend.set" | "spend.clear", adapter,
 cost_usd }` (the new cap; `null` for `clear`) to `admin.jsonl` in the data directory, apart from

@@ -113,7 +113,7 @@ test('K4/K5/K6: enable with a temporary Keychain item, refuse a missing one, dis
 
   const r = run('source', 'enable', 'tokenrouter', '--key-ref', SVC);
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /restart/i);
+  assert.match(r.stdout, /the gateway reloads this source on the next request/);
   const c = cfg();
   assert.match(c.adapters.tokenrouter.apiKey, /^\{exec:.*security.*\}$/);
   assert.ok(!JSON.stringify(c).includes('qa-dummy-value'));

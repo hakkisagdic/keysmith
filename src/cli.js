@@ -86,8 +86,10 @@ function helpText() {
                                      auth.keys changes (add, scope, caps, revoke) reload automatically on the next request
                                      (and send SIGHUP); no gateway restart is needed
   keysmith spend list|set <source> <usd>|clear <source>
-                                     the monthly metered USD cap of a source (limits.spend): a dated config backup first,
-                                     0600, SIGHUP to the running gateway; an unknown source or a bad amount exits 2
+                                     the metered USD cap of a source (limits.spend): a dated config backup first,
+                                     0600, SIGHUP to the running gateway; an unknown source or a bad amount exits 2.
+                                     With two caps set changes the binding one (or --entry adapters|top);
+                                     --since/--until edit its window
   keysmith scrub-logs [file…]        redact keys left in the logs, their rotated copies and any file named; counts only
   keysmith mcp [--register]          stdio MCP server; --register adds keysmith to installed MCP clients
 
@@ -389,7 +391,7 @@ async function cmdAdd(flags) {
   cfg.adapters[id] = entry;
   saveConfig(cfg);
   out(`added adapter "${id}" (${entry.kind}) → ${rel(configPath())}\n  models will appear as ${id}/<model>`);
-  await noteRestart(`adapter "${id}"`);
+  noteLiveReload(`adapter "${id}"`);
 }
 
 function looksLikeRef(v) {
@@ -405,7 +407,7 @@ async function cmdRemove(flags) {
   const { saveConfig } = await import('./config.js');
   saveConfig(cfg);
   out(`removed "${id}"`);
-  await noteRestart(`removing "${id}"`);
+  noteLiveReload(`the removal of "${id}"`);
 }
 
 /** Names `keysmith` refuses for a field, an adapter or an alias: they would reach Object.prototype, not the config. */
@@ -492,8 +494,7 @@ async function cmdSet(flags) {
   if (field === 'explicitOnly' && !next.explicitOnly && next.unsafeTools) {
     out(`! "${id}" stays out of aliases anyway: unsafeTools implies explicit-only`);
   }
-  // What the gateway would refuse to load is refused here, before it replaces a working entry:
-  // after the next restart the adapter, its routes and every alias leg on it would be gone.
+  // Validate the replacement before it is saved, without resolving its credentials.
   try {
     checkAdapter(id, next);
     if ((field === 'apiKey' || field === 'key') && !flags.unset) await checkKeyRef(value);
@@ -509,12 +510,11 @@ async function cmdSet(flags) {
   if (imageOff) out(`  and image out of ${id}.media → ${JSON.stringify(next.media)}`);
   if (engineOff) out(`  and ${id}.toolMode ${engineOff} → off: a CLI marked unsafeTools takes no tool request (after unsafeTools false: keysmith set ${id} toolMode ${engineOff})`);
   if (unsafe) out(`! "${id}": ${unsafe}, with --allow-unsafe-tools. It can run commands and edit files on this machine${next.disabled ? ' once it is enabled' : ''}; it is still never an alias leg.`);
-  // `disabled true` is read from the file on the next request (server.js reloadDisabledAdapters);
-  // `disabled false` and `--unset` are not, so they still wait for a restart.
+  // Preserve the immediate reload for changes that already signal the running process.
   if (field === 'promptCache' || field === 'creditGuardThreshold' || (field === 'disabled' && !flags.unset && value === true)) {
     if (!(await signalRunningGateway())) noteLiveReload(`${id}.${field}`);
   } else {
-    await noteRestart(`${id}.${field}`);
+    noteLiveReload(`${id}.${field}`);
   }
 }
 
@@ -773,7 +773,7 @@ async function cmdUpgrade(flags) {
   for (const [id, plan] of plans) cfg.adapters[id] = plan.next;
   saveConfig(cfg);
   out(`\nupgraded ${plans.map(([id]) => id).join(', ')} → ${rel(configPath())}`);
-  await noteRestart(`upgrading ${plans.map(([id]) => id).join(', ')}`);
+  noteLiveReload(`the upgrade to ${plans.map(([id]) => id).join(', ')}`);
 }
 
 /** `keysmith enable|disable <adapter>`: `keysmith set <adapter> disabled false|true`, with its checks. */
@@ -882,7 +882,7 @@ async function cmdAlias(flags) {
     }
     saveConfig(cfg);
     out(`removed alias "${name}"`);
-    return await noteRestart(`removing alias "${name}"`);
+    return noteLiveReload(`the removal of alias "${name}"`);
   }
 
   const effectiveAllowExplicit = flags.noAllowExplicitOnly ? false : flags.allowExplicitOnly ? true : aliasAllowsExplicitOnly(cfg, name);
@@ -933,7 +933,7 @@ async function cmdAlias(flags) {
   // said now rather than discovered as a slow failover later.
   const { gateway } = await buildGateway(cfg);
   for (const p of gateway.aliasIssues[name] || []) warn(`! ${p}`);
-  await noteRestart(`alias "${name}"`);
+  noteLiveReload(`alias "${name}"`);
 }
 
 async function checkAliasLeg(cfg, leg, flags) {
@@ -1075,7 +1075,7 @@ async function cmdServe(flags) {
     fail(e.message);
   }
   const { gateway, usage, log } = await buildGateway(cfg, { deferAdapterChecks: true });
-  const server = createServer(gateway, cfg, { usage, log, tunnelActive: !!flags.tunnel });
+  const server = createServer(gateway, cfg, { usage, log, logRoutingReload: warn, tunnelActive: !!flags.tunnel });
 
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -1207,13 +1207,18 @@ async function isKeysmithServeProcess(pid) {
   }
 }
 
-async function signalRunningGateway() {
+async function runningGatewayPid() {
   const rec = readPid();
-  if (!rec || !alive(rec.pid)) return false;
-  if (!rec.config || path.resolve(rec.config) !== path.resolve(configPath())) return false;
-  if (!(await isKeysmithServeProcess(rec.pid))) return false;
+  if (!Number.isInteger(rec?.pid) || rec.pid <= 0 || !alive(rec.pid)) return null;
+  if (typeof rec.config !== 'string' || !rec.config || path.resolve(rec.config) !== path.resolve(configPath())) return null;
+  return await isKeysmithServeProcess(rec.pid) ? rec.pid : null;
+}
+
+async function signalRunningGateway() {
+  const pid = await runningGatewayPid();
+  if (pid === null) return false;
   try {
-    process.kill(rec.pid, 'SIGHUP');
+    process.kill(pid, 'SIGHUP');
     return true;
   } catch {
     return false;
@@ -1576,10 +1581,7 @@ async function staleCode(rec) {
 }
 
 /**
- * The gateway reads adapters, aliases, prices and most top-level settings once, at start.
- * An alias set since then is a 404, and an adapter turned back on stays disabled.
- * (`auth.keys`, `promptCache`, `creditGuardThreshold`, `structuredOutput`, `limits.spend` and
- * disabling an adapter reload automatically on the next request.)
+ * A newer config file can contain changes to settings that only take effect at startup.
  */
 async function staleConfig(rec) {
   const started = Date.parse(rec?.at || '');
@@ -1591,7 +1593,7 @@ async function staleConfig(rec) {
     return null;
   }
   if (changed <= started) return null;
-  return `${rel(configPath())} changed ${new Date(changed).toISOString()}, after this gateway started (${rec.at}): it still serves the old config for adapters, aliases, prices and other settings (auth.keys, promptCache, creditGuardThreshold, structuredOutput, limits.spend and disabling an adapter reload automatically on the next request) — restart it if you changed anything else (${await restartCommand(rec)})`;
+  return `${rel(configPath())} changed ${new Date(changed).toISOString()}, after this gateway started (${rec.at}): auth.keys, structuredOutput, limits.spend, aliases and adapter changes (including enabling or disabling an adapter) reload automatically on the next request — restart it if you changed prices or other startup settings (${await restartCommand(rec)})`;
 }
 
 async function restartCommand(rec = readPid()) {
@@ -1610,10 +1612,7 @@ async function restartCommand(rec = readPid()) {
 }
 
 /**
- * Said after `add`, `remove`, `set` (fields other than `promptCache`, `creditGuardThreshold` and `disabled true`),
- * `alias`, `price set` and `config set` (keys other than `structuredOutput.mode`) save the config
- * while a gateway runs: what they changed is not what it serves until it restarts — in the safe
- * direction too (`remove warp`).
+ * Tell the operator how to apply a setting that is only read at startup.
  */
 async function noteRestart(what) {
   const rec = readPid();
@@ -1622,9 +1621,7 @@ async function noteRestart(what) {
 }
 
 /**
- * Said after a live-reloaded config change (`auth.keys`, `promptCache`, `creditGuardThreshold`,
- * `structuredOutput`, `disabled true`) when a gateway pidfile exists but SIGHUP was not delivered: the gateway
- * still reloads the file automatically on the next request without a restart.
+ * Tell the operator when a live change takes effect if no SIGHUP was delivered.
  */
 function noteLiveReload(what) {
   const rec = readPid();
@@ -2345,15 +2342,18 @@ async function cmdUsage(flags) {
 
 const SPEND_USAGE = [
   'usage: keysmith spend list',
-  '       keysmith spend set <source> <usd>',
+  '       keysmith spend set <source> <usd> [--entry adapters|top] [--since YYYY-MM-DD] [--until YYYY-MM-DD]',
   '       keysmith spend clear <source>',
-  '  source: an adapter id from the config; usd: the monthly metered cap, 0 or more',
+  '  source: an adapter id from the config; usd: the metered cap, 0 or more',
+  '  --entry: which cap to write when the source has two; by default the binding one (least room left)',
+  '  --since/--until: edit either endpoint; a new window needs both UTC days',
 ].join('\n');
 
 /** `keysmith spend list|set|clear`: the monthly USD cap of a source, written the way `key` writes (backup, lock, atomic, SIGHUP). */
 async function cmdSpend(flags) {
   const sub = flags._[0] || 'list';
   if (!['list', 'set', 'clear'].includes(sub)) fail(SPEND_USAGE, 2);
+  if (sub !== 'set' && (flags.entry !== undefined || flags.since !== undefined || flags.until !== undefined)) fail(SPEND_USAGE, 2);
   const [{ configExists }, admin] = await Promise.all([import('./config.js'), import('./spend-admin.js')]);
   if (!configExists()) fail(`no config at ${rel(configPath())} — run \`keysmith init\`, or \`keysmith add <profile>\``);
   const file = configPath();
@@ -2374,16 +2374,28 @@ async function cmdSpend(flags) {
     const caps = listSpend(doc);
     if (!caps.length) return out('(no spend caps)');
     const w = maxLen(caps, (c) => c.source.length);
-    for (const c of caps) out(`${c.source.padEnd(w)}  ${c.usd.toFixed(2)} USD${c.window ? (c.window.invalid ? '  (invalid window)' : `  total ${c.window.since} … ${c.window.until}`) : '  per month'}${c.caps ? `  (${c.caps} caps: the lower one applies)` : ''}`);
+    for (const c of caps) out(`${c.source.padEnd(w)}  ${c.usd.toFixed(2)} USD${c.window ? (c.window.invalid ? '  (invalid window)' : `  total ${c.window.since} … ${c.window.until}`) : '  per month'}${c.caps ? `  (${c.caps} caps apply)` : ''}`);
     return;
   }
   const source = flags._[1];
   if (!source || flags._.length !== (sub === 'set' ? 3 : 2)) fail(SPEND_USAGE, 2);
   let change;
   try {
-    if (sub === 'set') admin.parseUsd(flags._[2]);
-    else if (!admin.clearSpend(JSON.parse(fs.readFileSync(file, 'utf8')), source).result.removed) return out(`${source} has no spend cap — nothing changed`);
-    change = admin.applySpendChange(file, (doc) => (sub === 'set' ? admin.setSpend(doc, source, flags._[2]) : admin.clearSpend(doc, source)));
+    if (sub === 'set') {
+      admin.parseUsd(flags._[2]);
+      const { UsageLog } = await import('./usage.js');
+      change = admin.applySpendChange(file, (doc) => {
+        const now = Date.now();
+        const usage = new UsageLog(undefined, { pricing: doc?.pricing, now: () => now });
+        const spend = admin.spendEntryRows(doc, source, usage);
+        const next = admin.setSpend(doc, source, flags._[2], { entry: flags.entry, spend, since: flags.since, until: flags.until });
+        next.result.rows = admin.spendEntryRows(next.doc, source, usage);
+        return next;
+      });
+    } else {
+      if (!admin.clearSpend(JSON.parse(fs.readFileSync(file, 'utf8')), source).result.removed) return out(`${source} has no spend cap — nothing changed`);
+      change = admin.applySpendChange(file, (doc) => admin.clearSpend(doc, source));
+    }
   } catch (e) {
     return bad(e);
   }
@@ -2391,18 +2403,19 @@ async function cmdSpend(flags) {
   for (const w of warnings) warn(w.message);
   if (change.backup) out(`  backup ${rel(change.backup)}`);
   if (sub === 'set') {
-    const { UsageLog } = await import('./usage.js');
-    const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
-    const row = new UsageLog(undefined, { pricing: doc?.pricing }).spendSummary(doc?.limits?.spend, { adapters: doc?.adapters }).find((s) => s.kind === 'adapter' && s.target === source);
+    const row = result.rows.get(result.path);
     const win = row?.window;
     const label = !win
       ? `monthly cap ${result.usd.toFixed(2)} USD`
       : win.invalid
         ? `window cap ${result.usd.toFixed(2)} USD (invalid window)`
         : `window cap ${result.usd.toFixed(2)} USD (since ${win.since} until ${win.until})`;
-    out(`${source}: ${label}${result.was != null ? ` (was ${result.was.toFixed(2)})` : ''}`);
-    if (row?.windowStatus === 'invalid') warn(`! the window of this cap is not valid (${row.error}): the gateway refuses metered requests to ${source} until it is fixed`);
+    out(`${source}: ${label}${result.was != null ? ` (was ${result.was.toFixed(2)})` : ''} — changed ${result.path}`);
+    for (const other of result.others) out(spendAllowance(other, result.rows.get(other), admin.spendRoom));
+    if (result.others.length && (await runningGatewayPid()) !== null) warn('! reported room uses recorded spend, without the running gateway’s in-flight reservations');
+    if (row?.windowStatus === 'invalid') warn(`! the window of this cap is not valid: the gateway refuses metered requests to ${source} until it is fixed`);
     else if (row?.error) warn(`! the usage log for this ${row.windowStatus ? 'window' : 'month'} could not be read: the gateway refuses metered requests to ${source} until it can be read`);
+    else if (row?.windowStatus === 'closed' || row?.windowStatus === 'not open') warn(`! this window is ${row.windowStatus === 'closed' ? 'closed' : 'not open yet'}: it allows nothing now`);
     else if (row?.windowStatus ? row.windowStatus === 'spent' : row?.exceeded) warn(`! ${source} has already spent ${Number(row.spent).toFixed(2)} USD ${row.windowStatus ? 'in this window' : 'this month'}, at or over the new cap: this source stops at once (429 rate_limit_error)`);
   } else {
     out(`${source}: spend cap removed (${result.was != null ? `was ${result.was.toFixed(2)} USD` : 'was not a valid cap'}) — this source is no longer held to a cap`);
@@ -2413,6 +2426,15 @@ async function cmdSpend(flags) {
     warn(`! the change is saved, but its record line was not written: ${e.code || e.message}`);
   }
   if (!(await signalRunningGateway())) return noteLiveReload('the new cap');
+}
+
+function spendAllowance(path, row, roomOf) {
+  if (row?.windowStatus === 'invalid') return `  ${path}: its window is invalid, so it allows nothing now`;
+  if (row?.windowStatus === 'closed') return `  ${path}: its window is closed, so it allows nothing now`;
+  if (row?.windowStatus === 'not open') return `  ${path}: its window is not open yet, so it allows nothing now`;
+  const room = roomOf(row);
+  if (room == null) return `  ${path}: its spend could not be read; the gateway refuses metered requests`;
+  return `  ${path} allows ${room.toFixed(2)} more USD (cap ${row.cap.toFixed(2)}, spent ${row.spent.toFixed(2)})`;
 }
 
 /* --------------------------------------------------------------------------- key */

@@ -44,11 +44,12 @@ removes it), so a live config is never opened by hand. The changed entry is buil
 gateway builds it before it is saved: a value that would keep the adapter from loading is
 refused with the gateway's own error (`--force` saves it anyway). Credentials are not resolved
 for that check. Adapter and alias names are looked up as the config's own entries, so
-`constructor` or `toString` is no adapter. A running gateway picks up `auth.keys` (including
-scopes and caps), `promptCache`, `creditGuardThreshold`, and `structuredOutput` automatically on
-the next request (or immediately on `SIGHUP`), without a restart; adapter add/remove, other
-adapter fields, aliases, prices, and code still need a restart, and `add`, `remove`, `set` (other
-fields), and `alias` print the restart command while one runs.
+`constructor` or `toString` is no adapter. A running gateway reloads changed adapter blocks
+and aliases (including alias policy) on the next request, or immediately on `SIGHUP`.
+Unchanged adapters and HTTP adapters with only a `promptCache` edit keep their instances.
+Requests already running finish on their original
+instances. A rejected block leaves the last working instance in service. Prices and code
+still need a restart.
 
 ### Alias legs are checked against these fields, not against traffic
 
@@ -653,7 +654,7 @@ Take the rest of the entry (argv, parser, workspace agent file, `toolMode: "off"
 `keysmith set kiro-api cwd ...`. `<SERVICE>` is the name of the Keychain item that holds the
 key; it is a name, not the key. The adapter joins no alias, no auto tier and no route: only a
 request that names `kiro-api/<model>` reaches it, and only once `disabled` is taken off
-(`keysmith set kiro-api disabled false`, then restart the gateway).
+(`keysmith set kiro-api disabled false`).
 
 The API key path adds no HTTP, no tools and no streaming: it is the text-only `kiro` adapter
 under another login. The credit guard keeps one reading per login (the binary and the `env` as
