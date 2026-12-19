@@ -1,7 +1,8 @@
 /**
  * FAB-5758-UK: no run is written to the daily limit as 0 tokens unless it reported 0.
  *  - A harness that reports only a total (Goose's `{type:'complete', total_tokens}`) is not output
- *    tokens, and the daily limit counts that total; a total of 0, or none, is the byte estimate.
+ *    tokens. A row that stores the total counts it; through the server the stamp drops it and the row
+ *    counts the byte estimate (see below); a total of 0, or none, is the byte estimate.
  *  - Gemini CLI's `stats.models[*].tokens.input` is `prompt - cached` (uiTelemetry.ts); `prompt` is the
  *    whole input, the cache included, and it is what keysmith's canonical `input` means.
  * Through the real path: stub CLIs print each stream, the server stamps and records the row, and the
