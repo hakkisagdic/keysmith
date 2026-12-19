@@ -50,7 +50,7 @@ export const CREDIT_GUARD_MAX_RETRY_AFTER_S = 300;
 /**
  * The argv of a reading, before the adapter's agent: headless, trusting no tool, on the v2 engine.
  * kiro-cli 2.x made the v3 agent (KAS) its default engine, which has no local `/usage` (it takes it for a
- * prompt and hangs past the stall timeout ("no output after ... (login prompt?)"), so from 4 Dec 2026 no
+ * prompt and hangs past the stall timeout), so from 4 Dec 2026 no
  * reading succeeded, every Kiro figure went stale and the factory's idle-fill dispatcher skipped the Kiro
  * pool. `--v2` ("the pre-3.0 default") answers `/usage` locally, in about 7 s, with no model call.
  */
@@ -244,8 +244,7 @@ export function runKiroUsage(
     let stdout = '';
     let stderr = '';
     let timedOut = false;
-    let stalled = false;
-    let stallDiag = '';
+    let stallMsg = '';
     let settled = false;
     const timers = new Set();
     let stallTimer = null;
@@ -261,7 +260,8 @@ export function runKiroUsage(
       fn(value);
     };
     const why = () => (stderr ? `: ${truncate(scrubGuardText(stripAnsi(stderr), adapter, lookedAt), 160)}` : '');
-    const stallMsg = () => `no output after ${formatWait(stallMs)} (login prompt?)${stallDiag ? `: ${stallDiag}` : ''}`;
+    const loadHint = 'possible slow start under machine load';
+    const runTimeoutMsg = `Kiro /usage run timeout after ${formatWait(timeoutMs)} (${loadHint})`;
     const armStall = () => {
       if (!(stallMs > 0 && stallMs < timeoutMs)) return;
       if (stallTimer) {
@@ -270,11 +270,11 @@ export function runKiroUsage(
       }
       stallTimer = addTimer(
         setTimeout(() => {
-          if (settled || timedOut || stalled) return;
-          stalled = true;
-          stallDiag = firstDiagnosticLine(stderr, stdout, adapter, lookedAt);
+          if (settled || timedOut || stallMsg) return;
+          const diag = firstDiagnosticLine(stderr, stdout, adapter, lookedAt);
+          stallMsg = `Kiro /usage stall timeout after ${formatWait(stallMs)} (${stdout ? 'no new stdout' : 'no first stdout'}; ${loadHint})${diag ? `: ${diag}` : ''}`;
           stopGroup(child, { killGraceMs: killAfterMs });
-          addTimer(setTimeout(() => settle(reject, new Error(stallMsg())), killAfterMs + settleAfterMs));
+          addTimer(setTimeout(() => settle(reject, new Error(stallMsg)), killAfterMs + settleAfterMs));
         }, stallMs),
       );
     };
@@ -288,17 +288,17 @@ export function runKiroUsage(
     armStall();
     addTimer(
       setTimeout(() => {
-        if (settled || stalled) return;
+        if (settled || stallMsg) return;
         timedOut = true;
         stopGroup(child, { killGraceMs: killAfterMs });
       }, timeoutMs),
     );
     // A child that outlives SIGKILL (or a grandchild holding its pipes) never pins a reading.
-    addTimer(setTimeout(() => settle(reject, new Error(`timed out after ${timeoutMs} ms, and kiro-cli did not exit when stopped`)), timeoutMs + killAfterMs + settleAfterMs));
+    addTimer(setTimeout(() => settle(reject, new Error(stallMsg || `${runTimeoutMsg}, and kiro-cli did not exit when stopped`)), timeoutMs + killAfterMs + settleAfterMs));
     child.on('error', (e) => settle(reject, e?.code === 'ENOENT' ? notFoundErr() : new Error(scrubGuardText(e?.message || String(e), adapter, lookedAt))));
     child.on('close', (code, signal) => {
-      if (stalled) return settle(reject, new Error(stallMsg()));
-      if (timedOut) return settle(reject, new Error(`timed out after ${timeoutMs} ms${why()}`));
+      if (stallMsg) return settle(reject, new Error(stallMsg));
+      if (timedOut) return settle(reject, new Error(`${runTimeoutMsg}${why()}`));
       if (code !== 0) return settle(reject, new Error(`exited ${code ?? signal}${why()}`));
       settle(resolve, stdout);
     });

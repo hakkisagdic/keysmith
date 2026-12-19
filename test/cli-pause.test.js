@@ -20,19 +20,28 @@ import { waitFor } from './wait-for.js';
 const KEY = 'ks_' + crypto.randomBytes(24).toString('base64url');
 const usageOf = (used, limit = 10000) => `Estimated Usage | resets on 2026-12-01 | KIRO POWER\nCredits (${used} of ${limit} covered in plan), ${((used / limit) * 100).toFixed(1)}%\n`;
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ks-pause-'));
+const WATCHDOG_MS = 30_000;
 
 /**
  * A fake CLI named `kiro-cli`: it appends its argv to `starts.log` on every start. `usage` and
  * `request` pick what it does for a `/usage` run and for anything else: `text` prints an answer,
- * `late` stays silent `delayMs` then prints credits, `hang` starts a child that ignores SIGTERM
+ * `late` waits for permission to print credits, `hang` starts a child that ignores SIGTERM
  * (like the fake itself) and waits — so only a process-group kill reaches the child.
  */
-function fakeKiro(dir, { usage = 'late', request = 'text', text = 'fake answer', credits = usageOf(1000), delayMs = 50 } = {}) {
+function fakeKiro(dir, { usage = 'late', request = 'text', text = 'fake answer', credits = usageOf(1000) } = {}) {
   const startLog = path.join(dir, 'starts.log');
   const childPid = path.join(dir, 'child.pid');
-  const cfg = { startLog, childPid, usage, request, text, credits, delayMs };
+  const releaseOutput = path.join(dir, 'release-output');
+  const cfg = { startLog, childPid, releaseOutput, usage, request, text, credits };
   const bin = path.join(dir, 'kiro-cli');
-  const child = `spawn(process.execPath, ['-e', 'process.on("SIGTERM",()=>{}); setInterval(()=>{},1000);'], { stdio: 'ignore' })`;
+  const child = `
+const fs = require('node:fs');
+const pidFile = process.argv[1];
+process.on('SIGTERM', () => {});
+fs.writeFileSync(pidFile + '.tmp', String(process.pid));
+fs.renameSync(pidFile + '.tmp', pidFile);
+setInterval(() => {}, 1000);
+`;
   fs.writeFileSync(
     bin,
     `#!${process.execPath}
@@ -43,18 +52,21 @@ fs.appendFileSync(cfg.startLog, process.pid + ' ' + process.argv.slice(2).join('
 process.on('SIGTERM', () => {});
 const mode = process.argv.includes('/usage') ? cfg.usage : cfg.request;
 if (mode === 'hang') {
-  const child = ${child};
-  fs.writeFileSync(cfg.childPid, String(child.pid));
+  spawn(process.execPath, ['-e', ${JSON.stringify(child)}, cfg.childPid], { stdio: 'ignore' });
   setInterval(() => {}, 1000);
 } else if (mode === 'late') {
-  setTimeout(() => process.stdout.write(cfg.credits), cfg.delayMs);
+  const gate = setInterval(() => {
+    if (!fs.existsSync(cfg.releaseOutput)) return;
+    clearInterval(gate);
+    process.stdout.write(cfg.credits);
+  }, 20);
 } else {
   process.stdout.write(cfg.text);
 }
 `,
     { mode: 0o755 },
   );
-  return { bin, startLog, childPid, cfg };
+  return { bin, startLog, childPid, releaseOutput };
 }
 
 const started = (f) => (fs.existsSync(f.startLog) ? fs.readFileSync(f.startLog, 'utf8').trim().split('\n').filter(Boolean) : []);
@@ -63,14 +75,49 @@ const gone = (pid) => {
   try {
     process.kill(pid, 0);
     return false;
-  } catch {
-    return true;
+  } catch (err) {
+    if (err.code === 'ESRCH') return true;
+    throw err;
   }
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function waitForChild(f, timeoutMs = 10_000) {
-  return waitFor(() => childOf(f), { timeoutMs, message: 'the fake started its child' });
+async function waitForChild(f) {
+  const pid = await waitFor(() => childOf(f), { message: 'the child installed its SIGTERM handler' });
+  assert.ok(!gone(pid), `child ${pid} is alive before stopping the CLI`);
+  return pid;
+}
+
+function waitForExit(pid) {
+  return waitFor(() => gone(pid), { message: `child ${pid} exited` });
+}
+
+// Drive the selected deadline explicitly without replacing the real SIGKILL grace timer.
+function holdDeadline(t, target, method, deadlineMs) {
+  const setTimer = target[method];
+  let fire;
+  const timer = t.mock.method(target, method, (fn, ms, ...args) => {
+    if (ms !== deadlineMs) return setTimer(fn, ms, ...args);
+    fire = fn;
+  });
+  return {
+    expire() {
+      assert.equal(typeof fire, 'function', 'the deadline was armed');
+      fire();
+    },
+    restore: () => timer.mock.restore(),
+  };
+}
+
+function startUsageWithHeldDeadline(t, fake, dir, options, deadlineMs) {
+  const { expire, restore } = holdDeadline(t, globalThis, 'setTimeout', deadlineMs);
+  try {
+    const pending = runKiroUsage({ id: 'kiro', bin: fake.bin, cwd: dir, args: ['{prompt}'] }, options);
+    pending.catch(() => {});
+    return { pending, expire };
+  } finally {
+    restore();
+  }
 }
 
 /** A gateway with `adapters` in it, its usage log, and a server on a loopback port. */
@@ -86,8 +133,8 @@ async function serve(dir, adapters, { guard = null, aliases = {} } = {}) {
     gateway,
     usage,
     base,
-    post: (route, body) =>
-      fetch(base + route, { method: 'POST', headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+    post: (route, body, signal) =>
+      fetch(base + route, { method: 'POST', headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' }, body: JSON.stringify(body), signal }),
     close: () => new Promise((r) => server.close(r)),
   };
 }
@@ -95,10 +142,10 @@ async function serve(dir, adapters, { guard = null, aliases = {} } = {}) {
 async function cleanup(ctx, fakes = []) {
   await ctx?.close?.();
   for (const f of fakes) {
-    const pid = childOf(f);
-    if (pid) {
+    const leader = Number(started(f)[0]?.split(' ')[0]);
+    if (leader) {
       try {
-        process.kill(pid, 'SIGKILL');
+        process.kill(-leader, 'SIGKILL');
       } catch {}
     }
   }
@@ -178,21 +225,21 @@ test('K2: a route passes the paused leg by (skippedLegs reason "paused") and the
   }
 });
 
-test('K3: the pause file gone, the next request starts the CLI and answers', async () => {
+test('K3: the pause file gone, the next request starts the CLI and answers', { timeout: WATCHDOG_MS }, async (t) => {
   const dir = tmp();
   const fake = fakeKiro(dir, { request: 'text', text: 'unpaused answer' });
   const pauseFile = path.join(dir, 'pause');
   fs.writeFileSync(pauseFile, 'sign-in expired\n');
-  const adapter = new CliAdapter('kiro', { kind: 'cli', bin: fake.bin, args: ['{prompt}'], cwd: dir, pauseFile, timeoutMs: 2_000 });
+  const adapter = new CliAdapter('kiro', { kind: 'cli', bin: fake.bin, args: ['{prompt}'], cwd: dir, pauseFile });
   adapter.creditGuard = null;
   let ctx;
   try {
     ctx = await serve(dir, { kiro: adapter });
-    let res = await ctx.post('/v1/chat/completions', { model: 'kiro/m', messages: [{ role: 'user', content: 'hi' }] });
+    let res = await ctx.post('/v1/chat/completions', { model: 'kiro/m', messages: [{ role: 'user', content: 'hi' }] }, t.signal);
     assert.equal(res.status, 403, await res.text());
     assert.equal(started(fake).length, 0);
     fs.rmSync(pauseFile);
-    res = await ctx.post('/v1/chat/completions', { model: 'kiro/m', messages: [{ role: 'user', content: 'hi' }] });
+    res = await ctx.post('/v1/chat/completions', { model: 'kiro/m', messages: [{ role: 'user', content: 'hi' }] }, t.signal);
     const text = await res.text();
     assert.equal(res.status, 200, text);
     assert.match(text, /unpaused answer/);
@@ -203,89 +250,74 @@ test('K3: the pause file gone, the next request starts the CLI and answers', asy
   }
 });
 
-test('K4: a run that times out takes its child with it, within the kill wait', async () => {
+test('K4: a run that times out takes its child with it', async (t) => {
   const dir = tmp();
   const fake = fakeKiro(dir, { usage: 'hang' });
   try {
-    await assert.rejects(
-      runKiroUsage({ id: 'kiro', bin: fake.bin, cwd: dir, args: ['{prompt}'] }, { timeoutMs: 3_000, killAfterMs: 100, settleAfterMs: 100 }),
-      /timed out after 3000 ms/,
-    );
+    const { expire, pending } = startUsageWithHeldDeadline(t, fake, dir, {
+      timeoutMs: 3_000, stallMs: 0, killAfterMs: 100, settleAfterMs: WATCHDOG_MS,
+    }, 3_000);
     const pid = await waitForChild(fake);
-    await waitFor(() => gone(pid), { timeoutMs: 10_000, message: 'the reading\'s child exited' });
-    assert.ok(gone(pid), `child ${pid} is gone`);
+    expire();
+    await Promise.all([assert.rejects(pending, /Kiro \/usage run timeout after 3 s/), waitForExit(pid)]);
   } finally {
-    const pid = childOf(fake);
-    if (pid) {
-      try {
-        process.kill(pid, 'SIGKILL');
-      } catch {}
-    }
+    await cleanup(null, [fake]);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('K5: a request that times out, or whose client leaves, takes the process tree with it', async () => {
+test('K5: a request that times out, or whose client leaves, takes the process tree with it', async (t) => {
   for (const how of ['timeout', 'abort']) {
     const dir = tmp();
     const fake = fakeKiro(dir, { request: 'hang' });
-    const adapter = new CliAdapter('kiro', { kind: 'cli', bin: fake.bin, args: ['{prompt}'], cwd: dir, timeoutMs: 1_500 });
+    const adapter = new CliAdapter('kiro', { kind: 'cli', bin: fake.bin, args: ['{prompt}'], cwd: dir, timeoutMs: WATCHDOG_MS });
     adapter.creditGuard = null;
     let ctx;
     try {
       ctx = await serve(dir, { kiro: adapter });
       const controller = new AbortController();
+      const deadline = how === 'timeout' ? holdDeadline(t, adapter, '_runTimer', WATCHDOG_MS) : null;
       const pending = ctx.gateway.collect({
         model: 'kiro/m',
         messages: [{ role: 'user', content: 'hi' }],
         ...(how === 'abort' ? { signal: controller.signal } : {}),
       });
+      pending.catch(() => {});
       const pid = await waitForChild(fake);
-      if (how === 'abort') {
-        await sleep(30);
-        controller.abort();
-      }
-      await assert.rejects(pending);
-      await waitFor(() => gone(pid), { timeoutMs: 10_000, message: `the ${how} run's child exited` });
-      assert.ok(gone(pid), `child ${pid} is gone after the ${how}`);
+      if (deadline) deadline.expire();
+      else controller.abort();
+      await Promise.all([
+        assert.rejects(pending, how === 'timeout' ? /timeout after 30000ms/ : /client disconnected/),
+        waitForExit(pid),
+      ]);
     } finally {
-      const pid = childOf(fake);
-      if (pid) {
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {}
-      }
       await cleanup(ctx, [fake]);
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
 });
 
-test('K6: a reading silent for a while and then printed is read; one that stays silent is stopped at the stall, its child too; the defaults are 30 s and 45 s', async () => {
+test('K6: a reading silent at startup can finish; a stalled reading takes its child with it; the defaults are 30 s and 45 s', async (t) => {
   assert.equal(STALL_TIMEOUT_MS, 30_000);
   assert.equal(RUN_TIMEOUT_MS, 45_000);
   const lateDir = tmp();
   const silentDir = tmp();
-  const late = fakeKiro(lateDir, { usage: 'late', delayMs: 500, credits: usageOf(1200) });
+  const late = fakeKiro(lateDir, { usage: 'late', credits: usageOf(1200) });
   const silent = fakeKiro(silentDir, { usage: 'hang' });
   try {
-    const out = await runKiroUsage({ id: 'kiro', bin: late.bin, cwd: lateDir, args: ['{prompt}'] }, { stallMs: 1_500, timeoutMs: 6_000, killAfterMs: 100 });
-    assert.match(out, /Credits \(1200 of 10000 covered in plan\)/);
-    await assert.rejects(
-      runKiroUsage({ id: 'kiro', bin: silent.bin, cwd: silentDir, args: ['{prompt}'] }, { stallMs: 1_500, timeoutMs: 6_000, killAfterMs: 100, settleAfterMs: 100 }),
-      /no output after 1500 ms \(login prompt\?\)/,
-    );
+    const reading = runKiroUsage({ id: 'kiro', bin: late.bin, cwd: lateDir, args: ['{prompt}'] });
+    reading.catch(() => {});
+    await waitFor(() => started(late).length, { message: 'the silent fake started' });
+    fs.writeFileSync(late.releaseOutput, '');
+    assert.match(await reading, /Credits \(1200 of 10000 covered in plan\)/);
+
+    const { expire, pending } = startUsageWithHeldDeadline(t, silent, silentDir, { killAfterMs: 100 }, STALL_TIMEOUT_MS);
     const pid = await waitForChild(silent);
-    await waitFor(() => gone(pid), { timeoutMs: 10_000, message: 'the stalled reading\'s child exited' });
-    assert.ok(gone(pid), `child ${pid} is gone`);
+    expire();
+    await Promise.all([assert.rejects(pending, /Kiro \/usage stall timeout after 30 s \(no first stdout;/), waitForExit(pid)]);
   } finally {
-    for (const [dir, fake] of [[lateDir, late], [silentDir, silent]]) {
-      const pid = childOf(fake);
-      if (pid) {
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {}
-      }
+    await cleanup(null, [late, silent]);
+    for (const dir of [lateDir, silentDir]) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }

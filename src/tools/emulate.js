@@ -264,6 +264,7 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
       let cutError = null;
       let cutErrorType = null;
       let cutAfterText = false;
+      let endedAtToolCall = false;
       const errors = [];
       for await (const evt of run.events) {
         if (evt.type === 'delta') {
@@ -293,12 +294,16 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
             cutAfterText = !!reply.trim();
             run.stop(`stopped at a call to ${cut}: unexpected tool outcome ${cutErrorType}`);
           } else if (adapter.stopAtToolCall && !cut && (reply.trim() || adapter.stopAtToolCall === 'always')) {
-            cut = toolName;
-            cutError = evt.error || null;
-            cutErrorType = evt.errorType || null;
-            cutAfterText = !!reply.trim();
-            run.stop(reply.trim() ? `reply complete, stopped at a call to ${cut}` : `stopped at a call to ${cut} before any text`);
-            yield { type: 'cut', reason: 'tool_call', tool: cut };
+            const afterText = !!reply.trim();
+            const stopped = run.stop(afterText ? `reply complete, stopped at a call to ${toolName}` : `stopped at a call to ${toolName} before any text`);
+            if (stopped !== false) {
+              endedAtToolCall = true;
+              cut = toolName;
+              cutError = evt.error || null;
+              cutErrorType = evt.errorType || null;
+              cutAfterText = afterText;
+              yield { type: 'cut', reason: 'tool_call', tool: cut };
+            }
           }
         } else if (evt.type === 'error') {
           if (!cut) errors.push(evt);
@@ -309,7 +314,14 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
       spent.usage = addUsage(spent.usage, runUsage);
       if (signal?.aborted) throw new LlmError(`adapter "${adapter.id}": client disconnected`, { status: 499, provider: adapter.id });
       const abortError = outcome.abortError;
-      if (abortError instanceof LlmError && (abortError.code === 'cli_sign_in_required' || !reply.trim())) throw abortError;
+      if (abortError instanceof LlmError) throw abortError;
+      if (abortError) {
+        throw new LlmError(abortError.message, {
+          status: abortError.status,
+          provider: adapter.id,
+          retriable: abortError.retriable,
+        });
+      }
       if (outcome.killed && !cut) {
         throw new LlmError(`${adapter.id} was stopped before its reply was complete: ${truncate(outcome.stderr || 'killed', 300)}`, { status: 504, provider: adapter.id, retriable: true });
       }
@@ -328,6 +340,13 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
         if (cutError) err.toolError = cutError;
         throw err;
       }
+      const parserFailure = errors.find((e) => e.code !== 'tool_denied');
+      if (parserFailure) throw new LlmError(parserFailure.message, { status: 502, provider: adapter.id });
+      if (outcome.code !== 0 && !(endedAtToolCall && outcome.killed)) {
+        throw new LlmError(`${adapter.id} exited ${outcome.code}: ${truncate(outcome.stderr || 'no output', 300)}`, {
+          status: outcome.killed ? 504 : 502, provider: adapter.id, retriable: !!outcome.killed,
+        });
+      }
       if (reply.trim()) {
         const parsed = parseReply(reply, spec);
         if (parsed.ok) {
@@ -336,9 +355,6 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
         }
         reason = parsed.reason;
       } else {
-        const failure = errors.find((e) => e.code !== 'tool_denied');
-        if (failure) throw new LlmError(failure.message, { status: 502, provider: adapter.id });
-        if (outcome.code !== 0) throw new LlmError(`${adapter.id} exited ${outcome.code}: ${truncate(outcome.stderr || 'no output', 300)}`, { status: 502, provider: adapter.id });
         // A tool call the CLI's harness refused, and no reply: the model reached for a tool of its
         // own instead of writing the JSON object. That is an invalid reply like any other.
         reason = errors.length ? 'the model called a tool of its own, which was refused, instead of replying with the JSON object' : 'the reply is empty';
