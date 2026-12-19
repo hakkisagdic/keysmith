@@ -9,6 +9,7 @@ import { dataDir } from './config.js';
 import { cachePlanScope, checkPromptCache, planCache } from './prompt-cache.js';
 import { getProfile, isLoopbackUrl, resolveHttpHealthTarget } from './profiles.js';
 import { noteRateLimits } from './ratelimits.js';
+import { normalizeReportedUsage } from './reported-usage.js';
 
 export const DEFAULT_HEALTH_TIMEOUT_MS = 15_000;
 
@@ -942,7 +943,7 @@ export class HttpAdapter {
         if (!res.ok) {
           const text = await res.text().catch(() => '');
           cleanup();
-          throw upstreamError(this.id, res, text, { catalogue: this.limiter?.catalogue });
+          throw upstreamError(this.id, res, text, { catalogue: this.limiter?.catalogue, reportsCost: this.reportsCost });
         }
         // Reset the idle clock on every upstream chunk too, so a comment or a keepalive is
         // traffic, not silence (a chunk can carry no complete event).
@@ -1590,47 +1591,19 @@ async function* parseOpenaiStream(body, { reportsCost = false } = {}) {
     if (typeof text === 'string' && text) yield { type: 'delta', text };
     if (choice?.delta?.reasoning_content) yield { type: 'reasoning', text: choice.delta.reasoning_content };
     if (d.usage) {
-      if (d.usage.keysmith_usage === 'unknown') {
-        yield {
-          type: 'usage_unknown',
-          reason: typeof d.usage.reason === 'string' && d.usage.reason ? d.usage.reason : 'upstream reported unknown token counts',
-        };
-      } else {
-        const cacheRead =
-          d.usage.prompt_tokens_details?.cached_tokens ||
-          d.usage.cached_tokens ||
-          d.usage.cache_read_input_tokens ||
-          d.usage.cacheRead ||
-          0;
-        const cacheWrite =
-          d.usage.prompt_tokens_details?.cache_creation_tokens ||
-          d.usage.cache_creation_input_tokens ||
-          d.usage.cacheWrite ||
-          0;
-        const hasPromptTokens = d.usage.prompt_tokens != null;
-        const promptTokens = hasPromptTokens ? Number(d.usage.prompt_tokens) || 0 : null;
-        const input = hasPromptTokens
-          ? promptTokens
-          : (Number(d.usage.input_tokens ?? d.usage.input ?? 0) || 0) +
-            (d.usage.cache_read_input_tokens != null || d.usage.cache_creation_input_tokens != null ? cacheRead + cacheWrite : 0);
-        const u = {
-          input,
-          output: d.usage.completion_tokens ?? d.usage.output_tokens ?? d.usage.output ?? 0,
-          cacheRead,
-          cacheWrite,
-        };
-        if (reportsCost && d.usage.cost != null && Number.isFinite(Number(d.usage.cost)) && Number(d.usage.cost) >= 0) u.costUsd = Number(d.usage.cost);
-        if (hasPromptTokens) Object.defineProperty(u, 'cacheInclusive', { value: true, enumerable: false });
-        if (d.usage.total_tokens != null) {
-          Object.defineProperty(u, 'total', { value: Number(d.usage.total_tokens) || 0, enumerable: false });
-        }
-        yield { type: 'usage', usage: u };
-      }
+      const { usage, usageReason } = normalizeReportedUsage(d.usage, { reportsCost });
+      if (usageReason) yield { type: 'usage_unknown', reason: usageReason };
+      if (usage) yield { type: 'usage', usage };
     }
     if (choice?.finish_reason) finishReason = choice.finish_reason;
     // Redacted here, at the source: a provider that rejects its key mid-stream quotes it, and
     // this message is written to clients, logs and the usage log further on.
-    if (d.error) yield { type: 'error', message: redactSecrets(typeof d.error === 'string' ? d.error : d.error.message || JSON.stringify(d.error)) };
+    if (d.error) {
+      yield {
+        type: 'error',
+        message: redactSecrets(typeof d.error === 'string' ? d.error : d.error.message || JSON.stringify(d.error)),
+      };
+    }
   }
   yield { type: 'done', finishReason };
 }
@@ -1777,7 +1750,7 @@ async function* iterate(body) {
  * provider directly. Anything else is a 502 from the gateway's point of view — except on
  * the tool-call relay (`keepStatus`), which answers with whatever status the provider did.
  */
-export function upstreamError(id, res, text, { keepStatus = false, catalogue = null } = {}) {
+export function upstreamError(id, res, text, { keepStatus = false, catalogue = null, reportsCost = false } = {}) {
   const status = res.status;
   const kept = keepStatus || status === 401 || status === 403 || status === 429 || status === 503;
   const err = new LlmError(`${id} ${status}: ${describeErrorBody(text)}`, {
@@ -1803,6 +1776,11 @@ export function upstreamError(id, res, text, { keepStatus = false, catalogue = n
   if (retryAfter) err.retryAfter = retryAfter;
   const upstreamId = upstreamIdFromHeaders(res.headers);
   if (upstreamId) err.upstreamId = upstreamId;
+  try {
+    const { usage, usageReason } = normalizeReportedUsage(JSON.parse(text)?.usage, { reportsCost });
+    if (usage) err.usage = { ...usage };
+    if (usageReason) err.usageReason = usageReason;
+  } catch {}
   return err;
 }
 
