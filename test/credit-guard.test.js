@@ -158,7 +158,7 @@ test('runKiroUsage: the adapter\'s binary, workspace and agent; a run past its t
     const killAfterMs = 100;
     let f = fake({ diesOn: 'SIGKILL' });
     const t0 = Date.now();
-    await assert.rejects(runKiroUsage({ id: 'kiro', bin: 'kiro-cli', cwd: ws }, { timeoutMs, killAfterMs, spawnImpl: f.spawnImpl }), /^Error: timed out after 100 ms$/);
+    await assert.rejects(runKiroUsage({ id: 'kiro', bin: 'kiro-cli', cwd: ws }, { timeoutMs, killAfterMs, spawnImpl: f.spawnImpl }), /^Error: Kiro \/usage run timeout after 100 ms \(possible slow start under machine load\)$/);
     assert.deepEqual(f.signals.map((s) => s.sig), ['SIGTERM', 'SIGKILL']);
     // Both timers run from the spawn, and a timer never fires early: a lower bound from t0 holds on a
     // loaded machine. The SIGTERM-to-SIGKILL gap does not: a late SIGTERM timer shrinks it.
@@ -166,13 +166,13 @@ test('runKiroUsage: the adapter\'s binary, workspace and agent; a run past its t
     // One that outlives SIGKILL too (a grandchild holding its pipes): settled anyway, never pinned.
     f = fake({ diesOn: null });
     const tPin = Date.now();
-    await assert.rejects(runKiroUsage({ id: 'kiro', bin: 'kiro-cli', cwd: ws }, { timeoutMs: 50, killAfterMs: 50, settleAfterMs: 50, spawnImpl: f.spawnImpl }), /^Error: timed out after 50 ms, and kiro-cli did not exit when stopped$/);
+    await assert.rejects(runKiroUsage({ id: 'kiro', bin: 'kiro-cli', cwd: ws }, { timeoutMs: 50, killAfterMs: 50, settleAfterMs: 50, spawnImpl: f.spawnImpl }), /^Error: Kiro \/usage run timeout after 50 ms \(possible slow start under machine load\), and kiro-cli did not exit when stopped$/);
     assert.deepEqual(f.signals.map((s) => s.sig), ['SIGTERM', 'SIGKILL']);
     // settled, never pinned: a pinned run never returns, so any finite bound catches it; 10 s leaves room for a loaded machine
     assert.ok(Date.now() - tPin < 10_000);
     // A child that exits on SIGTERM gets no SIGKILL.
     f = fake({ diesOn: 'SIGTERM' });
-    await assert.rejects(runKiroUsage({ id: 'kiro', bin: 'kiro-cli', cwd: ws }, { timeoutMs: 30, killAfterMs: 200, spawnImpl: f.spawnImpl }), /timed out after 30 ms/);
+    await assert.rejects(runKiroUsage({ id: 'kiro', bin: 'kiro-cli', cwd: ws }, { timeoutMs: 30, killAfterMs: 200, spawnImpl: f.spawnImpl }), /run timeout after 30 ms/);
     // wait past killAfterMs: the close on SIGTERM must have cleared the SIGKILL timer, not just run before it
     await sleep(250);
     assert.deepEqual(f.signals.map((s) => s.sig), ['SIGTERM']);
@@ -880,7 +880,7 @@ test('runKiroUsage fails at ~stallMs with scrubbed first stderr line on login pr
           },
         ),
       (e) => {
-        assert.match(e.message, /no output after 60 ms \(login prompt\?\)/);
+        assert.match(e.message, /stall timeout after 60 ms \(no first stdout;/);
         assert.ok(e.message.includes('Please open https://example.com/login Bearer [REDACTED]'), `unexpected: ${e.message}`);
         assert.ok(!e.message.includes(bearerSecret), 'Bearer token in prompt must be scrubbed');
         assert.ok(!e.message.includes('second ignored line'), 'only first stderr line is kept');
@@ -924,7 +924,7 @@ test('runKiroUsage fails at ~stallMs with scrubbed first stderr line on login pr
           },
         ),
       (e) => {
-        assert.match(e.message, /no output after 1200 ms \(login prompt\?\)/);
+        assert.match(e.message, /stall timeout after 1200 ms/);
         assert.ok(e.message.includes('Please open https://example.com/login Bearer [REDACTED]'), `unexpected: ${e.message}`);
         assert.ok(!e.message.includes(bearerSecret), 'Bearer token in prompt must be scrubbed');
         assert.ok(!e.message.includes('second ignored line'), 'only first stderr line is kept');
@@ -952,7 +952,7 @@ test('runKiroUsage fails at ~stallMs with scrubbed first stderr line on login pr
           },
         ),
       (e) => {
-        assert.equal(e.message, 'no output after 200 ms (login prompt?)');
+        assert.match(e.message, /stall timeout after 200 ms \(no first stdout;/);
         return true;
       },
     );
