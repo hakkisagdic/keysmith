@@ -2528,7 +2528,7 @@ export class Gateway {
           recordVirtualFallback(run.virtualState, leg, err);
           run.onVirtual?.(snapshotVirtual(run.virtualState));
         }
-        if (attempted && !err.localLimit) failed.push(failedLeg(attempted, err));
+        if (attempted && isAttemptFailure(err)) failed.push(failedLeg(attempted, err));
         lastError = run.chainRoute && err.accountClosedGroup ? routeError(lastError, accountClosedError(leg.adapter.id)) : routeError(lastError, err);
         refused.push({ target: leg.target, status: err.status });
       }

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { resultUsd } from '../src/batch.js';
-import { claudeStreamJson, harnessJson } from '../src/parsers.js';
+import { claudeStreamJson, harnessJson, opencodeNdjson } from '../src/parsers.js';
 import { computeCost } from '../src/usage.js';
 import { createUsageTracker } from '../src/ws-relay.js';
 
@@ -37,4 +37,15 @@ test('pricing refuses invalid canonical counts even when called outside the requ
   });
   assert.equal(priced.basis, 'unpriced');
   assert.equal(priced.usd, null);
+});
+
+test('the CLI parser keeps a total-only report without pricing zero as a known split', async () => {
+  const events = await Array.fromAsync(opencodeNdjson([
+    JSON.stringify({ type: 'step_finish', part: { tokens: { total: 42 } } }),
+  ]));
+  const usage = events.find((event) => event.type === 'usage').usage;
+  assert.equal(usage.total, 42);
+  const cost = computeCost({ kind: 'cli', usage });
+  assert.equal(cost.basis, 'unpriced');
+  assert.equal(cost.usd, null);
 });

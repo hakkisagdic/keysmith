@@ -30,8 +30,10 @@ function unknownUsage(costUsd, reason) {
 /** Keep the cost and the token-count status independent. Canonical usage already includes cache in input. */
 export function normalizeReportedUsage(raw, { reportsCost = false, canonical = false, cacheExclusive } = {}) {
   if (canonical) {
+    // Legacy CLI events carry a reported total alongside zero placeholders for the split.
+    const totalOnly = raw?.total > 0 && raw.input === 0 && raw.output === 0 && !raw.cacheRead && !raw.cacheWrite;
     if (!raw?.reason && tokenCount(raw?.input) !== null && tokenCount(raw?.output) !== null
-      && !CANONICAL_DETAILS.some((field) => malformed(raw[field]))) {
+      && !totalOnly && !CANONICAL_DETAILS.some((field) => malformed(raw[field]))) {
       return { usage: raw, usageReason: null };
     }
     return unknownUsage(tokenCount(raw?.costUsd), raw?.reason ? reportedReason(raw) : UNKNOWN_COUNTS);
