@@ -17,7 +17,11 @@ test('live usage does not keep another turn’s split when a report is malformed
   const tracker = createUsageTracker();
   tracker.onMessage({ usageMetadata: { promptTokenCount: 5, responseTokenCount: 2 }, serverContent: { turnComplete: true } });
   tracker.onMessage({ usageMetadata: { promptTokenCount: 8, responseTokenCount: -1 }, serverContent: { turnComplete: true } });
-  assert.equal(tracker.finalize(), null);
+  // FAB-5758-UK (DeepSeek P10): the split is not kept, but the 7 tokens the first turn reported still count.
+  assert.deepEqual(tracker.finalize(), { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 7 });
+  const none = createUsageTracker();
+  none.onMessage({ usageMetadata: { promptTokenCount: 8, responseTokenCount: -1 }, serverContent: { turnComplete: true } });
+  assert.equal(none.finalize(), null, 'no turn reported counts: unknown, the byte estimate');
 });
 
 test('CLI readers do not return coerced or partially malformed token counts', async () => {

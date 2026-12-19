@@ -26,7 +26,7 @@
  */
 
 import { truncate } from './util.js';
-import { normalizeReportedUsage } from './reported-usage.js';
+import { isTotalOnly, normalizeReportedUsage, takeReportedUsage } from './reported-usage.js';
 
 const EV = {
   delta: (text) => ({ type: 'delta', text }),
@@ -48,7 +48,7 @@ function normaliseUsage(u, cacheExclusive = false) {
     const supplied = values.filter((v) => v != null);
     return supplied.find((v) => !Number.isFinite(v) || v < 0) ?? supplied[0];
   };
-  const { usage, total } = normalizeReportedUsage({
+  const { usage } = takeReportedUsage({
     input: pick(u.inputTokens, u.input_tokens, u.prompt_tokens, u.input, u.tokensIn),
     output: pick(u.outputTokens, u.output_tokens, u.completion_tokens, u.output, u.tokensOut),
     cacheRead: pick(u.cacheReadTokens, u.cache_read_input_tokens, u.cache_read_tokens, u.cached_tokens, u.cached, u.cacheReads, u.cacheRead, u.cache?.read),
@@ -56,9 +56,9 @@ function normaliseUsage(u, cacheExclusive = false) {
     reasoning: pick(u.reasoning_output_tokens, u.reasoningTokens, u.reasoning_tokens, u.thoughts),
     total_tokens: pick(u.total, u.total_tokens),
   }, { cacheExclusive });
-  // Keep the legacy parser event for consumers that read the total, without characterizing it as output.
+  // A total-only report comes back in the canonical total-only shape (takeReportedUsage), never as output.
   // A total of 0 reports nothing (the row is estimated from its bytes, src/quota.js), so no event.
-  return usage ?? (total > 0 ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total } : null);
+  return usage;
 }
 
 /**
@@ -830,24 +830,31 @@ function extractGeminiStatsUsage(stats) {
   let output = 0;
   let cacheRead = 0;
   let reasoning = 0;
+  let totalOnly = 0;
   for (const m of Object.values(models)) {
     const t = m?.tokens;
     if (!t || typeof t !== 'object') continue;
     // Gemini CLI's `input` is `prompt - cached` (its uiTelemetry); `prompt` is the whole input, the
-    // cache included, as canonical `input` is. `prompt` and `candidates` first, as before FAB-5758;
-    // `input` / `output` only where an older stats object has nothing else.
-    const report = normalizeReportedUsage({
-      prompt_tokens: t.prompt, input_tokens: t.input,
+    // cache included, as canonical `input` is. Only `prompt` is passed as the input, so no alias order
+    // can pick `input` over it; `input` only where a stats object has no `prompt`, as before FAB-5758.
+    const report = takeReportedUsage({
+      prompt_tokens: t.prompt ?? t.input,
       completion_tokens: t.candidates, output_tokens: t.output,
-      cacheRead: t.cached, reasoning: t.thoughts,
+      cacheRead: t.cached, reasoning: t.thoughts, total_tokens: t.total,
     });
     if (report.usageReason) return null;
     if (!report.usage) continue;
+    // A model that reported only its total: the split of the run is unknown, its tokens are not.
+    if (isTotalOnly(report.usage)) {
+      totalOnly += report.usage.total;
+      continue;
+    }
     input += report.usage.input;
     output += report.usage.output;
     cacheRead += report.usage.cacheRead;
     reasoning += report.usage.reasoning ?? 0;
   }
+  if (totalOnly > 0) return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: totalOnly + input + output };
   if (!input && !output) return null;
   return normalizeReportedUsage({
     input,

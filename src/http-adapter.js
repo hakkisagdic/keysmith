@@ -9,7 +9,7 @@ import { dataDir } from './config.js';
 import { cachePlanScope, checkPromptCache, planCache } from './prompt-cache.js';
 import { getProfile, isLoopbackUrl, resolveHttpHealthTarget } from './profiles.js';
 import { noteRateLimits } from './ratelimits.js';
-import { normalizeReportedUsage } from './reported-usage.js';
+import { takeReportedUsage } from './reported-usage.js';
 
 export const DEFAULT_HEALTH_TIMEOUT_MS = 15_000;
 
@@ -1357,8 +1357,8 @@ function uhpFinish(resp) {
 }
 
 function extractUhpUsage(raw, reportsCost) {
-  const result = normalizeReportedUsage(raw, { reportsCost });
-  if (!result.usageReason && result.usage && (raw.input_tokens != null || raw.prompt_tokens != null)) {
+  const result = takeReportedUsage(raw, { reportsCost });
+  if (!result.usageReason && result.usage && raw && typeof raw === 'object' && (raw.input_tokens != null || raw.prompt_tokens != null)) {
     Object.defineProperty(result.usage, 'cacheInclusive', { value: true, enumerable: false });
   }
   return result;
@@ -1370,6 +1370,7 @@ function attachUhpUsage(err, raw, reportsCost) {
   if (usageReason) err.usageReason = usageReason;
 }
 
+/** A report taken by takeReportedUsage (src/reported-usage.js), as events: a total-only report's total rides in `usage`. */
 function* usageEvents({ usage, usageReason }) {
   if (usageReason) yield { type: 'usage_unknown', reason: usageReason };
   if (usage) yield { type: 'usage', usage };
@@ -1530,7 +1531,7 @@ async function* parseOpenaiStream(body, { reportsCost = false } = {}) {
     const text = choice?.delta?.content ?? choice?.message?.content;
     if (typeof text === 'string' && text) yield { type: 'delta', text };
     if (choice?.delta?.reasoning_content) yield { type: 'reasoning', text: choice.delta.reasoning_content };
-    if (d.usage) yield* usageEvents(normalizeReportedUsage(d.usage, { reportsCost }));
+    if (d.usage) yield* usageEvents(takeReportedUsage(d.usage, { reportsCost }));
     if (choice?.finish_reason) finishReason = choice.finish_reason;
     // Redacted here, at the source: a provider that rejects its key mid-stream quotes it, and
     // this message is written to clients, logs and the usage log further on.
@@ -1569,22 +1570,22 @@ async function* parseAnthropicStream(body, { reportsCost = false } = {}) {
         else if (d.delta?.type === 'thinking_delta' && d.delta.thinking) yield { type: 'reasoning', text: d.delta.thinking };
         break;
       case 'message_start':
-        yield* usageEvents(normalizeReportedUsage(d.message?.usage, { reportsCost }));
+        yield* usageEvents(takeReportedUsage(d.message?.usage, { reportsCost }));
         break;
       case 'message_delta':
         if (d.delta?.stop_reason) finishReason = anthropicFinish(d.delta.stop_reason);
-        yield* usageEvents(normalizeReportedUsage(d.usage, { reportsCost }));
+        yield* usageEvents(takeReportedUsage(d.usage, { reportsCost }));
         break;
       case 'message': {
         for (const b of d.content || []) {
           if (b?.type === 'text' && b.text) yield { type: 'delta', text: b.text };
         }
-        yield* usageEvents(normalizeReportedUsage(d.usage, { reportsCost }));
+        yield* usageEvents(takeReportedUsage(d.usage, { reportsCost }));
         yield { type: 'done', finishReason: anthropicFinish(d.stop_reason) };
         return;
       }
       case 'error':
-        yield* usageEvents(normalizeReportedUsage(d.usage, { reportsCost }));
+        yield* usageEvents(takeReportedUsage(d.usage, { reportsCost }));
         yield { type: 'error', message: redactSecrets(d.error?.message || 'anthropic stream error') };
         break;
       case 'message_stop':
@@ -1682,7 +1683,7 @@ export function upstreamError(id, res, text, { keepStatus = false, catalogue = n
   const upstreamId = upstreamIdFromHeaders(res.headers);
   if (upstreamId) err.upstreamId = upstreamId;
   try {
-    const { usage, usageReason } = normalizeReportedUsage(JSON.parse(text)?.usage, { reportsCost });
+    const { usage, usageReason } = takeReportedUsage(JSON.parse(text)?.usage, { reportsCost });
     if (usage) err.usage = { ...usage };
     if (usageReason) err.usageReason = usageReason;
   } catch {}

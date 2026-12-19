@@ -31,7 +31,8 @@ function unknownUsage(costUsd, reason) {
 export function normalizeReportedUsage(raw, { reportsCost = false, canonical = false, cacheExclusive } = {}) {
   if (canonical) {
     // Legacy CLI events carry a reported total alongside zero placeholders for the split.
-    const totalOnly = raw?.total > 0 && raw.input === 0 && raw.output === 0 && !raw.cacheRead && !raw.cacheWrite;
+    // `{ total }` alone is the same report: no split, a total (FAB-5758-UK D4).
+    const totalOnly = raw?.total > 0 && (raw.input ?? 0) === 0 && (raw.output ?? 0) === 0 && !raw.cacheRead && !raw.cacheWrite;
     if (!raw?.reason && tokenCount(raw?.input) !== null && tokenCount(raw?.output) !== null
       && !totalOnly && !CANONICAL_DETAILS.some((field) => malformed(raw[field]))) {
       return { usage: raw, usageReason: null };
@@ -91,7 +92,40 @@ export function normalizeReportedUsage(raw, { reportsCost = false, canonical = f
   if (raw.prompt_tokens != null && !addCache) Object.defineProperty(usage, 'cacheInclusive', { value: true, enumerable: false });
   // A total beside a split is kept hidden (never stored); beside an all-zero split it is the only count the
   // report gives, so it is stored with the row and the daily count reads it (src/quota.js `reportedTokens`).
-  if (raw.total_tokens > 0 && usage.input === 0 && usage.output === 0) usage.total = raw.total_tokens;
+  // A split with a cache count is a split (as the canonical check above reads it), not a total-only report.
+  if (raw.total_tokens > 0 && usage.input === 0 && usage.output === 0 && !usage.cacheRead && !usage.cacheWrite) usage.total = raw.total_tokens;
   else if (raw.total_tokens != null) Object.defineProperty(usage, 'total', { value: raw.total_tokens, enumerable: false });
+  return { usage, usageReason: null };
+}
+
+/**
+ * Whether `usage` is a total-only report in canonical form: input and output 0, no cache, and a stored
+ * (enumerable) total above 0. A hidden total beside a split is not one (src/quota.js `reportedTokens`).
+ */
+export function isTotalOnly(usage) {
+  return !!usage && typeof usage === 'object' && usage.input === 0 && usage.output === 0
+    && !usage.cacheRead && !usage.cacheWrite && Object.prototype.propertyIsEnumerable.call(usage, 'total')
+    && Number.isFinite(usage.total) && usage.total > 0;
+}
+
+/**
+ * The one way reported usage comes in from outside keysmith (FAB-5758-UK): a provider's answer or
+ * error, a relayed frame, an embeddings answer, a Gemini Live frame, a CLI's usage or stats. Every
+ * such path calls this and nothing else (test/fab-5758-uk-intake.test.js keeps the list).
+ *
+ * It is normalizeReportedUsage, with one more rule: a total-only report (a total and no split, or zero
+ * placeholders beside a total) comes out as the canonical total-only shape
+ * `{ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total }` (a reported cost kept beside it). That
+ * shape is never output tokens and never priced: the server's stamp makes its split unknown and keeps
+ * the total as `reportedTotal`, and the daily limit counts it (src/server.js, src/quota.js). A total of
+ * 0, or none, reports nothing: the row falls back to its byte estimate.
+ */
+export function takeReportedUsage(raw, options = {}) {
+  const result = normalizeReportedUsage(raw, options);
+  const total = isTotalOnly(result.usage) ? result.usage.total
+    : (result.usage == null || result.usage.input == null) && tokenCount(result.total) > 0 ? result.total : null;
+  if (total === null) return { usage: result.usage, usageReason: result.usageReason };
+  const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total };
+  if (tokenCount(result.usage?.costUsd) !== null) usage.costUsd = result.usage.costUsd;
   return { usage, usageReason: null };
 }

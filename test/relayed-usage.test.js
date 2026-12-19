@@ -152,6 +152,16 @@ test('unknown usage has the same token and cost semantics on each request path',
             [leg.usage, Boolean(leg.usageReason), leg.cost.reported ?? false, reopen().spendFor({ adapter: source })],
             [model === 'fallback' ? { input: 0, output: 0 } : null, true, 'cost' in report, report.cost ?? 0],
           );
+          // FAB-5758-UK: a total-only report's total reaches the row on every path (and only that case
+          // has one): the split stays unknown and unpriced, the daily limit counts the total.
+          const total = label === 'total only' ? report.total_tokens : undefined;
+          assert.equal(leg.reportedTotal, total, 'reportedTotal');
+          if (total !== undefined) {
+            assert.equal(leg.cost.basis, 'unpriced', 'a total has no price');
+            const answer = model === 'fallback' ? 10 : 0;
+            assert.deepEqual(rowTokens(row), { tokens: total + answer, estimated: false }, 'rowTokens');
+            assert.deepEqual(sourceTokens(row), new Map(model === 'fallback' ? [[source, total], ['answer', answer]] : [[source, total]]), 'sourceTokens');
+          }
         });
       }
     });

@@ -19,7 +19,7 @@ import { loginPage, statusPage } from './status-page.js';
 import { createUiHandler } from './ui/shell.js';
 import { redactSecrets, registerSecrets } from './redact.js';
 import { pickChatRelayFields, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
-import { normalizeReportedUsage } from './reported-usage.js';
+import { normalizeReportedUsage, takeReportedUsage } from './reported-usage.js';
 import { toolPath } from './tools/router.js';
 import { isLocalOnlyAlias } from './config.js';
 import { dataPolicyAllows, dataPolicyRefusal, readDataPolicy } from './data-policy.js';
@@ -2436,7 +2436,7 @@ function hasOpenaiToolHistory(body) {
 function extractEmbeddingsUsage(rawText, reportsCost) {
   if (!rawText) return undefined;
   try {
-    return normalizeReportedUsage(JSON.parse(rawText)?.usage, { reportsCost });
+    return takeReportedUsage(JSON.parse(rawText)?.usage, { reportsCost });
   } catch {
     return undefined;
   }
@@ -2763,7 +2763,7 @@ function extractRelayedUsage(rawText, reportsCost) {
   let merged = null;
   let usageReason = null;
   const pull = (obj) => {
-    const result = normalizeReportedUsage(obj?.usage || obj?.message?.usage, { reportsCost });
+    const result = takeReportedUsage(obj?.usage || obj?.message?.usage, { reportsCost });
     // The relay sends the upstream bytes, so it needs no non-enumerable wire hints.
     if (result.usage) merged = mergeUsage(merged, { ...result.usage });
     usageReason ||= result.usageReason;
