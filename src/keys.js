@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { parseDataPolicyRequirement } from './data-policy.js';
 import { fingerprint } from './redact.js';
 
 /**
@@ -26,20 +27,21 @@ import { fingerprint } from './redact.js';
  * per-key concurrent metered-POST limit (`"parallel": 4`, 1..256), a monthly metered USD budget
  * (`"usdPerMonth": 25.00`, > 0, up to 2 decimals, max 100000), an ISO expiry date or date-time
  * (`"expires": "2027-01-31"` or `"2027-01-31T00:00:00Z"`, where a date alone means `00:00` UTC),
- * and a suspend switch (`"disabled": true`, refusing requests with 403 without deleting the key).
+ * a suspend switch (`"disabled": true`, refusing requests with 403 without deleting the key),
+ * and `requireDataPolicy`, which constrains the sources that may receive a model request.
  * None of these are part of the scope: a key with limits and no lists is still unscoped, and
  * `key scope --clear` leaves them where they are.
  *
  * Fails closed: an entry with a field keysmith does not know (`"alow"` would otherwise read as
  * "no allow list"), a list that is not a list of patterns, a cap or limit that is not valid,
- * a malformed `expires` or non-boolean `disabled`, or the same key twice with
- * two different scopes, caps, limits, expiries or disabled states, leaves that key reaching
+ * a malformed `expires`, `requireDataPolicy` or non-boolean `disabled`, or the same key twice with
+ * two different scopes, caps, limits, expiries, disabled states or data policies, leaves that key reaching
  * nothing until the config is fixed — and says so in `doctor`, on the status page and in
  * `keysmith key list`. Nothing here ever puts a key in a message: a key is named by its
  * fingerprint.
  */
 
-const ENTRY_FIELDS = new Set(['key', 'keyHash', 'label', 'allow', 'deny', 'permissions', 'perDay', 'tokensPerDay', 'perMinute', 'parallel', 'usdPerMonth', 'expires', 'disabled', 'admin']);
+const ENTRY_FIELDS = new Set(['key', 'keyHash', 'label', 'allow', 'deny', 'permissions', 'perDay', 'tokensPerDay', 'perMinute', 'parallel', 'usdPerMonth', 'expires', 'disabled', 'admin', 'requireDataPolicy']);
 
 /** A key string out of an `auth.keys` entry, or null. */
 export function keyOf(entry) {
@@ -365,7 +367,7 @@ export function adminOf(entry) {
 
 /**
  * `auth.keys` as the gateway uses it:
- * `{ entries: [{ key, keyHash, hashed, label, fp, scope, perDay, tokensPerDay, perMinute, parallel, usdPerMonth, expires, disabled, admin }], issues }`.
+ * `{ entries: [{ key, keyHash, hashed, label, fp, scope, perDay, tokensPerDay, perMinute, parallel, usdPerMonth, expires, disabled, admin, requireDataPolicy }], issues }`.
  * An entry with no usable key is left out (and named in `issues`); one whose scope or limits cannot
  * be read stays in — it authenticates, so its client hears a 403 that says why, not a 401 — with
  * a scope that reaches nothing.
@@ -396,11 +398,13 @@ export function parseKeys(list) {
     let expires = null;
     let disabled = false;
     let admin = false;
+    let requireDataPolicy = null;
     try {
       if (item && typeof item === 'object' && item.key != null && item.keyHash != null) {
         const h = keyHashOf(item);
         if (!h || hashKey(key) !== h) throw new Error('"key" and "keyHash" do not match');
       }
+      requireDataPolicy = Object.hasOwn(item, 'requireDataPolicy') ? parseDataPolicyRequirement(item.requireDataPolicy) : null;
       scope = compileScope(item);
       perDay = perDayOf(item);
       tokensPerDay = tokensPerDayOf(item);
@@ -417,11 +421,10 @@ export function parseKeys(list) {
     if (scope && typeof scope === 'object') {
       Object.defineProperty(scope, '_fp', { value: fp, enumerable: false, configurable: true });
     }
-    entries.push({ key: key || null, keyHash: keyHash || null, hashed, label, fp, scope, perDay, tokensPerDay, perMinute, parallel, usdPerMonth, expires, disabled, admin });
+    entries.push({ key: key || null, keyHash: keyHash || null, hashed, label, fp, scope, perDay, tokensPerDay, perMinute, parallel, usdPerMonth, expires, disabled, admin, requireDataPolicy });
   }
   // The same key twice: the gateway would match the first entry, and a hand edit that adds an
-  // unscoped (or uncapped) copy above a scoped (or capped) one would quietly widen it. Two
-  // different scopes, caps, per-minute limits, expiries or disabled flags is an error.
+  // less restricted copy above a more restricted one would quietly widen it.
   const byKey = new Map();
   for (const e of entries) {
     const id = e.key ? hashKey(e.key) : e.keyHash;
@@ -438,7 +441,8 @@ export function parseKeys(list) {
     const expiries = new Set(same.map((e) => e.expires));
     const disableds = new Set(same.map((e) => e.disabled));
     const admins = new Set(same.map((e) => e.admin));
-    if (scopes.size < 2 && caps.size < 2 && tcaps.size < 2 && rpms.size < 2 && parallels.size < 2 && usdCaps.size < 2 && expiries.size < 2 && disableds.size < 2 && admins.size < 2) continue;
+    const policies = new Set(same.map((e) => JSON.stringify(e.requireDataPolicy)));
+    if (scopes.size < 2 && caps.size < 2 && tcaps.size < 2 && rpms.size < 2 && parallels.size < 2 && usdCaps.size < 2 && expiries.size < 2 && disableds.size < 2 && admins.size < 2 && policies.size < 2) continue;
     const what =
       scopes.size > 1
         ? 'different scopes'
@@ -456,7 +460,9 @@ export function parseKeys(list) {
                     ? 'different expiry dates'
                     : disableds.size > 1
                       ? 'different disabled states'
-                      : 'different admin flags';
+                      : admins.size > 1
+                        ? 'different admin flags'
+                        : 'different data policy requirements';
     for (const e of same) {
       e.scope = NOTHING(`listed ${same.length} times with ${what}`);
       e.usdPerMonth = null;

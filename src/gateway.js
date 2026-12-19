@@ -5,6 +5,7 @@ import { CliAdapter, adapterPaused, which } from './cli-adapter.js';
 import { HTTP_PROFILES, httpProfileFor, isLoopbackUrl } from './profiles.js';
 import { LlmError, routeError, truncate } from './util.js';
 import { aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, dataPolicyError, isLocalOnlyAlias, resolveSecret } from './config.js';
+import { dataPolicyAllows, dataPolicyRefusal } from './data-policy.js';
 import { headerSecrets, redactSecrets, registerSecrets } from './redact.js';
 import { ThoughtSignatures, limitsFrom } from './thought-signatures.js';
 import { RESERVED_MCP_REASON, adapterReach, aliasDecision, globCanStartWith, isReservedMcpName, requestDecision, scopeText, virtualDecision } from './keys.js';
@@ -766,6 +767,33 @@ export class Gateway {
     return out;
   }
 
+  filterDataPolicy(legs, dataPolicies) {
+    if (!legs.length || !dataPolicies?.length) return legs;
+    const eligible = legs.filter(({ adapter }) => dataPolicyAllows(this.cfg, adapter.id, dataPolicies));
+    if (!eligible.length) throw dataPolicyRefusal();
+    return eligible;
+  }
+
+  _policyVirtualChoice(vspec, gate, messages, promptText, hasTools) {
+    if (gate.congested) {
+      return {
+        label: vspec.tierLegs.congested ? 'congested' : 'medium',
+        reason: `congested (${gate.detail})`,
+      };
+    }
+    const rule = matchVirtualRule(vspec, { promptText, hasTools, hasMedia: messagesCarryMedia(messages) });
+    return { label: rule?.label || 'medium', reason: rule ? `rule:${rule.rule}` : 'data_policy (defaulted to medium)' };
+  }
+
+  /** Resolve a route without calling its virtual classifier. */
+  resolveLocalRoute(requested, { scope, dataPolicies = null, messages, hasTools }) {
+    if (!this.isVirtualModel(requested)) return this.resolve(requested, { scope, dataPolicies });
+    const vspec = this.getVirtualSpec(requested);
+    const gate = evaluateLoadGate(vspec.loadGate, this.loadProbe);
+    const { label } = this._policyVirtualChoice(vspec, gate, messages, extractClassifierPrompt(messages), hasTools);
+    return this.resolve(requested, { scope, dataPolicies, label: gate.congested ? 'medium' : label, congested: gate.congested });
+  }
+
   /** Why adapter `id` did not load, or undefined — an own entry only, so `constructor` is no adapter. */
   loadError(id) {
     return own(this.loadErrors, id) ? this.loadErrors[id] : undefined;
@@ -949,12 +977,12 @@ export class Gateway {
    *
    * @returns {Promise<{models: Array<object>, errors: Array<string>}>}
    */
-  async listModels({ refresh = false, scope = null } = {}) {
+  async listModels({ refresh = false, scope = null, dataPolicies = null } = {}) {
     const models = [];
     const errors = [];
     for (const [id, msg] of Object.entries(this.loadErrors)) if (this.adapterVisible(id, scope)) errors.push(`${id}: configured but did not load — ${msg}`);
     await Promise.all(
-      this.publicAdapters.filter((a) => a.kind !== 'decision' && this.adapterVisible(a.id, scope)).map(async (a) => {
+      this.publicAdapters.filter((a) => a.kind !== 'decision' && this.adapterVisible(a.id, scope) && dataPolicyAllows(this.cfg, a.id, dataPolicies)).map(async (a) => {
         if (refresh) a._modelCache = null;
         if (a.kind === 'cli' && a._isOpencode && !a._versionProbed) {
           a._versionProbed = true;
@@ -1071,7 +1099,7 @@ export class Gateway {
    * adapter; inside an alias such a leg is skipped — never run — and the alias is a 403 only
    * when no leg is left. The legs skipped that way ride on the result as `skipped`.
    */
-  resolve(requested, { exclude = null, scope = null, label = null, congested = null } = {}) {
+  resolve(requested, { exclude = null, scope = null, label = null, congested = null, dataPolicies = null } = {}) {
     if (!requested) throw new LlmError('missing "model"', { status: 400 });
     if (typeof requested !== 'string') throw new LlmError('"model" must be a string', { status: 400 });
     if (this.isVirtualModel(requested)) {
@@ -1086,7 +1114,7 @@ export class Gateway {
         adapters: this.adapters,
         cfgAdapters: this.cfg?.adapters,
       });
-      const out = [];
+      let out = [];
       const skipped = [];
       const disabledLegs = [];
       let excluded = 0;
@@ -1144,6 +1172,7 @@ export class Gateway {
         }
         throw firstError || new LlmError(`every candidate of "${requested}" has already refused this request`, { status: 502 });
       }
+      out = this.filterDataPolicy(out, dataPolicies);
       out.skipped = skipped;
       out.skippedLegs = disabledLegs;
       out.virtual = true;
@@ -1163,7 +1192,7 @@ export class Gateway {
       if (isLocalOnly) throw localOnlyNoLegError(requested, 'alias has no legs');
       throw new LlmError(`alias "${requested}" has no legs`, { status: 503 });
     }
-    const out = [];
+    let out = [];
     const skipped = [];
     const localOnlySkipped = [];
     let excluded = 0;
@@ -1258,6 +1287,7 @@ export class Gateway {
     }
     // Declared order wins in an alias: you wrote the chain, you know which leg should
     // be tried first. `priority` only orders the flat model listing.
+    out = this.filterDataPolicy(out, dataPolicies);
     out.skipped = skipped;
     if (isLocalOnly) {
       out.localOnly = true;
@@ -1269,7 +1299,7 @@ export class Gateway {
   /**
    * Perform the virtual model routing decision for a single request (`loadGate` -> `classifier` -> tier candidates).
    */
-  async routeVirtual(requested, { messages = [], prompt = '', session = null, exclude = null, scope = null, signal = null, hasTools = false } = {}) {
+  async routeVirtual(requested, { messages = [], prompt = '', session = null, exclude = null, scope = null, signal = null, hasTools = false, dataPolicies = null } = {}) {
     if (!this.isVirtualModel(requested)) {
       throw new LlmError(`unknown virtual model "${requested}"`, { status: 404 });
     }
@@ -1285,7 +1315,10 @@ export class Gateway {
     let baseReason = 'classified';
     let clf = null;
 
-    if (gate.congested) {
+    if (dataPolicies?.length) {
+      // A classifier call could spend money and send the prompt before an empty chain is known.
+      ({ label, reason: baseReason } = this._policyVirtualChoice(vspec, gate, messages, promptText, hasTools));
+    } else if (gate.congested) {
       label = vspec.tierLegs.congested ? 'congested' : 'medium';
       baseReason = `congested (${gate.detail})`;
     } else {
@@ -1337,6 +1370,7 @@ export class Gateway {
     const chain = this.resolve(requested, {
       exclude,
       scope,
+      dataPolicies,
       label: gate.congested ? 'medium' : label,
       congested: gate.congested,
     });
@@ -1556,6 +1590,7 @@ export class Gateway {
     includeReasoning = false,
     exclude = null,
     scope = null,
+    dataPolicies = null,
     caller = null,
     tools = null,
     effort = null,
@@ -1583,6 +1618,7 @@ export class Gateway {
         session: session ? sessionKey : null,
         exclude,
         scope,
+        dataPolicies,
         signal,
         hasTools: !!tools && tools.spec !== null,
       });
@@ -1613,7 +1649,7 @@ export class Gateway {
       onVirtual?.(snapshotVirtual(virtualState));
       yield { type: 'virtual', virtual: snapshotVirtual(virtualState) };
     } else {
-      chain = this.resolve(model, { exclude, scope });
+      chain = this.resolve(model, { exclude, scope, dataPolicies });
       ({ chain, skips: quotaSkips } = await this._quotaPass(model, chain, false));
     }
 

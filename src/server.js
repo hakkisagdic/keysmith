@@ -21,6 +21,7 @@ import { redactSecrets, registerSecrets } from './redact.js';
 import { pickChatRelayFields, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
 import { toolPath } from './tools/router.js';
 import { isLocalOnlyAlias } from './config.js';
+import { dataPolicyAllows, dataPolicyRefusal, readDataPolicy } from './data-policy.js';
 import { failureOf, legMetaOf, scopeError } from './gateway.js';
 import { handleDecision, handleDecisionModels } from './decision-route.js';
 import { authEnabled, describeScope, hashKey, isKeyExpired, parseKeys, scopeAllowsMcp, scopeWarnings, targetDecision } from './keys.js';
@@ -532,7 +533,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
         if (viewer.entry?.disabled) return send(res, 403, PAGE_HEADERS, loginPage({ action: route, failed: true }));
         if (isKeyExpired(viewer.entry?.expires, now())) return send(res, 401, PAGE_HEADERS, loginPage({ action: route, failed: true }));
         const scope = viewer.entry?.scope || null;
-        const { models } = await safeList(gateway, scope);
+        const { models } = await safeList(gateway, scope, viewer.entry?.requireDataPolicy);
         const uFilter = usageFilterFor(gateway, viewer.entry);
         const nowMs = now();
         // keyflip's provider panel and every source's numbers: the machine's whole picture, for an
@@ -676,7 +677,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
         ensureKeyUsable(who);
       }
       if (route === '/v1/models' || route === '/models') {
-        const { models, errors } = await gateway.listModels({ refresh: url.searchParams.has('refresh'), scope });
+        const { models, errors } = await gateway.listModels({ refresh: url.searchParams.has('refresh'), scope, dataPolicies: who.requireDataPolicy ? [who.requireDataPolicy] : null });
         return json(res, 200, { object: 'list', data: models, ...(errors.length ? { keysmith: { errors } } : {}) });
       }
       if ((route === '/v1/harnesses' || route === '/harnesses') && req.method === 'GET') {
@@ -692,7 +693,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
         if (!adapter || adapter.disabled || adapter.kind === 'decision' || !gateway.adapterVisible(hid, scope)) {
           throw new LlmError(`unknown harness "${hid}"`, { status: 404, type: 'not_found_error' });
         }
-        const { models } = await gateway.listModels({ refresh: url.searchParams.has('refresh'), scope });
+        const { models } = await gateway.listModels({ refresh: url.searchParams.has('refresh'), scope, dataPolicies: who.requireDataPolicy ? [who.requireDataPolicy] : null });
         const owned = models.filter((m) => m.owned_by === hid || m.id === hid || m.id.startsWith(`${hid}/`));
         return json(res, 200, { object: 'list', data: owned });
       }
@@ -826,13 +827,14 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
       const reserveBudget = who.fp && who.usdPerMonth != null
         ? (opts) => reserveKeySpend({ who, route, req, res, stamped, scope, holdSpend, ...opts })
         : null;
-      if (route === '/v1/chat/completions' && req.method === 'POST') return await handleChat(req, res, gateway, { usage: stamped, log, caller, holdMs, keepaliveMs, scope, holdSpend, reserveBudget, guard: secretGuardMode, responseCache, semanticCache, structuredOutput: structuredResolved, now });
-      if (route === '/v1/messages' && req.method === 'POST') return await handleAnthropic(req, res, gateway, { usage: stamped, log, caller, holdMs, keepaliveMs, scope, holdSpend, reserveBudget, guard: secretGuardMode });
-      if (route === '/v1/messages/count_tokens' && req.method === 'POST') return await handleCountTokens(req, res, gateway, { usage: stamped, scope, guard: secretGuardMode });
-      if (route === '/v1/responses' && req.method === 'POST') return await handleResponses(req, res, gateway, { usage: stamped, log, caller, holdMs, keepaliveMs, scope, responseStore, idempotencyStore, holdSpend, reserveBudget, guard: secretGuardMode, structuredOutput: structuredResolved });
-      if (route === '/v1/embeddings' && req.method === 'POST') return await handleEmbeddings(req, res, gateway, { usage: stamped, scope, holdSpend, reserveBudget, guard: secretGuardMode });
-      if ((route === '/v1/systemone' || route === '/v1/decisions') && req.method === 'POST') return await handleDecision(req, res, gateway, { usage: stamped, scope, route });
-      if (route === '/v1/keysmith/decision/models' && req.method === 'GET') return await handleDecisionModels(req, res, gateway, { scope, url });
+      const modelRequest = { usage: stamped, scope, keyPolicy: who.requireDataPolicy, guard: secretGuardMode };
+      if (route === '/v1/chat/completions' && req.method === 'POST') return await handleChat(req, res, gateway, { ...modelRequest, log, caller, holdMs, keepaliveMs, holdSpend, reserveBudget, responseCache, semanticCache, structuredOutput: structuredResolved, now });
+      if (route === '/v1/messages' && req.method === 'POST') return await handleAnthropic(req, res, gateway, { ...modelRequest, log, caller, holdMs, keepaliveMs, holdSpend, reserveBudget });
+      if (route === '/v1/messages/count_tokens' && req.method === 'POST') return await handleCountTokens(req, res, gateway, modelRequest);
+      if (route === '/v1/responses' && req.method === 'POST') return await handleResponses(req, res, gateway, { ...modelRequest, log, caller, holdMs, keepaliveMs, responseStore, idempotencyStore, holdSpend, reserveBudget, structuredOutput: structuredResolved });
+      if (route === '/v1/embeddings' && req.method === 'POST') return await handleEmbeddings(req, res, gateway, { ...modelRequest, holdSpend, reserveBudget });
+      if ((route === '/v1/systemone' || route === '/v1/decisions') && req.method === 'POST') return await handleDecision(req, res, gateway, { ...modelRequest, route });
+      if (route === '/v1/keysmith/decision/models' && req.method === 'GET') return await handleDecisionModels(req, res, gateway, { scope, keyPolicy: who.requireDataPolicy, url });
       return json(res, 404, errorBody(`no route for ${req.method}`, faceName === 'messages' ? 'not_found_error' : 'invalid_request_error', 404, null, faceName));
     } catch (thrown) {
       // A wait of hours (a daily cap, a source's local day or month limit) is answered so the
@@ -869,10 +871,11 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
         pendingErrBody = JSON.stringify(errorBody(message, e instanceof LlmError ? e.type : 'internal_error', status, errProvider, faceName, errCode));
       }
       if (meta && !meta.done) {
+        const policyDenied = e?.code === 'policy_unsatisfied';
         // A tool engine that failed still spent its runs: the error says what, and which engine.
         record(stamped, {
           model: meta.model,
-          status: e?.scopeDenied ? 'denied' : 'error',
+          status: e?.scopeDenied || policyDenied ? 'denied' : 'error',
           ms: Date.now() - meta.t0,
           stream: meta.stream,
           error: message,
@@ -882,6 +885,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
           ...(e?.leg || meta?.leg ? { _leg: e?.leg || meta.leg } : {}),
           ...(e?.upstreamId || meta?.upstreamId ? { upstreamId: e?.upstreamId || meta.upstreamId } : {}),
           ...errorMarks(e, meta),
+          ...(policyDenied ? { usage: { input: 0, output: 0 } } : {}),
         });
       } else if (meteredRequest && !meta && who?.fp && !e?._keyBudgetRefused) {
         usage?.noteUnloggedFailure?.(who.fp, now(), {
@@ -1398,9 +1402,9 @@ function cookieFrom(req, name) {
   return null;
 }
 
-async function safeList(gateway, scope = null) {
+async function safeList(gateway, scope = null, keyPolicy = null) {
   try {
-    return await gateway.listModels({ scope });
+    return await gateway.listModels({ scope, dataPolicies: keyPolicy ? [keyPolicy] : null });
   } catch {
     return { models: [] };
   }
@@ -1550,13 +1554,18 @@ function usageFromCachedCompletion(payload) {
   };
 }
 
-async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs = STREAM_HOLD_MS, keepaliveMs = KEEPALIVE_MS, scope = null, holdSpend = null, reserveBudget = null, guard = 'off', responseCache = null, semanticCache = null, structuredOutput = null, now = null }) {
-  const body = guardRequestBody(await readJson(req), { guard, req, res, route: '/v1/chat/completions', gateway, scope, usage });
+async function readModelBody(req, res, { route, gateway, guard, scope, usage, keyPolicy }) {
+  const { body, dataPolicies } = readDataPolicy(await readJson(req), keyPolicy);
+  return { body: guardRequestBody(body, { guard, req, res, route, gateway, scope, usage }), dataPolicies };
+}
+
+async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs = STREAM_HOLD_MS, keepaliveMs = KEEPALIVE_MS, scope = null, keyPolicy = null, holdSpend = null, reserveBudget = null, guard = 'off', responseCache = null, semanticCache = null, structuredOutput = null, now = null }) {
+  const { body, dataPolicies } = await readModelBody(req, res, { guard, route: '/v1/chat/completions', gateway, scope, usage, keyPolicy });
   const messages = openaiMessages(body);
   if (!messages.length) throw new LlmError('messages is empty', { status: 400 });
   const harnessId = extractHarnessId(req, body);
   const requested = resolveRequestedModel(gateway, body.model, { harnessId, backend: body.backend, scope });
-  const upstreamHarness = upstreamHarnessId(gateway, requested, harnessId, scope);
+  const upstreamHarness = dataPolicies.length ? null : upstreamHarnessId(gateway, requested, harnessId, scope);
   const stream = !!body.stream;
   const session = sessionFrom(req, body);
   const trace = extractW3cTrace(req, res);
@@ -1565,7 +1574,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
   const created = Math.floor(t0 / 1000);
   const meta = track(res, requested, stream, t0);
   // A scoped key's request is decided before anything runs — the tool relay included.
-  if (scope) meta.skipped = gateway.resolve(requested, { scope }).skipped;
+  if (scope && !dataPolicies.length) meta.skipped = gateway.resolve(requested, { scope }).skipped;
   // Keysmith's count-only ceiling, checked before the list is read: a body may be 32 MB, and a
   // read of its tools runs on the event loop every other client of this gateway shares.
   // Per-leg limits live in tools/router.js (engine legs check adapter.maxTools; verbatim relays have none).
@@ -1598,7 +1607,10 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
         }
       : null;
 
-  const chain = gateway.resolve(requested, { scope });
+  const chain = dataPolicies.length
+    ? gateway.resolveLocalRoute(requested, { scope, dataPolicies, messages, hasTools: !!tools })
+    : gateway.resolve(requested, { scope });
+  if (scope && dataPolicies.length) meta.skipped = chain.skipped;
   const publicId = session || null;
   const onVirtual = (v) => {
     meta.virtual = v;
@@ -1613,7 +1625,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
     // `x-keysmith-cache: use`. A hit returns before collect, so the upstream is not
     // called and holdSpend reserves nothing. meter() already counted the request.
     // A failed collect throws before anything is stored.
-    const cacheable = !!(responseCache && tools == null && !session && (body.temperature === 0 || wantsResponseCache(req)));
+    const cacheable = !!(responseCache && !dataPolicies.length && tools == null && !session && (body.temperature === 0 || wantsResponseCache(req)));
     const cacheModel = upstreamHarness ? `${requested}\0${upstreamHarness}` : requested;
     const cacheBody = cacheable && cacheModel !== body.model ? { ...body, model: cacheModel } : body;
     const cacheKey = cacheable ? keyFor({ callerHash: caller, body: cacheBody }) : null;
@@ -1666,7 +1678,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
       }
     }
     reserveBudget?.({ requested, chain, estArgs: { messages, maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens }, tools });
-    const { text, reasoning, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, leg, upstreamId, structured, failedLegs, virtual: vRoute, finishReason } = await gateway.collect({ model: requested, messages, session: publicId, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens, temperature: body.temperature, includeReasoning: !!body.include_reasoning, scope, tools, effort, harnessId: upstreamHarness, trace, holdSpend, ...(structuredSpec ? { structured: structuredSpec } : {}), onVirtual, onSkip: meta.onSkip });
+    const { text, reasoning, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, leg, upstreamId, structured, failedLegs, virtual: vRoute, finishReason } = await gateway.collect({ model: requested, messages, session: publicId, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens, temperature: body.temperature, includeReasoning: !!body.include_reasoning, scope, dataPolicies, tools, effort, harnessId: upstreamHarness, trace, holdSpend, ...(structuredSpec ? { structured: structuredSpec } : {}), onVirtual, onSkip: meta.onSkip });
     if (vRoute) onVirtual(vRoute);
     if (relayed) {
       // An HTTP leg's answer went out verbatim, with its own usage row.
@@ -1707,7 +1719,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
   }
 
   reserveBudget?.({ requested, chain, estArgs: { messages, maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens }, tools });
-  const events = await held(gateway.complete({ model: requested, messages, session: publicId, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens, temperature: body.temperature, includeReasoning: !!body.include_reasoning, scope, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
+  const events = await held(gateway.complete({ model: requested, messages, session: publicId, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens, temperature: body.temperature, includeReasoning: !!body.include_reasoning, scope, dataPolicies, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
   if (meta.virtual?.chosen && !res.headersSent) res.setHeader('x-keysmith-route', meta.virtual.chosen);
   if (res.headersSent) {
     // An HTTP leg is answering verbatim — its status, its headers, its bytes — and writes its
@@ -1798,8 +1810,8 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
   });
 }
 
-async function handleAnthropic(req, res, gateway, { usage, log, caller = '', holdMs = STREAM_HOLD_MS, keepaliveMs = KEEPALIVE_MS, scope = null, holdSpend = null, reserveBudget = null, guard = 'off' }) {
-  const body = guardRequestBody(await readJson(req), { guard, req, res, route: '/v1/messages', gateway, scope, usage });
+async function handleAnthropic(req, res, gateway, { usage, log, caller = '', holdMs = STREAM_HOLD_MS, keepaliveMs = KEEPALIVE_MS, scope = null, keyPolicy = null, holdSpend = null, reserveBudget = null, guard = 'off' }) {
+  const { body, dataPolicies } = await readModelBody(req, res, { guard, route: '/v1/messages', gateway, scope, usage, keyPolicy });
   const messages = anthropicMessages(body);
   if (!messages.length) throw new LlmError('messages is empty', { status: 400 });
   const t0 = Date.now();
@@ -1808,10 +1820,10 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
   const session = sessionFrom(req, body);
   const harnessId = extractHarnessId(req, body);
   const requested = resolveRequestedModel(gateway, body.model, { harnessId, backend: body.backend, scope });
-  const upstreamHarness = upstreamHarnessId(gateway, requested, harnessId, scope);
+  const upstreamHarness = dataPolicies.length ? null : upstreamHarnessId(gateway, requested, harnessId, scope);
   const trace = extractW3cTrace(req, res);
   const meta = track(res, requested, stream, t0, '/v1/messages');
-  if (scope) meta.skipped = gateway.resolve(requested, { scope }).skipped;
+  if (scope && !dataPolicies.length) meta.skipped = gateway.resolve(requested, { scope }).skipped;
   // Keysmith's count-only ceiling before reading tools; verbatim HTTP legs on the anthropic wire
   // have no per-leg cap, while engine legs check adapter.maxTools in tools/router.js.
   const offered = Array.isArray(body.tools) ? body.tools.length : 0;
@@ -1828,12 +1840,16 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
   const out = { mode: null, face: null };
   const spec = offered ? anthropicToolSpec(body) : null;
   const tools = offered ? { spec, messages: anthropicToolMessages(body), face: 'anthropic', state: out, caller, relay: (leg) => relayMessagesLeg(leg, { body, req, res, out, usage, log, t0, requested }) } : null;
+  const chain = dataPolicies.length
+    ? gateway.resolveLocalRoute(requested, { scope, dataPolicies, messages, hasTools: !!tools })
+    : null;
+  if (scope && chain) meta.skipped = chain.skipped;
   // A stream whose route has a leg that may relay opens lazily: until the answer has something,
   // the client has had SSE comments only, so the relay can still carry on in it.
   let relayable = false;
   if (tools) {
     try {
-      relayable = gateway.resolve(requested, { scope }).some((l) => toolPath(l.adapter, spec, 'anthropic') === 'passthrough');
+      relayable = (chain || gateway.resolve(requested, { scope })).some((l) => toolPath(l.adapter, spec, 'anthropic') === 'passthrough');
     } catch {}
   }
   const onVirtual = (v) => {
@@ -1841,9 +1857,9 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
     if (v?.skipped?.length) meta.skipped = v.skipped;
   };
   // The Messages API defaults to a single JSON reply; SSE only when asked.
-  reserveBudget?.({ requested, estArgs: { messages, maxTokens: body.max_tokens }, tools });
+  reserveBudget?.({ requested, chain, estArgs: { messages, maxTokens: body.max_tokens }, tools });
   if (!stream) {
-    const { text, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, leg, upstreamId, failedLegs, virtual: vRoute, finishReason } = await gateway.collect({ model: requested, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, scope, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
+    const { text, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, leg, upstreamId, failedLegs, virtual: vRoute, finishReason } = await gateway.collect({ model: requested, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, scope, dataPolicies, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
     if (vRoute) onVirtual(vRoute);
     if (relayed) {
       // An anthropic-wire leg's answer went out verbatim, with its own usage row.
@@ -1870,7 +1886,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
     });
     return;
   }
-  const events = await held(gateway.complete({ model: requested, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, scope, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
+  const events = await held(gateway.complete({ model: requested, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, scope, dataPolicies, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
   if (res.headersSent) {
     // An anthropic-wire leg is answering verbatim — its status, its headers, its bytes — and
     // writes its own usage row: what is left here is waiting for it to finish.
@@ -1946,8 +1962,8 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
   void log;
 }
 
-async function handleCountTokens(req, res, gateway, { usage, scope = null, guard = 'off' } = {}) {
-  const body = guardRequestBody(await readJson(req), { guard, req, res, route: '/v1/messages/count_tokens', gateway, scope, usage });
+async function handleCountTokens(req, res, gateway, { usage, scope = null, keyPolicy = null, guard = 'off' } = {}) {
+  const { body, dataPolicies } = await readModelBody(req, res, { guard, route: '/v1/messages/count_tokens', gateway, scope, usage, keyPolicy });
   if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.model !== 'string' || !body.model.trim()) {
     throw new LlmError('missing or invalid "model" (expected non-empty string)', { status: 400, type: 'invalid_request_error' });
   }
@@ -1956,7 +1972,9 @@ async function handleCountTokens(req, res, gateway, { usage, scope = null, guard
   }
   const harnessId = extractHarnessId(req, body);
   const requested = resolveRequestedModel(gateway, body.model, { harnessId, backend: body.backend, scope });
-  const legs = gateway.resolve(requested, { scope });
+  const legs = dataPolicies.length && gateway.isVirtualModel(requested)
+    ? gateway.resolveLocalRoute(requested, { scope, messages: anthropicMessages(body), hasTools: !!body.tools?.length })
+    : gateway.resolve(requested, { scope });
 
   const eligible = [];
   const skipped = [];
@@ -1979,7 +1997,8 @@ async function handleCountTokens(req, res, gateway, { usage, scope = null, guard
 
   const signal = abortSignal(req, res);
   let lastError = null;
-  for (const { adapter, model } of eligible) {
+  const chain = dataPolicies.length ? gateway.filterDataPolicy(eligible, dataPolicies) : eligible;
+  for (const { adapter, model } of chain) {
     try {
       const upstream = await adapter.rawCountTokens({ ...body, model }, { beta: req.headers['anthropic-beta'], signal });
       if (upstream.ok) {
@@ -2016,24 +2035,21 @@ async function handleCountTokens(req, res, gateway, { usage, scope = null, guard
   throw lastError || new LlmError(`no anthropic-wire leg of ${requested} answered count_tokens`, { status: 502, type: 'upstream_error' });
 }
 
-async function handleResponses(req, res, gateway, { usage, log, caller = '', holdMs = STREAM_HOLD_MS, keepaliveMs = KEEPALIVE_MS, scope = null, responseStore = null, idempotencyStore = null, holdSpend = null, reserveBudget = null, guard = 'off', structuredOutput = null }) {
-  const body = guardRequestBody(await readJson(req), { guard, req, res, route: '/v1/responses', gateway, scope, usage });
+async function handleResponses(req, res, gateway, { usage, log, caller = '', holdMs = STREAM_HOLD_MS, keepaliveMs = KEEPALIVE_MS, scope = null, keyPolicy = null, responseStore = null, idempotencyStore = null, holdSpend = null, reserveBudget = null, guard = 'off', structuredOutput = null }) {
+  const { body, dataPolicies } = await readModelBody(req, res, { guard, route: '/v1/responses', gateway, scope, usage, keyPolicy });
   const trace = extractW3cTrace(req, res);
 
   // UHP Idempotency-Key deduplication & conflict detection (409 on payload mismatch).
   const idemKey = extractIdempotencyKey(req, body);
-  const idemHash = idemKey ? hashResponsesPayload(body) : null;
-  if (idemKey && idempotencyStore) {
-    const existing = idempotencyStore.get(caller, idemKey);
-    if (existing) {
-      if (existing.hash !== idemHash) {
-        throw new LlmError('Idempotency-Key was already used with a different request payload', { status: 409, type: 'idempotency_conflict' });
-      }
-      if (!body.stream && existing.response) {
-        res.setHeader('Idempotency-Replayed', 'true');
-        return json(res, existing.status || 200, existing.response, existing.session);
-      }
-    }
+  const idemHash = idemKey ? hashResponsesPayload(body, dataPolicies) : null;
+  const existing = idemKey ? idempotencyStore?.get(caller, idemKey) : null;
+  if (existing && existing.hash !== idemHash) {
+    throw new LlmError('Idempotency-Key was already used with a different request payload', { status: 409, type: 'idempotency_conflict' });
+  }
+  const replay = !body.stream && existing?.response;
+  if (replay && !dataPolicies.length) {
+    res.setHeader('Idempotency-Replayed', 'true');
+    return json(res, existing.status || 200, existing.response, existing.session);
   }
 
   // Resolve stored response state when `previous_response_id` names a response that was stored
@@ -2067,15 +2083,23 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
   const session = sessionFrom(req, effectiveBody) || prev?.session || null;
   const harnessId = extractHarnessId(req, effectiveBody) || prev?.harnessId || null;
   const requestedModel = resolveRequestedModel(gateway, effectiveBody.model, { harnessId, backend: effectiveBody.backend, scope });
-  const upstreamHarness = upstreamHarnessId(gateway, requestedModel, harnessId, scope);
+  const upstreamHarness = dataPolicies.length ? null : upstreamHarnessId(gateway, requestedModel, harnessId, scope);
   effectiveBody = { ...effectiveBody, model: requestedModel };
 
   const meta = track(res, requestedModel, stream, t0, '/v1/responses');
-  if (scope) meta.skipped = gateway.resolve(requestedModel, { scope }).skipped;
+  if (scope && !dataPolicies.length) meta.skipped = gateway.resolve(requestedModel, { scope }).skipped;
   // Keysmith's count-only ceiling before reading tools; engine legs check adapter.maxTools in tools/router.js.
   const offered = responsesToolCount(effectiveBody);
   if (offered > MAX_TOOLS_HARD) {
     throw new LlmError(`this request offers ${offered} tools; keysmith accepts at most ${MAX_TOOLS_HARD} tools per request`, { status: 400, type: 'invalid_request_error' });
+  }
+  const chain = dataPolicies.length
+    ? gateway.resolveLocalRoute(requestedModel, { scope, dataPolicies, messages, hasTools: offered > 0 })
+    : null;
+  if (scope && chain) meta.skipped = chain.skipped;
+  if (replay) {
+    res.setHeader('Idempotency-Replayed', 'true');
+    return json(res, existing.status || 200, existing.response, existing.session);
   }
   // The Responses API's effort: reasoning.effort (reasoning_effort read too, as on the chat face).
   const effort = requestEffort(effectiveBody, 'openai');
@@ -2102,6 +2126,7 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
 
   reserveBudget?.({
     requested: requestedModel,
+    chain,
     estArgs: { messages, maxTokens: effectiveBody.max_tokens, maxOutputTokens: effectiveBody.max_output_tokens },
     tools: offered ? { spec: responsesToolSpec(effectiveBody), messages: responsesToolMessages(effectiveBody) } : null,
   });
@@ -2113,6 +2138,7 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
       holdMs,
       keepaliveMs,
       scope,
+      dataPolicies,
       id,
       created,
       stream,
@@ -2132,7 +2158,7 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
     if (v?.skipped?.length) meta.skipped = v.skipped;
   };
   if (!stream) {
-    const { text, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, leg, upstreamId, structured, failedLegs, virtual: vRoute, finishReason } = await gateway.collect({ model: requestedModel, messages, session, caller, signal: abortSignal(req, res), maxTokens: effectiveBody.max_tokens, maxOutputTokens: effectiveBody.max_output_tokens, scope, effort, harnessId: upstreamHarness, trace, holdSpend, ...(structuredSpec ? { structured: structuredSpec } : {}), onVirtual, onSkip: meta.onSkip });
+    const { text, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, leg, upstreamId, structured, failedLegs, virtual: vRoute, finishReason } = await gateway.collect({ model: requestedModel, messages, session, caller, signal: abortSignal(req, res), maxTokens: effectiveBody.max_tokens, maxOutputTokens: effectiveBody.max_output_tokens, scope, dataPolicies, effort, harnessId: upstreamHarness, trace, holdSpend, ...(structuredSpec ? { structured: structuredSpec } : {}), onVirtual, onSkip: meta.onSkip });
     if (vRoute) onVirtual(vRoute);
     if (toolCalls.length) throw noResponsesToolCalls();
     meta.done = true;
@@ -2155,7 +2181,7 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
     });
     return;
   }
-  const events = await held(gateway.complete({ model: requestedModel, messages, session, caller, signal: abortSignal(req, res), maxTokens: effectiveBody.max_tokens, maxOutputTokens: effectiveBody.max_output_tokens, scope, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
+  const events = await held(gateway.complete({ model: requestedModel, messages, session, caller, signal: abortSignal(req, res), maxTokens: effectiveBody.max_tokens, maxOutputTokens: effectiveBody.max_output_tokens, scope, dataPolicies, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
   startSse(res, 'text/event-stream');
   // The same writer as the tool faces: created_at on every response object, a sequence_number on
   // every event, the message item closed before response.completed, and a failure that is an
@@ -2227,8 +2253,8 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
  * text — streamed or not, with the usage row of the other faces (toolMode, toolCalls, fallback,
  * the bridge's session).
  */
-async function responsesWithTools(req, res, gateway, body, { usage, caller, holdMs, keepaliveMs, scope, id, created, stream, session, meta, t0, effort = null, harnessId = null, trace = null, onStore = null, holdSpend = null }) {
-  const upstreamHarness = upstreamHarnessId(gateway, body.model, harnessId, scope);
+async function responsesWithTools(req, res, gateway, body, { usage, caller, holdMs, keepaliveMs, scope, dataPolicies, id, created, stream, session, meta, t0, effort = null, harnessId = null, trace = null, onStore = null, holdSpend = null }) {
+  const upstreamHarness = dataPolicies.length ? null : upstreamHarnessId(gateway, body.model, harnessId, scope);
   const out = { mode: null };
   const tools = { spec: responsesToolSpec(body), messages: responsesToolMessages(body), face: 'responses', state: out, caller, relay: null };
   const messages = responsesMessages(body);
@@ -2238,7 +2264,7 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
     if (v?.skipped?.length) meta.skipped = v.skipped;
   };
   if (!stream) {
-    const { text, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, leg, upstreamId, failedLegs, virtual: vRoute, finishReason } = await gateway.collect({ model: body.model, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxOutputTokens: body.max_output_tokens, scope, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
+    const { text, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, leg, upstreamId, failedLegs, virtual: vRoute, finishReason } = await gateway.collect({ model: body.model, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxOutputTokens: body.max_output_tokens, scope, dataPolicies, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
     if (vRoute) onVirtual(vRoute);
     const calls = toolCalls.map((c) => faceCall(c, 'responses'));
     const payload = responsesBody({ id, model: body.model, created, text, usage: faceUsage(u, usageReason), toolCalls: calls, request, finishReason });
@@ -2261,7 +2287,7 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
     });
     return;
   }
-  const events = await held(gateway.complete({ model: body.model, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxOutputTokens: body.max_output_tokens, scope, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
+  const events = await held(gateway.complete({ model: body.model, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxOutputTokens: body.max_output_tokens, scope, dataPolicies, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
   startSse(res, 'text/event-stream', out.mode ? { 'x-keysmith-mode': out.mode } : {});
   const face = new ResponsesStream(res, { id, model: body.model, created, request, keepaliveMs });
   meta.face = face;
@@ -2327,8 +2353,8 @@ function noResponsesToolCalls() {
   return new LlmError('this answer is a tool call, and the request offered no tools', { status: 502 });
 }
 
-async function handleEmbeddings(req, res, gateway, { usage, scope = null, holdSpend = null, reserveBudget = null, guard = 'off' } = {}) {
-  const body = guardRequestBody(await readJson(req), { guard, req, res, route: '/v1/embeddings', gateway, scope, usage });
+async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPolicy = null, holdSpend = null, reserveBudget = null, guard = 'off' } = {}) {
+  const { body, dataPolicies } = await readModelBody(req, res, { guard, route: '/v1/embeddings', gateway, scope, usage, keyPolicy });
   const t0 = Date.now();
   const meta = track(res, body.model, false, t0, '/v1/embeddings');
   const slash = String(body.model || '').indexOf('/');
@@ -2344,6 +2370,7 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, holdSp
   }
   const adapter = gateway.adapters.get(adapterId);
   if (!adapter || adapter.kind !== 'http') throw new LlmError('embeddings need an HTTP adapter', { status: 400 });
+  if (!dataPolicyAllows(gateway.cfg, adapterId, dataPolicies)) throw dataPolicyRefusal();
   // One modelMap rewrite. Scope, spend and the usage row keep the name the client sent.
   const sent = adapter.upstreamModel(upstreamModel);
   adapter.assertModelAllowed(upstreamModel, sent);
@@ -2943,7 +2970,7 @@ function extractIdempotencyKey(req, body) {
   return null;
 }
 
-function hashResponsesPayload(body) {
+function hashResponsesPayload(body, dataPolicies) {
   const canonical = JSON.stringify({
     model: body?.model ?? null,
     backend: body?.backend ?? null,
@@ -2952,6 +2979,7 @@ function hashResponsesPayload(body) {
     tools: body?.tools ?? null,
     tool_choice: body?.tool_choice ?? null,
     previous_response_id: body?.previous_response_id ?? null,
+    dataPolicies,
     harness_id: body?.metadata?.harness_id ?? null,
     stream: !!body?.stream,
   });
@@ -3539,6 +3567,7 @@ function identify(req, entries, url, authOn, cfg = null) {
     fp: entry.fp,
     label: entry.label,
     scope: entry.scope,
+    requireDataPolicy: entry.requireDataPolicy,
     perDay: entry.perDay ?? null,
     tokensPerDay: entry.tokensPerDay ?? null,
     perMinute: entry.perMinute ?? null,

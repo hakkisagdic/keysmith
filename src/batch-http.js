@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { BatchError, cancel, fetchResults, loadJob, refresh, submit } from './batch.js';
 import { scopeAllowsBatch } from './keys.js';
+import { dataPolicyAllows, dataPolicyRefusal } from './data-policy.js';
 import { redactSecrets } from './redact.js';
 import { LlmError } from './util.js';
 
@@ -76,6 +77,7 @@ export function createBatchHandler({ cfg, gateway, usage, now, readJson, guard, 
     let newId;
     try {
       if (route === '/v1/batches' && req.method === 'POST') {
+        if (key.requireDataPolicy) throw dataPolicyRefusal('batch submission does not support requireDataPolicy');
         if (key.usdPerMonth == null) throw forbidden('batch submission requires a configured usdPerMonth budget');
         const body = await readJson(req, MAX_BODY).catch((error) => {
           if (error instanceof LlmError && error.status === 400) throw invalid('request body is not valid JSON');
@@ -112,6 +114,7 @@ export function createBatchHandler({ cfg, gateway, usage, now, readJson, guard, 
       busy.add(name);
       try {
         const adapter = adapterFor(job.adapter);
+        if (key.requireDataPolicy && !dataPolicyAllows(cfg, adapter.id, [key.requireDataPolicy])) throw dataPolicyRefusal();
         if (action === 'results') {
           const result = await fetchResults(cfg, job, { usage, adapter, maxBytes: MAX_RESULTS });
           return send(res, 200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' }, redactSecrets(result.text));
