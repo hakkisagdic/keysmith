@@ -259,7 +259,7 @@ test('K4: a run that times out takes its child with it', async (t) => {
     }, 3_000);
     const pid = await waitForChild(fake);
     expire();
-    await Promise.all([assert.rejects(pending, /timed out after 3000 ms$/), waitForExit(pid)]);
+    await Promise.all([assert.rejects(pending, /Kiro \/usage run timeout after 3 s/), waitForExit(pid)]);
   } finally {
     await cleanup(null, [fake]);
     fs.rmSync(dir, { recursive: true, force: true });
@@ -314,7 +314,7 @@ test('K6: a reading silent at startup can finish; a stalled reading takes its ch
     const { expire, pending } = startUsageWithHeldDeadline(t, silent, silentDir, { killAfterMs: 100 }, STALL_TIMEOUT_MS);
     const pid = await waitForChild(silent);
     expire();
-    await Promise.all([assert.rejects(pending, /no output after 30 s \(login prompt\?\)/), waitForExit(pid)]);
+    await Promise.all([assert.rejects(pending, /Kiro \/usage stall timeout after 30 s \(no first stdout;/), waitForExit(pid)]);
   } finally {
     await cleanup(null, [late, silent]);
     for (const dir of [lateDir, silentDir]) {
