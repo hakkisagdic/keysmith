@@ -57,7 +57,8 @@ function normaliseUsage(u, cacheExclusive = false) {
     total_tokens: pick(u.total, u.total_tokens),
   }, { cacheExclusive });
   // Keep the legacy parser event for consumers that read the total, without characterizing it as output.
-  return usage ?? (total != null ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total } : null);
+  // A total of 0 reports nothing (the row is estimated from its bytes, src/quota.js), so no event.
+  return usage ?? (total > 0 ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total } : null);
 }
 
 /**
@@ -832,9 +833,12 @@ function extractGeminiStatsUsage(stats) {
   for (const m of Object.values(models)) {
     const t = m?.tokens;
     if (!t || typeof t !== 'object') continue;
+    // Gemini CLI's `input` is `prompt - cached` (its uiTelemetry); `prompt` is the whole input, the
+    // cache included, as canonical `input` is. `prompt` and `candidates` first, as before FAB-5758;
+    // `input` / `output` only where an older stats object has nothing else.
     const report = normalizeReportedUsage({
-      input: t.prompt, input_tokens: t.input,
-      output: t.candidates, output_tokens: t.output,
+      prompt_tokens: t.prompt, input_tokens: t.input,
+      completion_tokens: t.candidates, output_tokens: t.output,
       cacheRead: t.cached, reasoning: t.thoughts,
     });
     if (report.usageReason) return null;

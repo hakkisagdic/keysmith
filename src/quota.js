@@ -139,9 +139,17 @@ export class DailyQuota {
 }
 
 function reportedTokens(usage, reason) {
-  return !reason && !usage?.reason && Number.isFinite(usage?.input) && Number.isFinite(usage?.output) && usage.input >= 0 && usage.output >= 0
-    ? usage.input + usage.output
-    : null;
+  if (reason || usage?.reason || !Number.isFinite(usage?.input) || !Number.isFinite(usage?.output) || usage.input < 0 || usage.output < 0) {
+    return null;
+  }
+  // A harness that reports only a total (Goose's `complete.total_tokens`) leaves input and output at 0
+  // and stores the total beside them (src/parsers.js): the total is what the run spent, and a total of
+  // 0 reports nothing. Only a stored `total` counts: a total kept as a hidden (non-enumerable) property
+  // is never written to the log, so the live count and the count seeded from the log agree.
+  if (usage.input === 0 && usage.output === 0 && Object.prototype.propertyIsEnumerable.call(usage, 'total')) {
+    return Number.isFinite(usage.total) && usage.total > 0 ? usage.total : null;
+  }
+  return usage.input + usage.output;
 }
 
 function reportedLegTokens(leg) {
@@ -150,8 +158,10 @@ function reportedLegTokens(leg) {
 
 /**
  * What one usage row spent, in tokens: `usage.input + usage.output` when the row reports both as
- * numbers; otherwise (usage null, absent or unknown) `max(1, ceil((bytesIn + bytesOut) / 4))`,
- * marked `estimated`. A cache hit costs 0. Bytes over-count tool-heavy JSON, the safe direction.
+ * numbers; the stored `usage.total` of a total-only report (input and output 0, a total beside them);
+ * otherwise (usage null, absent or unknown, a total-only report without a total above 0)
+ * `max(1, ceil((bytesIn + bytesOut) / 4))`, marked `estimated`. A cache hit costs 0. Bytes
+ * over-count tool-heavy JSON, the safe direction.
  */
 export function rowTokens(row) {
   if (!row || typeof row !== 'object') return { tokens: 0, estimated: false };
