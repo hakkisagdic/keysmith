@@ -1611,7 +1611,7 @@ export class Gateway {
     structured = null,
     onVirtual = null,
     onSkip = null,
-  }) {
+  }, { collecting = false } = {}) {
     const t0 = Date.now();
     const callerKey = caller || tools?.caller || (scope ? (scope._fp || JSON.stringify(scopeText(scope))) : '');
     const publicId = session || newSessionId();
@@ -1672,6 +1672,7 @@ export class Gateway {
       known,
       reportedSession: false,
       includeReasoning,
+      streamsReasoning: includeReasoning && !collecting,
       signal,
       scope,
       holdSpend: hold,
@@ -2079,8 +2080,8 @@ export class Gateway {
   }
 
   /**
-   * One leg's events on their way to a face. Throws when the leg fails before any text or call of
-   * its answer went out (`state.emitted` says whether one did). `sessions`: a tool leg resumes no
+   * One leg's events on their way to a face. `state.emitted` means this leg has committed the
+   * response and cannot fail over on a later error. `sessions`: a tool leg resumes no
    * CLI session and maps none.
    */
   async *_leg({ adapter, model: upstreamModel, target, tier }, events, run, state, { canResume = false, sessions = true, failed = null } = {}) {
@@ -2158,14 +2159,16 @@ export class Gateway {
           yield evt;
           continue;
         }
-        // A tool call handed to the client is an answer as much as text is: from here on this
-        // leg is the one answering, and a failure is reported, never retried on the next leg.
-        if (evt.type === 'delta' || evt.type === 'tool_call') state.emitted = true;
+        if (
+          evt.type === 'delta' || evt.type === 'tool_call' ||
+          (evt.type === 'reasoning' && run.streamsReasoning)
+        ) {
+          state.emitted = true;
+        }
         if (evt.type === 'error') {
           // Every streamed face writes this message to its client (an error chunk, an `error`
           // event, response.failed), so it is redacted here: an adapter that let a provider's
-          // quoted key through is not the last line of defence. collect() keeps what came
-          // before it — a non-streamed answer is the text or calls, as it always was.
+          // quoted key through is not the last line of defence.
           const message = redactSecrets(evt.message);
           if (state.emitted) {
             // The upstream started answering and then failed: it counts against the adapter.
@@ -2620,7 +2623,7 @@ export class Gateway {
       skippedLegs.push(x);
       opts.onSkip?.(x);
     };
-    for await (const evt of this.complete({ ...opts, onSkip })) {
+    for await (const evt of this.complete({ ...opts, onSkip }, { collecting: true })) {
       if (evt.type === 'relayed') relayed = true;
       else if (evt.type === 'leg') leg = evt.leg;
       else if (evt.type === 'virtual') virtual = evt.virtual;
@@ -2637,11 +2640,12 @@ export class Gateway {
       else if (evt.type === 'usage_unknown') usageReason ||= evt.reason || null;
       else if (evt.type === 'effort') effort = evt;
       else if (evt.type === 'session') sessionId = sessionId || evt.id;
-      else if (evt.type === 'error') err = evt.message;
+      else if (evt.type === 'error') err = evt;
       else if (evt.type === 'done') finishReason ??= evt.finishReason || null;
     }
-    if (err && !text && !toolCalls.length) {
-      const e = new LlmError(err, { status: 502, provider: leg?.adapter || null });
+    const cliFailure = leg?.kind === 'cli';
+    if (err?.message && (cliFailure || !(text || toolCalls.length))) {
+      const e = new LlmError(err.message, { status: cliFailure ? err.status || 502 : 502, provider: leg?.adapter || null });
       if (usage) e.usage = usage;
       if (leg) e.leg = leg;
       if (upstreamId) e.upstreamId = upstreamId;
