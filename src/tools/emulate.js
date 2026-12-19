@@ -294,12 +294,16 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
             cutAfterText = !!reply.trim();
             run.stop(`stopped at a call to ${cut}: unexpected tool outcome ${cutErrorType}`);
           } else if (adapter.stopAtToolCall && !cut && (reply.trim() || adapter.stopAtToolCall === 'always')) {
-            cut = toolName;
-            cutError = evt.error || null;
-            cutErrorType = evt.errorType || null;
-            cutAfterText = !!reply.trim();
-            endedAtToolCall = run.stop(reply.trim() ? `reply complete, stopped at a call to ${cut}` : `stopped at a call to ${cut} before any text`);
-            if (endedAtToolCall) yield { type: 'cut', reason: 'tool_call', tool: cut };
+            const afterText = !!reply.trim();
+            const stopped = run.stop(afterText ? `reply complete, stopped at a call to ${toolName}` : `stopped at a call to ${toolName} before any text`);
+            if (stopped !== false) {
+              endedAtToolCall = true;
+              cut = toolName;
+              cutError = evt.error || null;
+              cutErrorType = evt.errorType || null;
+              cutAfterText = afterText;
+              yield { type: 'cut', reason: 'tool_call', tool: cut };
+            }
           }
         } else if (evt.type === 'error') {
           if (!cut) errors.push(evt);
@@ -336,15 +340,14 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
         if (cutError) err.toolError = cutError;
         throw err;
       }
-      const hasReply = Boolean(reply.trim());
-      const parserFailure = !hasReply && errors.find((e) => e.code !== 'tool_denied');
+      const parserFailure = errors.find((e) => e.code !== 'tool_denied');
       if (parserFailure) throw new LlmError(parserFailure.message, { status: 502, provider: adapter.id });
       if (outcome.code !== 0 && !(endedAtToolCall && outcome.killed)) {
         throw new LlmError(`${adapter.id} exited ${outcome.code}: ${truncate(outcome.stderr || 'no output', 300)}`, {
           status: outcome.killed ? 504 : 502, provider: adapter.id, retriable: !!outcome.killed,
         });
       }
-      if (hasReply) {
+      if (reply.trim()) {
         const parsed = parseReply(reply, spec);
         if (parsed.ok) {
           yield* answer(parsed, spent.usage, adapter, runUsageReason);
