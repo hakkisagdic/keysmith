@@ -517,6 +517,7 @@ export class CliAdapter {
         const held = [];
         // A face may stop reading at `done`, but the CLI can still fail after printing a result.
         let pendingDone = null;
+        let sawParserError = false;
         let carriedSent = false;
         let cut = null; // the tool call the answer was ended at
         let endedAtToolCall = false;
@@ -571,6 +572,7 @@ export class CliAdapter {
           // that timeout: a 504 that names it, with the CLI's last error after it — never a 502
           // that reads as if the CLI had failed on its own.
           const timedOut = evt.type === 'error' ? run.timedOut?.() : null;
+          sawParserError ||= evt.type === 'error';
           if (timedOut) {
             evt = { ...evt, status: 504, message: `${this.id} was stopped by keysmith (${timedOut}); the last error it reported: ${truncate(evt.message || 'none', 300)}` };
           }
@@ -641,12 +643,14 @@ export class CliAdapter {
               retriable: outcome.abortError.retriable,
             });
           }
-          throw new LlmError(
-            `${this.id} exited ${outcome.code}${outcome.killed ? ' (killed)' : ''}: ${truncate(outcome.stderr || outcome.error || 'no output', 300)}`,
-            { status: outcome.killed ? 504 : 502, provider: this.id, retriable: !!outcome.killed },
-          );
+          if (!sawParserError) {
+            throw new LlmError(
+              `${this.id} exited ${outcome.code}${outcome.killed ? ' (killed)' : ''}: ${truncate(outcome.stderr || outcome.error || 'no output', 300)}`,
+              { status: outcome.killed ? 504 : 502, provider: this.id, retriable: !!outcome.killed },
+            );
+          }
         }
-        if (pendingDone) yield pendingDone;
+        if (pendingDone && !sawParserError) yield pendingDone;
         return;
       }
     } finally {
@@ -956,7 +960,7 @@ export class CliAdapter {
       if (!killed) timedOut = `timeout after ${timeoutMs}ms`;
       stop(`timeout after ${timeoutMs}ms`);
     }, timeoutMs);
-    const onAbort = () => stop('client disconnected');
+    const onAbort = () => stop('client disconnected', new LlmError(`adapter "${this.id}": client disconnected`, { status: 499, provider: this.id }));
     signal?.addEventListener('abort', onAbort, { once: true });
 
     const done = new Promise((resolve) => {
