@@ -308,6 +308,8 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
       const outcome = await run.done;
       spent.usage = addUsage(spent.usage, runUsage);
       if (signal?.aborted) throw new LlmError(`adapter "${adapter.id}": client disconnected`, { status: 499, provider: adapter.id });
+      const abortError = outcome.abortError;
+      if (abortError instanceof LlmError && (abortError.code === 'cli_sign_in_required' || !reply.trim())) throw abortError;
       if (outcome.killed && !cut) {
         throw new LlmError(`${adapter.id} was stopped before its reply was complete: ${truncate(outcome.stderr || 'killed', 300)}`, { status: 504, provider: adapter.id, retriable: true });
       }

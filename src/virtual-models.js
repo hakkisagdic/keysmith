@@ -1040,6 +1040,7 @@ export function buildVirtualCandidateList(vspec, { label = 'medium', congested =
 export function isFallthroughError(err) {
   if (!err) return false;
   if (err.code === 'foreign_tool') return false;
+  if (err.code === 'cli_sign_in_required') return true;
   // A capped source that cannot price this model: this leg is closed, the next one may answer.
   if (err.spendUnpriced) return true;
   const status = Number(err.status || err.statusCode || 0);

@@ -1817,8 +1817,8 @@ export class Gateway {
           throw failed?.length ? withFailedLegs(e, failed) : e;
         }
         const err = this._legFailed(leg, e, state, args.signal, chain.length > 1 ? 'trying next candidate' : 'giving up');
-        if (args.structured || err.usage) {
-          const failure = failureOf(err);
+        const failure = failureOf(err);
+        if (args.structured || err.usage || failure) {
           const entry = {
             target: leg.target || `${adapter.id}/${upstreamModel}`,
             status: err.status,
@@ -2385,7 +2385,7 @@ export class Gateway {
             ...(args.harnessId ? { harnessId: args.harnessId } : {}),
             ...(args.trace ? { trace: args.trace } : {}),
           });
-          yield* this._leg({ ...leg, model: planned.model }, withEffort(events, planned), run, st, { canResume, sessions: true });
+          yield* this._leg({ ...leg, model: planned.model }, withEffort(events, planned), run, st, { canResume, sessions: true, failed });
           return;
         } catch (e) {
           releaseSpend();
@@ -2402,13 +2402,13 @@ export class Gateway {
             throw e;
           }
           const err = this._legFailed(leg, e, st, args.signal, i + 1 < chain.length ? 'trying next candidate' : 'giving up');
-          if (err.usage) {
-            const failure = failureOf(err);
+          const failure = failureOf(err);
+          if (err.usage || failure) {
             const entry = {
               target: leg.target || `${leg.adapter.id}/${leg.model}`,
               status: err.status,
               ...(failure ? { failure } : {}),
-              usage: err.usage,
+              ...(err.usage ? { usage: err.usage } : {}),
             };
             Object.defineProperty(entry, 'error', { value: err, enumerable: false });
             failed.push(entry);
@@ -2858,7 +2858,7 @@ export function isTimeoutError(e) {
   return !!e && typeof e === 'object' && (e.code === 'ETIMEDOUT' || e.name === 'TimeoutError');
 }
 
-/** Why a tool engine failed, as a usage row says it: the bridge's reason code (`foreign_tool`, `ready_timeout`, …), or null. */
+/** Why a leg failed, as a usage row says it, or null when no reason was marked. */
 export function failureOf(e) {
   const r = e && typeof e === 'object' ? e.fallbackReason : null;
   return typeof r === 'string' && r ? r.slice(0, 40) : null;
