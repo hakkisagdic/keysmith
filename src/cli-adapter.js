@@ -515,11 +515,11 @@ export class CliAdapter {
         // session, usage and error must not reach the client if a second run replaces it.
         // The first text delta proves there is an answer, so the held events go out in order.
         const held = [];
-        // A face may stop reading at `done`. Hold it until post-loop checks if there is no
-        // answer yet, or if agy can still report a sign-in failure after text.
+        // A face may stop reading at `done`, but the CLI can still fail after printing a result.
         let pendingDone = null;
         let carriedSent = false;
         let cut = null; // the tool call the answer was ended at
+        let endedAtToolCall = false;
         let blocked = null; // a tool call before any text, stopped (`stopAtToolCall: 'always'`)
         let blockedError = null;
         let blockedErrorType = null;
@@ -547,8 +547,8 @@ export class CliAdapter {
               if (isUnexpected) {
                 run.stop(`stopped at a call to ${cut}: unexpected tool outcome ${blockedErrorType}`);
               } else {
-                run.stop(`answer complete, stopped at a call to ${cut}`);
-                yield { type: 'cut', reason: 'tool_call', tool: cut };
+                endedAtToolCall = run.stop(`answer complete, stopped at a call to ${cut}`);
+                if (endedAtToolCall) yield { type: 'cut', reason: 'tool_call', tool: cut };
               }
             } else if (this.stopAtToolCall === 'always' && !emitted && !cut) {
               // A CLI that kept its tools: a call is stopped wherever it comes. The harness
@@ -570,7 +570,7 @@ export class CliAdapter {
           // stopped the run (codex's held `Reconnecting... 1/5`, said at the stream's end) is
           // that timeout: a 504 that names it, with the CLI's last error after it — never a 502
           // that reads as if the CLI had failed on its own.
-          const timedOut = evt.type === 'error' && !emitted ? run.timedOut?.() : null;
+          const timedOut = evt.type === 'error' ? run.timedOut?.() : null;
           if (timedOut) {
             evt = { ...evt, status: 504, message: `${this.id} was stopped by keysmith (${timedOut}); the last error it reported: ${truncate(evt.message || 'none', 300)}` };
           }
@@ -583,8 +583,8 @@ export class CliAdapter {
             carriedSent = true;
           }
           const isText = evt.type === 'delta' && !!evt.text;
-          if (evt.type === 'done' && (!emitted || this._isAgy)) {
-            pendingDone = evt;
+          if (evt.type === 'done') {
+            pendingDone ??= evt;
             continue;
           }
           if (retryable && !emitted && !isText) {
@@ -632,7 +632,7 @@ export class CliAdapter {
           if (blockedError) err.toolError = blockedError;
           throw err;
         }
-        if (outcome.code !== 0 && !emitted) {
+        if (outcome.code !== 0 && !(endedAtToolCall && outcome.killed)) {
           if (outcome.abortError instanceof LlmError) throw outcome.abortError;
           if (outcome.abortError) {
             throw new LlmError(outcome.abortError.message, {
@@ -875,10 +875,11 @@ export class CliAdapter {
     let killed = null;
     let abortError = null;
     const stop = (why, err = null, options) => {
-      if (killed) return;
+      if (killed) return false;
       killed = why;
       if (err) abortError = err;
       stopGroup(child, options);
+      return true;
     };
     let startupBytes = AGY_STARTUP_BYTES;
     let sawSignInPrompt = false;
