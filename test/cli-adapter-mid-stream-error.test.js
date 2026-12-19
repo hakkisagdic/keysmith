@@ -149,6 +149,24 @@ test('a CLI parser error does not emit a successful finish even on exit zero', a
   ]);
 });
 
+test('a CLI that traps SIGTERM and exits zero still fails after a timeout', async () => {
+  const adapter = scriptedCli([], `
+    process.on('SIGTERM', () => {
+      console.error('caught SIGTERM; exiting zero');
+      process.exit(0);
+    });
+    console.log(JSON.stringify(${JSON.stringify(textDelta(partial))}));
+    ${hang}
+  `);
+  const expire = controlTimeout(adapter);
+  const stream = adapter.complete({ model: 'm', messages });
+  assert.deepEqual((await stream.next()).value, { type: 'delta', text: partial });
+  expire();
+  await assert.rejects(async () => {
+    for await (const evt of stream) void evt;
+  }, { status: 504, retriable: true, message: /caught SIGTERM; exiting zero[\s\S]*timeout after 5000ms/ });
+});
+
 test('a client disconnect after CLI text is not a retriable timeout', async () => {
   const adapter = scriptedCli([textDelta(partial)], hang);
   const client = new AbortController();

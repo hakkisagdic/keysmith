@@ -264,6 +264,7 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
       let cutError = null;
       let cutErrorType = null;
       let cutAfterText = false;
+      let endedAtToolCall = false;
       const errors = [];
       for await (const evt of run.events) {
         if (evt.type === 'delta') {
@@ -296,6 +297,7 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
             const afterText = !!reply.trim();
             const stopped = run.stop(afterText ? `reply complete, stopped at a call to ${toolName}` : `stopped at a call to ${toolName} before any text`);
             if (stopped !== false) {
+              endedAtToolCall = true;
               cut = toolName;
               cutError = evt.error || null;
               cutErrorType = evt.errorType || null;
@@ -338,9 +340,13 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
         if (cutError) err.toolError = cutError;
         throw err;
       }
-      const failure = errors.find((e) => e.code !== 'tool_denied');
-      if (failure) throw new LlmError(failure.message, { status: 502, provider: adapter.id });
-      if (outcome.code !== 0 && !cut) throw new LlmError(`${adapter.id} exited ${outcome.code}: ${truncate(outcome.stderr || 'no output', 300)}`, { status: 502, provider: adapter.id });
+      const parserFailure = errors.find((e) => e.code !== 'tool_denied');
+      if (parserFailure) throw new LlmError(parserFailure.message, { status: 502, provider: adapter.id });
+      if (outcome.code !== 0 && !(endedAtToolCall && outcome.killed)) {
+        throw new LlmError(`${adapter.id} exited ${outcome.code}: ${truncate(outcome.stderr || 'no output', 300)}`, {
+          status: outcome.killed ? 504 : 502, provider: adapter.id, retriable: !!outcome.killed,
+        });
+      }
       if (reply.trim()) {
         const parsed = parseReply(reply, spec);
         if (parsed.ok) {
