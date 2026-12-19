@@ -82,7 +82,7 @@ function histBucketIndex(ms) {
 }
 
 function addKnownCosts(bucket, row, count) {
-  const costs = row.cost?.basis === 'metered' ? [row.cost] : (row.failedLegs || []).map((leg) => leg?.cost);
+  const costs = row.cost?.basis === 'metered' || !Array.isArray(row.failedLegs) ? [row.cost] : row.failedLegs.map((leg) => leg?.cost);
   for (const cost of costs) {
     if (cost?.basis === 'metered' && typeof cost.usd === 'number') {
       bucket.meteredUsd = roundUsd(bucket.meteredUsd + cost.usd * count);

@@ -29,9 +29,9 @@ async function fixture(t) {
     let raw = '';
     for await (const chunk of req) raw += chunk;
     const { stream } = JSON.parse(raw);
-    if (source === 'unknown' || source === 'paid') {
-      res.writeHead(502, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(source === 'paid' ? { ...ERROR, usage: { cost: 0.02 } } : ERROR));
+    if (source === 'unknown' || source === 'paid' || source === 'backoff') {
+      res.writeHead(source === 'backoff' ? 429 : 502, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(source === 'unknown' ? ERROR : { ...ERROR, usage: { cost: 0.02, keysmith_usage: 'unknown' } }));
       return;
     }
     const reply = { ...ANSWER, ...(source === 'answer' ? { usage: ANSWER_TOKENS } : {}) };
@@ -44,7 +44,7 @@ async function fixture(t) {
     const events = source === 'daily' ? [{ usage: DAILY_TOKENS }, ERROR] : [reply];
     res.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n');
   }));
-  const sources = ['daily', 'unknown', 'paid', 'answer', 'unmetered-answer'];
+  const sources = ['daily', 'unknown', 'paid', 'backoff', 'answer', 'unmetered-answer'];
   const catalogue = path.join(dir, 'catalogue.json');
   fs.writeFileSync(catalogue, JSON.stringify({
     version: 1,
@@ -63,6 +63,7 @@ async function fixture(t) {
       mixed: ['unknown/m', 'daily/m', 'answer/m'],
       dailyroute: ['daily/m', 'unmetered-answer/m'],
       paidroute: ['paid/m', 'answer/m'],
+      failedroute: ['backoff/m', 'daily/m'],
     },
     limits: { spend: { paid: 0.02, answer: 0.01 } },
   };
@@ -102,6 +103,15 @@ test('a fallback row and its source groups distinguish failed, unknown and answe
     assert.equal(report.requests, 1);
     assert.deepEqual(bySource, { unknown: [1, 1, null, null, null], daily: [1, 1, 20, 5, 0], answer: [1, 0, 6, 2, 0.003] });
   }
+});
+
+test('an earlier backoff stays on the wire while the error row names the last source', async (t) => {
+  const { chat, hits, usage } = await fixture(t);
+  assert.equal((await chat('failedroute')).status, 429);
+  assert.deepEqual(hits, ['backoff', 'daily']);
+  const [row] = usage.readAll();
+  assert.deepEqual([row.adapter, row.status, row.ownUsage.input, row.ownUsage.output], ['daily', 'error', 20, 5]);
+  assert.deepEqual(row.failedLegs.map((leg) => [leg.adapter, leg.status, leg.cost.usd]), [['backoff', 429, 0.02]]);
 });
 
 test('the daily limiter and restart seed count the failed source and the unknown answer separately', async (t) => {

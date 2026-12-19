@@ -1706,13 +1706,12 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
     const cacheHeader = cacheKey && cacheGeneration === responseCache.generation && calls.length === 0 && !cutAt && !cut && responseCache.set(cacheKey, payload, semanticMeta) ? 'miss' : null;
     meta.done = true;
     json(res, 200, payload, sid, cacheHeader ? { 'x-keysmith-cache': cacheHeader } : null);
-    const rowFailed = mergeFailedLegs(out.failed, failedLegs);
     const soState = structured ? (structured.healed ? 'healed' : 'valid') : null;
     record(usage, {
       model: requested,
       status: 'ok',
       ms: Date.now() - t0,
-      ...usageMarks(rowFailed, u, usageReason),
+      ...usageMarks(failedLegs, u, usageReason),
       stream: false,
       client: req.headers['user-agent'],
       ...(leg ? { _leg: leg } : {}),
@@ -1804,7 +1803,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
     model: requested,
     status: errMessage ? 'error' : 'ok',
     ms: Date.now() - t0,
-    ...usageMarks(mergeFailedLegs(out.failed, failedLegs), u, uReason),
+    ...usageMarks(failedLegs, u, uReason),
     stream: true,
     error: errMessage,
     client: req.headers['user-agent'],
@@ -1880,7 +1879,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
       model: requested,
       status: 'ok',
       ms: Date.now() - t0,
-      ...usageMarks(mergeFailedLegs(out.failed, failedLegs), u, usageReason),
+      ...usageMarks(failedLegs, u, usageReason),
       stream: false,
       client: req.headers['user-agent'] || 'anthropic',
       via: '/v1/messages',
@@ -1954,7 +1953,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
     model: requested,
     status: errMessage ? 'error' : 'ok',
     ms: Date.now() - t0,
-    ...usageMarks(mergeFailedLegs(out.failed, failedLegs), u, uReason),
+    ...usageMarks(failedLegs, u, uReason),
     stream: true,
     error: errMessage,
     client: req.headers['user-agent'] || 'anthropic',
@@ -2281,7 +2280,7 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
       model: body.model,
       status: 'ok',
       ms: Date.now() - t0,
-      ...usageMarks(mergeFailedLegs(out.failed, failedLegs), u, usageReason),
+      ...usageMarks(failedLegs, u, usageReason),
       stream: false,
       client: req.headers['user-agent'],
       via: '/v1/responses',
@@ -2337,7 +2336,7 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
     model: body.model,
     status: errMessage ? 'error' : 'ok',
     ms: Date.now() - t0,
-    ...usageMarks(mergeFailedLegs(out.failed, failedLegs), u, uReason),
+    ...usageMarks(failedLegs, u, uReason),
     stream: true,
     error: errMessage,
     client: req.headers['user-agent'],
@@ -2680,7 +2679,7 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
   const upstream = await adapter.rawMessages({ ...body, model }, { beta: req.headers['anthropic-beta'], signal: gone });
   if (!upstream.ok) {
     const t = await upstream.text().catch(() => '');
-    throw upstreamError(adapter.id, upstream, t, { keepStatus: true });
+    throw upstreamError(adapter.id, upstream, t, { keepStatus: true, reportsCost: adapter.reportsCost });
   }
   const sse = /text\/event-stream/i.test(upstream.headers.get('content-type') || '');
   if (res.headersSent) {
@@ -2699,7 +2698,7 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
   let rawText = '';
   let answered = false;
   const row = (status, extra = {}) => {
-    const u = extractRelayedUsage(rawText);
+    const u = extractRelayedUsage(rawText, adapter.reportsCost);
     const effectiveU = u?.unknown ? null : u;
     record(usage, {
       model: requested,
@@ -3082,18 +3081,12 @@ function extractW3cTrace(req, res) {
 
 /* ---------------------------------------------------------------------- plumbing */
 
-function mergeFailedLegs(a, b) {
-  if (!a?.length) return b?.length ? b : null;
-  if (!b?.length) return a;
-  return [...a, ...b];
-}
-
 function failedMarks(failed, usage) {
   if (!failed?.length) return usage === undefined ? {} : { usage, _ownUsage: usage };
   return {
     usage: failed.reduce((u, f) => addUsage(u, f.usage), usage ?? null) ?? usage,
     _ownUsage: usage ?? null,
-    failedLegs: failed.map((f) => ({ ...f })),
+    failedLegs: failed,
   };
 }
 
@@ -3183,12 +3176,14 @@ function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
   const ownUsage = _ownUsage !== undefined ? _ownUsage : rest.usage;
   const costBasis = leg?.costBasis || null;
   const failedLegs = rest.failedLegs?.map((failure) => stampFailedLeg(failure, cfg?.pricing, isLocalOnly));
-  const ownCost = isLocalOnly
-    ? { usd: 0, basis: 'local' }
-    : (rest.cost || costForUsage(ownUsage, { adapter, model: rest.model, upstreamModel, kind, costBasis, pricing: cfg?.pricing }, rest.usageReason));
-  const cost = failedLegs?.length && !isLocalOnly
-    ? addFailedCosts(ownCost, failedLegs)
+  const costSource = { adapter, model: rest.model, upstreamModel, kind, costBasis, pricing: cfg?.pricing };
+  const ownCost = isLocalOnly ? { usd: 0, basis: 'local' } : (rest.cost || costForUsage(ownUsage, costSource, rest.usageReason));
+  const legacyOwnCost = !isLocalOnly && ownUsage === null && rest.usage !== null && !rest.usageReason && !(rest.status === 'ok' && 'usage' in rest) && !rest.cost
+    ? costForUsage(undefined, costSource)
     : ownCost;
+  const cost = failedLegs?.length && !isLocalOnly
+    ? addFailedCosts(legacyOwnCost, failedLegs)
+    : legacyOwnCost;
 
   const virtualFields = v
     ? {

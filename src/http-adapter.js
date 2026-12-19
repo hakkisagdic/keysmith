@@ -1805,20 +1805,24 @@ export function upstreamError(id, res, text, { keepStatus = false, catalogue = n
   if (upstreamId) err.upstreamId = upstreamId;
   try {
     const { usage } = JSON.parse(text) || {};
-    if (usage && usage.keysmith_usage !== 'unknown') {
-      const input = usage.prompt_tokens ?? usage.input_tokens;
-      const output = usage.completion_tokens ?? usage.output_tokens;
-      const hasTokens = Number.isFinite(input) && input >= 0 || Number.isFinite(output) && output >= 0;
-      const costUsd = reportsCost && usage.cost != null ? Number(usage.cost) : NaN;
+    if (usage && typeof usage === 'object') {
+      const count = (n) => Number.isFinite(n) && n >= 0 ? n : null;
+      const input = count(usage.prompt_tokens ?? usage.input_tokens);
+      const output = count(usage.completion_tokens ?? usage.output_tokens);
+      const cacheRead = count(usage.prompt_tokens_details?.cached_tokens ?? usage.cache_read_input_tokens);
+      const cacheWrite = count(usage.prompt_tokens_details?.cache_creation_tokens ?? usage.cache_creation_input_tokens);
+      const hasTokens = usage.keysmith_usage !== 'unknown' && [input, output, cacheRead, cacheWrite].some((n) => n !== null);
+      const cost = usage.cost;
+      const costUsd = reportsCost && (typeof cost === 'number' || (typeof cost === 'string' && cost.trim())) ? Number(cost) : NaN;
       const hasCost = Number.isFinite(costUsd) && costUsd >= 0;
       if (hasTokens || hasCost) {
-        const cacheRead = usage.prompt_tokens_details?.cached_tokens ?? usage.cache_read_input_tokens ?? 0;
-        const cacheWrite = usage.prompt_tokens_details?.cache_creation_tokens ?? usage.cache_creation_input_tokens ?? 0;
+        const cacheWrite1h = count(usage.cache_creation?.ephemeral_1h_input_tokens);
         err.usage = {
-          input: hasTokens ? (input || 0) + (usage.prompt_tokens == null ? cacheRead + cacheWrite : 0) : null,
-          output: hasTokens ? output || 0 : null,
-          cacheRead,
-          cacheWrite,
+          input: hasTokens ? (input ?? 0) + (usage.prompt_tokens == null ? (cacheRead ?? 0) + (cacheWrite ?? 0) : 0) : null,
+          output: hasTokens ? output ?? 0 : null,
+          cacheRead: hasTokens ? cacheRead ?? 0 : 0,
+          cacheWrite: hasTokens ? cacheWrite ?? 0 : 0,
+          ...(hasTokens && cacheWrite1h > 0 ? { cacheWrite1h } : {}),
           ...(hasCost ? { costUsd } : {}),
         };
       }

@@ -1681,6 +1681,7 @@ export class Gateway {
       // An alias or virtual model walks a chain; a directly named source is served alone as today.
       chainRoute: isVirtual || own(this.cfg?.aliases, model),
       requestedModel: model,
+      failed: [],
       // The legs passed by without being asked (`{ target, reason, detail }`: one that cannot
       // carry the request's tools, one the credit guard holds back), for the usage row.
       skips: [],
@@ -1710,7 +1711,7 @@ export class Gateway {
         onVirtual?.(snap);
         if (err && typeof err === 'object') err.virtualRoute = snap;
       }
-      throw err;
+      throw withFailedLegs(err, run.failed);
     } finally {
       for (const fn of localHeld.splice(0)) {
         try { fn(); } catch {}
@@ -1752,7 +1753,7 @@ export class Gateway {
   async *_failover(chain, args, run, carried) {
     let lastError = carried;
     let heldBack = null; // a leg the credit guard passed by: the answer only when no other leg had one
-    const failed = [];
+    const { failed } = run;
     for (const leg of chain) {
       const { adapter, model: upstreamModel } = leg;
       // The account of this leg's group was refused during this walk (or an earlier one): an
@@ -1813,23 +1814,23 @@ export class Gateway {
         releaseSpend();
         if (e?.scopeDenied) {
           this.breakers.release(adapter.id);
-          if (chain.length === 1) throw failed?.length ? withFailedLegs(e, failed) : e;
+          if (chain.length === 1) throw e;
           lastError = lastError || e;
           continue;
         }
         if (e?.clientError) {
           this.breakers.release(adapter.id);
           e.leg = e.leg || legMetaOf(adapter, upstreamModel);
-          throw withFailedLegs(e, failed);
+          throw e;
         }
-        const err = this._legFailed(attempted || leg, e, state, args.signal, chain.length > 1 ? 'trying next candidate' : 'giving up', failed);
+        const err = this._legFailed(attempted || leg, e, state, args.signal, chain.length > 1 ? 'trying next candidate' : 'giving up');
         if (attempted && !err.localLimit) failed.push(failedLeg(attempted, err));
         if (run.virtualState) {
           recordVirtualFallback(run.virtualState, leg, err);
           run.onVirtual?.(snapshotVirtual(run.virtualState));
           // A closed account group falls through like a local limit: the walk continues to other
           // groups instead of ending on the provider's 403.
-          if (!isFallthroughError(err) && !(run.chainRoute && err.accountClosedGroup)) throw failed?.length ? withFailedLegs(err, failed) : err;
+          if (!isFallthroughError(err) && !(run.chainRoute && err.accountClosedGroup)) throw err;
         }
         if (chain.length === 1) {
           const finalErr = run.chainRoute && err.accountClosedGroup
@@ -1839,10 +1840,9 @@ export class Gateway {
             throw withLocalOnlyCause(
               localOnlyNoLegError(run.requestedModel, finalErr?.message || 'local leg failed', { cause: finalErr }),
               finalErr,
-              failed,
             );
           }
-          throw failed?.length ? withFailedLegs(finalErr, failed) : finalErr;
+          throw finalErr;
         }
         lastError = run.chainRoute && err.accountClosedGroup ? routeError(lastError, accountClosedError(adapter.id)) : routeError(lastError, err);
       }
@@ -1858,10 +1858,9 @@ export class Gateway {
       throw withLocalOnlyCause(
         localOnlyNoLegError(run.requestedModel, finalErr?.message || 'all local legs failed', { cause: finalErr }),
         finalErr,
-        failed,
       );
     }
-    throw failed?.length ? withFailedLegs(finalErr, failed) : finalErr;
+    throw finalErr;
   }
 
   /**
@@ -2090,7 +2089,7 @@ export class Gateway {
     let effort = null;
     let committed = false;
     const pendingUsage = [];
-    let pendingFailed = failed?.length ? failed.map((f) => ({ ...f })) : null;
+    let pendingFailed = failed?.length ? failed.map(copyFailedLeg) : null;
     if (run.virtualState) {
       run.virtualState.chosen = target || `${adapter.id}/${upstreamModel}`;
       run.virtualState.chosenAdapter = adapter.id;
@@ -2240,7 +2239,7 @@ export class Gateway {
   }
 
   /** A leg's failure as the LlmError the route keeps, logged; rethrown when it must end the route. */
-  _legFailed({ adapter, model: upstreamModel }, e, state, signal, next, failed) {
+  _legFailed({ adapter, model: upstreamModel }, e, state, signal, next) {
     // Wrapped, a failure keeps what a tool engine marked it with: which engine, and what it spent.
     // The status of an untyped failure: its own when it carries one, 504 only for a failure that
     // is typed as a timeout (`ETIMEDOUT`, a `TimeoutError`), 502 for any other upstream error.
@@ -2260,10 +2259,10 @@ export class Gateway {
     if (e?.upstreamId && !err.upstreamId) err.upstreamId = e.upstreamId;
     this._noteAccountRefusal(adapter, err);
     this._breakerNote(adapter, err, signal, state);
-    if (signal?.aborted) throw withFailedLegs(err, failed);
+    if (signal?.aborted) throw err;
     if (state.emitted) {
       this.log(`${adapter.id}/${truncate(upstreamModel, 60)} failed after it had started answering, so no other leg is tried: ${truncate(e.message, 160)}`);
-      throw withFailedLegs(err, failed);
+      throw err;
     }
     this.log(`${adapter.id}/${truncate(upstreamModel, 60)} failed, ${next}: ${truncate(e.message, 160)}`);
     return err;
@@ -2287,13 +2286,9 @@ export class Gateway {
    * route carries the same (`failedLegs`, with their spend added to its `usage` and `retries`).
    */
   async *_toolRoute(requested, chain, args, run, tools) {
-    const failed = [];
+    const { failed } = run;
     if (tools.state) tools.state.failed = failed;
-    try {
-      yield* this._toolWalk(requested, chain, args, run, tools, failed);
-    } catch (e) {
-      throw withFailedLegs(e, failed);
-    }
+    yield* this._toolWalk(requested, chain, args, run, tools, failed);
   }
 
   async *_toolWalk(requested, chain, args, run, tools, failed) {
@@ -2386,7 +2381,7 @@ export class Gateway {
             ...(args.harnessId ? { harnessId: args.harnessId } : {}),
             ...(args.trace ? { trace: args.trace } : {}),
           });
-          yield* this._leg(attempted, withEffort(events, planned), run, st, { canResume, sessions: true });
+          yield* this._leg(attempted, withEffort(events, planned), run, st, { canResume, sessions: true, failed });
           return;
         } catch (e) {
           releaseSpend();
@@ -2504,7 +2499,7 @@ export class Gateway {
           harnessId: args.harnessId,
           trace: args.trace,
         });
-        yield* this._leg(engineLeg, withEffort(events, planned), run, st, { sessions: false });
+        yield* this._leg(engineLeg, withEffort(events, planned), run, st, { sessions: false, failed });
         return;
       } catch (e) {
         releaseSpend();
@@ -2869,16 +2864,22 @@ function failedLeg(leg, err) {
   const failure = failureOf(err);
   const entry = {
     target: leg.target || `${leg.adapter.id}/${leg.model}`,
-    leg: err.leg || legMetaOf(leg.adapter, leg.model),
-    toolMode: err.toolMode,
+    ...(err.toolMode ? { toolMode: err.toolMode } : {}),
     status: err.status,
     ...(failure ? { failure } : {}),
     ...(err.fallback ? { fallback: err.fallback } : {}),
     ...(err.retries ? { retries: err.retries } : {}),
     ...(err.usage ? { usage: err.usage } : {}),
   };
-  Object.defineProperty(entry, 'error', { value: err, enumerable: false });
+  Object.defineProperties(entry, {
+    leg: { value: err.leg || legMetaOf(leg.adapter, leg.model) },
+    error: { value: err },
+  });
   return entry;
+}
+
+function copyFailedLeg(entry) {
+  return Object.defineProperty({ ...entry }, 'leg', { value: entry.leg });
 }
 
 /**
@@ -2886,15 +2887,22 @@ function failedLeg(leg, err) {
  * named in `failedLegs`, their usage added to its `usage` and their retries to its `retries`.
  * Each run was spent, and a 502 row with no usage would say it was not.
  */
-function withFailedLegs(e, failed = []) {
+function withFailedLegs(e, failed) {
   if (!e || typeof e !== 'object') return e;
-  const others = failed.filter((f) => f.error !== e);
+  let ownError = e.code === 'local_only_no_leg' && e.cause ? e.cause : e;
+  const terminal = failed.at(-1);
+  // The wire can keep an earlier 429 or 503; usage still names the last attempted source.
+  if (terminal?.error && terminal.error !== ownError && failed.some((f) => f.error === ownError)) {
+    ownError = terminal.error;
+    e.leg = terminal.leg;
+    e.upstreamId = ownError.upstreamId;
+  }
+  const others = failed.filter((f) => f.error !== ownError);
   if (!others.length) return e;
-  if (!Object.hasOwn(e, '_ownUsage')) e._ownUsage = e.usage ?? null;
-  e.failedLegs = [...others.map((f) => ({ ...f })), ...(e.failedLegs || [])];
-  const usage = others.reduce((u, f) => addUsage(u, f.usage), e.usage ?? null);
-  if (usage) e.usage = usage;
-  const retries = others.reduce((n, f) => n + (f.retries || 0), e.retries || 0);
+  e._ownUsage = ownError.usage ?? null;
+  e.failedLegs = others.map(copyFailedLeg);
+  e.usage = others.reduce((u, f) => addUsage(u, f.usage), e._ownUsage) ?? undefined;
+  const retries = others.reduce((n, f) => n + (f.retries || 0), ownError.retries || 0);
   if (retries) e.retries = retries;
   return e;
 }
@@ -3017,15 +3025,14 @@ export function localOnlyNoLegError(alias, detail = '', { cause = null } = {}) {
   return err;
 }
 
-function withLocalOnlyCause(localErr, cause, failed = null) {
+function withLocalOnlyCause(localErr, cause) {
   if (cause && typeof cause === 'object') {
     if (cause.usage && !localErr.usage) localErr.usage = cause.usage;
     if (cause.leg && !localErr.leg) localErr.leg = cause.leg;
     if (cause.upstreamId && !localErr.upstreamId) localErr.upstreamId = cause.upstreamId;
     if (Array.isArray(cause.failedLegs) && !localErr.failedLegs) localErr.failedLegs = cause.failedLegs;
   }
-  const others = failed?.length ? failed.filter((f) => f.error !== cause) : null;
-  return others?.length ? withFailedLegs(localErr, others) : localErr;
+  return localErr;
 }
 
 /** Format the human-readable output of `keysmith route explain <virtualModel|alias> "<prompt>"`. */
