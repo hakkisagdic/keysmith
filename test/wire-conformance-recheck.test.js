@@ -114,13 +114,17 @@ before(async () => {
       thinking: {
         kind: 'cli',
         bin: stubCli('thinking', `
-          const line = JSON.stringify({ type: 'event', event: { type: 'thinking_delta', delta: 'partial reasoning' } });
-          process.stdout.write(line + '\\n', () => {
-            if (process.argv[2] === 'signal') process.kill(process.pid, 'SIGTERM');
+          const mode = process.argv[2];
+          const events = [{ type: 'thinking_delta', delta: 'partial reasoning' }];
+          if (mode === 'emulated') events.push({ type: 'text_delta', delta: JSON.stringify({ final: 'incomplete CLI reply' }) });
+          const output = events.map((event) => JSON.stringify({ type: 'event', event })).join('\\n');
+          process.stdout.write(output + '\\n', () => {
+            if (mode === 'signal' || mode === 'emulated') process.kill(process.pid, 'SIGTERM');
             else process.exitCode = 7;
           });
         `),
-        args: ['{model}'], parser: 'cmd-ndjson', models: ['exit', 'signal'], cwd: path.join(dir, 'ws-thinking'),
+        args: ['{model}'], emulateArgs: ['{model}'], toolMode: 'emulate',
+        parser: 'cmd-ndjson', models: ['exit', 'signal', 'emulated'], cwd: path.join(dir, 'ws-thinking'),
       },
       up: { kind: 'http', wire: 'openai', baseUrl: `http://127.0.0.1:${upstream.address().port}/v1`, apiKey: false, models: ['nousage', 'usagefail'] },
     },
@@ -450,6 +454,26 @@ for (const mode of ['exit', 'signal']) {
     assert.ok(samples.includes(`keysmith_failures{model="${model}"} 1`));
   });
 }
+
+test('chat does not publish a buffered tool-emulation reply from a CLI that died after streaming reasoning', async () => {
+  const model = 'thinking/emulated';
+  const response = await fetch(`${base}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' },
+    signal: AbortSignal.timeout(HANG_GUARD_MS),
+    body: JSON.stringify({
+      model, messages: [{ role: 'user', content: 'Hi' }], stream: true, include_reasoning: true,
+      tools: [{ type: 'function', function: { name: 'get_weather', parameters: CITY } }],
+    }),
+  });
+  assert.equal(response.status, 200);
+  const body = await response.text();
+  assert.match(body, /"reasoning_content":"partial reasoning"[\s\S]*"error":\{/);
+  assert.doesNotMatch(body, /incomplete CLI reply|"finish_reason":"stop"/);
+  const [row] = lastRows(model, 1);
+  assert.equal(row.toolMode, 'emulate');
+  assert.equal(row.status, 'error');
+});
 
 /* --------------------------------------------------------------- the official SDKs */
 
