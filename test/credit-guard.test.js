@@ -810,6 +810,27 @@ test('CreditGuard fails fast on missing expanded binary without leaking env valu
   }
 });
 
+for (const [name, firstOutput, expected] of [
+  ['no first output', '', /stall timeout after 30 s \(no first stdout; possible slow start under machine load\)/],
+  ['silence after first output', 'Starting Kiro\n', /stall timeout after 30 s \(no new stdout; possible slow start under machine load\)/],
+]) {
+  test(`runKiroUsage reports a stall timeout with ${name}`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const pending = runKiroUsage({ bin: 'fake-kiro' }, {
+      spawnImpl: () => {
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.kill = () => setImmediate(() => child.emit('close', null, 'SIGTERM'));
+        if (firstOutput) queueMicrotask(() => child.stdout.emit('data', firstOutput));
+        return child;
+      },
+    });
+    await Promise.resolve();
+    t.mock.timers.tick(STALL_TIMEOUT_MS);
+    await assert.rejects(pending, expected);
+  });
+}
+
 test('runKiroUsage fails at ~stallMs with scrubbed first stderr line on login prompt hang and on silent hang', async () => {
   assert.equal(STALL_TIMEOUT_MS, 30_000);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-cg-stall-'));
