@@ -78,6 +78,7 @@ function around(name, cli) {
 /** `codex exec --json` that hit a stream error and retried it: the turn completes, with usage or without. */
 const codexRetried = (usage) => `for (const l of [{ type: 'thread.started', thread_id: 'th' }, { type: 'turn.started' }, { type: 'error', message: 'Reconnecting... 1/5 (stream disconnected before completion: stub)' }, { type: 'item.completed', item: { id: 'i0', type: 'agent_message', text: 'Retried answer.' } }, { type: 'turn.completed'${usage ? `, usage: ${JSON.stringify(usage)}` : ''} }]) process.stdout.write(JSON.stringify(l) + '\\n');`;
 const RETRIED = { input_tokens: 700, cached_input_tokens: 100, output_tokens: 40, reasoning_output_tokens: 5 };
+const partialText = 'partial CLI answer';
 
 before(async () => {
   for (const name of ['ai', 'openbot-ai', '@ai-sdk/anthropic', 'openbot-ai-sdk-anthropic', '@ai-sdk/openai', 'openbot-ai-sdk-openai', '@ai-sdk/openai-compatible', '@anthropic-ai/sdk', 'openai', 'openbot-openai']) mods[name] = await load(name);
@@ -93,6 +94,9 @@ before(async () => {
     if (body.model === 'nousage') {
       send({ id: 'u1', object: 'chat.completion.chunk', created: 1, model: 'nousage', choices: [{ index: 0, delta: { role: 'assistant', content: 'upstream answer' }, finish_reason: null }] });
       send({ id: 'u1', object: 'chat.completion.chunk', created: 1, model: 'nousage', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
+    } else if (body.model === 'thinking') {
+      send({ choices: [{ index: 0, delta: { reasoning_content: 'partial reasoning' } }] });
+      send({ error: { message: 'stub upstream failed after reasoning' } });
     } else {
       send({ id: 'u2', object: 'chat.completion.chunk', created: 1, model: 'usagefail', choices: [], usage: { prompt_tokens: 500, completion_tokens: 0, total_tokens: 500 } });
       send({ error: { message: 'stub upstream overloaded' } });
@@ -116,22 +120,26 @@ before(async () => {
         bin: stubCli('thinking', `
           const mode = process.argv[2];
           const events = [{ type: 'thinking_delta', delta: 'partial reasoning' }];
+          if (mode.startsWith('text-')) events.push({ type: 'text_delta', delta: ${JSON.stringify(partialText)} });
           if (mode === 'emulated') events.push({ type: 'text_delta', delta: JSON.stringify({ final: 'incomplete CLI reply' }) });
           const output = events.map((event) => JSON.stringify({ type: 'event', event })).join('\\n');
           process.stdout.write(output + '\\n', () => {
-            if (mode === 'signal' || mode === 'emulated') process.kill(process.pid, 'SIGTERM');
+            if (mode.endsWith('signal') || mode === 'emulated') process.kill(process.pid, 'SIGTERM');
             else process.exitCode = 7;
           });
         `),
         args: ['{model}'], emulateArgs: ['{model}'], toolMode: 'emulate',
-        parser: 'cmd-ndjson', models: ['exit', 'signal', 'emulated'], cwd: path.join(dir, 'ws-thinking'),
+        parser: 'cmd-ndjson', models: ['exit', 'signal', 'text-exit', 'text-signal', 'emulated'], cwd: path.join(dir, 'ws-thinking'),
       },
-      up: { kind: 'http', wire: 'openai', baseUrl: `http://127.0.0.1:${upstream.address().port}/v1`, apiKey: false, models: ['nousage', 'usagefail'] },
+      up: { kind: 'http', wire: 'openai', baseUrl: `http://127.0.0.1:${upstream.address().port}/v1`, apiKey: false, models: ['nousage', 'usagefail', 'thinking'] },
     },
     aliases: {
       mixed: ['up/usagefail', 'plain/m'],
       'thinking-exit': ['thinking/exit', 'plain/m'],
       'thinking-signal': ['thinking/signal', 'plain/m'],
+      'thinking-http': ['up/thinking', 'plain/m'],
+      ...Object.fromEntries(['messages', 'responses'].flatMap((face) =>
+        ['exit', 'signal'].map((mode) => [`${face}-${mode}`, [`thinking/text-${mode}`, 'plain/m']]))),
     },
   };
   gateway = new Gateway(cfg, { log: () => {} });
@@ -422,38 +430,71 @@ function nullUsageTodo(gen, face, stream) {
     : 'faces.js: a Response with usage null fails @ai-sdk/openai 3.0.99\'s schema: generateText throws "Type validation failed … usage"';
 }
 
-for (const mode of ['exit', 'signal']) {
-  test(`chat reports CLI death by ${mode} after streaming reasoning instead of trying another leg`, async () => {
-    const model = `thinking-${mode}`;
-    const headers = { authorization: `Bearer ${KEY}` };
-    const response = await fetch(`${base}/v1/chat/completions`, {
-      method: 'POST',
-      headers: { ...headers, 'content-type': 'application/json' },
-      signal: AbortSignal.timeout(HANG_GUARD_MS),
-      body: JSON.stringify({
-        model, messages: [{ role: 'user', content: 'Hi' }], stream: true, include_reasoning: true,
-      }),
-    });
-    assert.equal(response.status, 200);
-    const frames = (await response.text()).split('\n')
-      .filter((line) => line.startsWith('data: ') && line !== 'data: [DONE]')
-      .map((line) => JSON.parse(line.slice(6)));
-    const reasoningAt = frames.findIndex((frame) => frame.choices?.[0]?.delta?.reasoning_content === 'partial reasoning');
-    const errorAt = frames.findIndex((frame) => frame.error?.type === 'upstream_error');
-    assert.ok(reasoningAt >= 0);
-    assert.ok(errorAt > reasoningAt, 'the stream reports the failure after its reasoning delta');
-    assert.ok(!frames.some((frame) => frame.choices?.[0]?.finish_reason || frame.choices?.[0]?.delta?.content));
-    const rows = lastRows(model, 2);
-    assert.deepEqual(rows.map(({ status, stream, adapter }) => ({ status, stream, adapter })), [
-      { status: 'error', stream: true, adapter: 'thinking' },
-    ]);
-    const metrics = await fetch(`${base}/v1/keysmith/metrics`, { headers, signal: AbortSignal.timeout(HANG_GUARD_MS) });
-    assert.equal(metrics.status, 200);
-    const samples = (await metrics.text()).split('\n');
-    assert.ok(samples.includes(`keysmith_requests{model="${model}"} 1`));
-    assert.ok(samples.includes(`keysmith_failures{model="${model}"} 1`));
+const hi = [{ role: 'user', content: 'Hi' }];
+const failureFaces = {
+  chat: {
+    request: { messages: hi, include_reasoning: true },
+    partial: (f) => f.choices?.[0]?.delta?.reasoning_content === 'partial reasoning',
+    failure: (f) => f.error?.type === 'upstream_error',
+    success: (f) => f.choices?.[0]?.finish_reason || f.choices?.[0]?.delta?.content,
+  },
+  messages: {
+    request: { messages: hi, max_tokens: 128 },
+    partial: (f) => f.type === 'content_block_delta' && f.delta?.text === partialText,
+    failure: (f) => f.type === 'error' && f.error?.message.includes('thinking exited'),
+    success: (f) => f.type === 'message_delta' && f.delta?.stop_reason === 'end_turn',
+  },
+  responses: {
+    request: { input: 'Hi', store: false },
+    partial: (f) => f.type === 'response.output_text.delta' && f.delta === partialText,
+    failure: (f) => f.type === 'response.failed' && f.response?.status === 'failed',
+    success: (f) => f.type === 'response.completed',
+  },
+};
+
+async function assertStreamFailure(face, model, failedAdapter) {
+  const spec = failureFaces[face];
+  const headers = { authorization: `Bearer ${KEY}` };
+  const response = await fetch(`${base}${ROUTE[face]}`, {
+    method: 'POST',
+    headers: { ...headers, 'content-type': 'application/json' },
+    signal: AbortSignal.timeout(HANG_GUARD_MS),
+    body: JSON.stringify({ model, stream: true, ...spec.request }),
   });
+  assert.equal(response.status, 200);
+  const wire = await response.text();
+  const frames = wire.split('\n')
+    .filter((line) => line.startsWith('data: ') && line !== 'data: [DONE]')
+    .map((line) => JSON.parse(line.slice(6)));
+  const partialAt = frames.findIndex(spec.partial);
+  assert.ok(partialAt >= 0, 'the client received a partial answer');
+  assert.ok(frames.findIndex(spec.failure) > partialAt, 'the stream reports failure after the partial answer');
+  assert.ok(!frames.some(spec.success), 'the stream does not finish successfully');
+  assert.doesNotMatch(wire, /plain answer/, 'the fallback leg did not answer');
+  if (face !== 'chat') assert.doesNotMatch(wire, /partial reasoning/, 'this face does not publish reasoning');
+  const rows = lastRows(model, 2);
+  assert.deepEqual(rows.map(({ status, stream, adapter, face }) => ({ status, stream, adapter, face })), [
+    { status: 'error', stream: true, adapter: failedAdapter, face },
+  ]);
+  const metrics = await fetch(`${base}/v1/keysmith/metrics`, { headers, signal: AbortSignal.timeout(HANG_GUARD_MS) });
+  assert.equal(metrics.status, 200);
+  const samples = (await metrics.text()).split('\n');
+  assert.ok(samples.includes(`keysmith_requests{model="${model}"} 1`));
+  assert.ok(samples.includes(`keysmith_failures{model="${model}"} 1`));
 }
+
+for (const face of Object.keys(failureFaces)) {
+  for (const mode of ['exit', 'signal']) {
+    const model = `${face === 'chat' ? 'thinking' : face}-${mode}`;
+    test(`${face} reports CLI death by ${mode} after partial output without trying another leg`, async () => {
+      await assertStreamFailure(face, model, 'thinking');
+    });
+  }
+}
+
+test('chat reports HTTP failure after opted-in reasoning without trying another leg', async () => {
+  await assertStreamFailure('chat', 'thinking-http', 'up');
+});
 
 test('chat does not publish a buffered tool-emulation reply from a CLI that died after streaming reasoning', async () => {
   const model = 'thinking/emulated';
