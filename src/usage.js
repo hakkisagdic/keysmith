@@ -2257,18 +2257,22 @@ export class UsageLog {
   }
 
   /**
-   * The row to store for an entry. Its legs (`_legs`), or its one leg's report when that is partial or holds tokens
-   * known only as a total, are settled by the contract. A settled row (`own`) stays as it is.
+   * The row to store for an entry. Its legs (`_legs`) are settled by the contract, and so is a final leg whose report
+   * is partial, a bare total or a cost without counts, unless `usage` also holds what failed legs spent. A settled
+   * row (`own`) stays as it is.
    */
   _settled(entry) {
     const { _leg, _ownUsage, ...row } = entry ?? {};
+    const failed = row._legs?.failed ?? row.failedLegs;
+    const isFailed = (leg) => Array.isArray(failed) && failed.some((f) => f === leg || (f && f === leg.usage)); // a leg, or its bare usage
+    const meta = (leg) => (isFailed(leg) ? null : _leg); // `_leg` describes the final leg alone
     const price = (leg, usage) => computeCost({
       usage,
       adapter: leg.adapter ?? splitTargetModel(leg.target).adapter,
       model: leg.target ?? leg.model,
-      upstreamModel: leg.upstreamModel ?? (leg.target ? null : _leg?.upstreamModel || _leg?.model || null),
+      upstreamModel: leg.upstreamModel ?? (meta(leg)?.upstreamModel || meta(leg)?.model || null),
       kind: leg.kind,
-      costBasis: leg.costBasis ?? (leg.target ? null : _leg?.costBasis || null),
+      costBasis: leg.costBasis ?? (meta(leg)?.costBasis || null),
       pricing: this.pricing,
     });
     if (row._legs) return settleRow(row, { price });
@@ -2276,11 +2280,14 @@ export class UsageLog {
     const own = _ownUsage !== undefined ? _ownUsage : row.usage;
     const said = usageOf(own);
     const reason = row.usageReason || said?.reason || null;
-    if (said && !row.failedLegs?.length && (said.reason || said.unsplit || (reason && tokensOf(said) > 0))) {
-      return settleRow({ ...row, _legs: { own: { usage: usageOf({ ...said, reason }) }, failed: [] } }, { price: (leg, usage) => row.cost || price(leg, usage) });
+    const mixed = row.failedLegs?.some((f) => f?.usage); // `usage` is then the request's total, not the final leg's
+    const informs = said && (tokensOf(said) > 0 || said.costUsd !== undefined || said.costUsdMin !== undefined);
+    if (said && !mixed && (said.unsplit || (reason && (informs || (said.reason && !row.failedLegs?.length))))) {
+      const legs = { own: { usage: usageOf({ ...said, reason }) }, failed: row.failedLegs ?? [] };
+      return settleRow({ ...row, _legs: legs }, { price: (leg, usage) => (!isFailed(leg) && row.cost) || price(leg, usage) });
     }
     const unknown = isRowUsageUnknown(row) || Boolean(said?.reason);
-    if (unknown && !row.failedLegs?.some((f) => f?.usage)) row.usage = null;
+    if (unknown && !mixed) row.usage = null;
     if (!row.cost && (row.kind || row.adapter || row.model)) {
       row.cost = reason ? computeCost({ usage: null, reason }) : price(row, unknown ? null : own ?? zeroUsage());
     }
