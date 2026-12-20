@@ -8,6 +8,9 @@ import { FILE_MODE, ensurePrivateDir, openPrivateLog } from './logfiles.js';
 import { fingerprint, redactSecrets } from './redact.js';
 import { capState, dayOf, nextMidnight, rowTokens, sourceTokens, startOfDay } from './quota.js';
 import { formatRateLimitLines } from './ratelimits.js';
+import { cacheSavingsUsd, costOf, roundUsd, rowParts, settleRow, tokensOf, tokensToUsd, usageOf, zeroUsage } from './leg-usage.js';
+
+export { cacheSavingsUsd, cacheWrite1hRate, roundUsd, tokensToUsd } from './leg-usage.js';
 
 /**
  * Append-only JSONL usage & audit log.
@@ -767,55 +770,10 @@ export function matchPrice(pricing, adapter, model, { upstreamModel = null, anyA
   return null;
 }
 
-export function tokensToUsd(usage, rates) {
-  if (!rates || typeof rates !== 'object') return 0;
-  const u = usage || {};
-  const cacheRead = Math.max(0, Number(u.cacheRead) || 0);
-  const cacheWrite = Math.max(0, Number(u.cacheWrite) || 0);
-  const write1h = Math.min(cacheWrite, Math.max(0, Number(u.cacheWrite1h) || 0));
-  const uncachedInput = Math.max(0, (Number(u.input) || 0) - cacheRead - cacheWrite);
-  const raw =
-    (uncachedInput * (Number(rates.input) || 0) +
-      (Number(u.output) || 0) * (Number(rates.output) || 0) +
-      cacheRead * (Number(rates.cacheRead) || 0) +
-      (cacheWrite - write1h) * (Number(rates.cacheWrite) || 0) +
-      write1h * cacheWrite1hRate(rates)) /
-    1_000_000;
-  return roundUsd(raw);
-}
-
 /** The Batch API share of the list price: the entry's `batchFactor` (0 to 1), else 0.5. */
 export function batchFactorOf(rates) {
   const f = Number(rates?.batchFactor);
   return Number.isFinite(f) && f > 0 && f <= 1 ? f : 0.5;
-}
-
-/** The 1-hour cache write rate: the table's `cacheWrite1h`, else 2x the input rate (Anthropic's list). */
-export function cacheWrite1hRate(rates) {
-  return Number(rates.cacheWrite1h) || 2 * (Number(rates.input) || 0);
-}
-
-/**
- * What the cache saved at list price, USD: each token read at the cache rate instead of the
- * input rate, less the premium of each token written over the input rate.
- */
-export function cacheSavingsUsd(usage, rates) {
-  if (!rates || typeof rates !== 'object' || !usage) return 0;
-  const cacheRead = Math.max(0, Number(usage.cacheRead) || 0);
-  const cacheWrite = Math.max(0, Number(usage.cacheWrite) || 0);
-  if (!cacheRead && !cacheWrite) return 0;
-  const write1h = Math.min(cacheWrite, Math.max(0, Number(usage.cacheWrite1h) || 0));
-  const input = Number(rates.input) || 0;
-  const raw =
-    (cacheRead * (input - (Number(rates.cacheRead) || 0)) -
-      (cacheWrite - write1h) * ((Number(rates.cacheWrite) || 0) - input) -
-      write1h * (cacheWrite1hRate(rates) - input)) /
-    1_000_000;
-  return roundUsd(raw);
-}
-
-export function roundUsd(n) {
-  return Math.round((Number(n) || 0) * 1e9) / 1e9;
 }
 
 export function fmtUsd(n) {
@@ -827,48 +785,16 @@ export function fmtUsd(n) {
 }
 
 /**
- * Compute a usage line's `cost` field:
- *  - when token counts are unknown (`null` usage or `usageReason`): `{ usd: null, basis: "unpriced", reason? }`
- *  - `metered`      for a metered HTTP adapter matched by the price table: `{ usd, basis: "metered" }`
- *  - `subscription` for a CLI or subscription HTTP adapter (`usd: 0`), with `listUsd` when the
- *                   price table names a rate for that model: `{ usd: 0, basis: "subscription", listUsd? }`
- *  - `unpriced`     otherwise: `{ usd: 0, basis: "unpriced" }`
+ * A usage line's `cost`: picks the basis and the line of the price table, and `costOf` (src/leg-usage.js) prices
+ * by them. `usage: null`, or a reason (`usageReason`, `reason`) without counts: `{ usd: null, basis: "unpriced", reason? }`.
+ * A subscription takes any adapter's rate for that model, as its list price; a metered source only its own.
  */
 export function computeCost(opts = {}) {
-  const {
-    usage = null,
-    usageReason = null,
-    reason = null,
-    adapter = null,
-    model = null,
-    upstreamModel = null,
-    kind = null,
-    costBasis = null,
-    pricing = null,
-  } = opts || {};
-  const isUnknown =
-    Boolean(usageReason) ||
-    Boolean(reason) ||
-    ('usage' in (opts || {}) && opts.usage === null) ||
-    Boolean(usage && typeof usage === 'object' && (usage.input === null || usage.output === null));
-  if (isUnknown) {
-    const why = usageReason ?? reason ?? usage?.reason ?? null;
-    return { usd: null, basis: 'unpriced', ...(why ? { reason: String(why) } : {}) };
-  }
+  const { usage, usageReason = null, reason = null, adapter = null, model = null, upstreamModel = null, kind = null, costBasis = null, pricing = null } = opts || {};
+  const why = usageReason || reason;
   const basis = costBasis || (kind === 'cli' ? 'subscription' : kind === 'http' ? 'metered' : null);
-  if (basis === 'subscription') {
-    const rates = matchPrice(pricing, adapter, model, { upstreamModel, anyAdapter: true });
-    return rates
-      ? { usd: 0, basis: 'subscription', listUsd: tokensToUsd(usage, rates) }
-      : { usd: 0, basis: 'subscription' };
-  }
-  if (basis === 'metered') {
-    // The provider's own figure (`usage.cost`, adapter `reportsCost`) beats tokens x a price table.
-    if (usage && Number.isFinite(usage.costUsd) && usage.costUsd >= 0) return { usd: usage.costUsd, basis: 'metered', reported: true };
-    const rates = matchPrice(pricing, adapter, model, { upstreamModel, anyAdapter: false });
-    if (rates) return { usd: tokensToUsd(usage, rates), basis: 'metered' };
-  }
-  return { usd: 0, basis: 'unpriced' };
+  const said = why ? usageOf({ ...usageOf(usage), reason: String(why) }) : usage === null ? null : (usageOf(usage) ?? zeroUsage());
+  return costOf(said, { basis, rates: basis ? matchPrice(pricing, adapter, model, { upstreamModel, anyAdapter: basis === 'subscription' }) : null });
 }
 
 function isRowUsageUnknown(e) {
@@ -1687,6 +1613,11 @@ export class UsageLog {
 
   _addRowToSpendState(state, e) {
     if (!state || !e || typeof e.ts !== 'string' || e.ts.slice(0, 7) !== state.month) return;
+    for (const part of rowParts(e)) this._addPartToSpendState(state, part);
+  }
+
+  /** One leg of a row (rowParts), or a whole row written before rows had `own`: its total less its failed legs' cost. */
+  _addPartToSpendState(state, e) {
     const rawAdapter = e.adapter ?? splitTargetModel(e.model).adapter;
     const seenAdapter = typeof rawAdapter === 'string' && rawAdapter ? capDim(rawAdapter) : null;
     if (seenAdapter && (state.adaptersSeen.has(seenAdapter) || state.adaptersSeen.size < MAX_ADAPTERS_SEEN)) {
@@ -2236,7 +2167,7 @@ export class UsageLog {
     row.requests = req && req > 0 ? Math.floor(req) : 1;
     const credits = num(entry.credits);
     if (credits !== null) row.credits = credits;
-    row.usage = { input: num(entry.input) ?? 0, output: num(entry.output) ?? 0 };
+    row.usage = usageOf({ input: num(entry.input) ?? 0, output: num(entry.output) ?? 0 });
     const ms = num(entry.ms);
     if (ms !== null) row.ms = ms;
     const hasAccepted = entry.accepted !== undefined && entry.accepted !== null && entry.accepted !== '';
@@ -2249,7 +2180,7 @@ export class UsageLog {
       if (prior.length) {
         const last = [...prior].reverse().find((r) => r.accepted !== undefined);
         if (hasAccepted && (!last || last.accepted !== row.accepted)) {
-          this.record({ ts: row.ts, face: 'external', adapter: source, source, id: row.id, requests: 1, status: 'ok', amends: true, accepted: row.accepted, usage: { input: 0, output: 0 } });
+          this.record({ ts: row.ts, face: 'external', adapter: source, source, id: row.id, requests: 1, status: 'ok', amends: true, accepted: row.accepted, usage: zeroUsage() });
           return { written: true, amended: true };
         }
         return { written: false, reason: 'already recorded' };
@@ -2325,32 +2256,42 @@ export class UsageLog {
     return ids;
   }
 
+  /**
+   * The row to store for an entry. Its legs (`_legs`), or its one leg's report when that is partial or holds tokens
+   * known only as a total, are settled by the contract. A settled row (`own`) stays as it is.
+   */
+  _settled(entry) {
+    const { _leg, _ownUsage, ...row } = entry ?? {};
+    const price = (leg, usage) => computeCost({
+      usage,
+      adapter: leg.adapter ?? splitTargetModel(leg.target).adapter,
+      model: leg.target ?? leg.model,
+      upstreamModel: leg.upstreamModel ?? (leg.target ? null : _leg?.upstreamModel || _leg?.model || null),
+      kind: leg.kind,
+      costBasis: leg.costBasis ?? (leg.target ? null : _leg?.costBasis || null),
+      pricing: this.pricing,
+    });
+    if (row._legs) return settleRow(row, { price });
+    if (row.own) return row;
+    const own = _ownUsage !== undefined ? _ownUsage : row.usage;
+    const said = usageOf(own);
+    const reason = row.usageReason || said?.reason || null;
+    if (said && !row.failedLegs?.length && (said.reason || said.unsplit || (reason && tokensOf(said) > 0))) {
+      return settleRow({ ...row, _legs: { own: { usage: usageOf({ ...said, reason }) }, failed: [] } }, { price: (leg, usage) => row.cost || price(leg, usage) });
+    }
+    const unknown = isRowUsageUnknown(row) || Boolean(said?.reason);
+    if (unknown && !row.failedLegs?.some((f) => f?.usage)) row.usage = null;
+    if (!row.cost && (row.kind || row.adapter || row.model)) {
+      row.cost = reason ? computeCost({ usage: null, reason }) : price(row, unknown ? null : own ?? zeroUsage());
+    }
+    return row;
+  }
+
   record(entry, { requireWrite = false } = {}) {
     try {
       const ts = typeof entry?.ts === 'string' && entry.ts ? entry.ts : this._nowDate().toISOString();
       const month = utcMonth(ts);
-      const withCost = { ...entry };
-      const ownUsage = withCost._ownUsage !== undefined ? withCost._ownUsage : withCost.usage;
-      const isUnknown =
-        isRowUsageUnknown(withCost) ||
-        Boolean(ownUsage && typeof ownUsage === 'object' && (ownUsage.input === null || ownUsage.output === null || ownUsage.reason));
-      if (isUnknown && !withCost.failedLegs?.some((f) => f?.usage)) {
-        withCost.usage = null;
-      }
-      delete withCost._leg;
-      delete withCost._ownUsage;
-      if (!withCost.cost && (withCost.kind || withCost.adapter || withCost.model)) {
-        withCost.cost = computeCost({
-          usage: isUnknown ? null : (ownUsage ?? { input: 0, output: 0 }),
-          usageReason: withCost.usageReason || ownUsage?.reason || null,
-          adapter: withCost.adapter,
-          model: withCost.model,
-          upstreamModel: entry?._leg?.upstreamModel || entry?._leg?.model || null,
-          kind: withCost.kind,
-          costBasis: entry?._leg?.costBasis || null,
-          pricing: this.pricing,
-        });
-      }
+      const withCost = this._settled(entry);
       const clean = redactDeep({ ts, ...withCost });
       const line = redactSecrets(JSON.stringify(clean)) + '\n';
 
