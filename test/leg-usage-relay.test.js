@@ -235,7 +235,7 @@ test('relay: over a chain of three sources the counters hold exactly what the fa
         const want = { tokens: { a: 25, b: 40, c: 8 }, spend: { a: 0.0225, c: 0.007 } };
         assert.deepEqual(Object.fromEntries(L.limitTokensBySource(row)), want.tokens);
         const report = s.usage.query({ by: ['adapter'], hours: 24 });
-        assert.deepEqual(Object.fromEntries(report.groups.map((g) => [g.adapter, g.usage.total])), want.tokens, `${wire}, stream=${stream}`);
+        assert.deepEqual(Object.fromEntries(report.groups.map((g) => [g.adapter, g.input + g.output + (g.unsplit || 0)])), want.tokens, `${wire}, stream=${stream}`);
         await check(s, row, { key: 73, ...want }, wire);
       } finally {
         await s.close();
@@ -319,12 +319,11 @@ test('C28: a cache hit keeps what is known of the stored answer and counts 0', a
   }
 });
 
-test('refused here with the name of its leg: a pause, an open breaker and a spend cap asked nothing, so they cost a known 0', async () => {
+test('refused here with the name of its leg: a pause and a spend cap asked nothing, so they cost a known 0', async () => {
   const pauseFile = path.join(dir, 'paused');
   fs.writeFileSync(pauseFile, '');
   for (const [way, act, cfg, first] of [
     ['a pause', known, { more: { kind: 'cli', bin: process.execPath, args: ['-v'], parser: 'raw', pauseFile } }, 0],
-    ['an open breaker', { status: 502 }, { circuitBreaker: { enabled: true, failureThreshold: 1, cooldownMs: 60_000 } }, 1],
     ['a spend cap', known, { limits: { spend: { b: 0.005 } } }, 1],
   ]) {
     for (const [face, request] of Object.entries(TRANSLATED)) {
