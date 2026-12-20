@@ -221,6 +221,7 @@ test('record() keeps a partial report, and a bare total, of an entry that has on
     ['a bare total', { usage: c(0, 0, { unsplit: 40 }) }, total, 40],
     ['a bare total under its old name', { usage: c(0, 0, { total: 40 }) }, total, 40],
     ['no count, its own cost', { usage: { ...Z, reason: WHY, costUsd: 0.02 } }, { usage: null, ...mark, cost: { ...metered(0.02), reported: true } }, 200],
+    ['its own cost, the reason beside it', { usage: { ...Z, costUsd: 0.02 }, usageReason: WHY }, { usage: null, ...mark, cost: { ...metered(0.02), reported: true } }, 200],
     ['no count', { usage: { ...Z, reason: WHY } }, { usage: null, ...mark, cost: unpriced(WHY) }, 200],
     ['nothing said, the reason beside it', { usage: null, usageReason: WHY }, { usage: null, ...mark, cost: unpriced(WHY) }, 200],
     ['a full split', { usage: c(6, 2) }, { usage: c(6, 2), cost: metered(0.007) }, 8],
@@ -232,6 +233,29 @@ test('record() keeps a partial report, and a bare total, of an entry that has on
     assert.equal(rowTokens(stored).tokens, tokens, name);
     assert.deepEqual([...sourceTokens(stored)], [['b', tokens]], name);
     assert.deepEqual(numbers(log), numbers(reopened([stored])), `${name}: the same after a restart`);
+  }
+});
+
+test('record() keeps a partial report and a bare total of the final leg beside failed legs that said nothing', () => {
+  const said = 'no token counts were reported';
+  const silent = failed(Z, unpriced(said), { usageReason: said });
+  for (const [usage, more, own, tokens] of [
+    [c(8, 0), mark, { usage: c(8, 0), ...mark, cost: { ...metered(0.008), reason: WHY } }, 8],
+    [c(0, 0, { total: 40 }), {}, { usage: c(0, 0, { unsplit: 40 }), cost: ONLY }, 40],
+  ]) {
+    const [stored] = live([{ ...END, usage, ...more, failedLegs: [{ target: 'a/m', adapter: 'a', account: 'ACC_A', status: 502 }] }]).readAll();
+    assert.deepEqual(stored, stamped({ ...END, ...own, own, failedLegs: [silent] }));
+    assert.deepEqual([...sourceTokens(stored)], [['b', tokens]]);
+  }
+});
+
+test("a failed leg that names no source is never priced as the final leg's", () => {
+  for (const [costBasis, kind, usage] of [['subscription', 'http', c(20, 5)], ['metered', 'cli', c(20, 5, { costUsd: 0.5 })]]) {
+    for (const leg of [{ status: 502, kind, usage }, usage]) {
+      const [stored] = live([{ ...END, _leg: { upstreamModel: 'm', costBasis }, _legs: { own: { usage: c(6, 2) }, failed: [leg] } }]).readAll();
+      const want = leg === usage ? { usd: 0, basis: 'unpriced' } : kind === 'cli' ? { usd: 0, basis: 'subscription' } : { usd: 0, basis: 'unpriced' };
+      assert.deepEqual(stored.failedLegs[0].cost, want, `${costBasis}, ${leg === usage ? 'a bare usage' : 'a leg'}`);
+    }
   }
 });
 
