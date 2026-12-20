@@ -36,6 +36,21 @@ function assertNoKey(text, key, where) {
   for (let i = 3; i + 8 <= key.length; i++) assert.ok(!text.includes(key.slice(i, i + 8)), `${where}: 8 characters of a key were printed`);
 }
 
+test('a source ID cannot make a long local-limit response retryable', async (t) => {
+  for (const [source, cap] of [['429', 5000], ['rate-limit', 429000], ['overloaded', 5000], ['ordinary', 12]]) {
+    await t.test(source, async (t) => {
+      const clock = { t: at(2026, 12, 11, 12) };
+      const gw = await catalogued(t, { limits1: { tokensPerDay: cap }, clock, source, seedTokens: cap });
+      const r = await gw.chat(`${source}/m`);
+      assert.equal(opencodeRetries(r.status, r.text), false, r.text);
+      const safeId = source === 'ordinary' ? source : 'this source';
+      assertLocalLimit(r, { source: safeId, why: 'tokens per day', resets: '00:00 local', limit: `${cap} tokens/day` }, source);
+      assert.equal(r.json().error.provider, source === 'ordinary' ? source : undefined);
+      assert.ok(!r.text.includes(String(cap)));
+    });
+  }
+});
+
 /* ------------------------------------------------------------------- stub upstream */
 
 const hits = { up: 0, down: 0, err: 0 };
@@ -474,29 +489,31 @@ test('keysmith key scope fp:<hex> --per-day N caps a key, key list shows it, --n
 /* ------------------------------------------- a source's local limit (catalogue.js) */
 
 /** A gateway over two sources of the same model, `tr1` and `tr2`, each with its own catalogue limits. */
-async function catalogued(t, { limits1, limits2 = {}, clock }) {
+async function catalogued(t, { limits1, limits2 = {}, clock, source = 'tr1', seedTokens = 0 }) {
   const upRoot = await upstreamServer(t);
   const dir = tmp(t);
   const KEY = mint();
   const models = [{ id: 'm', tier: 'free' }];
   const catalogue = path.join(dir, 'catalogue.json');
   fs.writeFileSync(catalogue, JSON.stringify({ version: 1, sources: [
-    { id: 'tr1-src', reach: { keysmith: 'tr1' }, limits: limits1, models },
+    { id: `${source}-src`, reach: { keysmith: source }, limits: limits1, models },
     { id: 'tr2-src', reach: { keysmith: 'tr2' }, limits: limits2, models },
   ] }));
   const cfg = {
     auth: { enabled: true, keys: [KEY] },
     catalogue,
     adapters: {
-      tr1: { kind: 'http', wire: 'openai', baseUrl: `${upRoot}/up/v1`, apiKey: false, models: ['m'] },
+      [source]: { kind: 'http', wire: 'openai', baseUrl: `${upRoot}/up/v1`, apiKey: false, models: ['m'] },
       tr2: { kind: 'http', wire: 'openai', baseUrl: `${upRoot}/up/v1`, apiKey: false, models: ['m'] },
     },
-    aliases: { 'deepseek-free': ['tr1/m', 'tr2/m'] },
+    aliases: { 'deepseek-free': [`${source}/m`, 'tr2/m'] },
   };
   const now = () => clock.t;
   const usage = new UsageLog(path.join(dir, 'usage.jsonl'), { now });
   const log = [];
-  const server = createServer(new Gateway(cfg, { usage, now }), cfg, { usage, log: (m) => log.push(m), now });
+  const gateway = new Gateway(cfg, { usage, now });
+  if (seedTokens) gateway.catalogue.noteTokens(source, seedTokens);
+  const server = createServer(gateway, cfg, { usage, log: (m) => log.push(m), now });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   t.after(() => new Promise((r) => server.close(r)));
   const base = `http://127.0.0.1:${server.address().port}`;
