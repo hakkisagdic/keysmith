@@ -456,7 +456,7 @@ export async function* codexJson(lines, { finalOnly = false } = {}) {
     } else if (d.type === 'turn.completed') {
       held = null;
       yield* flush();
-      const usage = harness(d.usage && { ...d.usage, cached: d.usage.cached_input_tokens });
+      const usage = harness(d.usage);
       if (usage) yield usageEvent(usage, { scope: 'run' });
     } else if (d.type === 'turn.failed') {
       const why = typeof d.error === 'string' && d.error ? d.error : d.error?.message || held || 'turn failed';
