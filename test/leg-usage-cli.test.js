@@ -9,11 +9,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { PARSERS } from '../src/parsers.js';
+import { PARSERS, usageEvent } from '../src/parsers.js';
 import { CliAdapter } from '../src/cli-adapter.js';
+import { Gateway } from '../src/gateway.js';
+import { createServer } from '../src/server.js';
+import { UsageLog } from '../src/usage.js';
 import { emulate } from '../src/tools/emulate.js';
 import { toolEvents } from '../src/tools/router.js';
-import { mergeReports, sumUsage, tokensOf, usageOfEvent } from '../src/leg-usage.js';
+import { mergeReports, sumUsage, tokensOf, unknownUsage, usageOfEvent } from '../src/leg-usage.js';
 
 const c = (input, output, more = {}) => ({ input, output, cacheRead: 0, cacheWrite: 0, ...more });
 const BAD = 'a token count was malformed';
@@ -222,7 +225,30 @@ test('router: a bridge turn that fails over to emulation: counts in both, in one
   assert.deepEqual(await turn([{ type: 'usage_unknown', reason: 'FAKE reason' }], null, both), c(20, 5, { reason: 'FAKE reason' }));
 });
 
-/* --------------------------------------------------------- the CLI adapter */
+test('router: an engine that ran, failed and said nothing marks what the next engine counts; one that never ran does not', async () => {
+  const turn = async (events, error) => {
+    const mcp = { check: () => ({ ok: true }), async *run() { yield* events; throw Object.assign(new Error('FAKE failure'), error); } };
+    return said((await drive(toolEvents({ adapter: fake([[text(OK), usage(20, 5)]]), model: 'm' }, { spec: SPEC, messages: ASK, plain: [], mcp }))).seen);
+  };
+  const ran = { type: 'bridge', session: 'FAKE', path: 'new', turn: 1 };
+  assert.deepEqual(await turn([ran], { fallbackReason: 'timeout' }), c(20, 5, { reason: 'fake reported no token counts before it failed (mcp)' }));
+  assert.deepEqual(await turn([], { fallbackReason: 'spawn_failed' }), c(20, 5));
+  // The engine after it waits for a process and its client leaves: the leg was asked all the same.
+  const mcp = { check: () => ({ ok: true }), async *run() { yield ran; throw Object.assign(new Error('FAKE failure'), { fallbackReason: 'timeout' }); } };
+  const left = async () => { throw Object.assign(new Error('FAKE left'), { notAsked: true }); };
+  const r = await drive(toolEvents({ adapter: fake([], { acquire: left }), model: 'm' }, { spec: SPEC, messages: ASK, plain: [], mcp }));
+  assert.deepEqual(r.error.usage, c(0, 0, { reason: 'fake reported no token counts before it failed (mcp)' }));
+});
+
+test('a value without a count keeps its cost, whole or a lower bound, as an event', () => {
+  for (const u of [unknownUsage('FAKE reason', { costUsd: 0.02 }), sumUsage(unknownUsage('FAKE reason', { costUsd: 0.02 }), unknownUsage('FAKE reason'))]) {
+    assert.deepEqual(usageOfEvent(usageEvent(u)), u);
+  }
+});
+
+/* ------------------------------------------- the CLI adapter, and a gateway */
+
+const KEY = 'ks_FAKE_leg_usage_cli';
 
 /** A CLI that prints `first` on its first run and `second` when it is asked again. */
 function cli(first, second = first, extra = {}) {
@@ -245,4 +271,65 @@ test('CLI adapter: a refused run and its retry: both counted (C10), one silent i
   assert.deepEqual(await spent(RUN, undefined), c(20, 5, { reason: gap }));
   assert.deepEqual(await spent(undefined, RUN), c(20, 5, { reason: gap }));
   assert.deepEqual(await spent({ total_tokens: 40 }, RUN), c(20, 5, { unsplit: 40 }));
+});
+
+test('CLI adapter: a retry that never starts keeps what the refused run spent', async () => {
+  const adapter = cli(refused(RUN), answered(RUN));
+  const spawn = adapter._spawnStream.bind(adapter);
+  let n = 0;
+  adapter._spawnStream = async (opts) => {
+    if (n++) throw Object.assign(new Error('FAKE left'), { notAsked: true });
+    return spawn(opts);
+  };
+  const { error } = await drive(adapter.complete({ model: '', messages: [{ role: 'user', content: 'go' }] }));
+  assert.deepEqual(error.usage, c(20, 5));
+});
+
+/** One chat request through a running gateway: the answer's usage and the row. */
+async function through(adapter) {
+  const cfg = { auth: { enabled: true, keys: [KEY] }, adapters: {} };
+  const gateway = new Gateway(cfg);
+  gateway.adapters.set('fake', adapter);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-legrow-'));
+  const log = new UsageLog(path.join(dir, 'usage.jsonl'));
+  const server = createServer(gateway, cfg, { usage: log });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }), () => new Promise((r) => server.close(r)));
+  const res = await fetch(`http://127.0.0.1:${server.address().port}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'fake/m', messages: [{ role: 'user', content: 'go' }] }),
+  });
+  const body = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(body));
+  return { usage: body.usage, row: log.tail(1)[0], limit: log.dayTokensByAdapter().fake };
+}
+
+const GEMINI = [{ response: 'ok', stats: { models: { a: { tokens: { prompt: 100, cached: 40, candidates: 10, thoughts: 5 } }, b: { tokens: { total: 30 } } } } }];
+
+test('through a gateway: C10 both runs, C22 an all-zero report is the estimate', async () => {
+  let r = await through(cli(refused(RUN), answered(RUN)));
+  assert.deepEqual(r.row.usage, c(40, 10));
+  assert.deepEqual([r.row.cost, r.limit, r.row.retries], [{ usd: 0, basis: 'subscription' }, 50, 1]);
+  assert.deepEqual([r.usage.prompt_tokens, r.usage.completion_tokens, r.usage.total_tokens], [40, 10, 50]);
+
+  r = await through(cli(answered({ input_tokens: 0, output_tokens: 0 })));
+  const { row } = r;
+  assert.equal(row.usage, null);
+  assert.match(row.usageReason, /reported no token counts/);
+  assert.deepEqual([row.cost.usd, r.limit], [null, Math.ceil((row.bytesIn + row.bytesOut) / 4)]);
+  assert.deepEqual([r.usage.total_tokens, r.usage.keysmith_usage], [0, 'unknown']);
+});
+
+test('through a gateway: C18 keeps every token up to the row', async () => {
+  const { row } = await through(cli(GEMINI, GEMINI, { parser: 'harness-json' }));
+  assert.deepEqual(row.usage, c(100, 15, { cacheRead: 40, reasoning: 5, unsplit: 30 }));
+});
+
+test('through a gateway: C11 and C18 in the limit, the spend and the answer', async () => {
+  let r = await through(cli(refused(RUN), answered(undefined)));
+  assert.deepEqual([r.row.usage, typeof r.row.usageReason, r.limit], [c(20, 5), 'string', 25]);
+  assert.deepEqual([r.usage.prompt_tokens, r.usage.completion_tokens], [20, 5]);
+  r = await through(cli(GEMINI, GEMINI, { parser: 'harness-json' }));
+  assert.deepEqual([r.row.cost, r.limit, r.usage.total_tokens], [{ usd: 0, basis: 'subscription' }, 145, 145]);
 });

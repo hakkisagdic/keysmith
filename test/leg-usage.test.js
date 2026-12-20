@@ -267,6 +267,18 @@ test('costUsdMin: what some runs named, a lower bound that is never too high', (
   for (const a of VALUES) for (const b of VALUES) assert.ok((named(lessUsage(sumUsage(a, b), b)) ?? 0) <= (named(a) ?? 0));
 });
 
+test('lessUsage: a cost that is named late is kept, or marked when it may be booked already', () => {
+  const named = 'a cost was named for tokens that were reported before';
+  const unk = unknownUsage(WHY);
+  // Nobody priced a run that gave no count, so what is named now for all of them is still to be booked.
+  assert.deepEqual(lessUsage(usageOf(c(26, 7, { costUsd: 0.05 })), unk), c(26, 7, { costUsd: 0.05 }));
+  assert.deepEqual(lessUsage(usageOf(c(26, 7, { costUsd: 0.05 })), sumUsage(unk, unknownUsage(WHY, { costUsd: 0.02 }))), c(26, 7, { costUsd: 0.03 }));
+  assert.deepEqual(lessUsage(unknownUsage(WHY, { costUsd: 0.02 }), unk), c(0, 0, { costUsd: 0.02, reason: WHY }));
+  // Tokens reported without a cost have the table's price by now: the cost is no second one, and not silence either.
+  assert.deepEqual(lessUsage(usageOf(c(20, 5, { costUsd: 0.05 })), c(20, 5)), c(0, 0, { costUsdMin: 0, reason: named }));
+  assert.equal(lessUsage(usageOf(c(20, 5, { costUsd: 0.05 })), c(20, 5, { costUsd: 0.05 })), null);
+});
+
 /* -------------------------------------------------------------------- cost */
 
 test('costOf: every line of the rule', () => {
