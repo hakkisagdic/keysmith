@@ -1,4 +1,9 @@
 import fs from 'node:fs';
+import path from 'node:path';
+
+const SCRIPT_RE = /\.(?:js|mjs|cjs)$/;
+const NODE_OPTION_RE = /^--[^=]*$/;
+const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost']);
 
 const KEY_NAME = '(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|COOKIE|SESSION)';
 const NAME_CHARS = '[A-Za-z0-9_.-]';
@@ -18,24 +23,50 @@ export function mask(text) {
   return out;
 }
 
-function describeHandle(handle) {
+function formatScriptPath(script) {
+  const cwd = process.cwd();
+  const rel = path.relative(cwd, path.resolve(cwd, script));
+  if (rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) return rel;
+  return path.basename(script);
+}
+
+export function formatSpawnargs(args) {
+  if (!Array.isArray(args) || args.length === 0) return '';
+  let scriptIndex = -1;
+  for (let i = 1; i < args.length; i += 1) {
+    const arg = String(args[i]);
+    if (NODE_OPTION_RE.test(arg)) continue;
+    if (SCRIPT_RE.test(arg)) scriptIndex = i;
+    break;
+  }
+  const parts = [path.basename(String(args[0]))];
+  if (scriptIndex !== -1) parts.push(formatScriptPath(String(args[scriptIndex])));
+  const maskedCount = args.length - 1 - (scriptIndex === -1 ? 0 : 1);
+  for (let i = 0; i < maskedCount; i += 1) parts.push('[gizli]');
+  return parts.join(' ');
+}
+
+export function describeHandle(handle) {
   const name = handle?.constructor?.name || 'Handle';
   const parts = [];
   try {
     if (typeof handle?.address === 'function') {
       const addr = handle.address();
       if (addr && typeof addr === 'object') {
-        if (addr.address !== undefined) parts.push(`address=${mask(addr.address)}`);
         if (addr.port !== undefined) parts.push(`port=${addr.port}`);
+        if (addr.address !== undefined) {
+          const loopback = LOOPBACK.has(String(addr.address).toLowerCase());
+          parts.push(`address=${loopback ? addr.address : '[gizli]'}`);
+        }
       } else if (addr !== null && addr !== undefined) {
-        parts.push(`address=${mask(addr)}`);
+        parts.push(`address=${mask(path.basename(String(addr)))}`);
       }
     }
     if (handle?.localPort !== undefined && handle?.localPort !== null) parts.push(`localPort=${handle.localPort}`);
     if (handle?.remotePort !== undefined && handle?.remotePort !== null) parts.push(`remotePort=${handle.remotePort}`);
     if (handle?.pid !== undefined && handle?.pid !== null) parts.push(`pid=${handle.pid}`);
     if (Array.isArray(handle?.spawnargs) && handle.spawnargs.length) {
-      parts.push(`spawnargs=${mask(handle.spawnargs.join(' '))}`);
+      parts.push(`spawnargs=${formatSpawnargs(handle.spawnargs)}`);
     }
   } catch (err) {
     parts.push(`(unreadable: ${mask(err?.message || err)})`);

@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mask } from './exit-watchdog.js';
+import { describeHandle, formatSpawnargs, mask } from './exit-watchdog.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const WATCHDOG = new URL('./exit-watchdog.js', import.meta.url).href;
@@ -41,6 +41,22 @@ test('watchdog fires on a listening server and names the server handle', async (
   assert.ok(Date.now() - started < 5000, 'exited within 5 s');
   assert.match(r.stderr, /EXIT-WATCHDOG/);
   assert.match(r.stderr, /TCPServerWrap|Server/);
+  assert.match(r.stderr, /address=127\.0\.0\.1/);
+  assert.match(r.stderr, /port=\d+/);
+});
+
+test('watchdog hides a non-loopback address and keeps a loopback one', async () => {
+  const script = `
+    import http from 'node:http';
+    import { armExitWatchdog } from ${JSON.stringify(WATCHDOG)};
+    armExitWatchdog({ ms: 300, label: 'any-address' });
+    const srv = http.createServer();
+    srv.listen(0, '0.0.0.0');
+  `;
+  const r = await runNode(script, { timeoutMs: 5000 });
+  assert.equal(r.status, 1, `status=${r.status} stderr=${r.stderr}`);
+  assert.match(r.stderr, /address=\[gizli\]/);
+  assert.ok(!r.stderr.includes('address=0.0.0.0'), r.stderr);
   assert.match(r.stderr, /port=\d+/);
 });
 
@@ -72,7 +88,7 @@ test('watchdog names a lingering child with its pid and masked spawnargs, never 
     assert.equal(r.status, 1, `status=${r.status} stderr=${r.stderr}`);
     assert.match(r.stderr, /EXIT-WATCHDOG/);
     assert.ok(pid, `child pid line present: ${r.stderr}`);
-    assert.match(r.stderr, /\[gizli\]/);
+    assert.match(r.stderr, /spawnargs=node(?: \[gizli\]){4}(?:\s|$)/);
     assert.ok(!r.stderr.includes('FAKE-abcdef'), r.stderr);
     assert.ok(!r.stderr.includes('FAKE-token-value'), r.stderr);
   } finally {
@@ -118,6 +134,42 @@ test('mask handles separate, quoted and underscore-sensitive forms', () => {
   assert.equal(mask('--timeout 30'), '--timeout 30');
 });
 
+test('spawnargs formatter prints only program and script, masks every other argument', () => {
+  const cases = [
+    [['node', 'x.js', '--auth', 'Bearer', 'short7'], 'node x.js [gizli] [gizli] [gizli]', 'short7'],
+    [['node', 'x.js', '--auth', 'Bearer short8'], 'node x.js [gizli] [gizli]', 'short8'],
+    [['node', 'x.js', '--authorization=Bearer short9'], 'node x.js [gizli]', 'short9'],
+    [['node', 'x.js', 'AUTH=Bearer shortA'], 'node x.js [gizli]', 'shortA'],
+    [['node', 'x.js', '--no-auth', '--api-key', 'shortB'], 'node x.js [gizli] [gizli] [gizli]', 'shortB'],
+    [['node', 'x.js', '--cookie', 'sid=abc;csrf=shortC'], 'node x.js [gizli] [gizli]', 'shortC'],
+    [['node', 'x.js', '--password', "pa'shortD"], 'node x.js [gizli] [gizli]', 'shortD'],
+    [['node', 'x.js', '--api-key', 'foo,shortE'], 'node x.js [gizli] [gizli]', 'shortE'],
+    [['node', 'x.js', '--password', 'part1 shortF'], 'node x.js [gizli] [gizli]', 'shortF'],
+    [['node', '-e', 'code shortG'], 'node [gizli] [gizli]', 'shortG'],
+  ];
+  for (const [args, expected, secret] of cases) {
+    const out = formatSpawnargs(args);
+    assert.equal(out, expected, `args=${JSON.stringify(args)}`);
+    assert.ok(!out.includes(secret), `leaked ${secret}: ${out}`);
+  }
+});
+
+test('spawnargs formatter makes an in-project script path relative to cwd', () => {
+  const script = path.join(process.cwd(), 'test', 'x.js');
+  assert.equal(
+    formatSpawnargs(['/usr/local/bin/node', script, '--name', 'new']),
+    'node test/x.js [gizli] [gizli]',
+  );
+  assert.equal(
+    formatSpawnargs(['/usr/local/bin/node', '/elsewhere/other.mjs', '--name', 'new']),
+    'node other.mjs [gizli] [gizli]',
+  );
+  assert.equal(
+    formatSpawnargs(['node', '--inspect', 'test/x.cjs', '--name', 'new']),
+    'node test/x.cjs [gizli] [gizli] [gizli]',
+  );
+});
+
 test('watchdog masks a key passed as separate spawnargs', async () => {
   const script = `
     import { spawn } from 'node:child_process';
@@ -132,12 +184,17 @@ test('watchdog masks a key passed as separate spawnargs', async () => {
     assert.equal(r.status, 1, `status=${r.status} stderr=${r.stderr}`);
     assert.match(r.stderr, /EXIT-WATCHDOG/);
     assert.ok(!r.stderr.includes('shortvalue1'), r.stderr);
-    assert.match(r.stderr, /\[gizli\]/);
+    assert.match(r.stderr, /spawnargs=node(?: \[gizli\]){5}(?:\s|$)/);
   } finally {
     if (pid) {
       try { process.kill(pid, 'SIGKILL'); } catch {}
     }
   }
+});
+
+test('watchdog prints a Unix socket address basename', () => {
+  const described = describeHandle({ address: () => '/tmp/keysmith-test-server-1.sock' });
+  assert.match(described, /address=keysmith-test-server-1\.sock(?:\s|$)/);
 });
 
 test('watchdog masks a Unix socket address', async () => {
@@ -155,7 +212,7 @@ test('watchdog masks a Unix socket address', async () => {
     assert.equal(r.status, 1, `status=${r.status} stderr=${r.stderr}`);
     assert.match(r.stderr, /EXIT-WATCHDOG/);
     assert.ok(!r.stderr.includes('FAKE-s.sock'), r.stderr);
-    assert.match(r.stderr, /\[gizli\]/);
+    assert.match(r.stderr, /address=\[gizli\](?:\s|$)/);
   } finally {
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
   }
