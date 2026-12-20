@@ -184,6 +184,17 @@ function read(raw, opts) {
   return make({ input: inTokens, output: outTokens, cacheRead: cacheRead.n, cacheWrite: written, cacheWrite1h: write1h.n, reasoning: reasoning.n, unsplit, costUsd, reason, cacheInclusive });
 }
 
+const IN_FRAME = { 'gemini-live': ['usageMetadata'] };
+
+/** The report a provider's frame (or whole body) holds, read by `fromProvider` with the same options; null when it holds none. */
+export function fromFrame(frame, opts) {
+  return safely(() => {
+    if (!isObject(frame)) return null;
+    const places = Object.hasOwn(IN_FRAME, opts?.dialect) ? IN_FRAME[opts.dialect] : ['usage', 'message.usage'];
+    return places.reduce((u, place) => mergeReports(u, fromProvider(at(frame, place), opts)), null);
+  }, unknownUsage(UNREADABLE));
+}
+
 export function unknownUsage(reason, opts) {
   return make({ reason: reasonOf(reason, SILENT), costUsd: safely(() => costNumber(opts?.costUsd), undefined) });
 }

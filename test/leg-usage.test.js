@@ -497,7 +497,7 @@ test('C31: an old row counts as src/quota.js counts it, and as these numbers say
 /* ------------------------------------------------------------- whole module */
 
 test('the module exports the contract and nothing else, and none of it throws', () => {
-  const names = ['cacheSavingsUsd', 'cacheWrite1hRate', 'costOf', 'fromFrame', 'fromProvider', 'kindOf', 'lessUsage', 'limitTokens', 'limitTokensBySource', 'mergeReports', 'responseUsage', 'roundUsd', 'rowCounts', 'rowFields', 'rowParts', 'savingsOf', 'settleRow', 'sumUsage', 'tokensOf', 'tokensToUsd', 'unknownUsage', 'usageOf', 'usageOfEvent', 'zeroUsage'];
+  const names = ['cacheSavingsUsd', 'cacheWrite1hRate', 'costOf', 'fromFrame', 'fromProvider', 'kindOf', 'lessUsage', 'limitTokens', 'limitTokensBySource', 'mergeReports', 'roundUsd', 'rowCounts', 'rowFields', 'rowParts', 'savingsOf', 'settleRow', 'sumUsage', 'tokensOf', 'tokensToUsd', 'unknownUsage', 'usageOf', 'usageOfEvent', 'zeroUsage'];
   assert.deepEqual(Object.keys(L).sort(), names);
   const trap = new Proxy({}, { get() { throw new Error('FAKE'); }, has() { throw new Error('FAKE'); }, ownKeys() { throw new Error('FAKE'); } });
   const odd = [undefined, null, 0, -1, NaN, '', 'x', true, Symbol('FAKE'), 10n, [], {}, () => {}, trap, { usage: trap }, { own: trap, failed: [trap], price: trap }, { own: {}, failedLegs: trap }, { _legs: trap }, { input: Symbol('FAKE') }, { type: 'usage', usage: trap }];

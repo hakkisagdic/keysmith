@@ -14,7 +14,7 @@ import {
 } from './protocols.js';
 import { AnthropicStream, KEEPALIVE_MS, OpenaiChatStream, ResponsesStream, anthropicMessage, faceCall, openaiCompletion, responsesBody } from './tools/faces.js';
 import { MAX_TOOLS_HARD, anthropicToolMessages, anthropicToolSpec, openaiLegacy, openaiToolCount, openaiToolMessages, openaiToolSpec, responsesStateRefusal, responsesToolCount, responsesToolMessages, responsesToolSpec } from './tools/model.js';
-import { kindOf, mergeReports, settleRow, tokensOf, unknownUsage, usageOf, usageOfEvent, zeroUsage } from './leg-usage.js';
+import { fromFrame, kindOf, mergeReports, settleRow, tokensOf, unknownUsage, usageOf, usageOfEvent, zeroUsage } from './leg-usage.js';
 import { loginPage, statusPage } from './status-page.js';
 import { createUiHandler } from './ui/shell.js';
 import { redactSecrets, registerSecrets } from './redact.js';
@@ -1579,18 +1579,6 @@ function wantsResponseCache(req) {
   return typeof h === 'string' && h.trim().toLowerCase() === 'use';
 }
 
-/** Token counts off a cached chat completion, for a hit's usage row. The row's cost is 0. */
-function usageFromCachedCompletion(payload) {
-  const u = payload?.usage;
-  if (!u || typeof u !== 'object' || u.keysmith_usage === 'unknown') return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  return {
-    input: Number(u.prompt_tokens) || 0,
-    output: Number(u.completion_tokens) || 0,
-    cacheRead: Number(u.prompt_tokens_details?.cached_tokens) || 0,
-    cacheWrite: 0,
-  };
-}
-
 async function readModelBody(req, res, { route, gateway, guard, scope, usage, keyPolicy }) {
   const { body, dataPolicies } = readDataPolicy(await readJson(req), keyPolicy);
   return { body: guardRequestBody(body, { guard, req, res, route, gateway, scope, usage }), dataPolicies };
@@ -1704,7 +1692,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
           model: requested,
           status: 'ok',
           ms: Date.now() - t0,
-          usage: usageFromCachedCompletion(hit),
+          usage: fromFrame(hit, { dialect: 'openai' }),
           cost: { usd: 0, basis: 'metered' },
           cache: 'hit',
           ...(similarity !== null ? { similarity } : {}),
@@ -2364,6 +2352,8 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
     text = await r.text();
   } catch (e) {
     releaseSpend();
+    // Refused here, its source heard nothing of it; any other failure is a leg that was asked.
+    if (!e?.localLimit && !e?.accountClosed) meta.leg = legMetaOf(adapter, upstreamModel);
     throw e;
   }
   const upstreamId = upstreamIdFromHeaders(r.headers);
@@ -2374,7 +2364,6 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
       retryAfter: r.headers?.get?.('retry-after'),
     });
   }
-  const embUsage = r.ok ? extractEmbeddingsUsage(text) : undefined;
   meta.done = true;
   res.writeHead(r.status, { 'content-type': 'application/json' });
   // A refusal is the provider's error body, which can quote the key it refused; vectors are
@@ -2385,7 +2374,7 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
       model: body.model,
       status: r.ok ? 'ok' : 'error',
       ms: Date.now() - t0,
-      ...(embUsage?.unknown ? { usage: null, usageReason: embUsage.unknown } : embUsage ? { usage: embUsage } : {}),
+      usage: embeddingsUsage(relayedUsage(text, adapter)),
       stream: false,
       client: req.headers['user-agent'],
       via: '/v1/embeddings',
@@ -2403,39 +2392,11 @@ function hasOpenaiToolHistory(body) {
   return messages.some((m) => (Array.isArray(m?.tool_calls) && m.tool_calls.length > 0) || m?.role === 'tool');
 }
 
-function extractEmbeddingsUsage(rawText) {
-  if (!rawText) return undefined;
-  try {
-    const parsed = JSON.parse(rawText);
-    const raw = parsed?.usage;
-    if (!raw || typeof raw !== 'object') return undefined;
-    if (raw.keysmith_usage === 'unknown') {
-      return { unknown: typeof raw.reason === 'string' && raw.reason ? raw.reason : 'upstream reported unknown token counts' };
-    }
-    const rawInput = raw.prompt_tokens ?? raw.input_tokens ?? raw.input ?? raw.total_tokens;
-    const cacheRead = raw.prompt_tokens_details?.cached_tokens || raw.cached_tokens || raw.cache_read_input_tokens || raw.cacheRead || 0;
-    const cacheWrite = raw.prompt_tokens_details?.cache_creation_tokens || raw.cache_creation_input_tokens || raw.cacheWrite || 0;
-    const output = raw.completion_tokens ?? raw.output_tokens ?? raw.output ?? 0;
-    if (![rawInput, cacheRead, cacheWrite, output].some((v) => typeof v === 'number' && Number.isFinite(v))) {
-      return undefined;
-    }
-    const input =
-      raw.prompt_tokens != null
-        ? Math.max(0, Number(raw.prompt_tokens) || 0)
-        : Math.max(
-            0,
-            (Number(rawInput) || 0) +
-              (raw.cache_read_input_tokens != null || raw.cache_creation_input_tokens != null ? (Number(cacheRead) || 0) + (Number(cacheWrite) || 0) : 0),
-          );
-    return {
-      input,
-      output: Number(output) || 0,
-      cacheRead: Number(cacheRead) || 0,
-      cacheWrite: Number(cacheWrite) || 0,
-    };
-  } catch {
-    return undefined;
-  }
+/** An embeddings call has no output: tokens its source gave only as a total are input, and priced as input. */
+function embeddingsUsage(said) {
+  if (!said?.unsplit) return said;
+  const { unsplit, input, ...rest } = said;
+  return usageOf({ ...rest, input: input + unsplit });
 }
 
 /**
@@ -2517,7 +2478,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
   const upstream = await adapter.rawChat(upstreamBody, { caller, signal: gone });
   if (!upstream.ok) {
     const t = await upstream.text().catch(() => '');
-    throw upstreamError(adapter.id, upstream, t, { keepStatus: true });
+    throw refusedRelay(adapter, upstream, t);
   }
   const sse = /text\/event-stream/i.test(upstream.headers.get('content-type') || '');
   if (res.headersSent) {
@@ -2560,7 +2521,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
     }
   };
   const uReason = body?.stream && !streamUsageAllowed ? `${adapter.id} has streamUsage false: streamed relay requests no usage from the upstream` : null;
-  const spent = () => extractRelayedUsage(rawText) ?? (uReason ? unknownUsage(uReason) : undefined);
+  const spent = () => relayedUsage(rawText, adapter) ?? (uReason ? unknownUsage(uReason) : null);
   try {
     for await (const chunk of relayChunks(upstream.body, () => sse && relayEnded(rawText))) {
       if (!answered) answered = true;
@@ -2635,7 +2596,7 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
   const upstream = await adapter.rawMessages({ ...body, model }, { beta: req.headers['anthropic-beta'], signal: gone });
   if (!upstream.ok) {
     const t = await upstream.text().catch(() => '');
-    throw upstreamError(adapter.id, upstream, t, { keepStatus: true });
+    throw refusedRelay(adapter, upstream, t);
   }
   const sse = /text\/event-stream/i.test(upstream.headers.get('content-type') || '');
   if (res.headersSent) {
@@ -2662,7 +2623,7 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
       via: 'passthrough',
       client: req.headers['user-agent'] || 'anthropic',
       toolMode: 'passthrough',
-      ...legsEntry({ leg, upstreamId, usage: extractRelayedUsage(rawText), failed: out.failed }),
+      ...legsEntry({ leg, upstreamId, usage: relayedUsage(rawText, adapter), failed: out.failed }),
       ...marks({ retries }),
       ...extra,
     });
@@ -2744,64 +2705,36 @@ function stripInjectedUsageSseEvent(eventBlock) {
   }
 }
 
-function extractRelayedUsage(rawText) {
-  if (!rawText) return undefined;
-  let u = null;
-  let unknownReason = null;
-  const pull = (obj) => {
-    const raw = obj?.usage || obj?.message?.usage;
-    if (!raw || typeof raw !== 'object') return;
-    if (raw.keysmith_usage === 'unknown') {
-      unknownReason ||= typeof raw.reason === 'string' && raw.reason ? raw.reason : 'upstream reported unknown token counts';
-      return;
+/** The JSON of a relayed body: the whole of it, or each event of its stream. An event that cannot be read stays text. */
+function relayedFrames(text) {
+  const read = (json) => {
+    try {
+      return JSON.parse(json);
+    } catch {
+      return json;
     }
-    const hasTokenNumber = [
-      raw.prompt_tokens,
-      raw.input_tokens,
-      raw.input,
-      raw.completion_tokens,
-      raw.output_tokens,
-      raw.output,
-      raw.prompt_tokens_details?.cached_tokens,
-      raw.cached_tokens,
-      raw.cache_read_input_tokens,
-      raw.cacheRead,
-      raw.prompt_tokens_details?.cache_creation_tokens,
-      raw.cache_creation_input_tokens,
-      raw.cacheWrite,
-    ].some((v) => typeof v === 'number' && Number.isFinite(v));
-    if (!hasTokenNumber) return;
-    const cacheRead = raw.prompt_tokens_details?.cached_tokens || raw.cached_tokens || raw.cache_read_input_tokens || raw.cacheRead || 0;
-    const cacheWrite = raw.prompt_tokens_details?.cache_creation_tokens || raw.cache_creation_input_tokens || raw.cacheWrite || 0;
-    const rawInput =
-      raw.prompt_tokens != null
-        ? Math.max(0, Number(raw.prompt_tokens) || 0)
-        : Math.max(
-            0,
-            (Number(raw.input_tokens ?? raw.input ?? 0) || 0) +
-              (raw.cache_read_input_tokens != null || raw.cache_creation_input_tokens != null ? cacheRead + cacheWrite : 0),
-          );
-    const w1h = raw.cache_creation?.ephemeral_1h_input_tokens;
-    u = mergeReports(u, {
-      input: rawInput,
-      output: raw.completion_tokens ?? raw.output_tokens ?? raw.output ?? 0,
-      cacheRead,
-      cacheWrite,
-      ...(typeof w1h === 'number' && Number.isFinite(w1h) && w1h > 0 ? { cacheWrite1h: w1h } : {}),
-    });
   };
-  const trimmed = rawText.trim();
-  if (trimmed.startsWith('{')) {
-    try { pull(JSON.parse(trimmed)); } catch {}
-    return u || (unknownReason ? unknownUsage(unknownReason) : undefined);
-  }
-  for (const line of rawText.split('\n')) {
-    if (!line.startsWith('data:')) continue;
-    const data = line.slice(5).trim();
-    if (!data || data === '[DONE]') continue;
-    try { pull(JSON.parse(data)); } catch {}
-  }
-  return u || (unknownReason ? unknownUsage(unknownReason) : undefined);
+  const whole = read(text.trim());
+  if (typeof whole === 'object') return [whole].flat();
+  return text.split(/(?:\r\n|\n|\r){2,}/).flatMap((event) => {
+    const data = event.split(/\r\n|\n|\r/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim());
+    const joined = read(data.join('\n'));
+    return typeof joined === 'object' ? [joined] : data.map(read);
+  });
+}
+
+/** What a provider's own words, passed on as they are, say was used: one answer's frames together, or null when they say nothing. */
+function relayedUsage(text, { reportsCost = false } = {}) {
+  return relayedFrames(text || '').reduce((u, frame) => {
+    const unread = typeof frame === 'string' && frame.includes('"usage"'); // a report that is there and cannot be read
+    return mergeReports(u, fromFrame(unread ? { usage: frame } : frame, { dialect: 'openai', reportsCost }));
+  }, null);
+}
+
+/** A relay's refusal by its source, with what the refusal says was used. */
+function refusedRelay(adapter, upstream, text) {
+  const err = upstreamError(adapter.id, upstream, text, { keepStatus: true });
+  return Object.assign(err, { usage: relayedUsage(text, adapter) });
 }
 
 /** How much of a provider's error message a relay's usage row keeps. */
@@ -3075,8 +3008,10 @@ function errorMarks(e, meta) {
   const err = e && typeof e === 'object' ? e : {};
   const { last, asked, failed = [] } = err.legs ?? { last: { ...err, failure: failureOf(err) }, failed: meta.failed };
   const leg = last.adapter ? last : err.leg || meta.leg;
-  // An answer that had begun and named no counts is unknown; a leg that never answered says nothing, as before.
-  const usage = (err.legs ? last.usage : usageOf(err.usage) ?? meta.usage) ?? (last.answered ? null : undefined);
+  // A leg that was asked and named no counts is unknown, whether it answered or not. `err.leg` alone proves no asking: a
+  // pause, an open breaker or a spend cap names the leg it refused for.
+  const wasAsked = err.legs ? asked : last.answered || meta.leg;
+  const usage = (err.legs ? last.usage : usageOf(err.usage) ?? meta.usage) ?? (wasAsked ? null : undefined);
   return {
     ...legsEntry({ leg, upstreamId: last.upstreamId || meta.upstreamId, usage, failed, asked }),
     ...marks({ retries: failed.reduce((n, f) => n + (f.retries || 0), last.retries || 0), toolMode: last.toolMode || null, fallback: last.fallback || null }),
