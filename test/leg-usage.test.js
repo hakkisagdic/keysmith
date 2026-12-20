@@ -35,6 +35,9 @@ const INTAKE = {
     ['uncached input with the cache beside it', { input_tokens: 60, output_tokens: 20, cache_read_input_tokens: 30, cache_creation_input_tokens: 10 }, c(100, 20, { cacheRead: 30, cacheWrite: 10 })],
     ['a zero detail does not hide that cache', { input_tokens: 60, output_tokens: 20, input_tokens_details: { cached_tokens: 0 }, cache_read_input_tokens: 40 }, c(100, 20, { cacheRead: 40 })],
     ['a cache detail says the input holds it', { input_tokens: 100, output_tokens: 20, input_tokens_details: { cached_tokens: 40 }, cache_read_input_tokens: 40 }, c(100, 20, { cacheRead: 40, ...INC })],
+    ['a cache-write detail says so too', { input_tokens: 100, output_tokens: 20, input_tokens_details: { cache_write_tokens: 40 }, cache_creation_input_tokens: 40 }, c(100, 20, { cacheWrite: 40, ...INC })],
+    ['a 1-hour write alone is beside the input', { input_tokens: 60, output_tokens: 20, cache_creation: { ephemeral_1h_input_tokens: 30 } }, c(90, 20, { cacheWrite: 30, cacheWrite1h: 30 })],
+    ['a malformed cache beside the input does not say the input holds it', { input_tokens: 60, output_tokens: 20, cache_read_input_tokens: -4 }, c(60, 20, { reason: BAD })],
     ['one side', { prompt_tokens: 20 }, c(20, 0, INC)],
     ['one side null', { prompt_tokens: 20, completion_tokens: null }, c(20, 0, INC)],
     ['one side and a total', { prompt_tokens: 20, total_tokens: 25 }, c(20, 0, { unsplit: 5, ...INC })],
@@ -65,6 +68,7 @@ const INTAKE = {
     ['message_delta nulls set no reason', { input_tokens: null, cache_read_input_tokens: null, output_tokens: 20 }, c(0, 20)],
     ['the first 0/0 frame', { input_tokens: 0, output_tokens: 0 }, Z],
     ['a malformed cache', { input_tokens: 60, output_tokens: 20, cache_read_input_tokens: -4 }, c(60, 20, { reason: BAD })],
+    ['a malformed cache, and a total that holds it', { input_tokens: 60, output_tokens: 20, cache_creation_input_tokens: -4, total_tokens: 120 }, c(60, 20, { unsplit: 40, reason: BAD })],
   ],
   harness: [
     ['full split', { inputTokens: 20, outputTokens: 5, cacheReadTokens: 8, reasoningTokens: 2 }, c(20, 5, { cacheRead: 8, reasoning: 2 })],
@@ -90,6 +94,9 @@ const INTAKE = {
     ['tool prompts the total shows to be in the prompt', { prompt: 100, candidates: 10, tool: 20, total: 110 }, c(100, 10)],
     ['a total below the split proves nothing', { prompt: 100, candidates: 10, tool: 20, total: 50 }, c(120, 10)],
     ['malformed tool prompts', { prompt: 100, candidates: 10, tool: -1 }, c(100, 10, { reason: BAD })],
+    ['malformed tool prompts, and a total that holds them', { prompt: 100, candidates: 10, tool: -1, total: 200 }, c(100, 10, { unsplit: 90, reason: BAD })],
+    ['malformed thoughts, and a total that holds them', { prompt: 100, candidates: 10, thoughts: -1, total: 115 }, c(100, 10, { unsplit: 5, reason: BAD })],
+    ['no tool prompts: the total is ignored', { prompt: 100, candidates: 10, tool: 0, total: 200 }, c(100, 10)],
   ],
   'gemini-live': [
     ['a turn', { promptTokenCount: 30, responseTokenCount: 10, totalTokenCount: 40 }, c(30, 10)],
@@ -166,6 +173,7 @@ test('a value is frozen, apart from its source, and passes the door as itself', 
   assert.deepEqual(usageOf({ input: 3, output: null }), c(3, 0, { reason: BAD }), 'a canonical count is never null');
   assert.deepEqual(usageOf({ input: 0, output: 0, total: 40 }), c(0, 0, { unsplit: 40 }));
   assert.deepEqual(usageOf({ input: 0, output: 0, unsplit: -5 }), c(0, 0, { reason: BAD }), 'a malformed count is not a zero');
+  assert.deepEqual(usageOf({ unsplit: -5, total: 40 }), c(0, 0, { unsplit: 40, reason: BAD }), 'nor does it hide a total');
   assert.deepEqual(usageOf({ unsplit: 0 }), Z);
   assert.deepEqual(usageOf({ input: 3, output: 1, cacheRead: null }), c(3, 1, { reason: BAD }));
   assert.deepEqual(usageOf({ input: 3, output: 4, total: 40 }), c(3, 4));
@@ -410,6 +418,7 @@ test('rowParts gives one part per leg of a new row, and only the last carries th
   assert.deepEqual(rowParts(old), [old], 'a row without `own` is one part');
   assert.deepEqual(rowCounts(old), counts(Z, { known: false, reason: WHY }), 'and reads as unknown, as before');
   assert.deepEqual(rowCounts({ status: 'limited' }), counts(Z));
+  for (const x of [null, undefined, 'x']) assert.deepEqual(rowCounts(x), counts(Z, { known: false, reason: 'the usage report could not be read' }), 'no row is no known zero');
 });
 
 test('settleRow leaves other entries alone and tells the caller whose price it asks for', () => {
