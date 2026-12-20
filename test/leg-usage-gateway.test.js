@@ -333,7 +333,7 @@ for (const [name, [plays, want, counts, next = [text, usage(6, 2), done]]] of Ob
   });
 }
 
-test('not asked: a leg that keysmith passes by or refuses itself is no failed leg (C30), nor one whose client left first', async () => {
+test('not asked: a leg that keysmith passes by or refuses itself is no failed leg (C30)', async () => {
   const pauseFile = path.join(dir, 'paused');
   fs.writeFileSync(pauseFile, '');
   const ways = {
@@ -356,17 +356,27 @@ test('not asked: a leg that keysmith passes by or refuses itself is no failed le
       await s.close();
     }
   }
-  acts = { b: ANSWERS };
-  client = new AbortController();
-  const s = await boot({ route: ['b/m'] });
-  try {
-    s.gateway.adapters.get('b').creditGuard = true;
-    s.gateway.creditGuard = { check: async () => { client.abort(); if (!s.sockets[0].destroyed) await once(s.sockets[0], 'close'); return { ok: true }; } };
-    await s.ask(...FACES['chat with tools'](true), client.signal).catch(() => {});
-    while (!s.rows().length) await new Promise((r) => setTimeout(r, 5));
-    assert.deepEqual([part(s.rows()[0]), hits], [{ ...end('b', 'error'), cost: paid(0) }, []]);
-  } finally {
-    await s.close();
+});
+
+test('not asked: the client leaves after a leg failed and before the next one is asked', async () => {
+  for (const face of Object.keys(FACES)) {
+    for (const stream of [false, true]) {
+      acts = { a: FAILS, b: ANSWERS };
+      const gone = new AbortController();
+      const s = await boot();
+      try {
+        s.gateway.adapters.get('b').creditGuard = true;
+        s.gateway.creditGuard = { check: async () => { gone.abort(); if (!s.sockets[0].destroyed) await once(s.sockets[0], 'close'); return { ok: true }; } };
+        await s.ask(...FACES[face](stream), gone.signal).catch(() => {});
+        while (!s.rows().length) await new Promise((r) => setTimeout(r, 5));
+        const leg = face === 'chat with tools' ? { ...A25, toolMode: 'uhp' } : A25;
+        const row = { ...end('b', 'error'), usage: c(20, 5), cost: paid(0.0225), own: { usage: c(0, 0), cost: paid(0) }, failedLegs: [leg] };
+        assert.deepEqual([part(s.rows()[0]), hits], [row, ['a']], `${face}, stream=${stream}`);
+        await check(s, s.rows()[0], onA, face);
+      } finally {
+        await s.close();
+      }
+    }
   }
 });
 

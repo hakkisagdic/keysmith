@@ -1787,7 +1787,7 @@ export class Gateway {
         const spendEst = this.estimateTokens(adapter, planned.model, args.structured ? { ...args, messages: legMessages } : args, null);
         releaseSpend = this.reserveSpend(adapter, planned.model, run.scope, spendEst);
         run.holdSpend(releaseSpend);
-        state.asked = true;
+        state.asked = !args.signal?.aborted;
         const events = adapter.complete({
           model: planned.model,
           messages: legMessages,
@@ -2221,8 +2221,9 @@ export class Gateway {
    * A leg that was tried ends without an answer. Every catch of the walks calls this once, before
    * anything can be thrown: the leg is the request's last one so far, and when its source was asked
    * it joins `run.failed` with what it said it spent (nothing said is unknown, never zero). A refusal made here, before
-   * anything was sent (a spend cap, a limit, a scope), joins no list: it cost nothing. `relayed`: the
-   * leg's own face asked. Returns the failure as the LlmError the route keeps.
+   * anything was sent (a spend cap, a limit, a scope), joins no list: it cost nothing; nor does a leg
+   * whose client had left before it was called (`asked`: every adapter refuses an aborted signal
+   * before it sends). `relayed`: the leg's own face asked. Returns the failure as the LlmError the route keeps.
    */
   _closeLeg(run, leg, e, asked, relayed = false) {
     const err = legError(leg, e, relayed);
@@ -2295,7 +2296,7 @@ export class Gateway {
           try {
             releaseSpend = this.reserveSpend(leg.adapter, leg.model, run.scope, this.estimateTokens(leg.adapter, leg.model, args, tools));
             run.holdSpend(releaseSpend);
-            asked = true;
+            asked = !args.signal?.aborted;
             if (await this.#timedRelay(leg, relay, args.signal)) {
               this.breakers.recordSuccess(leg.adapter.id);
               yield { type: 'relayed', target: leg.target };
@@ -2333,7 +2334,7 @@ export class Gateway {
           const legEffort = planned.effort || (leg.adapter.wire === 'uhp' || leg.adapter.wire === 'traycer' ? args.effort : null);
           releaseSpend = this.reserveSpend(leg.adapter, planned.model, run.scope, this.estimateTokens(leg.adapter, planned.model, args, tools));
           run.holdSpend(releaseSpend);
-          st.asked = true;
+          st.asked = !args.signal?.aborted;
           const events = leg.adapter.complete({
             model: planned.model,
             messages: args.messages,
@@ -2400,7 +2401,7 @@ export class Gateway {
             run.virtualState.latency = Math.max(0, Date.now() - run.virtualState.t0);
             run.onVirtual?.(snapshotVirtual(run.virtualState));
           }
-          asked = true;
+          asked = !args.signal?.aborted;
           if (await this.#timedRelay(leg, relay, args.signal)) {
             this.breakers.recordSuccess(leg.adapter.id);
             if (run.virtualState) {
@@ -2446,7 +2447,7 @@ export class Gateway {
         // A bridge session is the model's at an effort, whichever way the request spelled it: an
         // effort-suffixed id and the base id with the same effort are one conversation.
         const engineLeg = { ...leg, model: planned.model, effort: legEffort, target: planned.model !== leg.model ? `${leg.adapter.id}/${planned.model}` : leg.target };
-        st.asked = true;
+        st.asked = !args.signal?.aborted;
         const events = toolEvents(engineLeg, {
           spec,
           messages: tools.messages,
