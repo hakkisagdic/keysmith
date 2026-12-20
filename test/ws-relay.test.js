@@ -1070,6 +1070,8 @@ test('FAB-5758: each turn of a session is counted once, whatever its report hold
   const c = (input, output, more) => ({ input, output, cacheRead: 0, cacheWrite: 0, ...more });
   const done = { serverContent: { turnComplete: true } };
   const answer = { serverContent: { modelTurn: { parts: [{ text: 'ok' }] } } };
+  const cut = { serverContent: { interrupted: true } };
+  const call = { toolCall: { functionCalls: [] } };
   const says = (promptTokenCount, responseTokenCount, more) => ({ usageMetadata: { promptTokenCount, responseTokenCount, ...more } });
   const total = { usageMetadata: { totalTokenCount: 30 } };
   const silent = 'a turn reported no token counts';
@@ -1081,6 +1083,12 @@ test('FAB-5758: each turn of a session is counted once, whatever its report hold
     ['a malformed report between two good ones', [says(100, 40), done, says(8, -1), done, says(250, 60), done], c(358, 100, { reason: 'a token count was malformed' })],
     ['a silent turn beside a counted one', [answer, says(100, 40), done, answer, done], c(100, 40, { reason: silent })],
     ['a turn that is cut before its report', [answer, says(100, 40), done, answer], c(100, 40, { reason: silent })],
+    ['a report that comes after its turn, then an answer', [answer, done, says(100, 40), answer, says(250, 60), done], c(350, 100)],
+    ['the same before a smaller one that calls a tool', [answer, done, says(100, 40), call, says(50, 20), done], c(150, 60)],
+    ['an interrupted turn that is never said to be complete', [answer, says(100, 40), cut, answer, says(150, 50), done], c(250, 90)],
+    ['an interrupted turn, its end and its report after it', [answer, cut, says(100, 40), done, answer, says(150, 50), done], c(250, 90)],
+    ['an interrupted turn that did not report', [answer, cut, answer, says(150, 50), done], c(150, 50, { reason: silent })],
+    ['an interruption when nothing is being answered', [answer, says(100, 40), done, cut, done, answer, says(150, 50), done], c(250, 90, { reason: silent })],
     ['no report at all', [answer, done], null],
   ]) {
     const tracker = createUsageTracker();
@@ -1124,8 +1132,8 @@ test('FAB-5758: a session is in its row and on its counters once; one that never
     await r.conn.waitSocketClosed();
     await waitFor(() => first.log.readAll().length === 1, 'the row of the session');
     const [row] = first.log.readAll();
-    const reason = 'some tokens were reported only as a total';
-    assert.deepEqual([row.usage, row.usageReason, row.cost], [{ input: 100, output: 40, cacheRead: 0, cacheWrite: 0, unsplit: 30 }, undefined, { usd: 0.12, basis: 'metered', reason }]);
+    const reason = 'the usage report could not be read';
+    assert.deepEqual([row.usage, row.usageReason, row.cost], [{ input: 100, output: 40, cacheRead: 0, cacheWrite: 0, unsplit: 30 }, reason, { usd: 0.12, basis: 'metered', reason }]);
     assert.deepEqual([await first.tokens(), first.log.spendFor({ adapter: 'live' })], [170, 0.12]);
 
     // The client says goodbye before its setup is whole: the source was never asked.
