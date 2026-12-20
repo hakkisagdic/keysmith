@@ -291,7 +291,7 @@ export function createUsageTracker() {
       turn ??= { usage: null, state: 'running' };
       if (begins) {
         turn.apart ||= !!(turn.called && turn.usage); // the model went on after a tool call, and had reported before
-        turn.called ||= !!obj.toolCall;
+        turn.called = !!obj.toolCall;
       }
       turn.usage = mergeReports(turn.usage, said);
       if (said && turn.apart) turn.usage = mergeReports(turn.usage, unknownUsage('a turn reported tokens before and after a tool call'));

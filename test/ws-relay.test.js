@@ -1092,6 +1092,7 @@ test('FAB-5758: each turn of a session is counted once, whatever its report hold
     ['a turn that reports on both sides of a tool call', [call, says(100, 40), answer, says(150, 50), done], c(150, 50, { reason: around })],
     ['the same around a call that was cancelled', [answer, says(100, 40), call, { toolCallCancellation: { ids: ['1'] } }, answer, says(150, 50), done], c(150, 50, { reason: around })],
     ['a tool call in a turn that reports once', [answer, call, answer, says(90, 30), says(150, 50), done], c(150, 50)],
+    ['a tool call before the first of several reports', [answer, call, answer, says(90, 30), answer, says(150, 50), done], c(150, 50)],
     ['an interruption when nothing is being answered', [answer, says(100, 40), done, cut, done, answer, says(150, 50), done], c(250, 90, { reason: silent })],
     ['no report at all', [answer, done], null],
   ]) {
