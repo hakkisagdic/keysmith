@@ -618,7 +618,7 @@ test('what a bridge turn spent before it failed reaches EMULATE\'s usage: the fa
     gateway.toolEngines.mcp = stubBridge({ fail: 'timeout', errorUsage: { input: 9, output: 2 } });
     r = await chat('bridged/m', 'SCENARIO=one-call');
     assert.equal(r.status, 502, r.text);
-    assert.deepEqual(lastRow().usage, { input: 9, output: 2 });
+    assert.deepEqual(lastRow().usage, { input: 9, output: 2, cacheRead: 0, cacheWrite: 0 });
   } finally {
     gateway.toolEngines.mcp = null;
   }
@@ -633,7 +633,7 @@ test('a bridge failure that must not be retried another way (the foreign-tool tr
     assert.match(json(r).error.message, /bridge: foreign_tool/);
     assert.equal(runs().length, before);
     // The error's row says which engine failed, why, and what its run spent.
-    assert.deepEqual([lastRow().status, lastRow().toolMode, lastRow().failure, lastRow().usage], ['error', 'mcp', 'foreign_tool', { input: 7, output: 1 }]);
+    assert.deepEqual([lastRow().status, lastRow().toolMode, lastRow().failure, lastRow().usage], ['error', 'mcp', 'foreign_tool', { input: 7, output: 1, cacheRead: 0, cacheWrite: 0 }]);
   } finally {
     gateway.toolEngines.mcp = null;
   }

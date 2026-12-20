@@ -4,7 +4,8 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
-import { getParser, toLines } from './parsers.js';
+import { mergeReports, sumUsage, usageOfEvent } from './leg-usage.js';
+import { getParser, toLines, usageEvent } from './parsers.js';
 import { expand, resolveSecret } from './config.js';
 import { registerSecrets } from './redact.js';
 import { LlmError, flattenMessages, joinArgs, Semaphore, truncate, keepTail, agentCleanEnv, claudeSubscriptionEnv, isClaudeSubscriptionAdapter } from './util.js';
@@ -497,7 +498,7 @@ export class CliAdapter {
       // A retry spends the same budget as the first run: one request never takes longer
       // than `timeoutMs`, however it got its answer.
       const deadline = Date.now() + this.timeoutMs;
-      let carried = null; // what a refused-and-retried run cost, added to the next usage report
+      let carried = null; // what a refused-and-retried run cost, added to every usage report of the next
       for (let attempt = 0; ; attempt++) {
         const retryable = attempt === 0 && !!this.toolDenialRetry;
         const text = attempt === 0 ? body : `${this.toolDenialRetry}\n\n${body}`;
@@ -518,7 +519,6 @@ export class CliAdapter {
         // A face may stop reading at `done`, but the CLI can still fail after printing a result.
         let pendingDone = null;
         let sawParserError = false;
-        let carriedSent = false;
         let cut = null; // the tool call the answer was ended at
         let endedAtToolCall = false;
         let blocked = null; // a tool call before any text, stopped (`stopAtToolCall: 'always'`)
@@ -576,14 +576,8 @@ export class CliAdapter {
           if (timedOut) {
             evt = { ...evt, status: 504, message: `${this.id} was stopped by keysmith (${timedOut}); the last error it reported: ${truncate(evt.message || 'none', 300)}` };
           }
-          if (evt.type === 'usage' && carried && !carriedSent) {
-            evt = { ...evt, usage: addUsage(carried, evt.usage) };
-            carriedSent = true;
-          }
-          if (evt.type === 'done' && carried && !carriedSent) {
-            yield { type: 'usage', usage: carried };
-            carriedSent = true;
-          }
+          const report = carried && usageOfEvent(evt);
+          if (report) evt = usageEvent(sumUsage(carried, report), evt.scope ? { scope: evt.scope } : {});
           const isText = evt.type === 'delta' && !!evt.text;
           if (evt.type === 'done') {
             pendingDone ??= evt;
@@ -609,7 +603,7 @@ export class CliAdapter {
         if (outcome.abortError?.code === 'cli_sign_in_required') throw outcome.abortError;
         const denial = held.find((e) => e.type === 'error' && e.code === 'tool_denied');
         if (retryable && !emitted && denial && !signal?.aborted && deadline - Date.now() > MIN_RETRY_BUDGET_MS) {
-          carried = maxUsage(held.filter((e) => e.type === 'usage').map((e) => e.usage));
+          carried = held.map(usageOfEvent).reduce(mergeReports, null);
           // Not an answer and not an error: a marker the gateway logs and the usage log counts,
           // so a retried refusal is never mistaken for a model that behaved.
           yield { type: 'retry', reason: 'tool_denied', message: denial.message };
@@ -1009,13 +1003,13 @@ function agyPromptScanner() {
 
 /**
  * A parser's events, with `{ type: 'usage_unknown', reason }` in front of its `done` when none of
- * them was a usage report: a run that says nothing of its tokens is said to have said nothing, so
+ * them said anything of its usage: a run that says nothing of its tokens is said to have said nothing, so
  * no face writes a 0 for it.
  */
 export async function* noteUsageGap(events, reason) {
   let seen = false;
   for await (const evt of events) {
-    if (evt.type === 'usage' && evt.usage) seen = true;
+    if (usageOfEvent(evt)) seen = true;
     if (evt.type === 'done' && !seen) {
       seen = true;
       yield { type: 'usage_unknown', reason: reason() };
@@ -1425,25 +1419,6 @@ function checkWorkspaceFiles(id, files, ownsCwd) {
     if (typeof content !== 'string') throw new Error(`adapter "${id}": workspaceFiles["${rel}"] must be a string`);
   }
   return files;
-}
-
-function addUsage(a, b) {
-  if (!a) return b;
-  if (!b) return a;
-  const out = {};
-  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) out[k] = (a[k] || 0) + (b[k] || 0);
-  return out;
-}
-
-/** Several usage reports from one run: the gateway's rule — per-field max, never a sum. */
-function maxUsage(list) {
-  let out = null;
-  for (const u of list) {
-    if (!u) continue;
-    out = out || {};
-    for (const [k, v] of Object.entries(u)) if (typeof v === 'number') out[k] = Math.max(out[k] || 0, v);
-  }
-  return out;
 }
 
 /** After SIGTERM to a CLI's process group, SIGKILL this much later if anything of it is left. */

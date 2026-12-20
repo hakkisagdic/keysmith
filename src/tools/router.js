@@ -1,3 +1,4 @@
+import { mergeReports, usageOfEvent } from '../leg-usage.js';
 import { LlmError } from '../util.js';
 import { emulate, renderPrompt } from './emulate.js';
 import { MAX_TOOLS_HARD } from './model.js';
@@ -296,8 +297,7 @@ export async function* toolEvents(
       }
       return;
     } catch (e) {
-      for (const evt of held) if (evt.type === 'usage') carried = sumUsage(carried, evt.usage);
-      if (e && typeof e === 'object' && e.usage) carried = maxUsage(carried, e.usage);
+      carried = turnUsage(held, e);
       if (started || (adapter.toolMode || 'auto') !== 'auto' || signal?.aborted || e?.noFallback) {
         if (carried && e && typeof e === 'object') e.usage = carried;
         throw engineFailed(e, 'uhp', fallback);
@@ -341,8 +341,7 @@ export async function* toolEvents(
       // bridge reports a turn's spend on its failure (`usage`: every model step of the turn so
       // far), or in a usage event before it: two reports of one turn, so per field the larger
       // (the gateway's rule for one run), never their sum.
-      for (const evt of held) if (evt.type === 'usage') carried = sumUsage(carried, evt.usage);
-      if (e && typeof e === 'object' && e.usage) carried = maxUsage(carried, e.usage);
+      carried = turnUsage(held, e);
       if (started || (adapter.toolMode || 'off') !== 'auto' || signal?.aborted || e?.noFallback) {
         if (carried && e && typeof e === 'object') e.usage = carried;
         throw engineFailed(e, 'mcp', fallback);
@@ -379,22 +378,11 @@ function engineFailed(e, mode, fallback) {
   return e;
 }
 
+/** What an engine's failed turn spent: its held usage events and the usage its error carries are reports of one turn. */
+const turnUsage = (held, e) => mergeReports(held.map(usageOfEvent).reduce(mergeReports, null), e?.usage);
+
 async function* dropSessions(events) {
   for await (const evt of events) if (evt.type !== 'session') yield evt;
-}
-
-function sumUsage(a, b) {
-  if (!b) return a;
-  const out = { ...(a || {}) };
-  for (const [k, v] of Object.entries(b)) if (typeof v === 'number') out[k] = (out[k] || 0) + v;
-  return out;
-}
-
-function maxUsage(a, b) {
-  if (!b) return a;
-  const out = { ...(a || {}) };
-  for (const [k, v] of Object.entries(b)) if (typeof v === 'number') out[k] = Math.max(out[k] || 0, v);
-  return out;
 }
 
 /**

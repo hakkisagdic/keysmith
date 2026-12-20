@@ -1,0 +1,248 @@
+/**
+ * What the CLI side makes of token counts (FAB-5758, slice 5): the parsers, the CLI adapter's retry, the
+ * emulated tools, the tool router and the bridge all speak src/leg-usage.js. No token of a report is lost or
+ * counted twice, and a run that said nothing is marked. Every stream here is made by hand; C10, C11, C18 and
+ * C22 are the case numbers of the contract's design.
+ */
+import { after, test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { PARSERS } from '../src/parsers.js';
+import { CliAdapter } from '../src/cli-adapter.js';
+import { emulate } from '../src/tools/emulate.js';
+import { toolEvents } from '../src/tools/router.js';
+import { mergeReports, sumUsage, tokensOf, usageOfEvent } from '../src/leg-usage.js';
+
+const c = (input, output, more = {}) => ({ input, output, cacheRead: 0, cacheWrite: 0, ...more });
+const BAD = 'a token count was malformed';
+const cleanups = [];
+after(async () => {
+  for (const fn of cleanups.reverse()) await fn();
+});
+
+async function collect(events) {
+  const out = [];
+  for await (const e of events) out.push(e);
+  return out;
+}
+async function* list(items) {
+  yield* items;
+}
+const parse = (name, lines, opts) => collect(PARSERS[name](list(lines.map((l) => JSON.stringify(l))), opts));
+/** The one value a run's events carry, as a face reads them; null when they carry none. */
+const said = (events) => events.map(usageOfEvent).reduce(mergeReports, null);
+
+/* ----------------------------------------------------------------- parsers */
+
+/** One usage report `u` in each CLI's own stream, and the names that CLI gives its counts. */
+const SNAKE = ['input_tokens', 'output_tokens', 'total_tokens'];
+const FORMATS = {
+  'cmd-ndjson': [(u) => [{ type: 'result', subtype: 'success', usage: u }], ['inputTokens', 'outputTokens', 'total']],
+  'opencode-ndjson': [(u) => [{ type: 'step_finish', part: { tokens: u } }], ['input', 'output', 'total']],
+  'claude-stream-json': [(u) => [{ type: 'result', result: 'ok', usage: u }], SNAKE],
+  'agy-stream-json': [(u) => [{ event: 'step_update', step_update: { step_type: 'agent_response', usage: u } }, { event: 'result', result: { status: 'SUCCESS', response: 'ok' } }], SNAKE],
+  'kiro-stream-json': [(u) => [{ type: 'metadata', data: { tokenUsage: u } }, { type: 'runFinished', data: { finalText: 'ok' } }], ['inputTokens', 'outputTokens', 'total']],
+  'codex-json': [(u) => [{ type: 'turn.completed', usage: u }], SNAKE],
+  'harness-json': [(u) => [{ type: 'result', usage: u }], SNAKE],
+};
+
+for (const [name, [lines, [input, output, total]]] of Object.entries(FORMATS)) {
+  test(`${name}: full counts, only a total, negative, text, zeros, nothing`, async () => {
+    const report = async (u) => said(await parse(name, lines(u)));
+    assert.deepEqual(await report({ [input]: 20, [output]: 5 }), c(20, 5));
+    assert.deepEqual(await report({ [total]: 40 }), c(0, 0, { unsplit: 40 }));
+    assert.deepEqual(await report({ [input]: 8, [output]: -1 }), c(8, 0, { reason: BAD }), 'C25');
+    assert.deepEqual(await report({ [input]: 'many', [output]: 5 }), c(0, 5, { reason: BAD }));
+    assert.deepEqual(await report({ [input]: 'many', [output]: -1, [total]: 40 }), c(0, 0, { unsplit: 40, reason: BAD }), 'C26');
+    assert.deepEqual(await report({ [input]: -3, [output]: -1 }), c(0, 0, { reason: BAD }), 'unknown, with the reason');
+    assert.equal(await report({ [input]: 0, [output]: 0 }), null, 'C22: an agent run cannot cost 0 tokens');
+    assert.equal(await report({}), null);
+    assert.equal(await report(undefined), null);
+  });
+}
+
+test('every usage event carries a value of the contract, an unknown one is a usage_unknown event', async () => {
+  for (const [name, [lines, [input, output]]] of Object.entries(FORMATS)) {
+    const good = (await parse(name, lines({ [input]: 20, [output]: 5 }))).find((e) => e.type === 'usage');
+    assert.ok(Object.isFrozen(good.usage), name);
+    const bad = await parse(name, lines({ [input]: -1, [output]: -1 }));
+    assert.deepEqual(bad.filter((e) => e.type.startsWith('usage')), [{ type: 'usage_unknown', reason: BAD }], name);
+  }
+});
+
+test('a report that cannot be read does not hide the readable one beside it or before it', async () => {
+  const beside = await parse('harness-json', [{ type: 'result', usage: { input_tokens: -1 }, tokens: { input: 20, output: 5 } }]);
+  assert.deepEqual(said(beside), c(20, 5));
+  const before = await parse('harness-json', [{ type: 'a', usage: { input_tokens: 20, output_tokens: 5 } }, { type: 'b', usage: { input_tokens: 'x', output_tokens: 'y' } }]);
+  assert.equal(tokensOf(said(before)), 25);
+  const kiro = await parse('kiro-stream-json', [{ type: 'metadata', data: { tokenUsage: { inputTokens: 'x' }, usage: { inputTokens: 20, outputTokens: 5 } } }]);
+  assert.deepEqual(said(kiro), c(20, 5));
+  // A line's own text under a count's name is no report, so it is no malformed one either.
+  assert.equal(said(await parse('kiro-stream-json', [{ type: 'metadata', data: { input: 'FAKE text', output: 'FAKE text' } }])), null);
+});
+
+test('agy: steps add up, a bad step marks the sum, and the result line is read when no step could be', async () => {
+  const step = (usage) => ({ event: 'step_update', step_update: { step_type: 'agent_response', usage } });
+  const end = (usage) => ({ event: 'result', result: { status: 'SUCCESS', response: 'ok', usage } });
+  const steps = [step({ input_tokens: 20, output_tokens: 5 }), step({ total_tokens: 30 }), step({ input_tokens: 4, output_tokens: -1 })];
+  const want = c(24, 5, { unsplit: 30, reason: BAD });
+  assert.deepEqual(said(await parse('agy-stream-json', [...steps, end({ input_tokens: 900, output_tokens: 90 })])), want);
+  assert.deepEqual(said(await parse('agy-stream-json', steps)), want, 'a stopped run has no result line');
+  const perStep = await parse('agy-stream-json', [...steps, end({ input_tokens: 900, output_tokens: 90 })], { perStepUsage: true });
+  assert.deepEqual(perStep.map(usageOfEvent).reduce(sumUsage, null), want);
+  assert.deepEqual(said(await parse('agy-stream-json', [step({ input_tokens: 'x' }), end({ input_tokens: 9, output_tokens: 1 })])), c(9, 1));
+});
+
+test('claude per message: growth adds up to the last report, also past a report that cannot be read', async () => {
+  const msg = (usage) => ({ type: 'assistant', message: { id: 'm1', content: [], usage } });
+  const events = await parse('claude-stream-json', [msg({ input_tokens: 100, output_tokens: 5 }), msg({ input_tokens: 100, output_tokens: -1 }), msg({ input_tokens: 100, output_tokens: 8 })], { perMessageUsage: true });
+  assert.equal(tokensOf(events.map(usageOfEvent).reduce(sumUsage, null)), 108);
+});
+
+test('C18: Gemini stats of two models, one with only a total, in both orders', async () => {
+  const one = { tokens: { prompt: 100, cached: 40, candidates: 10, thoughts: 5 } };
+  const two = { tokens: { total: 30 } };
+  for (const models of [{ a: one, b: two }, { b: two, a: one }]) {
+    assert.deepEqual(said(await parse('harness-json', [{ response: 'ok', stats: { models } }])), c(100, 15, { cacheRead: 40, reasoning: 5, unsplit: 30 }));
+  }
+  const bad = { tokens: { prompt: 8, candidates: -1 } };
+  assert.deepEqual(said(await parse('harness-json', [{ response: 'ok', stats: { models: { one, bad } } }])), c(108, 15, { cacheRead: 40, reasoning: 5, reason: BAD }));
+});
+
+test('Goose: its total is unsplit, not output, and all of it counts', async () => {
+  const u = said(await parse('harness-json', [{ type: 'complete', total_tokens: 512 }]));
+  assert.deepEqual(u, c(0, 0, { unsplit: 512 }));
+  assert.equal(tokensOf(u), 512);
+  assert.deepEqual(said(await parse('harness-json', [{ type: 'complete', total_tokens: 512, output: 'FAKE text' }])), u);
+});
+
+test('opencode: its reasoning count is in no count', async () => {
+  assert.equal(tokensOf(said(await parse('opencode-ndjson', [{ type: 'step_finish', part: { tokens: { input: 10, output: 5, reasoning: 3, cache: { read: 2, write: 1 } } } }]))), 18);
+});
+
+/* ----------------------------------------------------------- emulated tools */
+
+const SPEC = { tools: [{ name: 'get_weather', description: 'FAKE', parameters: { type: 'object', properties: {} } }], choice: { mode: 'auto' }, parallel: true, unsupported: [] };
+const ASK = [{ role: 'user', text: 'Weather?' }];
+const OK = JSON.stringify({ final: 'sunny' });
+const usage = (input, output, more) => ({ type: 'usage', usage: c(input, output, more) });
+const text = (t) => ({ type: 'delta', text: t });
+const GAP = 'FAKE CLI reported no token counts';
+
+/** An adapter whose runs are `runs`, in order: each a list of events, the error last when the run throws. */
+function fake(runs, extra = {}) {
+  let n = 0;
+  return {
+    id: 'fake',
+    maxPromptChars: 1e6,
+    timeoutMs: 600_000,
+    toolMode: 'auto',
+    ready() {},
+    acquire: async () => () => {},
+    usageGap: () => GAP,
+    async emulateRun() {
+      const run = runs[n++];
+      return {
+        events: (async function* () {
+          for (const e of run) {
+            if (e instanceof Error) throw e;
+            yield e;
+          }
+        })(),
+        stop() {},
+        done: Promise.resolve({ code: 0 }),
+      };
+    },
+    ...extra,
+  };
+}
+async function drive(events) {
+  const seen = [];
+  try {
+    for await (const e of events) seen.push(e);
+  } catch (error) {
+    return { seen, error };
+  }
+  return { seen, error: null };
+}
+const emulated = (runs, opts = {}) => drive(emulate(fake(runs), { spec: SPEC, messages: ASK, ...opts }));
+
+test('emulate: two runs add up (C10), reports of one run do not, a silent run marks the sum (C11) in either place', async () => {
+  let r = await emulated([[text('prose'), usage(20, 5)], [text(OK), usage(20, 5)]]);
+  assert.deepEqual(said(r.seen), c(40, 10));
+  r = await emulated([[text(OK), usage(20, 1), usage(20, 5)]]);
+  assert.deepEqual(said(r.seen), c(20, 5));
+  for (const runs of [[[text('prose'), usage(20, 5)], [text(OK)]], [[text('prose')], [text(OK), usage(20, 5)]]]) {
+    r = await emulated(runs);
+    assert.deepEqual(said(r.seen), c(20, 5, { reason: GAP }));
+  }
+  r = await emulated([[text('prose')], [text(OK)]]);
+  assert.deepEqual(r.seen.filter((e) => e.type.startsWith('usage')), [{ type: 'usage_unknown', reason: GAP }]);
+  r = await emulated([[text('prose'), usage(0, 0, { unsplit: 40 })], [text(OK), usage(20, 5)]]);
+  assert.deepEqual(said(r.seen), c(20, 5, { unsplit: 40 }));
+});
+
+test('emulate: a second run that fails with a usage of its own: each run once', async () => {
+  const boom = () => Object.assign(new Error('FAKE failure'), { usage: c(7, 3) });
+  let r = await emulated([[text('prose'), usage(20, 5)], [boom()]]);
+  assert.deepEqual(r.error.usage, c(27, 8));
+  r = await emulated([[text('prose'), usage(20, 5)], [usage(7, 3), boom()]]);
+  assert.deepEqual(r.error.usage, c(27, 8), 'the event and the error are two reports of one run');
+  r = await emulated([[text('prose'), usage(20, 5)], [new Error('FAKE failure')]]);
+  assert.deepEqual(r.error.usage, c(20, 5, { reason: GAP }));
+  r = await emulated([[boom()]], { carried: c(1, 1) });
+  assert.deepEqual(r.error.usage, c(8, 4));
+  r = await emulated([[new Error('FAKE failure')]]);
+  assert.equal(r.error.usage, undefined, 'nothing was said: the leg carries no usage');
+});
+
+/* ------------------------------------------------------------------ router */
+
+test('router: a bridge turn that fails over to emulation: counts in both, in one, only a total in the first', async () => {
+  const turn = async (events, errorUsage, run) => {
+    const mcp = {
+      check: () => ({ ok: true }),
+      async *run() {
+        yield* events;
+        throw Object.assign(new Error('FAKE failure'), { fallbackReason: 'timeout', ...(errorUsage ? { usage: errorUsage } : {}) });
+      },
+    };
+    const r = await drive(toolEvents({ adapter: fake([run]), model: 'm' }, { spec: SPEC, messages: ASK, plain: [], mcp }));
+    assert.equal(r.error, null);
+    return said(r.seen);
+  };
+  const both = [text(OK), usage(20, 5)];
+  assert.deepEqual(await turn([usage(7, 3)], null, both), c(27, 8));
+  assert.deepEqual(await turn([usage(7, 3)], c(9, 2), both), c(29, 8), 'two reports of one turn');
+  assert.deepEqual(await turn([usage(7, 1), usage(9, 2)], null, both), c(29, 7), 'a second report of one turn is not a second turn');
+  assert.deepEqual(await turn([usage(0, 0, { unsplit: 40 })], null, both), c(20, 5, { unsplit: 40 }));
+  assert.deepEqual(await turn([usage(7, 3)], null, [text(OK)]), c(7, 3, { reason: GAP }));
+  assert.deepEqual(await turn([{ type: 'usage_unknown', reason: 'FAKE reason' }], null, both), c(20, 5, { reason: 'FAKE reason' }));
+});
+
+/* --------------------------------------------------------- the CLI adapter */
+
+/** A CLI that prints `first` on its first run and `second` when it is asked again. */
+function cli(first, second = first, extra = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-legcli-'));
+  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, 'fake-cli');
+  const print = (lines) => JSON.stringify(lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+  fs.writeFileSync(bin, `#!/usr/bin/env node\nprocess.stdout.write(process.argv.at(-1).startsWith('RETRY:') ? ${print(second)} : ${print(first)});\n`, { mode: 0o755 });
+  return new CliAdapter('fake', { bin, args: ['{prompt}'], parser: 'agy-stream-json', toolDenialRetry: 'RETRY: text only.', timeoutMs: 120_000, ...extra });
+}
+const agyStep = (usage) => ({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'DONE', usage } });
+const refused = (usage) => [agyStep(usage), { event: 'result', result: { status: 'SUCCESS', response: '', denied_actions: [{ action: 'command' }] } }];
+const answered = (usage) => [agyStep(usage), { event: 'result', result: { status: 'SUCCESS', response: 'the answer' } }];
+const RUN = { input_tokens: 20, output_tokens: 5 };
+
+test('CLI adapter: a refused run and its retry: both counted (C10), one silent in either place (C11), only a total', async () => {
+  const spent = async (a, b) => said(await collect(cli(refused(a), answered(b)).complete({ model: '', messages: [{ role: 'user', content: 'go' }] })));
+  const gap = 'fake reported no token counts for this run (parser agy-stream-json)';
+  assert.deepEqual(await spent(RUN, RUN), c(40, 10));
+  assert.deepEqual(await spent(RUN, undefined), c(20, 5, { reason: gap }));
+  assert.deepEqual(await spent(undefined, RUN), c(20, 5, { reason: gap }));
+  assert.deepEqual(await spent({ total_tokens: 40 }, RUN), c(20, 5, { unsplit: 40 }));
+});

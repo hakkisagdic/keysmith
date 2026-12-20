@@ -1,3 +1,5 @@
+import { mergeReports, sumUsage, unknownUsage, usageOf, usageOfEvent } from '../leg-usage.js';
+import { usageEvent } from '../parsers.js';
 import { randomBytes } from 'node:crypto';
 import { LlmError, truncate } from '../util.js';
 import { validateCall } from './jsonschema.js';
@@ -227,16 +229,31 @@ export function correction(reason) {
  * and `retries` (how many times the reply was asked for again), for the usage row that reports it.
  */
 export async function* emulate(adapter, opts = {}) {
-  const spent = { usage: opts.carried ?? null, retries: 0 };
+  // `usage`: what is spent so far; `run`: what the run going on now reported, `running` while there is one.
+  const spent = { usage: usageOf(opts.carried), run: null, running: false, said: !!opts.carried, retries: 0 };
   try {
     yield* engine(adapter, opts, spent);
   } catch (e) {
     if (e && typeof e === 'object') {
-      if (spent.usage) e.usage = spent.usage;
+      // A usage the error brings is one more report of the run that failed, not another run.
+      if (spent.running) {
+        spent.run = mergeReports(spent.run, e.usage);
+        endRun(adapter, spent);
+      }
+      if (spent.said) e.usage = spent.usage; // null, nothing said, when no run reported anything
       if (spent.retries) e.retries = spent.retries;
     }
     throw e;
   }
+}
+
+/** The run going on now is over: its usage is added to the others', and a run that said nothing is marked. */
+function endRun(adapter, spent) {
+  const gap = () => (typeof adapter?.usageGap === 'function' ? adapter.usageGap() : `${adapter?.id || 'the CLI'} reported no token counts`);
+  spent.said ||= !!spent.run;
+  spent.usage = sumUsage(spent.usage, spent.run || unknownUsage(gap()));
+  spent.run = null;
+  spent.running = false;
 }
 
 async function* engine(adapter, { model, effort = null, spec, messages, signal, minRetryBudgetMs = MIN_RETRY_BUDGET_MS, newNonce: make = newNonce }, spent) {
@@ -257,9 +274,8 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
       spent.retries = attempt;
       const text = attempt === 0 ? prompt : `${correction(reason)}\n\n${prompt}`;
       const run = await adapter.emulateRun({ text, model, effort, timeoutMs: Math.max(1_000, deadline - Date.now()), signal });
+      spent.running = true;
       let reply = '';
-      let runUsage = null;
-      let runUsageReason = null;
       let cut = null;
       let cutError = null;
       let cutErrorType = null;
@@ -273,10 +289,8 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
           if (!cut) yield evt;
         } else if (evt.type === 'upstream') {
           yield evt;
-        } else if (evt.type === 'usage') {
-          runUsage = maxUsage(runUsage, evt.usage);
-        } else if (evt.type === 'usage_unknown') {
-          runUsageReason = evt.reason || runUsageReason;
+        } else if (evt.type === 'usage' || evt.type === 'usage_unknown') {
+          spent.run = mergeReports(spent.run, usageOfEvent(evt));
         } else if (evt.type === 'tool') {
           // A call of the CLI's own (agy keeps `manage_task` on every agent) after the reply is the
           // model starting over: the reply is complete, the run ends here (stopAtToolCall).
@@ -311,7 +325,7 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
         // `session` and `done` mean nothing here: this path resumes no CLI session.
       }
       const outcome = await run.done;
-      spent.usage = addUsage(spent.usage, runUsage);
+      endRun(adapter, spent);
       if (signal?.aborted) throw new LlmError(`adapter "${adapter.id}": client disconnected`, { status: 499, provider: adapter.id });
       const abortError = outcome.abortError;
       if (abortError instanceof LlmError) throw abortError;
@@ -350,7 +364,7 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
       if (reply.trim()) {
         const parsed = parseReply(reply, spec);
         if (parsed.ok) {
-          yield* answer(parsed, spent.usage, adapter, runUsageReason);
+          yield* answer(parsed, spent.usage);
           return;
         }
         reason = parsed.reason;
@@ -374,31 +388,25 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
   }
 }
 
-function* answer(parsed, usage, adapter, usageReason = null) {
+function* answer(parsed, usage) {
   if (parsed.calls) {
     for (const c of parsed.calls) yield { type: 'tool_call', name: c.name, arguments: JSON.stringify(c.args), args: c.args };
   } else if (parsed.final) {
     yield { type: 'delta', text: parsed.final };
   }
-  if (usage) yield { type: 'usage', usage };
-  // No run said what it spent: said so, never a 0 (cli-adapter.js usageGap).
-  else yield { type: 'usage_unknown', reason: usageReason || (typeof adapter?.usageGap === 'function' ? adapter.usageGap() : `${adapter?.id || 'the CLI'} reported no token counts`) };
+  yield usageEvent(usage);
   yield { type: 'done', finishReason: parsed.calls ? 'tool_calls' : 'stop' };
 }
 
-/** What runs spent, added up: each run is billed, so each is reported. */
+/**
+ * The sum src/gateway.js and src/server.js still take of two legs, until they use the contract (FAB-5758,
+ * slice 3). Not `sumUsage`: that would write fields into their rows which they keep hidden today.
+ */
 export function addUsage(a, b) {
-  if (!a) return b ? { ...b } : null;
-  if (!b) return a;
+  if (!b) return a || null;
   const out = {};
-  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) out[k] = (a[k] || 0) + (b[k] || 0);
-  return out;
-}
-
-/** Several usage reports from one run: per field, the largest (the gateway's rule). */
-function maxUsage(a, b) {
-  if (!b) return a;
-  const out = { ...(a || {}) };
-  for (const [k, v] of Object.entries(b)) if (typeof v === 'number') out[k] = Math.max(out[k] || 0, v);
+  for (const k of new Set([...Object.keys(a || {}), ...Object.keys(b)])) {
+    if (k !== 'reason' && k !== 'cacheInclusive') out[k] = (a?.[k] || 0) + (b[k] || 0); // no counts: they do not add
+  }
   return out;
 }
