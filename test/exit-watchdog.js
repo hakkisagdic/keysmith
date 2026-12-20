@@ -1,8 +1,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-const SCRIPT_RE = /\.(?:js|mjs|cjs)$/;
-const NODE_OPTION_RE = /^--[^=]*$/;
+const SCRIPT_RE = /^[A-Za-z0-9_@][A-Za-z0-9_.\/@-]*\.(?:js|mjs|cjs)$/;
+const SAFE_PROGRAM_RE = /^[A-Za-z0-9_.@+-]+$/;
+const NODE_OPTIONS = new Set([
+  '--test',
+  '--no-warnings',
+  '--enable-source-maps',
+  '--expose-gc',
+  '--trace-warnings',
+  '--trace-uncaught',
+  '--no-deprecation',
+  '--experimental-vm-modules',
+  '--experimental-test-coverage',
+  '--inspect',
+  '--inspect-brk',
+]);
 const LOOPBACK = new Set(['127.0.0.1', '::1', 'localhost']);
 
 const KEY_NAME = '(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|COOKIE|SESSION)';
@@ -30,18 +43,34 @@ function formatScriptPath(script) {
   return path.basename(script);
 }
 
+function isExistingFile(script) {
+  try {
+    const resolved = path.resolve(process.cwd(), script);
+    return fs.statSync(resolved).isFile();
+  } catch {
+    return false;
+  }
+}
+
 export function formatSpawnargs(args) {
   if (!Array.isArray(args) || args.length === 0) return '';
+  const programBase = path.basename(String(args[0]));
+  const program = SAFE_PROGRAM_RE.test(programBase) ? programBase : '[gizli]';
+  const isNode = programBase === 'node'
+    || programBase === 'node.exe'
+    || programBase === path.basename(process.execPath);
   let scriptIndex = -1;
-  for (let i = 1; i < args.length; i += 1) {
-    const arg = String(args[i]);
-    if (NODE_OPTION_RE.test(arg)) continue;
-    if (SCRIPT_RE.test(arg)) scriptIndex = i;
-    break;
+  if (isNode) {
+    for (let i = 1; i < args.length; i += 1) {
+      const arg = String(args[i]);
+      if (NODE_OPTIONS.has(arg)) continue;
+      if (SCRIPT_RE.test(arg) && isExistingFile(arg)) scriptIndex = i;
+      break;
+    }
   }
-  const parts = [path.basename(String(args[0]))];
+  const parts = [program];
   if (scriptIndex !== -1) parts.push(formatScriptPath(String(args[scriptIndex])));
-  const maskedCount = args.length - 1 - (scriptIndex === -1 ? 0 : 1);
+  const maskedCount = scriptIndex === -1 ? args.length - 1 : args.length - 1 - scriptIndex;
   for (let i = 0; i < maskedCount; i += 1) parts.push('[gizli]');
   return parts.join(' ');
 }

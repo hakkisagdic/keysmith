@@ -136,15 +136,15 @@ test('mask handles separate, quoted and underscore-sensitive forms', () => {
 
 test('spawnargs formatter prints only program and script, masks every other argument', () => {
   const cases = [
-    [['node', 'x.js', '--auth', 'Bearer', 'short7'], 'node x.js [gizli] [gizli] [gizli]', 'short7'],
-    [['node', 'x.js', '--auth', 'Bearer short8'], 'node x.js [gizli] [gizli]', 'short8'],
-    [['node', 'x.js', '--authorization=Bearer short9'], 'node x.js [gizli]', 'short9'],
-    [['node', 'x.js', 'AUTH=Bearer shortA'], 'node x.js [gizli]', 'shortA'],
-    [['node', 'x.js', '--no-auth', '--api-key', 'shortB'], 'node x.js [gizli] [gizli] [gizli]', 'shortB'],
-    [['node', 'x.js', '--cookie', 'sid=abc;csrf=shortC'], 'node x.js [gizli] [gizli]', 'shortC'],
-    [['node', 'x.js', '--password', "pa'shortD"], 'node x.js [gizli] [gizli]', 'shortD'],
-    [['node', 'x.js', '--api-key', 'foo,shortE'], 'node x.js [gizli] [gizli]', 'shortE'],
-    [['node', 'x.js', '--password', 'part1 shortF'], 'node x.js [gizli] [gizli]', 'shortF'],
+    [['node', 'x.js', '--auth', 'Bearer', 'short7'], 'node [gizli] [gizli] [gizli] [gizli]', 'short7'],
+    [['node', 'x.js', '--auth', 'Bearer short8'], 'node [gizli] [gizli] [gizli]', 'short8'],
+    [['node', 'x.js', '--authorization=Bearer short9'], 'node [gizli] [gizli]', 'short9'],
+    [['node', 'x.js', 'AUTH=Bearer shortA'], 'node [gizli] [gizli]', 'shortA'],
+    [['node', 'x.js', '--no-auth', '--api-key', 'shortB'], 'node [gizli] [gizli] [gizli] [gizli]', 'shortB'],
+    [['node', 'x.js', '--cookie', 'sid=abc;csrf=shortC'], 'node [gizli] [gizli] [gizli]', 'shortC'],
+    [['node', 'x.js', '--password', "pa'shortD"], 'node [gizli] [gizli] [gizli]', 'shortD'],
+    [['node', 'x.js', '--api-key', 'foo,shortE'], 'node [gizli] [gizli] [gizli]', 'shortE'],
+    [['node', 'x.js', '--password', 'part1 shortF'], 'node [gizli] [gizli] [gizli]', 'shortF'],
     [['node', '-e', 'code shortG'], 'node [gizli] [gizli]', 'shortG'],
   ];
   for (const [args, expected, secret] of cases) {
@@ -155,19 +155,46 @@ test('spawnargs formatter prints only program and script, masks every other argu
 });
 
 test('spawnargs formatter makes an in-project script path relative to cwd', () => {
-  const script = path.join(process.cwd(), 'test', 'x.js');
+  const existingRel = path.join('test', 'exit-watchdog.js');
   assert.equal(
-    formatSpawnargs(['/usr/local/bin/node', script, '--name', 'new']),
-    'node test/x.js [gizli] [gizli]',
+    formatSpawnargs(['/usr/local/bin/node', existingRel, '--name', 'new']),
+    `node ${existingRel} [gizli] [gizli]`,
   );
   assert.equal(
     formatSpawnargs(['/usr/local/bin/node', '/elsewhere/other.mjs', '--name', 'new']),
-    'node other.mjs [gizli] [gizli]',
+    'node [gizli] [gizli] [gizli]',
   );
   assert.equal(
-    formatSpawnargs(['node', '--inspect', 'test/x.cjs', '--name', 'new']),
-    'node test/x.cjs [gizli] [gizli] [gizli]',
+    formatSpawnargs(['node', '--inspect', existingRel, '--name', 'new']),
+    `node ${existingRel} [gizli] [gizli]`,
   );
+});
+
+test('spawnargs formatter prints no script when a candidate is not a plain node call with an existing file', () => {
+  const existingRel = path.join('test', 'exit-watchdog.js');
+  const leakCases = [
+    ['node', '--authorization=Bearer secret.js'],
+    ['node', '--import=https://user:secret@host/hook.mjs', 'app.js'],
+    ['node', '--eval=const k=1; // secret.js'],
+    ['node', 'AUTH=Bearer secret.js'],
+    ['node', '--eval', 'secret.js'],
+    ['node', '--title', 'secret.js', 'app.js'],
+    ['curl', '--header', 'Authorization: Bearer secret.js'],
+    ['cli', '--api-key', 'secret.js'],
+  ];
+  for (const args of leakCases) {
+    const out = formatSpawnargs(args);
+    assert.ok(!out.includes('secret'), `leaked in ${JSON.stringify(args)}: ${out}`);
+    assert.equal(out, [path.basename(args[0]), ...args.slice(1).map(() => '[gizli]')].join(' '), JSON.stringify(args));
+  }
+  assert.equal(formatSpawnargs(['node', '--test', existingRel]), `node ${existingRel}`);
+  assert.equal(formatSpawnargs(['node', existingRel]), `node ${existingRel}`);
+  assert.equal(formatSpawnargs(['node', 'zz-yok.js']), 'node [gizli]');
+  assert.equal(
+    formatSpawnargs(['/usr/local/bin/node', '--no-warnings', existingRel, 'secret-arg']),
+    `node ${existingRel} [gizli]`,
+  );
+  assert.equal(formatSpawnargs(['no:de', 'x.js']), '[gizli] [gizli]');
 });
 
 test('watchdog masks a key passed as separate spawnargs', async () => {
