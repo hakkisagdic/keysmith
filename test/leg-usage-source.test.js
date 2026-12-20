@@ -32,17 +32,17 @@ const LEFT = {
   'gateway.js': [0, 0, 0, 1],
   'http-adapter.js': [67, 8, 3, 1],
   'parsers.js': [25, 14, 0, 4],
-  'profiles.js': [1, 0, 0, 0], // a word in a provenance text, not a read
   'protocols.js': [33, 17, 2, 0],
   'server.js': [42, 2, 1, 3],
   'tools/emulate.js': [0, 0, 0, 2],
   'tools/faces.js': [3, 0, 1, 0],
   'tools/router.js': [0, 0, 0, 2],
-  'ui/screens-usage.js': [0, 8, 0, 0],
-  'usage.js': [0, 17, 0, 0],
   'virtual-models.js': [0, 0, 0, 1],
   'ws-relay.js': [4, 0, 0, 0],
 };
+
+/** Text that only names a provider's field. The exact words are taken out before the count, so a read beside them still fails. */
+const PROSE = { 'profiles.js': 'emits message and total_tokens stream events' }; // where the Goose profile comes from, for a reader
 
 /** The text without its comments: strings, templates and regular expressions stay, so a `//` inside one hides nothing. */
 function code(text) {
@@ -65,7 +65,10 @@ test('no file outside the contract holds more, or fewer, usage reads than the ta
   const found = {};
   for (const name of files()) {
     if (name === CONTRACT) continue;
-    const n = count(read(name));
+    const prose = PROSE[name];
+    const text = read(name);
+    if (prose) assert.equal(text.split(prose).length, 2, `${name}: the excepted text is there once`);
+    const n = count(prose ? text.replace(prose, '') : text);
     if (n.some(Boolean)) found[name] = n;
   }
   assert.deepEqual(found, LEFT);

@@ -8,7 +8,7 @@ import { FILE_MODE, ensurePrivateDir, openPrivateLog } from './logfiles.js';
 import { fingerprint, redactSecrets } from './redact.js';
 import { capState, dayOf, nextMidnight, rowTokens, sourceTokens, startOfDay } from './quota.js';
 import { formatRateLimitLines } from './ratelimits.js';
-import { cacheSavingsUsd, costOf, roundUsd, rowParts, settleRow, tokensOf, tokensToUsd, usageOf, zeroUsage } from './leg-usage.js';
+import { costOf, roundUsd, rowCounts, rowParts, savingsOf, settleRow, tokensOf, tokensToUsd, usageOf, zeroUsage } from './leg-usage.js';
 
 export { cacheSavingsUsd, cacheWrite1hRate, roundUsd, tokensToUsd } from './leg-usage.js';
 
@@ -797,14 +797,18 @@ export function computeCost(opts = {}) {
   return costOf(said, { basis, rates: basis ? matchPrice(pricing, adapter, model, { upstreamModel, anyAdapter: basis === 'subscription' }) : null });
 }
 
-function isRowUsageUnknown(e) {
-  if (!e || typeof e !== 'object') return false;
+/** The report of an entry that record() stores without counts: it has a reason, no cost, or a null. */
+function isEntryUnknown(e) {
   if (e.status === 'limited' || e.status === 'denied' || e.status === 'blocked' || e.scope === 'denied') return false;
-  if (e.usageReason) return true;
-  if (e.cost && e.cost.usd === null) return true;
-  if ('usage' in e && e.usage === null) return true;
-  if (e.usage && typeof e.usage === 'object' && (e.usage.input === null || e.usage.output === null)) return true;
-  return false;
+  return Boolean(e.usageReason) || e.cost?.usd === null || e.usage === null || Boolean(usageOf(e.usage)?.reason);
+}
+
+/** What a group counts of failed legs, and of tokens known only as a total; `reportedCosts` is for its own use. */
+const NO_LEGS = { failedLegs: 0, failedLegsUnknown: 0, unpricedLegs: 0, unsplit: 0, reportedCosts: 0 };
+
+/** The fields of a group, or of a report's total, that are there only when above 0. */
+export function legFields(b) {
+  return Object.fromEntries(['failedLegs', 'failedLegsUnknown', 'unpricedLegs', 'unsplit'].filter((k) => b?.[k] > 0).map((k) => [k, b[k]]));
 }
 
 /** UTC month string (`YYYY-MM`) for a timestamp or Date. */
@@ -2279,7 +2283,7 @@ export class UsageLog {
     if (said && !row.failedLegs?.length && (said.reason || said.unsplit || (reason && tokensOf(said) > 0))) {
       return settleRow({ ...row, _legs: { own: { usage: usageOf({ ...said, reason }) }, failed: [] } }, { price: (leg, usage) => row.cost || price(leg, usage) });
     }
-    const unknown = isRowUsageUnknown(row) || Boolean(said?.reason);
+    const unknown = isEntryUnknown(row) || Boolean(said?.reason);
     if (unknown && !row.failedLegs?.some((f) => f?.usage)) row.usage = null;
     if (!row.cost && (row.kind || row.adapter || row.model)) {
       row.cost = reason ? computeCost({ usage: null, reason }) : price(row, unknown ? null : own ?? zeroUsage());
@@ -3168,6 +3172,10 @@ export class UsageLog {
 
   _addRowToDayAggregates(e, count = 1) {
     if (!this._dayAggregates || !e || typeof e.ts !== 'string' || e.ts.length < 10) return;
+    for (const part of rowParts(e)) this._addPartToDayAggregates(part, count);
+  }
+
+  _addPartToDayAggregates(e, count) {
     if (e.face === 'external') {
       if (e.amends) return;
       count = externalCount(e);
@@ -3183,7 +3191,6 @@ export class UsageLog {
     const tag = capDim(e.tag ?? null);
     const client = capDim(e.client ?? null);
     const isLimited = e.status === 'limited';
-    const isDenied = e.status === 'denied' || e.scope === 'denied';
     const cellKey = JSON.stringify([key, label, adapter, model, account, tag, client, isLimited ? 1 : 0]);
 
     let dayEntry = this._dayAggregates.get(day);
@@ -3237,7 +3244,7 @@ export class UsageLog {
           this._enforceTotalCellBound();
         }
       }
-      this._AccumulateRowIntoCell(cell, e, isLimited, isDenied, count);
+      this._addPartToBucket(cell, e, count);
     }
 
     if (this._hourAggregates && e.ts.length >= 13) {
@@ -3282,7 +3289,7 @@ export class UsageLog {
             hCell = this._newCell({ day, key, label, adapter, model, account, tag, client, isLimited });
             hourEntry.cells.set(cellKey, hCell);
           }
-          this._AccumulateRowIntoCell(hCell, e, isLimited, isDenied, count);
+          this._addPartToBucket(hCell, e, count);
         }
       }
     }
@@ -3317,6 +3324,7 @@ export class UsageLog {
       blocked: 0,
       unknownUsage: 0,
       knownUsage: 0,
+      ...NO_LEGS,
       input: 0,
       output: 0,
       cacheRead: 0,
@@ -3348,10 +3356,9 @@ export class UsageLog {
 
   /** What the cache saved on one row at list price (price table: this log's, then the default), 0 without cache use. */
   _rowSavings(row) {
-    const u = row?.usage;
-    if (!u || !(u.cacheRead || u.cacheWrite)) return 0;
-    const rates = matchPrice(this.pricing, row.adapter, row.model, { upstreamModel: row.upstreamModel || null, anyAdapter: true });
-    return rates ? cacheSavingsUsd(u, rates) : 0;
+    const { cacheRead, cacheWrite } = rowCounts(row);
+    if (!cacheRead && !cacheWrite) return 0;
+    return savingsOf(row.usage, matchPrice(this.pricing, row.adapter, row.model, { upstreamModel: row.upstreamModel || null, anyAdapter: true }));
   }
 
   /**
@@ -3360,12 +3367,13 @@ export class UsageLog {
    */
   _rowCost(row) {
     const c = row?.cost;
-    const u = row?.usage;
-    if (!c || !u || typeof u !== 'object' || (c.basis !== 'unpriced' && !(c.basis === 'subscription' && typeof c.listUsd !== 'number'))) return c;
+    const { input, output, unsplit } = rowCounts(row);
+    if (!c || !row.usage || (unsplit > 0 && input + output === 0)) return c; // no rate prices a bare total
+    if (c.basis !== 'unpriced' && !(c.basis === 'subscription' && typeof c.listUsd !== 'number')) return c;
     const rates = matchPrice(this.pricing, row.adapter, row.model, { upstreamModel: row.upstreamModel || null, anyAdapter: c.basis === 'subscription' });
     if (!rates || row.face === 'external' || row.kind !== 'http') return c;
-    if (c.basis === 'subscription') return { ...c, listUsd: tokensToUsd(u, rates) };
-    return { usd: tokensToUsd(u, rates), basis: 'metered' };
+    if (c.basis === 'subscription') return { ...c, listUsd: tokensToUsd(row.usage, rates) };
+    return { usd: tokensToUsd(row.usage, rates), basis: 'metered' };
   }
 
   /**
@@ -3373,67 +3381,67 @@ export class UsageLog {
    * row was written as `unpriced`, or it used the cache and the price table has no entry, so no saving can be told.
    */
   _rowUnpriced(row) {
-    const u = row?.usage;
-    if (!u || typeof u !== 'object') return 0;
-    if (!(Number(u.input) > 0 || Number(u.output) > 0 || Number(u.cacheRead) > 0)) return 0;
+    const { input, output, cacheRead, cacheWrite, unsplit } = rowCounts(row);
+    if (!(input > 0 || output > 0 || cacheRead > 0 || unsplit > 0)) return 0;
     if (row.face === 'external') return 0;
     const cost = this._rowCost(row);
-    if (cost?.basis === 'unpriced') return 1;
+    if (cost?.basis === 'unpriced' || cost?.partial) return 1; // partial: the part that is known, a lower bound
     if (cost?.basis === 'subscription' && typeof cost.listUsd !== 'number') return 1;
-    if (u.cacheRead || u.cacheWrite) {
+    if (cacheRead || cacheWrite) {
       const rates = matchPrice(this.pricing, row.adapter, row.model, { upstreamModel: row.upstreamModel || null, anyAdapter: true });
       if (!rates) return 1;
     }
     return 0;
   }
 
-  _AccumulateRowIntoCell(cell, e, isLimited, isDenied, count = 1) {
+  /** One part of a row (rowParts) into a cell or a bucket. Only the final leg is a request; a failed one adds what it spent. */
+  _addPartToBucket(b, e, count = 1) {
     const n = Math.max(1, Number(count) || 1);
-    if (isLimited) {
-      cell.refused += n;
+    if (e.status === 'limited') {
+      b.refused += n;
       return;
     }
-    cell.requests += n;
-    const plan = this._rowPlan(e);
-    if (plan) {
-      cell.planRequests += n;
-      cell.planTokens += plan.tokens * n;
-      cell.planSavingsUsd = roundUsd(cell.planSavingsUsd + plan.usd * n);
-    }
-    if (e.status !== 'ok') cell.failures += n;
-    if (isDenied) cell.denied += n;
-    if (e.status === 'blocked' || e.guard === 'blocked') cell.blocked += n;
-    if (isRowUsageUnknown(e)) {
-      cell.unknownUsage += n;
-      if (Array.isArray(e.failedLegs)) {
-        for (const f of e.failedLegs) {
-          if (f?.cost?.basis === 'metered' && typeof f.cost.usd === 'number') {
-            cell.meteredUsd = roundUsd(cell.meteredUsd + f.cost.usd * n);
-          }
-          if (typeof f?.cost?.listUsd === 'number') {
-            cell.listUsd = roundUsd(cell.listUsd + f.cost.listUsd * n);
-          }
-        }
-      }
+    const { input, output, cacheRead, cacheWrite, unsplit, known, partial } = rowCounts(e);
+    if (e.failedLeg) {
+      b.failedLegs += n;
+      if (!known && !partial) b.failedLegsUnknown += n;
     } else {
-      cell.knownUsage += n;
-      cell.input += (Number(e.usage?.input) || 0) * n;
-      cell.output += (Number(e.usage?.output) || 0) * n;
-      cell.cacheRead += (Number(e.usage?.cacheRead) || 0) * n;
-      cell.cacheWrite += (Number(e.usage?.cacheWrite) || 0) * n;
-      cell.savingsUsd = roundUsd(cell.savingsUsd + this._rowSavings(e) * n);
-      cell.unpricedRequests += this._rowUnpriced(e) * n;
-      const cost = this._rowCost(e);
-      if (cost?.basis === 'metered' && typeof cost.usd === 'number') {
-        cell.meteredUsd = roundUsd(cell.meteredUsd + cost.usd * n);
+      b.requests += n;
+      const plan = this._rowPlan(e);
+      if (plan) {
+        b.planRequests += n;
+        b.planTokens += plan.tokens * n;
+        b.planSavingsUsd = roundUsd(b.planSavingsUsd + plan.usd * n);
       }
-      if (typeof cost?.listUsd === 'number') {
-        cell.listUsd = roundUsd(cell.listUsd + cost.listUsd * n);
-      }
+      if (e.status !== 'ok') b.failures += n;
+      if (e.status === 'denied' || e.scope === 'denied') b.denied += n;
+      if (e.status === 'blocked' || e.guard === 'blocked') b.blocked += n;
+      if (!known) b.unknownUsage += n;
+      const ms = Number(e.ms) || 0;
+      b.msTotal += ms * n;
+      b.hist[histBucketIndex(ms)] += n;
     }
-    const ms = Number(e.ms) || 0;
-    cell.msTotal += ms * n;
-    cell.hist[histBucketIndex(ms)] += n;
+    const addCost = (cost) => {
+      if (cost?.basis === 'metered' && typeof cost.usd === 'number') b.meteredUsd = roundUsd(b.meteredUsd + cost.usd * n);
+      if (typeof cost?.listUsd === 'number') b.listUsd = roundUsd(b.listUsd + cost.listUsd * n);
+    };
+    if (known || partial) {
+      b.knownUsage += n;
+      b.input += input * n;
+      b.output += output * n;
+      b.cacheRead += cacheRead * n;
+      b.cacheWrite += cacheWrite * n;
+      b.unsplit += unsplit * n;
+      b.savingsUsd = roundUsd(b.savingsUsd + this._rowSavings(e) * n);
+      b[e.failedLeg ? 'unpricedLegs' : 'unpricedRequests'] += this._rowUnpriced(e) * n;
+      addCost(this._rowCost(e));
+    } else {
+      if (e.cost?.reported || e.cost?.partial) {
+        b.reportedCosts += n;
+        addCost(e.cost);
+      }
+      if (Array.isArray(e.failedLegs)) for (const f of e.failedLegs) addCost(f?.cost); // a row without `own`
+    }
   }
 
   _enforceTotalCellBound() {
@@ -3483,28 +3491,8 @@ export class UsageLog {
         });
         nextCells.set(ovKey, ov);
       }
-      ov.requests += c.requests;
-      ov.failures += c.failures;
-      ov.refused += c.refused;
+      this._mergeBuckets(ov, c);
       ov.denied += c.denied;
-      ov.blocked += c.blocked || 0;
-      ov.unknownUsage += c.unknownUsage || 0;
-      ov.knownUsage += c.knownUsage || 0;
-      ov.input += c.input;
-      ov.output += c.output;
-      ov.cacheRead += c.cacheRead;
-      ov.cacheWrite += c.cacheWrite;
-      ov.savingsUsd = roundUsd(ov.savingsUsd + (c.savingsUsd || 0));
-      ov.unpricedRequests = (ov.unpricedRequests || 0) + (c.unpricedRequests || 0);
-      ov.planRequests += c.planRequests || 0;
-      ov.planTokens += c.planTokens || 0;
-      ov.planSavingsUsd = roundUsd(ov.planSavingsUsd + (c.planSavingsUsd || 0));
-      ov.meteredUsd = roundUsd(ov.meteredUsd + c.meteredUsd);
-      ov.listUsd = roundUsd(ov.listUsd + c.listUsd);
-      ov.msTotal += c.msTotal;
-      for (let j = 0; j < ov.hist.length; j++) {
-        ov.hist[j] += c.hist[j];
-      }
     }
     entryHolder.cells = nextCells;
     if (trackTotal) {
@@ -3518,9 +3506,11 @@ export class UsageLog {
       requests: 0,
       failures: 0,
       refused: 0,
+      denied: 0,
       blocked: 0,
       unknownUsage: 0,
       knownUsage: 0,
+      ...NO_LEGS,
       input: 0,
       output: 0,
       cacheRead: 0,
@@ -3552,6 +3542,7 @@ export class UsageLog {
     dst.blocked = (dst.blocked || 0) + (src.blocked || 0);
     dst.unknownUsage += src.unknownUsage || 0;
     dst.knownUsage += src.knownUsage || 0;
+    for (const k of Object.keys(NO_LEGS)) dst[k] += src[k] || 0;
     dst.input += src.input;
     dst.output += src.output;
     dst.cacheRead += src.cacheRead;
@@ -3616,7 +3607,7 @@ export class UsageLog {
       }
     };
 
-    if (cell.requests > 0 || cell.refused > 0) {
+    if (cell.requests > 0 || cell.refused > 0 || cell.failedLegs > 0) {
       const vals = agg.dims.map(cellDimValue);
       const rawKey = JSON.stringify(vals);
       let gBucket = agg.groupMap.get(rawKey);
@@ -3666,58 +3657,7 @@ export class UsageLog {
     }
     const n = Math.max(1, Number(count) || Number(e?.count) || 1);
     const isLimited = e.status === 'limited';
-    const addEntryToBucket = (b, row) => {
-      if (row.status === 'limited') {
-        b.refused += n;
-        return;
-      }
-      b.requests += n;
-      const plan = this._rowPlan(row);
-      if (plan) {
-        b.planRequests = (b.planRequests || 0) + n;
-        b.planTokens = (b.planTokens || 0) + plan.tokens * n;
-        b.planSavingsUsd = roundUsd((b.planSavingsUsd || 0) + plan.usd * n);
-      }
-      if (row.status !== 'ok') b.failures += n;
-      if (row.status === 'blocked' || row.guard === 'blocked') b.blocked = (b.blocked || 0) + n;
-      if (isRowUsageUnknown(row)) {
-        b.unknownUsage += n;
-        if (Array.isArray(row.failedLegs)) {
-          for (const f of row.failedLegs) {
-            if (f?.cost?.basis === 'metered' && typeof f.cost.usd === 'number') {
-              b.meteredUsd = roundUsd(b.meteredUsd + f.cost.usd * n);
-            }
-            if (typeof f?.cost?.listUsd === 'number') {
-              b.listUsd = roundUsd(b.listUsd + f.cost.listUsd * n);
-            }
-          }
-        }
-      } else {
-        b.knownUsage += n;
-        const inp = (Number(row.usage?.input) || 0) * n;
-        const out = (Number(row.usage?.output) || 0) * n;
-        const cr = (Number(row.usage?.cacheRead) || 0) * n;
-        const cw = (Number(row.usage?.cacheWrite) || 0) * n;
-        b.input += inp;
-        b.output += out;
-        b.cacheRead += cr;
-        b.cacheWrite += cw;
-        b.savingsUsd = roundUsd((b.savingsUsd || 0) + this._rowSavings(row) * n);
-        b.unpricedRequests = (b.unpricedRequests || 0) + this._rowUnpriced(row) * n;
-        const cost = this._rowCost(row);
-        if (cost?.basis === 'metered' && typeof cost.usd === 'number') {
-          b.meteredUsd = roundUsd(b.meteredUsd + cost.usd * n);
-        }
-        if (typeof cost?.listUsd === 'number') {
-          b.listUsd = roundUsd(b.listUsd + cost.listUsd * n);
-        }
-      }
-      const ms = Number(row.ms) || 0;
-      b.msTotal += ms * n;
-      b.hist[histBucketIndex(ms)] += n;
-    };
-
-    addEntryToBucket(agg.totalBucket, e);
+    this._addPartToBucket(agg.totalBucket, e, n);
 
     {
       const vals = agg.dims.map((d) => dimensionValue(e, d));
@@ -3735,7 +3675,7 @@ export class UsageLog {
         gBucket = agg.newBucket(vals);
         agg.groupMap.set(rawKey, gBucket);
       }
-      addEntryToBucket(gBucket, e);
+      this._addPartToBucket(gBucket, e, n);
     }
 
     if (!isLimited || e.model) {
@@ -3749,7 +3689,7 @@ export class UsageLog {
         mBucket = agg.newBucket([mName]);
         agg.modelMap.set(mKey, mBucket);
       }
-      addEntryToBucket(mBucket, e);
+      this._addPartToBucket(mBucket, e, n);
     }
 
     if (e.key) {
@@ -3759,7 +3699,7 @@ export class UsageLog {
       if (kLabel && !kRow.label) kRow.label = kLabel;
       if (isLimited) {
         kRow.refused += n;
-      } else {
+      } else if (!e.failedLeg) {
         kRow.requests += n;
         if (e.status === 'denied' || e.scope === 'denied') kRow.denied += n;
       }
@@ -3785,12 +3725,12 @@ export class UsageLog {
       const p50 = histPercentile(b.hist, 0.5);
       const p95 = histPercentile(b.hist, 0.95);
       const unknownUsage = b.unknownUsage || 0;
-      const allUnknown = unknownUsage > 0 && (b.knownUsage || 0) === 0;
+      const allUnknown = unknownUsage + b.failedLegsUnknown > 0 && b.knownUsage === 0;
       const input = allUnknown ? null : b.input;
       const output = allUnknown ? null : b.output;
       const cacheRead = allUnknown ? null : b.cacheRead;
       const cacheWrite = allUnknown ? null : b.cacheWrite;
-      const meteredUsd = allUnknown ? null : roundUsd(b.meteredUsd);
+      const meteredUsd = allUnknown && !b.reportedCosts ? null : roundUsd(b.meteredUsd);
       const listUsd = allUnknown ? null : roundUsd(b.listUsd);
       return {
         ...extra,
@@ -3799,6 +3739,7 @@ export class UsageLog {
         refused: b.refused || 0,
         ...(b.blocked ? { blocked: b.blocked } : {}),
         unknownUsage,
+        ...legFields(b),
         input,
         output,
         cacheRead,
@@ -3850,6 +3791,7 @@ export class UsageLog {
       refused: totals.refused,
       ...(totals.blocked ? { blocked: totals.blocked } : {}),
       unknownUsage: totals.unknownUsage,
+      ...legFields(totals),
       unpricedRequests: totals.unpricedRequests,
       input: totals.input,
       output: totals.output,
@@ -3979,13 +3921,14 @@ export class UsageLog {
               if (firstMs == null || t < firstMs) firstMs = t;
               if (lastMs == null || t > lastMs) lastMs = t;
             }
-            if (filter && !filter(e)) return;
             if (rawSinceMs != null || rawUntilMs != null) {
               if (Number.isNaN(t)) return;
               if (rawSinceMs != null && t < rawSinceMs) return;
               if (rawUntilMs != null && t > rawUntilMs) return;
             }
-            this._addEntryToAggregate(agg, e);
+            for (const part of rowParts(e)) {
+              if (!filter || filter(part)) this._addEntryToAggregate(agg, part);
+            }
           } catch {}
         },
         { onError: (err, file) => this._logReadError(err, file) },
@@ -4037,7 +3980,9 @@ function csvCell(v) {
 export function formatUsageCsv(report) {
   const dims = report.by || ['model'];
   const header = [...dims, 'requests', 'failures', 'input', 'output', 'cacheRead', 'cacheWrite', 'meteredUsd', 'listUsd', 'p50Ms', 'p95Ms'];
-  const lines = [header.join(',')];
+  const t = report.totals || report;
+  const more = Object.keys(legFields(t)); // columns at the end, only when the report has them
+  const lines = [[...header, ...more].join(',')];
   for (const g of report.groups || []) {
     const dimCols = dims.map((d) => csvCell(g[d] ?? ''));
     lines.push(
@@ -4053,10 +3998,10 @@ export function formatUsageCsv(report) {
         g.listUsd,
         g.p50Ms,
         g.p95Ms,
+        ...more.map((k) => g[k] ?? 0),
       ].join(','),
     );
   }
-  const t = report.totals || report;
   const totalCols = dims.map((_, i) => (i === 0 ? 'total' : ''));
   lines.push(
     [
@@ -4071,6 +4016,7 @@ export function formatUsageCsv(report) {
       t.listUsd,
       t.p50Ms,
       t.p95Ms,
+      ...more.map((k) => t[k]),
     ].join(','),
   );
   return lines.join('\n');
@@ -4086,15 +4032,22 @@ export function formatUsageTable(report, { spend = [], daily = [], sourceDaily =
   // A bucket whose priced spend is nothing but has unpriced rows says so; mixed ones carry a '*'.
   const cellUsd = (n, b) => {
     const base = fmtBucketUsd(n, true);
-    if (!b?.unpricedRequests) return base;
+    if (!b?.unpricedRequests && !b?.unpricedLegs) return base;
     return !n ? 'unpriced' : `${base}*`;
   };
   const blkNote = t.blocked ? `, ${t.blocked} blocked` : '';
   const unkNote = t.unknownUsage ? `, ${t.unknownUsage} unknown usage` : '';
   const unpNote = t.unpricedRequests ? ` + ${t.unpricedRequests} unpriced request(s), not counted` : '';
+  const legNotes = [t.failedLegsUnknown ? `${t.failedLegsUnknown} without token counts` : '', t.unpricedLegs ? `${t.unpricedLegs} unpriced, not counted in metered` : ''].filter(Boolean);
   lines.push(
     `requests: ${t.requests} (${t.failures} failed${blkNote}${unkNote}) · tokens: ${fmtTok(t.input)} in / ${fmtTok(t.output)} out / ${fmtTok(t.cacheRead)} cache read / ${fmtTok(t.cacheWrite)} cache write${t.cacheRead || t.cacheWrite ? ` (cache read share ${t.cacheShare == null ? 'unknown' : `${(t.cacheShare * 100).toFixed(1)}%`}, saved at list price ${fmtBucketUsd(t.cacheSavingsUsd)}${unpNote})` : ''} · metered: ${fmtBucketUsd(t.meteredUsd)}${unpNote} · list-equiv: ${fmtBucketUsd(t.listUsd)} · duration: p50 ${t.p50Ms}ms / p95 ${t.p95Ms}ms`,
   );
+  if (t.failedLegs) {
+    lines.push(`failed legs, each counted under its own source and in no request count: ${t.failedLegs}${legNotes.length ? ` (${legNotes.join('; ')})` : ''}`);
+  }
+  if (t.unsplit) {
+    lines.push(`tokens reported only as a total, in neither in nor out: ${t.unsplit} (${(report.groups || []).filter((g) => g.unsplit).map((g) => `${g.group} ${g.unsplit}`).join(', ')})`);
+  }
   if (t.cachePlanRequests) {
     lines.push(`cache dry-run (ESTIMATE, not spent or saved): ${t.cachePlanRequests} request(s) would have cached ~${t.cachePlanTokens} tokens; estimated saving at list price if each request were reused once, write premium not subtracted ${fmtUsd(t.cachePlanSavingsUsd)}`);
   }

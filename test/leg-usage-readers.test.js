@@ -11,7 +11,9 @@ import path from 'node:path';
 import { UsageLog, computeCost, formatUsageCsv, formatUsageTable } from '../src/usage.js';
 import { DailyQuota, rowTokens, sourceTokens } from '../src/quota.js';
 import { CatalogueLimiter, noteSourceTokens } from '../src/catalogue.js';
-import { logRow } from '../src/ui/screens-usage.js';
+import { createMcpServer, createToolRegistry, loadBuiltInTools } from '../src/mcp.js';
+import { ownNumbers } from '../src/quota-view.js';
+import { logRow, usageCsv, usageJson } from '../src/ui/screens-usage.js';
 
 const PRICING = { 'a/*': { input: 1000, output: 500, cacheRead: 100, cacheWrite: 1250 }, 'b/*': { input: 1000, output: 500, cacheRead: 100, cacheWrite: 1250 } };
 const TS = '2026-10-15T11:30:00.000Z';
@@ -42,7 +44,7 @@ function live(rows) {
   return log;
 }
 
-const FIELDS = ['requests', 'failures', 'refused', 'blocked', 'failedLegs', 'failedLegsUnknown', 'unknownUsage', 'input', 'output', 'cacheRead', 'cacheWrite', 'unsplit', 'meteredUsd', 'listUsd', 'unpricedRequests', 'cacheSavingsUsd', 'cachePlanTokens', 'msTotal'];
+const FIELDS = ['requests', 'failures', 'refused', 'blocked', 'failedLegs', 'failedLegsUnknown', 'unknownUsage', 'input', 'output', 'cacheRead', 'cacheWrite', 'unsplit', 'meteredUsd', 'listUsd', 'unpricedRequests', 'unpricedLegs', 'cacheSavingsUsd', 'cachePlanTokens', 'msTotal'];
 const bucket = (b) => Object.fromEntries(FIELDS.filter((k) => b[k] !== 0 && b[k] !== undefined).map((k) => [k, b[k]]));
 
 function report(log, args) {
@@ -243,4 +245,141 @@ test('computeCost prices by the contract', () => {
   assert.deepEqual(at(c(0, 0, { unsplit: 40 })), ONLY);
   assert.deepEqual(at(c(6, 2), { kind: 'cli' }), { usd: 0, basis: 'subscription', listUsd: 0.007 });
   assert.deepEqual(at(c(6, 2), { adapter: 'nobody' }), { usd: 0, basis: 'unpriced' });
+});
+
+/* ----------------------------------------------------------------- reports */
+
+const gA = { failedLegs: 1, input: 20, output: 5, meteredUsd: 0.0225 };
+const gB = { requests: 1, input: 6, output: 2, meteredUsd: 0.007, msTotal: 9 };
+const gNone = { requests: 1, unknownUsage: 1, ...NOTHING, msTotal: 9 };
+const GROUPS = {
+  C1: { b: gB },
+  C2: { a: { failedLegs: 1, failedLegsUnknown: 1, ...NOTHING }, b: gB },
+  C3: { a: gA, b: gB },
+  C4: { a: { failedLegs: 1, unsplit: 40, unpricedLegs: 1 }, b: gB },
+  C5: { a: { failedLegs: 1, failedLegsUnknown: 1, ...NOTHING, meteredUsd: 0.02 }, b: gB },
+  'C5, a single leg': { b: { ...gNone, meteredUsd: 0.02 } },
+  C6: { a: gA, b: gNone },
+  C7: { a: gA, b: { ...gNone, failures: 1 } },
+  C8: { a: { failedLegs: 1, failedLegsUnknown: 1, ...NOTHING }, b: { ...gNone, failures: 1 } },
+  C9: { a: gA, b: { ...gB, failures: 1 } },
+  C12: { a: { failedLegs: 2, input: 40, output: 10, meteredUsd: 0.045 }, b: gB },
+  C24: { b: { requests: 1, unsplit: 40, unpricedRequests: 1, msTotal: 9 } },
+  C25: { b: { requests: 1, unknownUsage: 1, input: 8, meteredUsd: 0.008, msTotal: 9 } },
+  'a lower bound, the counts unknown': { b: { ...gNone, meteredUsd: 0.02 } },
+  C32: { a: gA, b: { requests: 1, failures: 1, msTotal: 9 } },
+};
+
+/** The total of a report: the sum of its groups, null where no group has a number. */
+function sumOf(groups) {
+  const out = {};
+  for (const g of Object.values(groups)) for (const [k, n] of Object.entries(g)) out[k] = n === null ? (out[k] ?? null) : Math.round(((out[k] ?? 0) + n) * 1e9) / 1e9;
+  const counted = Object.values(groups).some((g) => g.input !== null);
+  return Object.fromEntries(Object.entries(out).map(([k, n]) => [k, n === null && counted ? 0 : n]).filter(([, n]) => n !== 0));
+}
+
+test('the report puts each leg of a new row in its own group, live and after a restart', () => {
+  for (const [name, groups] of Object.entries(GROUPS)) {
+    const want = { groups, total: sumOf(groups) };
+    assert.equal(want.total.requests, 1, `${name}: one row is one request`);
+    for (const log of [live([CASES[name][0]]), reopened([CASES[name][0]])]) assert.deepEqual(report(log, {}), want, name);
+  }
+  assert.deepEqual(Object.keys(GROUPS), Object.keys(CASES));
+});
+
+test('the open month, a closed month and the hour query give the same numbers', () => {
+  const rows = Object.values(CASES).map(([r]) => r);
+  const want = report(reopened(rows), {});
+  assert.equal(want.total.requests, rows.length);
+  assert.equal(want.groups.a.failedLegs, 11);
+  const closed = reopened(rows, { file: 'usage.jsonl.2026-10', now: LATER });
+  for (const [name, log, args] of [['cells', reopened(rows), { fromDays: true }], ['hours', reopened(rows), { fromDays: true, hours: 24 }], ['hours, live', live(rows), { fromDays: true, hours: 24 }], ['closed', closed, { since: '2026-10-01', until: '2026-10-31' }], ['closed cells', closed, { fromDays: true, since: '2026-10-01', until: '2026-10-31' }]]) {
+    assert.deepEqual(report(log, args), want, name);
+  }
+  const spend = (log, month) => ['a', 'b'].map((adapter) => log.spendFor({ adapter, month }));
+  assert.deepEqual(spend(closed, '2026-10'), spend(live(rows), null));
+});
+
+test('a filter finds what a source spent as a failed leg, and no request twice', () => {
+  for (const log of [reopened([CASES.C3[0]]), live([CASES.C3[0]])]) {
+    for (const fromDays of [false, true]) {
+      const on = (filter, by = ['adapter']) => report(log, { by, filter, fromDays });
+      assert.deepEqual(on((e) => e.adapter === 'a'), { groups: { a: gA }, total: gA });
+      assert.deepEqual(on((e) => e.adapter === 'b'), { groups: { b: gB }, total: gB });
+      assert.equal(on((e) => e.key === KEY).total.requests, 1);
+      const { groups, keys } = log.query({ by: ['model', 'account'], fromDays });
+      assert.deepEqual(Object.fromEntries(groups.map((g) => [g.group, bucket(g)])), { 'a/m/ACC_A': gA, 'alias/ACC_B': gB });
+      assert.deepEqual(keys, [{ key: KEY, requests: 1, denied: 0, refused: 0 }]);
+    }
+  }
+});
+
+/* ----------------------------------------------------------------- screens */
+
+test('a cost that is only a lower bound counts in the cap and the report, with the mark of an uncertain number', () => {
+  const r = { ...END, usage: c(26, 7), cost: { ...metered(0.02), partial: true } };
+  const want = { b: { requests: 1, input: 26, output: 7, meteredUsd: 0.02, unpricedRequests: 1, msTotal: 9 } };
+  for (const log of [live([r]), reopened([r])]) {
+    assert.equal(log.spendFor({ adapter: 'b' }), 0.02);
+    for (const fromDays of [false, true]) assert.deepEqual(report(log, { fromDays }), { groups: want, total: want.b });
+    assert.equal(usageJson({ usage: log, now: () => NOW }).groups[0].meteredText, '$0.02*');
+  }
+  assert.deepEqual(screen(r), [26, 7, '26 / 7', '$0.02*', '—']);
+});
+
+test('on purpose: a negative count of an old row reads as 0 and one null leaves the other count, both marked', () => {
+  const old = (usage, cost) => ({ ...END, model: 'b/m', usage, cost });
+  const part = (more) => ({ b: { requests: 1, unknownUsage: 1, ...more, msTotal: 9 } });
+  const ROWS = [
+    [old(c(8, -1), metered(0.008)), part({ input: 8, meteredUsd: 0.008 }), [8, null, '8 / ?', '$0.008', '—']],
+    [old({ input: 3, output: null }, { usd: null, basis: 'unpriced' }), part({ input: 3, meteredUsd: 0.003 }), [3, null, '3 / ?', 'fiyatsız', '—']],
+  ];
+  for (const [r, groups, shown] of ROWS) {
+    const log = reopened([r]);
+    for (const fromDays of [false, true]) assert.deepEqual(report(log, { fromDays }), { groups, total: groups.b });
+    assert.deepEqual(limits(log).key, [200, true], 'the limit keeps its estimate, as before');
+    assert.deepEqual(screen(r), shown);
+  }
+});
+
+test('the request log shows a bare total, and the reports name failed legs only when there are some', () => {
+  assert.deepEqual(screen(CASES.C24[0]), [null, null, '40 toplam', 'fiyatsız', '—']);
+  assert.deepEqual(screen(CASES.C4[0]), [6, 2, '6 / 2 + 40 toplam', '$0.007', '—']);
+  assert.deepEqual(screen(CASES.C8[0]), [null, null, '—', 'fiyatsız', '—']);
+  assert.match(usageCsv([CASES.C24[0]]), /,9,40 toplam,fiyatsız,/);
+  const all = reopened([CASES.C2[0], CASES.C4[0]]);
+  const page = usageJson({ usage: all, now: () => NOW });
+  assert.deepEqual([page.totals.failedLegs, page.totals.failedLegsUnknown, page.totals.unsplit], [2, 1, 40]);
+  const a = page.groups.find((g) => g.adapter === 'a');
+  assert.deepEqual([a.requests, a.unpricedRequests, a.unpricedLegs, a.meteredText], [0, 0, 1, 'fiyatsız'], 'a failed leg is no request, also when it has no price');
+  assert.equal(page.totals.meteredText, '$0.014*');
+  const r = all.query({ by: ['adapter'] });
+  assert.match(formatUsageTable(r), /\nfailed legs, [^\n]*: 2 \(1 without token counts; 1 unpriced, not counted in metered\)\ntokens reported only as a total, in neither in nor out: 40 \(a 40\)/);
+  assert.equal(formatUsageCsv(r).split('\n')[0].split(',p95Ms')[1], ',failedLegs,failedLegsUnknown,unpricedLegs,unsplit');
+  for (const line of formatUsageCsv(r).split('\n')) assert.equal(line.split(',').length, 15, line);
+  const plain = reopened([CASES.C1[0]]).query({ by: ['adapter'] });
+  for (const b of [plain, plain.totals, plain.groups[0]]) assert.deepEqual(Object.keys(b).filter((k) => /failedLegs|Legs$|unsplit|reported/.test(k)), []);
+});
+
+test('the MCP report passes the new fields on, and its total holds the tokens known only as one', async () => {
+  const dir = path.dirname(reopened([CASES.C2[0], CASES.C4[0]]).file);
+  const configFile = path.join(dir, 'config.json');
+  fs.writeFileSync(configFile, JSON.stringify({ adapters: {}, aliases: {} }));
+  const registry = createToolRegistry();
+  await loadBuiltInTools(registry);
+  const replies = [];
+  const server = createMcpServer({ registry, configFile, dataDir: dir, send: (m) => replies.push(m), context: { now: () => NOW } });
+  const ask = async (args) => {
+    await server.handle({ jsonrpc: '2.0', id: replies.length, method: 'tools/call', params: { name: 'keysmith_usage', arguments: args } });
+    const { totals, sources } = replies.at(-1).result.structuredContent;
+    return [totals, sources.find((s) => s.id === 'a')].map(({ requests, failedLegs, failedLegsUnknown, unsplit, tokens }) => [requests, failedLegs, failedLegsUnknown, unsplit, tokens.total]);
+  };
+  assert.deepEqual(await ask({}), [[2, 2, 1, 40, 56], [0, 2, 1, 40, 40]]);
+  assert.deepEqual(await ask({ source: 'a' }), [[0, 2, 1, 40, 40], [0, 2, 1, 40, 40]]);
+});
+
+test('keysmith_quota counts the tokens known only as a total', () => {
+  const stats = reopened([CASES.C4[0], CASES.C24[0]]).query({ by: ['adapter'] });
+  const of = Object.fromEntries(ownNumbers({ stats }).map((s) => [s.source, [s.requests, s.tokens, s.failedLegs, s.unpricedLegs, s.unsplit]]));
+  assert.deepEqual(of, { a: [0, { input: 0, output: 0, total: 40 }, 1, 1, 40], b: [2, { input: 6, output: 2, total: 48 }, undefined, undefined, 40] });
 });
