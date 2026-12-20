@@ -1,4 +1,5 @@
 import { openaiChunk, openaiResult, anthropicResult, anthropicDeltaUsage, responsesUsage, cutReason, messagesStopReason, responsesIncomplete } from '../protocols.js';
+import { responseUsage } from '../leg-usage.js';
 import { LlmError } from '../util.js';
 import { FINISH_TOOL_CALLS, isPlainObject, newToolCallId, newToolItemId } from './model.js';
 
@@ -268,7 +269,7 @@ export class AnthropicStream {
     this.opened = true;
     this._event('message_start', {
       type: 'message_start',
-      message: { id: `msg_${this.id}`, type: 'message', role: 'assistant', model: this.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } },
+      message: { id: `msg_${this.id}`, type: 'message', role: 'assistant', model: this.model, content: [], stop_reason: null, stop_sequence: null, usage: responseUsage(null, 'messages_start') },
     });
   }
 
@@ -328,7 +329,7 @@ export class AnthropicStream {
     // ends, after message_start went out, and an SDK's accumulator takes input and cache counts
     // from here too. With no usage said at all, the output count of before. Unknown usage: 0 where
     // message_delta requires a number, null elsewhere, and the marker (protocols.js, the wire rule).
-    this._event('message_delta', { type: 'message_delta', delta: { stop_reason: stop, stop_sequence: null }, usage: usage ? anthropicDeltaUsage(usage) : { output_tokens: 0 } });
+    this._event('message_delta', { type: 'message_delta', delta: { stop_reason: stop, stop_sequence: null }, usage: anthropicDeltaUsage(usage) });
     this._event('message_stop', { type: 'message_stop' });
     this.ka?.stop();
     this.res.end();

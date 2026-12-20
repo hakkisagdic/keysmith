@@ -14,7 +14,7 @@ import {
 } from './protocols.js';
 import { AnthropicStream, KEEPALIVE_MS, OpenaiChatStream, ResponsesStream, anthropicMessage, faceCall, openaiCompletion, responsesBody } from './tools/faces.js';
 import { MAX_TOOLS_HARD, anthropicToolMessages, anthropicToolSpec, openaiLegacy, openaiToolCount, openaiToolMessages, openaiToolSpec, responsesStateRefusal, responsesToolCount, responsesToolMessages, responsesToolSpec } from './tools/model.js';
-import { fromFrame, kindOf, mergeReports, settleRow, tokensOf, unknownUsage, usageOf, usageOfEvent, zeroUsage } from './leg-usage.js';
+import { fromFrame, mergeReports, settleRow, unknownUsage, usageOf, usageOfEvent, zeroUsage } from './leg-usage.js';
 import { loginPage, statusPage } from './status-page.js';
 import { createUiHandler } from './ui/shell.js';
 import { redactSecrets, registerSecrets } from './redact.js';
@@ -1715,7 +1715,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
     // An answer without calls that the provider cut says so to the client and in the row.
     const cut = calls.length ? null : cutReason(finishReason);
     // Written before the row: an answer the face cannot write is the error row, not an `ok` one.
-    const payload = openaiCompletion({ id, model: requested, created, text, usage: faceUsage(asked.usage), reasoning: body.include_reasoning ? reasoning || null : null, toolCalls: calls, legacy, finishReason });
+    const payload = openaiCompletion({ id, model: requested, created, text, usage: asked.usage, reasoning: body.include_reasoning ? reasoning || null : null, toolCalls: calls, legacy, finishReason });
     // The header carries the session for clients that read headers; the body carries it
     // for the ones that do not (curl, `keysmith chat`), and OpenAI SDKs ignore extras.
     if (sid) payload.keysmith = { session: sid, resumed: !!publicId };
@@ -1800,7 +1800,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
   // closing chunk as an extra field — unknown keys are ignored by every client,
   // and `x-keysmith-session` is still set on non-streaming responses. An error the
   // engine reported after the answer began replaces that chunk with the error frame.
-  face.finish({ usage: faceUsage(meta.usage), keysmith: sid ? { session: sid, resumed: !!publicId } : null, error: errMessage, finishReason });
+  face.finish({ usage: meta.usage, keysmith: sid ? { session: sid, resumed: !!publicId } : null, error: errMessage, finishReason });
   meta.done = true;
   record(usage, {
     model: requested,
@@ -1876,7 +1876,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
     if (toolMode) res.setHeader('x-keysmith-mode', toolMode);
     meta.done = true;
     // Session goes out as a header only: Anthropic clients schema-check the body.
-    json(res, 200, anthropicMessage({ id, model: requested, text, usage: faceUsage(asked.usage), toolCalls: calls, finishReason }), sid);
+    json(res, 200, anthropicMessage({ id, model: requested, text, usage: asked.usage, toolCalls: calls, finishReason }), sid);
     record(usage, {
       model: requested,
       status: 'ok',
@@ -1932,7 +1932,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
       break;
     }
   }
-  face.finish({ usage: faceUsage(meta.usage), error: errMessage, finishReason });
+  face.finish({ usage: meta.usage, error: errMessage, finishReason });
   meta.done = true;
   record(usage, {
     model: requested,
@@ -2150,7 +2150,7 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
     keepLegs(meta, asked);
     if (toolCalls.length) throw noResponsesToolCalls();
     meta.done = true;
-    const payload = responsesResult({ id, model: requestedModel, text, usage: faceUsage(asked.usage), created, finishReason });
+    const payload = responsesResult({ id, model: requestedModel, text, usage: asked.usage, created, finishReason });
     onStore(payload, sid);
     json(res, 200, payload, sid);
     const soState = structured ? (structured.healed ? 'healed' : 'valid') : null;
@@ -2198,8 +2198,8 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
       break;
     }
   }
-  if (!errMessage) onStore(responsesResult({ id, model: requestedModel, text: full, usage: faceUsage(meta.usage), created, finishReason }), sid);
-  face.finish({ usage: faceUsage(meta.usage), error: errMessage, finishReason });
+  if (!errMessage) onStore(responsesResult({ id, model: requestedModel, text: full, usage: meta.usage, created, finishReason }), sid);
+  face.finish({ usage: meta.usage, error: errMessage, finishReason });
   meta.done = true;
   record(usage, {
     model: requestedModel,
@@ -2237,7 +2237,7 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
     if (vRoute) onVirtual(vRoute);
     keepLegs(meta, asked);
     const calls = toolCalls.map((c) => faceCall(c, 'responses'));
-    const payload = responsesBody({ id, model: body.model, created, text, usage: faceUsage(asked.usage), toolCalls: calls, request, finishReason });
+    const payload = responsesBody({ id, model: body.model, created, text, usage: asked.usage, toolCalls: calls, request, finishReason });
     if (toolMode) res.setHeader('x-keysmith-mode', toolMode);
     onStore?.(payload, sid);
     meta.done = true;
@@ -2284,7 +2284,7 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
       break;
     }
   }
-  face.finish({ usage: faceUsage(meta.usage), error: errMessage, finishReason });
+  face.finish({ usage: meta.usage, error: errMessage, finishReason });
   if (!errMessage && onStore) onStore(face.final, sid);
   meta.done = true;
   record(usage, {
@@ -2990,17 +2990,6 @@ function legsEntry({ leg, upstreamId, usage, failed, asked = true }) {
     ...(upstreamId ? { upstreamId } : {}),
     ...(failed?.length ? { _legs: { own, failed } } : usage === undefined ? {} : { usage }),
   };
-}
-
-/**
- * What a face writes for usage: the counts; `{ unknown: reason }` when the leg that answered named
- * none and said why, and the face's rule writes 0 where a client requires a number and null where
- * it takes null (src/protocols.js, usageUnknown); null when nothing was said either way (an
- * upstream that sent no usage: the zeros of before).
- */
-function faceUsage(u) {
-  if (u && kindOf(u) === 'unknown') return { unknown: u.reason };
-  return u?.unsplit ? { ...u, total: tokensOf(u) } : u;
 }
 
 /** What a request that ends on an error asked and spent, for its row: the gateway's list of it, else what the face was told. */

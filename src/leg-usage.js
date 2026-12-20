@@ -389,6 +389,48 @@ export function costOf(u, opts) {
   }, { ...UNPRICED });
 }
 
+/* ------------------------------------------------------------------ answers */
+
+/**
+ * A value in the words of an answer: `chat`, `messages` (a whole Message), `messages_start` and `messages_delta` (its
+ * stream's frames) or `responses`. An unknown one has the zeros and nulls its clients can read and says so
+ * (`keysmith_usage`, the rule in src/protocols.js); so does a bare total on the Messages wire, which has no field for it.
+ * Counts that are there are given as they are. `{ unknown: reason }` is taken for an unknown value.
+ */
+export function responseUsage(u, wire) {
+  const write = (x) => answer(x, wire);
+  return safely(() => write(typeof u?.unknown === 'string' ? unknownUsage(u.unknown) : usageOf(u)), null) ?? write(unknownUsage(UNREADABLE));
+}
+
+function answer(u, wire) {
+  if (wire === 'messages_start') return { input_tokens: 0, output_tokens: 0 };
+  if (!u && wire === 'messages_delta') return { output_tokens: 0 }; // nothing was said: the one count the frame must have
+  const v = u ?? zeroUsage();
+  const { input, output, cacheRead, cacheWrite, reasoning = 0 } = v;
+  const total = tokensOf(v);
+  const unknown = kindOf(v) === 'unknown';
+  const mark = (reason) => ({ keysmith_usage: 'unknown', reason });
+  if (wire === 'responses') {
+    return {
+      input_tokens: input,
+      input_tokens_details: { cached_tokens: cacheRead, ...(unknown ? {} : { cache_write_tokens: cacheWrite }) },
+      output_tokens: output,
+      output_tokens_details: { reasoning_tokens: reasoning },
+      total_tokens: total,
+      ...(unknown ? mark(v.reason) : {}),
+    };
+  }
+  if (wire === 'chat') {
+    return { prompt_tokens: input, completion_tokens: output, total_tokens: total, prompt_tokens_details: { cached_tokens: cacheRead }, completion_tokens_details: { reasoning_tokens: reasoning }, ...(unknown ? mark(v.reason) : {}) };
+  }
+  if (unknown || (v.unsplit > 0 && input + output === 0)) {
+    return { input_tokens: wire === 'messages_delta' ? null : 0, cache_creation_input_tokens: null, cache_read_input_tokens: null, output_tokens: 0, ...mark(v.reason || ONLY_TOTAL) };
+  }
+  // Anthropic counts the uncached input beside the cache's two counts; a provider that named its input with the cache in it keeps its own number.
+  const uncached = v.cacheInclusive ? input : Math.max(0, input - cacheRead - cacheWrite);
+  return { input_tokens: uncached, cache_creation_input_tokens: cacheWrite, cache_read_input_tokens: cacheRead, output_tokens: output };
+}
+
 /* --------------------------------------------------------------------- row */
 
 /** The counts of a value as a row stores them: no cost, reason or wire mark. */

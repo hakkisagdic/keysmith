@@ -1,6 +1,6 @@
 /**
- * The paths that pass a provider's answer on as it is (the chat and Messages relays, embeddings) and what a source
- * that says nothing costs: every count goes through the one contract (FAB-5758). C3 to C29 are the case numbers of its design.
+ * The paths that pass a provider's answer on as it is (the chat and Messages relays, embeddings), what a source
+ * that says nothing costs, and the usage a client reads: every count goes through the one contract (FAB-5758). C3 to C29 are the case numbers of its design.
  * A fails first, B is the next leg; every source bills 1000 in and 500 out per million. Fake upstreams only, behind a
  * real gateway and server. Each request is read three times: its row, the running counters, and after a restart.
  */
@@ -23,6 +23,7 @@ const PRICING = Object.fromEntries(IDS.map((id) => [`${id}/*`, { input: 1000, ou
 const WHY = 'FAKE reason';
 const BAD = 'a token count was malformed';
 const ONLY = 'only a total was reported';
+const SILENT = 'no token counts were reported';
 const UNREAD = 'the usage report could not be read';
 let dir, upstream;
 let acts = {}; // what each source does
@@ -341,4 +342,26 @@ test('refused here with the name of its leg: a pause, an open breaker and a spen
       }
     }
   }
+});
+
+test('answers: each wire says the known, partial, unknown and total-only value whole', () => {
+  const chat = (input, output, total, read = 0, why = 0) => ({ prompt_tokens: input, completion_tokens: output, total_tokens: total, prompt_tokens_details: { cached_tokens: read }, completion_tokens_details: { reasoning_tokens: why } });
+  const responses = (input, output, total, read = 0, write = 0, why = 0) => ({ input_tokens: input, input_tokens_details: { cached_tokens: read, cache_write_tokens: write }, output_tokens: output, output_tokens_details: { reasoning_tokens: why }, total_tokens: total });
+  const anthropic = (input, output, read = 0, write = 0) => ({ input_tokens: input, cache_creation_input_tokens: write, cache_read_input_tokens: read, output_tokens: output });
+  const mark = (reason) => ({ keysmith_usage: 'unknown', reason });
+  const bare = { input_tokens: 0, input_tokens_details: { cached_tokens: 0 }, output_tokens: 0, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 0 };
+  const total = c(0, 0, { unsplit: 40 });
+  for (const [name, value, want] of [
+    ['known', c(100, 20, { cacheRead: 30, cacheWrite: 10, reasoning: 8 }), [chat(100, 20, 120, 30, 8), anthropic(60, 20, 30, 10), anthropic(60, 20, 30, 10), responses(100, 20, 120, 30, 10, 8)]],
+    ['known, the input named with its cache', c(100, 20, { cacheRead: 30, cacheInclusive: true }), [chat(100, 20, 120, 30), anthropic(100, 20, 30), anthropic(100, 20, 30), responses(100, 20, 120, 30)]],
+    ['partial', c(8, 0, { reason: BAD }), [chat(8, 0, 8), anthropic(8, 0), anthropic(8, 0), responses(8, 0, 8)]],
+    ['a split and more', c(6, 2, { unsplit: 40 }), [chat(6, 2, 48), anthropic(6, 2), anthropic(6, 2), responses(6, 2, 48)]],
+    ['unknown', L.unknownUsage(WHY), [{ ...chat(0, 0, 0), ...mark(WHY) }, { ...anthropic(0, 0, null, null), ...mark(WHY) }, { ...anthropic(null, 0, null, null), ...mark(WHY) }, { ...bare, ...mark(WHY) }]],
+    ['total only (C24)', total, [chat(0, 0, 40), { ...anthropic(0, 0, null, null), ...mark(ONLY) }, { ...anthropic(null, 0, null, null), ...mark(ONLY) }, responses(0, 0, 40)]],
+    ['total only, with a reason (C26)', { ...total, reason: BAD }, [chat(0, 0, 40), { ...anthropic(0, 0, null, null), ...mark(BAD) }, { ...anthropic(null, 0, null, null), ...mark(BAD) }, responses(0, 0, 40)]],
+    ['nothing said', null, [chat(0, 0, 0), anthropic(0, 0), { output_tokens: 0 }, responses(0, 0, 0)]],
+  ]) {
+    ['chat', 'messages', 'messages_delta', 'responses'].forEach((wire, i) => assert.equal(JSON.stringify(L.responseUsage(value, wire)), JSON.stringify(want[i]), `${name}, ${wire}`));
+  }
+  assert.equal(L.responseUsage({ unknown: '' }, 'chat').reason, SILENT);
 });

@@ -13,6 +13,7 @@ import { Gateway } from '../src/gateway.js';
 import { HttpAdapter } from '../src/http-adapter.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
+import { createUsageTracker } from '../src/ws-relay.js';
 import { HTTP_PROFILES } from '../src/profiles.js';
 import { waitFor } from './wait-for.js';
 import { opencodeRetries } from './opencode-retry.js';
@@ -1063,4 +1064,85 @@ test('K10 (round 6): the live usage row names the model the stub received, and a
   assert.match(JSON.parse(refused.body).error.message, /spend cap reached for adapter "livezero"/);
   assert.doesNotMatch(refused.body, /spent \$/);
   assert.equal(seenUpgrades.length, beforeUpgrades, 'the stub saw no connection');
+});
+
+test('FAB-5758: each turn of a session is counted once, whatever its report holds', () => {
+  const c = (input, output, more) => ({ input, output, cacheRead: 0, cacheWrite: 0, ...more });
+  const done = { serverContent: { turnComplete: true } };
+  const answer = { serverContent: { modelTurn: { parts: [{ text: 'ok' }] } } };
+  const says = (promptTokenCount, responseTokenCount, more) => ({ usageMetadata: { promptTokenCount, responseTokenCount, ...more } });
+  const total = { usageMetadata: { totalTokenCount: 30 } };
+  const silent = 'a turn reported no token counts';
+  for (const [name, frames, want] of [
+    ['two turns, the second with only a total', [says(100, 40), done, total, done], c(100, 40, { unsplit: 30 })],
+    ['a total, then its split in the same turn', [total, says(20, 10), done], c(20, 10)],
+    ['a report that comes after its turn', [done, says(100, 40), done, says(250, 60)], c(350, 100)],
+    ['thoughts and the cache', [says(10, 5, { thoughtsTokenCount: 3, cachedContentTokenCount: 4 }), done], c(10, 8, { cacheRead: 4, reasoning: 3 })],
+    ['a malformed report between two good ones', [says(100, 40), done, says(8, -1), done, says(250, 60), done], c(358, 100, { reason: 'a token count was malformed' })],
+    ['a silent turn beside a counted one', [answer, says(100, 40), done, answer, done], c(100, 40, { reason: silent })],
+    ['a turn that is cut before its report', [answer, says(100, 40), done, answer], c(100, 40, { reason: silent })],
+    ['no report at all', [answer, done], null],
+  ]) {
+    const tracker = createUsageTracker();
+    for (const frame of [null, 'FAKE', ...frames]) tracker.onMessage(frame);
+    assert.deepEqual(tracker.finalize(), want, name);
+  }
+});
+
+test('FAB-5758: a session is in its row and on its counters once; one that never reached its source cost nothing', async () => {
+  const key = 'ks_FAKE_ws_usage';
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-ws-usage-'));
+  const file = path.join(d, 'usage.jsonl');
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  const pricing = { 'live/*': { input: 1000, output: 500 } };
+  const cfg = {
+    auth: { enabled: true, keys: [{ key, label: 'live', tokensPerDay: 1e6 }] },
+    pricing,
+    adapters: { live: { ...structuredClone(HTTP_PROFILES.google), profile: 'google', baseUrl: `http://127.0.0.1:${stubPort}/v1beta/openai`, liveUrl: `ws://127.0.0.1:${stubPort}`, apiKey: 'FAKE-live' } },
+  };
+  const start = async () => {
+    const log = new UsageLog(file, { pricing, now: () => now });
+    const g = new Gateway(cfg, { usage: log, log: () => {}, now: () => now });
+    const s = createServer(g, cfg, { usage: log, log: () => {}, now: () => now });
+    await new Promise((r) => s.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${s.address().port}`;
+    const tokens = async () => (await (await fetch(`${url}/v1/keysmith/usage`, { headers: { authorization: `Bearer ${key}` } })).json()).daily[0].tokens;
+    return { log, url, tokens, close: async () => { s.closeAllConnections(); await new Promise((r) => s.close(r)); await g.close?.(); } };
+  };
+  const first = await start();
+  try {
+    nextStubBehavior = async (conn) => {
+      await conn.waitMessage(0);
+      conn.sendText(JSON.stringify({ usageMetadata: { promptTokenCount: 100, responseTokenCount: 40 }, serverContent: { turnComplete: true } }));
+      conn.sendText('{"usageMetadata": FAKE');
+      conn.sendText(JSON.stringify({ usageMetadata: { totalTokenCount: 30 }, serverContent: { turnComplete: true } }));
+    };
+    const r = await wsClientConnect(first.url, '/v1/live/gemini?model=m', { headers: { Authorization: `Bearer ${key}` } });
+    r.conn.sendText(JSON.stringify({ setup: { model: 'm' } }));
+    await r.conn.waitMessage(2);
+    r.conn.sendClose(1000, 'bye');
+    await r.conn.waitSocketClosed();
+    await waitFor(() => first.log.readAll().length === 1, 'the row of the session');
+    const [row] = first.log.readAll();
+    const reason = 'some tokens were reported only as a total';
+    assert.deepEqual([row.usage, row.usageReason, row.cost], [{ input: 100, output: 40, cacheRead: 0, cacheWrite: 0, unsplit: 30 }, undefined, { usd: 0.12, basis: 'metered', reason }]);
+    assert.deepEqual([await first.tokens(), first.log.spendFor({ adapter: 'live' })], [170, 0.12]);
+
+    // The client says goodbye before its setup is whole: the source was never asked.
+    const early = await wsClientConnect(first.url, '/v1/live/gemini?model=m', { headers: { Authorization: `Bearer ${key}` } });
+    early.conn.sendClose(1000, 'bye');
+    await early.conn.waitSocketClosed();
+    await waitFor(() => first.log.readAll().length === 2, 'the row of the second session');
+    const gone = first.log.readAll()[1];
+    assert.deepEqual([gone.usage, gone.cost], [{ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, { usd: 0, basis: 'metered' }]);
+  } finally {
+    await first.close();
+  }
+  const second = await start();
+  try {
+    assert.deepEqual([await second.tokens(), second.log.spendFor({ adapter: 'live' })], [170, 0.12], 'after a restart');
+  } finally {
+    await second.close();
+    fs.rmSync(d, { recursive: true, force: true });
+  }
 });
