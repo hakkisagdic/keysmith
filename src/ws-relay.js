@@ -267,12 +267,13 @@ export function findGoogleLiveSource(gateway, cfg) {
 /**
  * What a Gemini Live session used: each turn's reports together, the turns added up. Null when none reported; a turn
  * that did not, beside one that did, leaves the sum marked. A turn ends at `turnComplete`, or when it was `interrupted`
- * and the next one begins; a report that comes after the end of a turn that gave none is that turn's.
+ * and the next one begins; a report that comes after the end of a turn that gave none is that turn's. Google does not
+ * say whether a report after a tool call holds the tokens of the one before it: the larger stands, and is marked.
  */
 export function createUsageTracker() {
   let session = null;
   let silent = false; // a turn before `turn` gave no report
-  let turn = null; // the last turn: { usage, state: 'running' | 'interrupted' | 'complete' }
+  let turn = null; // the last turn: { usage, state: 'running' | 'interrupted' | 'complete', called, apart }
   const close = () => {
     if (!turn) return;
     session = sumUsage(session, turn.usage);
@@ -288,7 +289,12 @@ export function createUsageTracker() {
       if (next) close();
       if (!turn && !begins && !turnComplete && !said) return;
       turn ??= { usage: null, state: 'running' };
+      if (begins) {
+        turn.apart ||= !!(turn.called && turn.usage); // the model went on after a tool call, and had reported before
+        turn.called ||= !!obj.toolCall;
+      }
       turn.usage = mergeReports(turn.usage, said);
+      if (said && turn.apart) turn.usage = mergeReports(turn.usage, unknownUsage('a turn reported tokens before and after a tool call'));
       if (turnComplete) turn.state = 'complete';
       else if (interrupted && turn.state === 'running') turn.state = 'interrupted';
     },

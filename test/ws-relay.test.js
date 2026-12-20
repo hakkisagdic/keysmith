@@ -1075,6 +1075,7 @@ test('FAB-5758: each turn of a session is counted once, whatever its report hold
   const says = (promptTokenCount, responseTokenCount, more) => ({ usageMetadata: { promptTokenCount, responseTokenCount, ...more } });
   const total = { usageMetadata: { totalTokenCount: 30 } };
   const silent = 'a turn reported no token counts';
+  const around = 'a turn reported tokens before and after a tool call';
   for (const [name, frames, want] of [
     ['two turns, the second with only a total', [says(100, 40), done, total, done], c(100, 40, { unsplit: 30 })],
     ['a total, then its split in the same turn', [total, says(20, 10), done], c(20, 10)],
@@ -1088,6 +1089,9 @@ test('FAB-5758: each turn of a session is counted once, whatever its report hold
     ['an interrupted turn that is never said to be complete', [answer, says(100, 40), cut, answer, says(150, 50), done], c(250, 90)],
     ['an interrupted turn, its end and its report after it', [answer, cut, says(100, 40), done, answer, says(150, 50), done], c(250, 90)],
     ['an interrupted turn that did not report', [answer, cut, answer, says(150, 50), done], c(150, 50, { reason: silent })],
+    ['a turn that reports on both sides of a tool call', [call, says(100, 40), answer, says(150, 50), done], c(150, 50, { reason: around })],
+    ['the same around a call that was cancelled', [answer, says(100, 40), call, { toolCallCancellation: { ids: ['1'] } }, answer, says(150, 50), done], c(150, 50, { reason: around })],
+    ['a tool call in a turn that reports once', [answer, call, answer, says(90, 30), says(150, 50), done], c(150, 50)],
     ['an interruption when nothing is being answered', [answer, says(100, 40), done, cut, done, answer, says(150, 50), done], c(250, 90, { reason: silent })],
     ['no report at all', [answer, done], null],
   ]) {
