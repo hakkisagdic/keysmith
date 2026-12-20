@@ -1,13 +1,17 @@
 import fs from 'node:fs';
 
-const KEY_NAME = '(?:KEY|TOKEN|SECRET|PASSWORD|AUTH)';
-const SECRET_TOKEN = /[^\s"',;]+/;
+const KEY_NAME = '(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|COOKIE|SESSION)';
+const NAME_CHARS = '[A-Za-z0-9_.-]';
+const VALUE = `(?:'[^']*'?|"[^"]*"?|[^\\s"',;]+)`;
+const ASSIGN_RE = new RegExp(`(${NAME_CHARS}*${KEY_NAME}${NAME_CHARS}*=)${VALUE}`, 'gi');
+const FLAG_RE = new RegExp(`(--${NAME_CHARS}*${KEY_NAME}${NAME_CHARS}*\\s+)${VALUE}`, 'gi');
+const BEARER_RE = new RegExp(`(Bearer\\s+)${VALUE}`, 'gi');
 
 export function mask(text) {
   let out = String(text);
-  out = out.replace(new RegExp(`([A-Za-z0-9_.-]*${KEY_NAME}[A-Za-z0-9_.-]*=)${SECRET_TOKEN.source}`, 'gi'), '$1[gizli]');
-  out = out.replace(new RegExp(`(--[A-Za-z0-9-]*${KEY_NAME}[A-Za-z0-9-]*\\s+)${SECRET_TOKEN.source}`, 'gi'), '$1[gizli]');
-  out = out.replace(/(Bearer\s+)[^\s"',;]+/gi, '$1[gizli]');
+  out = out.replace(ASSIGN_RE, '$1[gizli]');
+  out = out.replace(FLAG_RE, '$1[gizli]');
+  out = out.replace(BEARER_RE, '$1[gizli]');
   out = out.replace(/[^\s"',;]*(?:FAKE|EXAMPLE)[^\s"',;]*/gi, '[gizli]');
   out = out.replace(/(?<![A-Za-z0-9])sk[-_][A-Za-z0-9_\-./+=]*/gi, '[gizli]');
   out = out.replace(/[A-Za-z0-9_+/=-]{24,}/g, '[gizli]');
@@ -21,17 +25,17 @@ function describeHandle(handle) {
     if (typeof handle?.address === 'function') {
       const addr = handle.address();
       if (addr && typeof addr === 'object') {
-        if (addr.address !== undefined) parts.push(`address=${addr.address}`);
+        if (addr.address !== undefined) parts.push(`address=${mask(addr.address)}`);
         if (addr.port !== undefined) parts.push(`port=${addr.port}`);
       } else if (addr !== null && addr !== undefined) {
-        parts.push(`address=${addr}`);
+        parts.push(`address=${mask(addr)}`);
       }
     }
     if (handle?.localPort !== undefined && handle?.localPort !== null) parts.push(`localPort=${handle.localPort}`);
     if (handle?.remotePort !== undefined && handle?.remotePort !== null) parts.push(`remotePort=${handle.remotePort}`);
     if (handle?.pid !== undefined && handle?.pid !== null) parts.push(`pid=${handle.pid}`);
     if (Array.isArray(handle?.spawnargs) && handle.spawnargs.length) {
-      parts.push(`spawnargs=${handle.spawnargs.map((a) => mask(a)).join(' ')}`);
+      parts.push(`spawnargs=${mask(handle.spawnargs.join(' '))}`);
     }
   } catch (err) {
     parts.push(`(unreadable: ${mask(err?.message || err)})`);
