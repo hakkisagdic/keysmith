@@ -235,21 +235,20 @@ function mergedCost(a, b) {
   return costUsd === undefined || costUsdMin > costUsd ? { costUsdMin } : { costUsd };
 }
 
-/** The cost of two runs together: whole when every part with tokens named its own, else what was named is a lower bound. */
+/** Whether the cost of all of it is known: it was named, or there is nothing to pay for. A silent run is not free. */
+const isPriced = (u) => u.costUsd !== undefined || (u.costUsdMin === undefined && !u.reason && tokensOf(u) === 0);
+
+/** The cost of two runs together: whole when both are priced, else what was named is a lower bound. */
 function summedCost(a, b) {
   const sum = both(named(a), named(b), (m, n) => m + n);
-  const whole = [a, b].every((u) => u.costUsd !== undefined || (u.costUsdMin === undefined && tokensOf(u) === 0));
-  return whole ? { costUsd: sum } : { costUsdMin: sum };
+  return isPriced(a) && isPriced(b) ? { costUsd: sum } : { costUsdMin: sum };
 }
 
-/**
- * What the cost grew by, never more than it did. A whole cost after a bound also covers what the bound left out, so
- * how much of it is new is not known: 0 is the bound.
- */
+/** What the cost grew by, never more than it did: after a part that was not priced, the new cost may be that part's, so the bound is 0. */
 function grownCost(t, b) {
-  const grown = Math.max(0, (named(t) ?? 0) - (named(b) ?? 0));
-  if (t.costUsd === undefined) return t.costUsdMin === undefined ? {} : { costUsdMin: grown };
-  return b.costUsdMin === undefined ? { costUsd: grown } : { costUsdMin: 0 };
+  if (named(t) === undefined) return {};
+  const grown = isPriced(b) ? Math.max(0, named(t) - (named(b) ?? 0)) : 0;
+  return t.costUsd !== undefined && isPriced(b) ? { costUsd: grown } : { costUsdMin: grown };
 }
 
 /** Two reports of the SAME run: per field the larger; a total that its split follows is counted once; a reason stays. */
@@ -264,7 +263,7 @@ export function mergeReports(a, b) {
 
 /**
  * DIFFERENT runs, models or legs: every count adds, the first reason stays. `costUsd` stays only when every part
- * with tokens named one; beside a part nobody priced, what the others named is `costUsdMin`.
+ * that has tokens or is unknown named one; beside a part nobody priced, what the others named is `costUsdMin`.
  */
 export function sumUsage(a, b) {
   const x = usageOf(a);
@@ -385,7 +384,6 @@ export function costOf(u, opts) {
 const stored = (u) => Object.fromEntries(COUNTS.filter((k) => u[k] !== undefined).map((k) => [k, u[k]]));
 const marks = (u) => (u.reason ? { usageReason: u.reason } : {});
 
-const UNREAD_LEGS = {};
 const unreadRow = () => ({ usage: null, usageReason: UNREADABLE, cost: { ...UNPRICED } });
 const USAGE_KEYS = [...COUNTS, 'total', 'costUsd', 'costUsdMin'];
 
@@ -409,7 +407,7 @@ function totalCost(own, failed) {
   const listUsd = add(lists, 'listUsd');
   const usd = add(metered, 'usd');
   const partial = metered.some((c) => c.partial);
-  if (own.basis === 'metered' || usd > 0) return { usd, basis: 'metered', ...(partial ? { partial } : {}), ...(listUsd > 0 ? { listUsd } : {}), ...(own.reason ? { reason: own.reason } : {}) };
+  if (own.basis === 'metered' || usd > 0 || partial) return { usd, basis: 'metered', ...(partial ? { partial } : {}), ...(listUsd > 0 ? { listUsd } : {}), ...(own.reason ? { reason: own.reason } : {}) };
   return lists.length ? { ...own, listUsd } : own;
 }
 
@@ -418,13 +416,14 @@ function totalCost(own, failed) {
  * legs before it. Each is a leg record with its `usage`. `price(leg, usage)` gives one leg's cost (costOf).
  */
 export function rowFields(legs) {
-  return safely(() => fields(legs?.own, legs?.failed, legs?.price, {}), null) ?? unreadRow();
+  return safely(() => (isObject(legs) ? fields(legs.own, legs.failed, legs.price, {}) : null), null) ?? unreadRow();
 }
 
 function fields(own, failed, price, identity) {
   const leg = { ...identity, ...asLeg(own) };
   const ran = own !== undefined;
-  const several = Array.isArray(failed) && failed.length > 0;
+  if (failed != null && !Array.isArray(failed)) throw new TypeError(UNREADABLE); // the callers' unread row
+  const several = failed?.length > 0;
   const said = ran ? usageOf(leg.usage) ?? (several ? unknownUsage() : null) : zeroUsage();
   const cost = priced(price, leg, said);
   if (!several) {
@@ -454,11 +453,11 @@ const SETTLED = new Set(['_legs', 'usage', 'usageReason', 'own', 'failedLegs', '
 export function settleRow(entry, opts) {
   return safely(() => {
     if (!isObject(entry)) return entry;
-    const legs = safely(() => entry._legs, UNREAD_LEGS);
-    if (!isObject(legs)) return entry;
+    const legs = safely(() => entry._legs, UNREADABLE);
+    if (legs == null) return entry;
     const rest = Object.fromEntries(Object.keys(entry).filter((k) => !SETTLED.has(k)).map((k) => [k, entry[k]]));
     const { adapter, model, account, kind } = rest;
-    const row = legs === UNREAD_LEGS ? null : safely(() => fields(legs.own, legs.failed, opts?.price, { adapter, model, account, kind }), null);
+    const row = isObject(legs) ? safely(() => fields(legs.own, legs.failed, opts?.price, { adapter, model, account, kind }), null) : null;
     return { ...rest, ...(row ?? unreadRow()) };
   }, entry);
 }

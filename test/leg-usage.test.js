@@ -150,6 +150,7 @@ test('a reason is redacted before it is cut at 200 characters', () => {
   const key = 'ks_' + 'FAKE'.repeat(8);
   const { reason } = fromProvider({ keysmith_usage: 'unknown', reason: `refused ${key}` }, { dialect: 'openai' });
   assert.ok(reason.startsWith('refused ') && !reason.includes(key) && !reason.includes('FAKEFAKE'), 'the key is gone');
+  assert.ok(!unknownUsage(`${'x '.repeat(95)}${key}`).reason.includes('ks_FAKE'), 'also a key that the cut would split');
   assert.equal(unknownUsage('  ').reason, SILENT, 'an unknown value always has a reason');
   assert.deepEqual(unknownUsage(WHY, { costUsd: 0.02 }), c(0, 0, { costUsd: 0.02, reason: WHY }));
 });
@@ -194,7 +195,7 @@ for (const input of NUMS) for (const output of NUMS) for (const unsplit of NUMS)
 }
 
 test('sumUsage keeps every token and mark in any order and grouping, and a cost only when it is whole', () => {
-  const unpriced = (u) => u?.costUsdMin !== undefined || (tokensOf(u) > 0 && u.costUsd === undefined);
+  const unpriced = (u) => u?.costUsdMin !== undefined || ((tokensOf(u) > 0 || Boolean(u?.reason)) && u.costUsd === undefined);
   for (const [i, a] of VALUES.entries()) for (const [j, b] of VALUES.entries()) {
     const s = sumUsage(a, b);
     assert.equal(tokensOf(s), tokensOf(a) + tokensOf(b));
@@ -253,10 +254,15 @@ test('costUsdMin: what some runs named, a lower bound that is never too high', (
   assert.deepEqual(mergeReports(min(0.25), whole(0.5)), whole(0.5));
   assert.deepEqual(mergeReports(whole(0.25), min(0.5)), min(0.5), 'a cost below the bound is not the whole');
   const more = (u) => c(40, 10, u);
-  assert.deepEqual(lessUsage(more({ costUsdMin: 0.75 }), min(0.25)), min(0.5));
+  assert.deepEqual(lessUsage(more({ costUsdMin: 0.75 }), min(0.25)), min(0), 'the new cost may be of the part before');
+  assert.deepEqual(lessUsage(more({ costUsd: 0.75 }), c(20, 5)), min(0), 'also when that part named none');
+  assert.deepEqual(lessUsage(more({ costUsd: 0.75 }), whole(0.25)), whole(0.5));
+  assert.deepEqual(lessUsage(more({ costUsd: 0.75 }), Z), c(40, 10, { costUsd: 0.75 }));
+  assert.deepEqual(sumUsage(whole(0.02), unk), c(20, 5, { costUsdMin: 0.02, reason: WHY }), 'a silent run is not free');
+  assert.deepEqual(costOf(sumUsage(whole(0.02), unk), { basis: 'metered' }), { usd: 0.02, basis: 'metered', partial: true, reason: WHY });
   assert.deepEqual(lessUsage(more({ costUsdMin: 0.75 }), whole(0.5)), min(0.25));
   assert.deepEqual(lessUsage(more({ costUsd: 0.75 }), min(0.25)), min(0), 'the rest may belong to the runs before');
-  for (const a of VALUES) for (const b of VALUES) assert.ok((lessUsage(sumUsage(a, b), b)?.costUsdMin ?? 0) <= (named(a) ?? 0));
+  for (const a of VALUES) for (const b of VALUES) assert.ok((named(lessUsage(sumUsage(a, b), b)) ?? 0) <= (named(a) ?? 0));
 });
 
 /* -------------------------------------------------------------------- cost */
@@ -394,6 +400,8 @@ test('a leg retried with only one run naming a cost counts that cost toward the 
     }
     const failed = rowFields({ own: bare, failed: [A(sumUsage(run(0.02), bare))], price: (leg, u) => (leg.adapter === 'a' ? noTable : price)(leg, u) });
     assert.deepEqual([failed.cost, failed.own.cost, failed.failedLegs[0].cost], [bound(0.027), metered(0.007), bound(0.02)]);
+    const plan = rowFields({ own: bare, failed: [A(sumUsage(run(0), bare))], price: (leg, u) => costOf(u, { basis: leg.adapter === 'a' ? 'metered' : 'subscription' }) });
+    assert.deepEqual([plan.cost, plan.own.cost], [bound(0), { usd: 0, basis: 'subscription' }], 'a bound of 0 beside a plan keeps its mark');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -435,12 +443,12 @@ test('a leg record that cannot be read is an unknown row, never a free one', () 
   const unread = { usage: null, usageReason: 'the usage report could not be read', cost: unpriced('the leg could not be priced') };
   const entry = { adapter: 'b', status: 'ok', bytesIn: 400, bytesOut: 400 };
   const getter = Object.defineProperty({ ...entry }, '_legs', { enumerable: true, get() { throw new Error('FAKE'); } });
-  for (const e of [{ ...entry, _legs: trap }, { ...entry, _legs: { own: trap } }, { ...entry, _legs: { own: c(6, 2), failed: [trap] } }, getter]) {
+  for (const e of [{ ...entry, _legs: trap }, { ...entry, _legs: { own: trap } }, { ...entry, _legs: { own: c(6, 2), failed: [trap] } }, { ...entry, _legs: { own: c(6, 2), failed: {} } }, { ...entry, _legs: 'bad' }, getter]) {
     const row = settleRow(e, { price });
     assert.deepEqual(row, { ...entry, ...unread });
     assert.deepEqual(limitTokens(row), { tokens: 200, estimated: true });
   }
-  assert.deepEqual(rowFields(trap), unread);
+  for (const x of [trap, null, undefined, 'bad']) assert.deepEqual(rowFields(x), unread);
 });
 
 /* ---------------------------------------------------------------- old rows */
