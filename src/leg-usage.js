@@ -8,6 +8,7 @@
  *   reasoning               information only, in no count
  *   unsplit                 tokens known only as a total, IN ADDITION to input + output
  *   costUsd                 the provider's own cost; 0 is a real zero
+ *   costUsdMin              instead of costUsd: the cost some of its runs named, a lower bound of the whole
  *   reason                  a count is missing, and why; redacted, at most 200 characters
  *   cacheInclusive          `true` when the provider's input count held the cache; never stored
  */
@@ -43,6 +44,7 @@ function make(v) {
     if (n > 0 || ALWAYS.has(k)) out[k] = n;
   }
   if (v.costUsd != null) out.costUsd = finite(v.costUsd);
+  else if (v.costUsdMin != null) out.costUsdMin = finite(v.costUsdMin);
   if (v.reason) out.reason = reasonOf(v.reason, SILENT);
   if (v.cacheInclusive) out.cacheInclusive = true;
   made.add(Object.freeze(out));
@@ -197,12 +199,13 @@ function checked(x, withTotal) {
   for (const k of COUNTS) v[k] = count(x[k]);
   if (withTotal && !v.input && !v.output && !Number.isNaN(v.unsplit)) v.unsplit = v.unsplit || (count(x.total) ?? v.unsplit); // removed in slice 6
   const costUsd = costNumber(x.costUsd);
+  const costUsdMin = costNumber(x.costUsdMin);
   const malformed = COUNTS.some((k) => x[k] === null || Number.isNaN(v[k]));
-  const said = costUsd !== undefined || Object.values(v).some((n) => n !== undefined);
+  const said = costUsd !== undefined || costUsdMin !== undefined || Object.values(v).some((n) => n !== undefined);
   if (!said && !malformed && !x.reason) return null;
   const silent = !Object.values(v).some((n) => n !== undefined);
   const reason = x.reason ? reasonOf(x.reason, SILENT) : malformed ? MALFORMED : silent ? SILENT : '';
-  return make({ ...v, costUsd, reason, cacheInclusive: x.cacheInclusive === true });
+  return make({ ...v, costUsd, costUsdMin, reason, cacheInclusive: x.cacheInclusive === true });
 }
 
 /** The value of a `usage` or a `usage_unknown` event; null for any other event. */
@@ -212,34 +215,57 @@ export function usageOfEvent(evt) {
 
 /* ----------------------------------------------------------------- combine */
 
-function combine(a, b, f, costUsd, reason) {
+function combine(a, b, f, cost, reason) {
   const v = Object.fromEntries(COUNTS.map((k) => [k, f(a[k] || 0, b[k] || 0)]));
-  return { ...v, costUsd, reason, cacheInclusive: a.cacheInclusive || b.cacheInclusive };
+  return { ...v, ...cost, reason, cacheInclusive: a.cacheInclusive || b.cacheInclusive };
 }
 
-const bothCosts = (a, b, f) => (a.costUsd === undefined ? b.costUsd : b.costUsd === undefined ? a.costUsd : f(a.costUsd, b.costUsd));
+const both = (m, n, f) => (m === undefined ? n : n === undefined ? m : f(m, n));
+const named = (u) => u.costUsd ?? u.costUsdMin;
+
+/** One run's cost out of two reports: the larger. A bound above the named cost contradicts it, and stays a bound. */
+function mergedCost(a, b) {
+  const costUsd = both(a.costUsd, b.costUsd, Math.max);
+  const costUsdMin = both(a.costUsdMin, b.costUsdMin, Math.max);
+  return costUsd === undefined || costUsdMin > costUsd ? { costUsdMin } : { costUsd };
+}
+
+/** The cost of two runs together: whole when every part with tokens named its own, else what was named is a lower bound. */
+function summedCost(a, b) {
+  const sum = both(named(a), named(b), (m, n) => m + n);
+  const whole = [a, b].every((u) => u.costUsd !== undefined || (u.costUsdMin === undefined && tokensOf(u) === 0));
+  return whole ? { costUsd: sum } : { costUsdMin: sum };
+}
+
+/**
+ * What the cost grew by, never more than it did. A whole cost after a bound also covers what the bound left out, so
+ * how much of it is new is not known: 0 is the bound.
+ */
+function grownCost(t, b) {
+  const grown = Math.max(0, (named(t) ?? 0) - (named(b) ?? 0));
+  if (t.costUsd === undefined) return t.costUsdMin === undefined ? {} : { costUsdMin: grown };
+  return b.costUsdMin === undefined ? { costUsd: grown } : { costUsdMin: 0 };
+}
 
 /** Two reports of the SAME run: per field the larger; a total that its split follows is counted once; a reason stays. */
 export function mergeReports(a, b) {
   const x = usageOf(a);
   const y = usageOf(b);
   if (!x || !y) return x || y;
-  const v = combine(x, y, Math.max, bothCosts(x, y, Math.max), [x.reason, y.reason].filter(Boolean).sort()[0]);
+  const v = combine(x, y, Math.max, mergedCost(x, y), [x.reason, y.reason].filter(Boolean).sort()[0]);
   v.unsplit = Math.max(0, Math.max(tokensOf(x), tokensOf(y)) - v.input - v.output);
   return make(v);
 }
 
 /**
- * DIFFERENT runs, models or legs: every count adds, the first reason stays. The cost stays only when every part
- * with tokens named one: a sum that holds a part nobody priced has no reported cost.
+ * DIFFERENT runs, models or legs: every count adds, the first reason stays. `costUsd` stays only when every part
+ * with tokens named one; beside a part nobody priced, what the others named is `costUsdMin`.
  */
 export function sumUsage(a, b) {
   const x = usageOf(a);
   const y = usageOf(b);
   if (!x || !y) return x || y;
-  const add = (m, n) => m + n;
-  const unpriced = [x, y].some((u) => tokensOf(u) > 0 && u.costUsd === undefined);
-  return make(combine(x, y, add, unpriced ? undefined : bothCosts(x, y, add), x.reason || y.reason));
+  return make(combine(x, y, (m, n) => m + n, summedCost(x, y), x.reason || y.reason));
 }
 
 /** What a running total added since `before`; null when nothing. A total that was split since (or the reverse) adds nothing. */
@@ -260,9 +286,10 @@ export function lessUsage(total, before) {
     v.cacheWrite1h = Math.min(v.cacheWrite1h, v.cacheWrite);
     v.reasoning = Math.min(v.reasoning, v.output);
   }
-  const left = COUNTS.some((k) => v[k] > 0) || more('costUsd') > 0;
+  const cost = grownCost(t, b);
+  const left = COUNTS.some((k) => v[k] > 0) || named(cost) > 0;
   if (!left && (!t.reason || t.reason === b.reason)) return null;
-  return make({ ...v, costUsd: t.costUsd === undefined ? undefined : more('costUsd'), reason: t.reason, cacheInclusive: t.cacheInclusive });
+  return make({ ...v, ...cost, reason: t.reason, cacheInclusive: t.cacheInclusive });
 }
 
 /* -------------------------------------------------------------------- read */
@@ -321,20 +348,28 @@ export function savingsOf(u, rates) {
 
 const UNPRICED = Object.freeze({ usd: null, basis: 'unpriced', reason: 'the leg could not be priced' });
 
-/** A row's `cost` for one leg. `basis`: `metered`, `subscription` or `local`; `rates`: its line of the price table. */
+/**
+ * A row's `cost` for one leg. `basis`: `metered`, `subscription` or `local`; `rates`: its line of the price table.
+ * `partial: true`: `usd` is a lower bound, what some of the leg's runs named and the table does not reach.
+ */
 export function costOf(u, opts) {
   return safely(() => {
     const { basis = null, rates = null } = opts ?? {};
     const v = usageOf(u);
     if (basis === 'local') return { usd: 0, basis };
     if (basis === 'metered' && v?.costUsd !== undefined) return { usd: v.costUsd, basis, reported: true };
+    const onlyTotal = v?.unsplit > 0 && v.input + v.output === 0;
+    const reason = v?.reason || (v?.unsplit > 0 ? (onlyTotal ? ONLY_TOTAL : PART_TOTAL) : '');
+    if (basis === 'metered' && v?.costUsdMin !== undefined) {
+      const table = isObject(rates) && !onlyTotal && kindOf(v) !== 'unknown' ? tokensToUsd(v, rates) : null;
+      const bound = table === null || v.costUsdMin > table;
+      return { usd: bound ? v.costUsdMin : table, basis, ...(bound ? { partial: true } : {}), ...(reason ? { reason } : {}) };
+    }
     if (kindOf(v) === 'unknown') return { usd: null, basis: 'unpriced', ...(v ? { reason: v.reason } : {}) };
-    const onlyTotal = v.unsplit > 0 && v.input + v.output === 0;
     if (basis === 'subscription') return { usd: 0, basis, ...(isObject(rates) && !onlyTotal ? { listUsd: tokensToUsd(v, rates) } : {}) };
     if (basis !== 'metered') return { usd: 0, basis: 'unpriced' };
     if (onlyTotal) return { usd: null, basis: 'unpriced', reason: ONLY_TOTAL };
     if (!isObject(rates)) return { usd: 0, basis: 'unpriced' };
-    const reason = v.reason || (v.unsplit > 0 ? PART_TOTAL : '');
     return { usd: tokensToUsd(v, rates), basis, ...(reason ? { reason } : {}) };
   }, { ...UNPRICED });
 }
@@ -345,9 +380,13 @@ export function costOf(u, opts) {
 const stored = (u) => Object.fromEntries(COUNTS.filter((k) => u[k] !== undefined).map((k) => [k, u[k]]));
 const marks = (u) => (u.reason ? { usageReason: u.reason } : {});
 
+const UNREAD_LEGS = {};
+const unreadRow = () => ({ usage: null, usageReason: UNREADABLE, cost: { ...UNPRICED } });
+const USAGE_KEYS = [...COUNTS, 'total', 'costUsd', 'costUsdMin'];
+
 /** A leg as a record. A bare usage is taken for a leg that has only that, so it is never read as silence. */
 function asLeg(x) {
-  if (!isObject(x) || made.has(x) || (!('usage' in x) && ('input' in x || 'output' in x))) return { usage: x };
+  if (!isObject(x) || made.has(x) || (!('usage' in x) && USAGE_KEYS.some((k) => k in x))) return { usage: x };
   return x;
 }
 
@@ -364,7 +403,8 @@ function totalCost(own, failed) {
   const lists = [own, ...failed].filter((c) => c.listUsd !== undefined);
   const listUsd = add(lists, 'listUsd');
   const usd = add(metered, 'usd');
-  if (own.basis === 'metered' || usd > 0) return { usd, basis: 'metered', ...(listUsd > 0 ? { listUsd } : {}), ...(own.reason ? { reason: own.reason } : {}) };
+  const partial = metered.some((c) => c.partial);
+  if (own.basis === 'metered' || usd > 0) return { usd, basis: 'metered', ...(partial ? { partial } : {}), ...(listUsd > 0 ? { listUsd } : {}), ...(own.reason ? { reason: own.reason } : {}) };
   return lists.length ? { ...own, listUsd } : own;
 }
 
@@ -373,18 +413,18 @@ function totalCost(own, failed) {
  * legs before it. Each is a leg record with its `usage`. `price(leg, usage)` gives one leg's cost (costOf).
  */
 export function rowFields(legs) {
-  return safely(() => fields(legs?.own, legs?.failed, legs?.price, {}), { usage: null, usageReason: UNREADABLE, cost: { ...UNPRICED } });
+  return safely(() => fields(legs?.own, legs?.failed, legs?.price, {}), null) ?? unreadRow();
 }
 
 function fields(own, failed, price, identity) {
   const leg = { ...identity, ...asLeg(own) };
   const ran = own !== undefined;
-  const said = ran ? usageOf(leg.usage) : zeroUsage();
+  const several = Array.isArray(failed) && failed.length > 0;
+  const said = ran ? usageOf(leg.usage) ?? (several ? unknownUsage() : null) : zeroUsage();
   const cost = priced(price, leg, said);
-  const unknown = kindOf(said) === 'unknown';
-  if (!Array.isArray(failed) || !failed.length) {
+  if (!several) {
     if (!ran) return { cost };
-    return { usage: unknown ? null : stored(said), ...(said ? marks(said) : {}), cost };
+    return { usage: kindOf(said) === 'unknown' ? null : stored(said), ...(said ? marks(said) : {}), cost };
   }
   const legs = failed.map((f) => {
     const x = asLeg(f) ?? {};
@@ -392,26 +432,29 @@ function fields(own, failed, price, identity) {
     const kept = Object.fromEntries(['target', 'status', 'failure', 'toolMode', 'fallback', 'retries'].filter((k) => x[k] !== undefined).map((k) => [k, x[k]]));
     return { usage, row: { ...kept, adapter: sourceOf(x), ...(x.account ? { account: x.account } : {}), usage: stored(usage), ...marks(usage), cost: priced(price, x, usage) } };
   });
-  const last = said ?? unknownUsage();
-  const counted = [...legs.map((l) => l.usage), ...(ran ? [last] : [])].some((u) => kindOf(u) !== 'unknown');
-  const reason = last.reason || (counted ? '' : legs[0].usage.reason);
+  const counted = [...legs.map((l) => l.usage), ...(ran ? [said] : [])].some((u) => kindOf(u) !== 'unknown');
+  const reason = said.reason || (counted ? '' : legs[0].usage.reason);
   return {
-    usage: counted ? stored(legs.reduce((sum, l) => sumUsage(sum, l.usage), last)) : null,
+    usage: counted ? stored(legs.reduce((sum, l) => sumUsage(sum, l.usage), said)) : null,
     ...(reason ? { usageReason: reason } : {}),
     cost: totalCost(cost, legs.map((l) => l.row.cost)),
-    own: { usage: stored(last), ...marks(last), cost },
+    own: { usage: stored(said), ...marks(said), cost },
     failedLegs: legs.map((l) => l.row),
   };
 }
 
+const SETTLED = new Set(['_legs', 'usage', 'usageReason', 'own', 'failedLegs', 'cost']);
+
 /** An entry with `_legs: {own, failed}` as the row to store; any other entry unchanged. The entry names the final leg for `price`. */
 export function settleRow(entry, opts) {
   return safely(() => {
-    if (!isObject(entry) || !isObject(entry._legs)) return entry;
-    const { _legs, usage, usageReason, own, failedLegs, cost, ...rest } = entry;
-    const { adapter, model, account, kind } = entry;
-    const row = safely(() => fields(_legs.own, _legs.failed, opts?.price, { adapter, model, account, kind }), null);
-    return { ...rest, ...(row ?? rowFields(null)), ...(row ? {} : { usage: null, usageReason: UNREADABLE }) };
+    if (!isObject(entry)) return entry;
+    const legs = safely(() => entry._legs, UNREAD_LEGS);
+    if (!isObject(legs)) return entry;
+    const rest = Object.fromEntries(Object.keys(entry).filter((k) => !SETTLED.has(k)).map((k) => [k, entry[k]]));
+    const { adapter, model, account, kind } = rest;
+    const row = legs === UNREAD_LEGS ? null : safely(() => fields(legs.own, legs.failed, opts?.price, { adapter, model, account, kind }), null);
+    return { ...rest, ...(row ?? unreadRow()) };
   }, entry);
 }
 
@@ -474,10 +517,10 @@ function estimate(row) {
   return { tokens: Math.max(1, Math.ceil(bytes / 4)), estimated: true };
 }
 
-/** A new row's legs as [source, tokens], the final one last; `estimated` when that one's are made from bytes. */
+/** A new row's legs as [source or null, tokens], the final one last; `estimated` when that one's are made from bytes. */
 function legTokens(row) {
   if (isHit(row) || row.status === 'limited') return { legs: [], answered: true, estimated: false };
-  const legs = failedOf(row).map((f) => [sourceOf(f) ?? row.adapter, tokensOf(storedUsage(f))]);
+  const legs = failedOf(row).map((f) => [sourceOf(f), tokensOf(storedUsage(f))]);
   const answered = row.status === 'ok' || row.answered === true;
   const own = storedUsage(row.own);
   // A cut answer's 0/0 can be the placeholder of its first frame, as in a row of one leg.

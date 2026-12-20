@@ -179,16 +179,18 @@ test('a value is frozen, apart from its source, and passes the door as itself', 
 /* ----------------------------------------------------------------- algebra */
 
 const NUMS = [0, 1, 7, 40];
-const VALUES = [null, unknownUsage(WHY), unknownUsage('another FAKE reason', { costUsd: 0.5 })];
+const VALUES = [null, unknownUsage(WHY), unknownUsage('another FAKE reason', { costUsd: 0.5 }), usageOf(c(3, 1, { costUsdMin: 0.125 })), usageOf(c(3, 1, { costUsdMin: 0 }))];
+const named = (u) => u?.costUsd ?? u?.costUsdMin;
 for (const input of NUMS) for (const output of NUMS) for (const unsplit of NUMS) for (const reason of ['', WHY]) {
   VALUES.push(usageOf({ input, output, unsplit, cacheRead: Math.min(input, 5), reason, ...(unsplit === 7 ? { costUsd: 0.25 } : {}) }));
 }
 
 test('sumUsage keeps every token and mark in any order and grouping, and a cost only when it is whole', () => {
-  const unpriced = (u) => tokensOf(u) > 0 && u.costUsd === undefined;
+  const unpriced = (u) => u?.costUsdMin !== undefined || (tokensOf(u) > 0 && u.costUsd === undefined);
   for (const [i, a] of VALUES.entries()) for (const [j, b] of VALUES.entries()) {
     const s = sumUsage(a, b);
     assert.equal(tokensOf(s), tokensOf(a) + tokensOf(b));
+    assert.equal(named(s) ?? 0, (named(a) ?? 0) + (named(b) ?? 0), 'what was named is never lost');
     if (unpriced(a) || unpriced(b)) assert.equal(s.costUsd, undefined, 'a part without a cost is not free');
     else assert.equal(s?.costUsd ?? 0, (a?.costUsd ?? 0) + (b?.costUsd ?? 0));
     assert.equal(s?.reason, a?.reason ?? b?.reason);
@@ -206,6 +208,7 @@ test('mergeReports takes the larger report of one run, the same from both sides'
       assert.deepEqual(m, mergeReports(b, a));
       assert.ok(tokensOf(m) >= Math.max(tokensOf(a), tokensOf(b)));
       assert.equal(Boolean(m?.reason), Boolean(a?.reason || b?.reason), 'a mark of either report stays');
+      assert.equal(named(m) ?? 0, Math.max(named(a) ?? 0, named(b) ?? 0), 'one run costs what its larger report says, not both');
     }
   }
   const total = usageOf({ input: 0, output: 0, unsplit: 40 });
@@ -230,6 +233,24 @@ test('lessUsage gives what was added since, never a token twice', () => {
   assert.deepEqual(lessUsage(unknownUsage(WHY), c(30, 10)), c(0, 0, { reason: WHY }));
 });
 
+test('costUsdMin: what some runs named, a lower bound that is never too high', () => {
+  const min = (costUsdMin) => usageOf(c(20, 5, { costUsdMin }));
+  const whole = (costUsd) => usageOf(c(20, 5, { costUsd }));
+  const bare = usageOf(c(6, 2));
+  for (const s of [sumUsage(whole(0.25), bare), sumUsage(bare, whole(0.25))]) assert.deepEqual(s, c(26, 7, { costUsdMin: 0.25 }));
+  assert.deepEqual(sumUsage(whole(0), bare), c(26, 7, { costUsdMin: 0 }), 'a named 0 is a bound too');
+  assert.deepEqual(sumUsage(min(0.25), whole(0.5)), c(40, 10, { costUsdMin: 0.75 }));
+  assert.deepEqual(usageOf(c(1, 1, { costUsd: 0.5, costUsdMin: 0.25 })), c(1, 1, { costUsd: 0.5 }), 'never both');
+  assert.deepEqual(mergeReports(min(0.25), min(0.5)), min(0.5));
+  assert.deepEqual(mergeReports(min(0.25), whole(0.5)), whole(0.5));
+  assert.deepEqual(mergeReports(whole(0.25), min(0.5)), min(0.5), 'a cost below the bound is not the whole');
+  const more = (u) => c(40, 10, u);
+  assert.deepEqual(lessUsage(more({ costUsdMin: 0.75 }), min(0.25)), min(0.5));
+  assert.deepEqual(lessUsage(more({ costUsdMin: 0.75 }), whole(0.5)), min(0.25));
+  assert.deepEqual(lessUsage(more({ costUsd: 0.75 }), min(0.25)), min(0), 'the rest may belong to the runs before');
+  for (const a of VALUES) for (const b of VALUES) assert.ok((lessUsage(sumUsage(a, b), b)?.costUsdMin ?? 0) <= (named(a) ?? 0));
+});
+
 /* -------------------------------------------------------------------- cost */
 
 test('costOf: every line of the rule', () => {
@@ -244,6 +265,13 @@ test('costOf: every line of the rule', () => {
   assert.deepEqual(m(c(8, 0, { reason: BAD })), { usd: 0.008, basis: 'metered', reason: BAD }, 'C25');
   assert.deepEqual(m(c(6, 2, { unsplit: 3 })), { usd: 0.007, basis: 'metered', reason: PART });
   assert.deepEqual(m(c(6, 2), null), { usd: 0, basis: 'unpriced' });
+  assert.deepEqual(m(c(6, 2, { costUsdMin: 0.02 })), { usd: 0.02, basis: 'metered', partial: true }, 'more than the table says');
+  assert.deepEqual(m(c(20, 5, { costUsdMin: 0.02 })), { usd: 0.0225, basis: 'metered' }, 'the table says more');
+  assert.deepEqual(m(c(20, 5, { costUsdMin: 0.02 }), null), { usd: 0.02, basis: 'metered', partial: true });
+  assert.deepEqual(m(c(20, 5, { costUsdMin: 0 }), null), { usd: 0, basis: 'metered', partial: true });
+  assert.deepEqual(m(c(0, 0, { unsplit: 40, costUsdMin: 0.02 })), { usd: 0.02, basis: 'metered', partial: true, reason: ONLY });
+  assert.deepEqual(s(c(6, 2, { costUsdMin: 9 })), { usd: 0, basis: 'subscription', listUsd: 0.007 });
+  assert.deepEqual(costOf(c(6, 2, { costUsdMin: 9 }), {}), { usd: 0, basis: 'unpriced' });
   assert.deepEqual(m(null), { usd: null, basis: 'unpriced' });
   assert.deepEqual(m(unknownUsage(WHY)), { usd: null, basis: 'unpriced', reason: WHY });
   assert.deepEqual(s(c(6, 2, { costUsd: 9 })), { usd: 0, basis: 'subscription', listUsd: 0.007 });
@@ -294,6 +322,10 @@ const ROWS = [
   ['C32', undefined, [A(c(20, 5))], ERR, { usage: c(20, 5), cost: metered(0.0225), own: { usage: Z, cost: metered(0) }, failedLegs: [failedA(c(20, 5), metered(0.0225))] }, { a: 25 }, 25, false],
   ['a leg with its own cost, then one without', c(6, 2), [A(c(20, 5, { costUsd: 0.02 }))], {}, { usage: c(26, 7), cost: metered(0.027), own: { usage: c(6, 2), cost: metered(0.007) }, failedLegs: [failedA(c(20, 5), { ...metered(0.02), reported: true })] }, { a: 25, b: 8 }, 33, false],
   ['two runs of one leg, one with its own cost', sumUsage(c(20, 5, { costUsd: 0.02 }), c(6, 2)), [], {}, { usage: c(26, 7), cost: metered(0.0295) }, { b: 33 }, 33, false],
+  ['a silent final leg', null, [A(c(20, 5))], {}, { usage: c(20, 5), usageReason: SILENT, cost: unpriced(SILENT), own: { usage: Z, usageReason: SILENT, cost: unpriced(SILENT) }, failedLegs: [failedA(c(20, 5), metered(0.0225))] }, { a: 25, b: 200 }, 225, true],
+  ['a failed leg that names no source', c(6, 2), [{ status: 502, usage: c(20, 5) }], {}, { usage: c(26, 7), cost: metered(0.0295), own: { usage: c(6, 2), cost: metered(0.007) }, failedLegs: [{ status: 502, adapter: null, usage: c(20, 5), cost: metered(0.0225) }] }, { b: 8 }, 33, false],
+  ['a plain usage with only unsplit', { unsplit: 40 }, [{ unsplit: 3 }], {}, { usage: c(0, 0, { unsplit: 43 }), cost: unpriced(ONLY), own: { usage: c(0, 0, { unsplit: 40 }), cost: unpriced(ONLY) }, failedLegs: [{ adapter: null, usage: c(0, 0, { unsplit: 3 }), cost: unpriced(ONLY) }] }, { b: 40 }, 43, false],
+  ['a plain usage with only a total', { total: 40 }, [], {}, { usage: c(0, 0, { unsplit: 40 }), cost: unpriced(ONLY) }, { b: 40 }, 40, false],
   ['C23, nothing said', null, [], {}, { usage: null, cost: { usd: null, basis: 'unpriced' } }, { b: 200 }, 200, true],
   ['C15 after a failed leg', c(0, 0), [A(c(20, 5))], { ...ERR, answered: true }, { usage: c(20, 5), cost: metered(0.0225), own: { usage: Z, cost: metered(0) }, failedLegs: [failedA(c(20, 5), metered(0.0225))] }, { a: 25, b: 200 }, 225, true],
 ];
@@ -306,6 +338,11 @@ test('a row stores every leg, and the limits read each on its own source', () =>
     assert.deepEqual(row, { ...entry, ...want }, `${name}: settled and read back`);
     assert.deepEqual(Object.fromEntries(limitTokensBySource(row)), bySource, `${name}: per source`);
     assert.deepEqual(limitTokens(row), { tokens: key, estimated }, `${name}: per key`);
+    const parts = rowParts(row);
+    const failedPart = ({ target: model, status: legStatus, adapter, account = null, toolMode, fallback, ...spent }) => ({ model, adapter, account, status: 'error', legStatus, failedLeg: true, ...spent });
+    assert.deepEqual(parts, want.own ? [...want.failedLegs.map(failedPart), { ...entry, ...want.own }] : [row], `${name}: one part per leg`);
+    const sum = (rows) => rows.map(rowCounts).reduce((n, x) => n + x.input + x.output + x.unsplit, 0);
+    assert.equal(sum(parts), sum([row]), `${name}: the parts hold the row's tokens`);
   }
 });
 
@@ -316,6 +353,39 @@ test('a leg with its own cost and one without both reach the spend of their sour
     log.record(settleRow({ adapter: 'b', model: 'b/m', status: 'ok', _legs: { own: c(6, 2), failed: [A(c(20, 5, { costUsd: 0.02 }))] } }, { price }));
     const reopened = new U.UsageLog(path.join(dir, 'usage.jsonl'));
     for (const l of [log, reopened]) assert.deepEqual([l.spendFor({ adapter: 'a' }), l.spendFor({ adapter: 'b' })], [0.02, 0.007]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a leg retried with only one run naming a cost counts that cost toward the cap, also after reopening', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-leg-usage-'));
+  const noTable = (_leg, u) => costOf(u, { basis: 'metered' });
+  const bound = (usd) => ({ usd, basis: 'metered', partial: true });
+  const run = (costUsd) => c(20, 5, { costUsd });
+  const bare = c(6, 2);
+  try {
+    for (const [i, [own, by, cost]] of [
+      [sumUsage(run(0.02), bare), noTable, bound(0.02)],
+      [sumUsage(bare, run(0.02)), noTable, bound(0.02)],
+      [sumUsage(run(0.02), bare), price, metered(0.0295)],
+      [sumUsage(bare, run(0.02)), price, metered(0.0295)],
+      [sumUsage(bare, run(0.9)), price, bound(0.9)],
+      [sumUsage(run(0), bare), noTable, bound(0)],
+    ].entries()) {
+      const file = path.join(dir, `usage-${i}.jsonl`);
+      const row = settleRow({ adapter: 'b', model: 'b/m', status: 'ok', retries: 1, _legs: { own, failed: [] } }, { price: by });
+      assert.deepEqual(row, { adapter: 'b', model: 'b/m', status: 'ok', retries: 1, usage: c(26, 7), cost }, 'the stored usage has no cost field');
+      const log = new U.UsageLog(file);
+      log.record(row);
+      for (const l of [log, new U.UsageLog(file)]) {
+        assert.equal(l.spendFor({ adapter: 'b' }), cost.usd);
+        if (cost.usd > 0) assert.ok(l.checkSpendCap({ b: cost.usd }, { id: 'b', kind: 'http' }), 'the cap is reached');
+        assert.equal(l.checkSpendCap({ b: cost.usd + 0.001 }, { id: 'b', kind: 'http' }), null);
+      }
+    }
+    const failed = rowFields({ own: bare, failed: [A(sumUsage(run(0.02), bare))], price: (leg, u) => (leg.adapter === 'a' ? noTable : price)(leg, u) });
+    assert.deepEqual([failed.cost, failed.own.cost, failed.failedLegs[0].cost], [bound(0.027), metered(0.007), bound(0.02)]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -349,6 +419,19 @@ test('settleRow leaves other entries alone and tells the caller whose price it a
   settleRow({ adapter: 'b', model: 'x', _legs: { own: { usage: c(1, 1), upstreamModel: 'up' }, failed: [A(c(2, 2))] } }, { price: (leg) => { asked.push([leg.adapter, leg.target ?? leg.upstreamModel]); throw new Error('FAKE'); } });
   assert.deepEqual(asked.sort(), [['a', 'a/m'], ['b', 'up']]);
   assert.deepEqual(settleRow({ adapter: 'b', status: 'error', _legs: {} }, { price }), { adapter: 'b', status: 'error', cost: metered(0) }, 'C30: no leg ran, so no usage');
+});
+
+test('a leg record that cannot be read is an unknown row, never a free one', () => {
+  const trap = new Proxy({}, { get() { throw new Error('FAKE'); }, has() { throw new Error('FAKE'); } });
+  const unread = { usage: null, usageReason: 'the usage report could not be read', cost: unpriced('the leg could not be priced') };
+  const entry = { adapter: 'b', status: 'ok', bytesIn: 400, bytesOut: 400 };
+  const getter = Object.defineProperty({ ...entry }, '_legs', { enumerable: true, get() { throw new Error('FAKE'); } });
+  for (const e of [{ ...entry, _legs: trap }, { ...entry, _legs: { own: trap } }, { ...entry, _legs: { own: c(6, 2), failed: [trap] } }, getter]) {
+    const row = settleRow(e, { price });
+    assert.deepEqual(row, { ...entry, ...unread });
+    assert.deepEqual(limitTokens(row), { tokens: 200, estimated: true });
+  }
+  assert.deepEqual(rowFields(trap), unread);
 });
 
 /* ---------------------------------------------------------------- old rows */
