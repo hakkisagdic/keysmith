@@ -89,10 +89,11 @@ function upstream(req, res) {
 /* ----------------------------------------------------------------------- gateways */
 
 /** A gateway over `keys`, its usage log in `dir`, on the clock `clock.t`. */
-async function gateway(t, { keys, dir, clock, upRoot }) {
+async function gateway(t, { keys, dir, clock, upRoot, spend }) {
   const cfg = {
     auth: { enabled: true, allowQueryApiKey: true, keys },
-    limits: { streamHoldMs: 250 },
+    limits: { streamHoldMs: 250, ...(spend ? { spend } : {}) },
+    pricing: { 'up/m': { input: 1, output: 1 } },
     adapters: {
       up: { kind: 'http', wire: 'openai', baseUrl: `${upRoot}/up/v1`, apiKey: false, models: ['m', 'e'] },
       down: { kind: 'http', wire: 'openai', baseUrl: `${upRoot}/down/v1`, apiKey: false, models: ['m'] },
@@ -103,7 +104,7 @@ async function gateway(t, { keys, dir, clock, upRoot }) {
   const now = () => clock.t;
   const log = [];
   const usage = new UsageLog(path.join(dir, 'usage.jsonl'), { now });
-  const server = createServer(new Gateway(cfg), cfg, { usage, log: (m) => log.push(m), now });
+  const server = createServer(new Gateway(cfg, { usage, now }), cfg, { usage, log: (m) => log.push(m), now });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   t.after(() => new Promise((r) => server.close(r)));
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -129,6 +130,50 @@ function tmp(t) {
 }
 
 const say = (content) => ({ messages: [{ role: 'user', content }] });
+
+test('monthly source spend cap uses 402 for a long wait, 429 near reset, and hides amounts from a scoped key', async (t) => {
+  const clock = { t: Date.parse('2026-12-15T12:00:00Z') };
+  const owner = mint();
+  const scoped = mint();
+  const dir = tmp(t);
+  fs.writeFileSync(path.join(dir, 'usage.jsonl'), JSON.stringify({
+    ts: new Date(clock.t).toISOString(), adapter: 'up', status: 'ok', cost: { usd: 6000, basis: 'metered' },
+  }) + '\n');
+  const gw = await gateway(t, { keys: [owner, { key: scoped, allow: ['up'] }], dir, clock, upRoot: await upstreamServer(t), spend: { up: 5000 } });
+  const call = (key) => gw.call(key, '/v1/chat/completions', { model: 'up/m', ...say('hi') });
+
+  for (const [role, key, limit] of [['owner', owner, '5000.00 USD/month'], ['scoped', scoped, null]]) {
+    await t.test(role, async () => {
+      const r = await call(key);
+      assert.equal(r.status, 402, r.text);
+      assert.equal(r.json().error.type, 'quota_exceeded_error');
+      assert.equal(r.headers.get('retry-after'), null);
+      assert.equal(r.headers.get('x-keysmith-limit'), limit);
+      assert.doesNotMatch(r.text, /5000|6000/);
+      assert.equal(opencodeRetries(r.status, r.text), false);
+    });
+  }
+
+  clock.t = Date.parse('2026-12-31T23:59:30Z');
+  const short = await call(owner);
+  assert.equal(short.status, 429, short.text);
+  assert.equal(short.headers.get('retry-after'), '30');
+});
+
+test('an exhausted one-time source spend window does not promise a retry time', async (t) => {
+  const clock = { t: Date.parse('2026-12-15T12:00:00Z') };
+  const key = mint();
+  const gw = await gateway(t, {
+    keys: [key], dir: tmp(t), clock, upRoot: await upstreamServer(t),
+    spend: { up: { usd: 0, since: '2026-12-01', until: '2026-12-31' } },
+  });
+  const r = await gw.call(key, '/v1/chat/completions', { model: 'up/m', ...say('hi') });
+  assert.equal(r.status, 402, r.text);
+  assert.equal(r.headers.get('retry-after'), null);
+  assert.equal(r.headers.get('x-keysmith-limit'), '0.00 USD/window');
+  assert.doesNotMatch(r.json().error.message, /\$|resets|retry/i);
+});
+
 /** One request on every face (and a tool request), each a different way in. */
 const FACES = [
   ['chat', '/v1/chat/completions', { model: 'up/m', ...say('hi') }],

@@ -15,6 +15,7 @@ import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
 import { HTTP_PROFILES } from '../src/profiles.js';
 import { waitFor } from './wait-for.js';
+import { opencodeRetries } from './opencode-retry.js';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
@@ -24,6 +25,7 @@ const KEY_DISABLED = 'ks_' + crypto.randomBytes(24).toString('base64url');
 const KEY_EXPIRED = 'ks_' + crypto.randomBytes(24).toString('base64url');
 const KEY_LIMITED_MIN = 'ks_' + crypto.randomBytes(24).toString('base64url');
 const KEY_LIMITED_DAY = 'ks_' + crypto.randomBytes(24).toString('base64url');
+const KEY_ZERO_DAY = 'ks_' + crypto.randomBytes(24).toString('base64url');
 const KEY_LIMITED_TOKENS = 'ks_' + crypto.randomBytes(24).toString('base64url');
 const GOOGLE_KEY = 'AIzaSy' + crypto.randomBytes(30).toString('base64url').replace(/[^A-Za-z0-9]/g, 'x').slice(0, 33);
 const GOOGLE_KEY_2 = 'AIzaSy' + crypto.randomBytes(30).toString('base64url').replace(/[^A-Za-z0-9]/g, 'y').slice(0, 33);
@@ -331,6 +333,7 @@ before(async () => {
         { key: KEY_EXPIRED, label: 'expired', expires: '2020-01-01T00:00:00Z' },
         { key: KEY_LIMITED_MIN, label: 'rpm1', perMinute: 1 },
         { key: KEY_LIMITED_DAY, label: 'rpd1', perDay: 1 },
+        { key: KEY_ZERO_DAY, perDay: 0 },
         { key: KEY_LIMITED_TOKENS, label: 'tpd500', tokensPerDay: 500 },
       ],
     },
@@ -355,7 +358,7 @@ before(async () => {
   };
 
   gateway = new Gateway(cfg, { log: (m) => logs.push(m), usage });
-  server = createServer(gateway, cfg, { usage, log: (m) => logs.push(m) });
+  server = createServer(gateway, cfg, { usage, log: (m) => logs.push(m), now: () => new Date(2026, 11, 15, 12).getTime() });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${server.address().port}`;
 });
@@ -658,6 +661,21 @@ test('(h) missing or empty ?model= query parameter returns 400 before upgrade', 
     assert.equal(r.upgraded, false);
     assert.equal(r.status, 400, `expected 400 for ${p}`);
   }
+  assert.equal(seenUpgrades.length, beforeUpgrades);
+});
+
+test('a zero daily key cap refuses a WebSocket upgrade without a retry or a cap in the body', async () => {
+  const beforeUpgrades = seenUpgrades.length;
+  const r = await wsClientConnect(base, '/v1/live/gemini?model=gemini-2.0-flash-live-001', {
+    headers: { Authorization: `Bearer ${KEY_ZERO_DAY}` },
+  });
+  assert.equal(r.upgraded, false);
+  assert.equal(r.status, 402);
+  assert.equal(r.headers['retry-after'], undefined);
+  assert.equal(r.headers['x-keysmith-limit'], '0 requests/day');
+  assert.equal(JSON.parse(r.body).error.type, 'quota_exceeded_error');
+  assert.doesNotMatch(r.body, /\d/);
+  assert.equal(opencodeRetries(r.status, r.body), false);
   assert.equal(seenUpgrades.length, beforeUpgrades);
 });
 

@@ -18,6 +18,7 @@ import { createServer } from '../src/server.js';
 import { UsageLog, nextMonthStartUtc, utcMonth } from '../src/usage.js';
 import { fingerprint, redactKey } from '../src/redact.js';
 import { describeUsdPerMonth, parseKeys, targetDecision, usdPerMonthOf } from '../src/keys.js';
+import { opencodeRetries } from './opencode-retry.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const mint = () => 'ks_' + crypto.randomBytes(24).toString('base64url');
@@ -340,6 +341,29 @@ test('usdPerMonthOf and parseKeys validate >0..100000 with <=2 decimals and fail
 });
 
 /* ----------------------------------------------------- K1: monthly budget enforcement & isolation */
+
+test('long monthly budget refusals put the amount only in the limit header', async (t) => {
+  const clock = { t: Date.parse('2026-12-10T12:00:00Z') };
+  const keys = [5000, 429, 500].map((usdPerMonth) => ({ key: mint(), usdPerMonth, allow: ['up'] }));
+  const rows = keys.map(({ key, usdPerMonth }) => ({
+    ts: new Date(clock.t - 1000).toISOString(), key: `fp:${fingerprint(key)}`, adapter: 'up',
+    status: 'ok', cost: { usd: usdPerMonth, basis: 'metered' },
+  }));
+  const sb = sandbox([], { rows });
+  t.after(sb.cleanup);
+  const gw = await startGateway(t, { keys, dir: sb.data, upBaseUrl: 'http://127.0.0.1:1/v1', clock });
+  for (const { key, usdPerMonth } of keys) {
+    await t.test(String(usdPerMonth), async () => {
+      const r = await gw.call(key, '/v1/chat/completions', say());
+      assert.equal(r.status, 402, r.text);
+      assert.equal(r.json().error.type, 'quota_exceeded_error');
+      assert.equal(r.headers.get('retry-after'), null);
+      assert.equal(r.headers.get('x-keysmith-limit'), `${usdPerMonth.toFixed(2)} USD/month`);
+      assert.ok(!r.text.includes(String(usdPerMonth)));
+      assert.equal(opencodeRetries(r.status, r.text), false);
+    });
+  }
+});
 
 test('K1: usdPerMonth 0.10 refuses next request at 0.10 with 429, retry-after, message, limited row, isolation, and month rollover', async (t) => {
   // 1000 input + 1000 output tokens at $25/M = $0.025 + $0.025 = $0.05 per request.
