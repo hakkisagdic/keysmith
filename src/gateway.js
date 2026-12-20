@@ -2105,7 +2105,7 @@ export class Gateway {
           effort = evt;
           continue;
         }
-        if (!committed && (evt.type === 'usage' || evt.type === 'usage_unknown')) {
+        if (!committed && ['usage', 'usage_unknown', 'upstream'].includes(evt.type)) {
           waiting.push(evt);
           continue;
         }
@@ -2800,10 +2800,10 @@ function legError({ adapter, model }, e, relayed = false) {
   const message = e?.message ?? '';
   let err = e;
   if (relayed && !(e instanceof LlmError)) {
-    err = new LlmError(`${adapter.id}: ${e.message}`, { status: /abort|timeout/i.test(message) ? 504 : 502, provider: adapter.id });
+    err = new LlmError(`${adapter.id}: ${message}`, { status: /abort|timeout/i.test(message) ? 504 : 502, provider: adapter.id });
   } else if (!(e instanceof LlmError)) {
     const status = typeof e?.status === 'number' && e.status >= 400 ? e.status : isTimeoutError(e) ? 504 : /\b429\b|rate[_\s-]?limit|quota|too many requests/i.test(message) ? 429 : 502;
-    err = Object.assign(new LlmError(e.message, { status, provider: adapter.id }), engineMarks(e));
+    err = Object.assign(new LlmError(message, { status, provider: adapter.id }), engineMarks(e));
   }
   for (const k of ['answered', 'upstreamId', 'notAsked']) if (e?.[k] && !err[k]) err[k] = e[k];
   err.leg = e?.leg || legMetaOf(adapter, model);
