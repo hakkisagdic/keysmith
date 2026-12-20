@@ -14,11 +14,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fmtUsd } from '../src/usage.js';
+import { armExitWatchdog } from './exit-watchdog.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const cleanups = [];
 const children = new Map();
 after(async () => {
+  armExitWatchdog({ label: 'batch-bulgular.test.js' });
   const running = [...children.entries()];
   for (const [c] of running) {
     if (c.exitCode === null && c.signalCode === null) {

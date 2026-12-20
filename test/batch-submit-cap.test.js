@@ -1,5 +1,5 @@
 /** Tester's independent checks for batch jobs (K1-K8, K10): own stub, own numbers. */
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { armExitWatchdog } from './exit-watchdog.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -55,8 +56,8 @@ function box(t, port, { batch = { enabled: true }, keys = [], auth = false } = {
   fs.writeFileSync(config, JSON.stringify({
     host: '127.0.0.1', port: 0, auth: { enabled: auth, keys }, ...(batch ? { batch } : {}),
     adapters: {
-      cl: { kind: 'http', wire: 'anthropic', baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'sk-test-literal-1' },
-      oa: { kind: 'http', wire: 'openai', baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'sk-test-literal-2' },
+      cl: { kind: 'http', wire: 'anthropic', baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'FAKE-cl-key' },
+      oa: { kind: 'http', wire: 'openai', baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'FAKE-oa-key' },
     }, aliases: {},
   }), { mode: 0o600 });
   const data = path.join(home, 'data');
@@ -186,4 +187,8 @@ test('T-K10 no private path, email, host or key in the lines the batch change ad
   const generic = ['/Use' + 'rs/', '@gm' + 'ail', '@pro' + 'ton', 'sk-ant-[A-Za-z0-9]{10,}', 'AIza[0-9A-Za-z_-]{20,}'].join('|');
   const bad = new RegExp(`${generic}|${process.env.KEYSMITH_PRIVATE_PATTERNS}`);
   assert.ok(!bad.test(added), String(added.match(bad)?.[0]));
+});
+
+after(() => {
+  armExitWatchdog({ label: 'batch-submit-cap.test.js' });
 });
