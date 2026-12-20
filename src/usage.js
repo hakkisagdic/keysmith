@@ -8,6 +8,9 @@ import { FILE_MODE, ensurePrivateDir, openPrivateLog } from './logfiles.js';
 import { fingerprint, redactSecrets } from './redact.js';
 import { capState, dayOf, nextMidnight, rowTokens, sourceTokens, startOfDay } from './quota.js';
 import { formatRateLimitLines } from './ratelimits.js';
+import { costOf, mergeReports, roundUsd, rowCounts, rowParts, savingsOf, settleRow, tokensOf, tokensToUsd, unknownUsage, usageOf, zeroUsage } from './leg-usage.js';
+
+export { cacheSavingsUsd, cacheWrite1hRate, roundUsd, tokensToUsd } from './leg-usage.js';
 
 /**
  * Append-only JSONL usage & audit log.
@@ -767,55 +770,10 @@ export function matchPrice(pricing, adapter, model, { upstreamModel = null, anyA
   return null;
 }
 
-export function tokensToUsd(usage, rates) {
-  if (!rates || typeof rates !== 'object') return 0;
-  const u = usage || {};
-  const cacheRead = Math.max(0, Number(u.cacheRead) || 0);
-  const cacheWrite = Math.max(0, Number(u.cacheWrite) || 0);
-  const write1h = Math.min(cacheWrite, Math.max(0, Number(u.cacheWrite1h) || 0));
-  const uncachedInput = Math.max(0, (Number(u.input) || 0) - cacheRead - cacheWrite);
-  const raw =
-    (uncachedInput * (Number(rates.input) || 0) +
-      (Number(u.output) || 0) * (Number(rates.output) || 0) +
-      cacheRead * (Number(rates.cacheRead) || 0) +
-      (cacheWrite - write1h) * (Number(rates.cacheWrite) || 0) +
-      write1h * cacheWrite1hRate(rates)) /
-    1_000_000;
-  return roundUsd(raw);
-}
-
 /** The Batch API share of the list price: the entry's `batchFactor` (0 to 1), else 0.5. */
 export function batchFactorOf(rates) {
   const f = Number(rates?.batchFactor);
   return Number.isFinite(f) && f > 0 && f <= 1 ? f : 0.5;
-}
-
-/** The 1-hour cache write rate: the table's `cacheWrite1h`, else 2x the input rate (Anthropic's list). */
-export function cacheWrite1hRate(rates) {
-  return Number(rates.cacheWrite1h) || 2 * (Number(rates.input) || 0);
-}
-
-/**
- * What the cache saved at list price, USD: each token read at the cache rate instead of the
- * input rate, less the premium of each token written over the input rate.
- */
-export function cacheSavingsUsd(usage, rates) {
-  if (!rates || typeof rates !== 'object' || !usage) return 0;
-  const cacheRead = Math.max(0, Number(usage.cacheRead) || 0);
-  const cacheWrite = Math.max(0, Number(usage.cacheWrite) || 0);
-  if (!cacheRead && !cacheWrite) return 0;
-  const write1h = Math.min(cacheWrite, Math.max(0, Number(usage.cacheWrite1h) || 0));
-  const input = Number(rates.input) || 0;
-  const raw =
-    (cacheRead * (input - (Number(rates.cacheRead) || 0)) -
-      (cacheWrite - write1h) * ((Number(rates.cacheWrite) || 0) - input) -
-      write1h * (cacheWrite1hRate(rates) - input)) /
-    1_000_000;
-  return roundUsd(raw);
-}
-
-export function roundUsd(n) {
-  return Math.round((Number(n) || 0) * 1e9) / 1e9;
 }
 
 export function fmtUsd(n) {
@@ -827,58 +785,30 @@ export function fmtUsd(n) {
 }
 
 /**
- * Compute a usage line's `cost` field:
- *  - when token counts are unknown (`null` usage or `usageReason`): `{ usd: null, basis: "unpriced", reason? }`
- *  - `metered`      for a metered HTTP adapter matched by the price table: `{ usd, basis: "metered" }`
- *  - `subscription` for a CLI or subscription HTTP adapter (`usd: 0`), with `listUsd` when the
- *                   price table names a rate for that model: `{ usd: 0, basis: "subscription", listUsd? }`
- *  - `unpriced`     otherwise: `{ usd: 0, basis: "unpriced" }`
+ * A usage line's `cost`: picks the basis and the line of the price table, and `costOf` (src/leg-usage.js) prices
+ * by them. `usage: null`, or a reason (`usageReason`, `reason`) without counts: `{ usd: null, basis: "unpriced", reason? }`.
+ * A subscription takes any adapter's rate for that model, as its list price; a metered source only its own.
  */
 export function computeCost(opts = {}) {
-  const {
-    usage = null,
-    usageReason = null,
-    reason = null,
-    adapter = null,
-    model = null,
-    upstreamModel = null,
-    kind = null,
-    costBasis = null,
-    pricing = null,
-  } = opts || {};
-  const isUnknown =
-    Boolean(usageReason) ||
-    Boolean(reason) ||
-    ('usage' in (opts || {}) && opts.usage === null) ||
-    Boolean(usage && typeof usage === 'object' && (usage.input === null || usage.output === null));
-  if (isUnknown) {
-    const why = usageReason ?? reason ?? usage?.reason ?? null;
-    return { usd: null, basis: 'unpriced', ...(why ? { reason: String(why) } : {}) };
-  }
+  const { usage, usageReason = null, reason = null, adapter = null, model = null, upstreamModel = null, kind = null, costBasis = null, pricing = null } = opts || {};
+  const why = usageReason || reason;
   const basis = costBasis || (kind === 'cli' ? 'subscription' : kind === 'http' ? 'metered' : null);
-  if (basis === 'subscription') {
-    const rates = matchPrice(pricing, adapter, model, { upstreamModel, anyAdapter: true });
-    return rates
-      ? { usd: 0, basis: 'subscription', listUsd: tokensToUsd(usage, rates) }
-      : { usd: 0, basis: 'subscription' };
-  }
-  if (basis === 'metered') {
-    // The provider's own figure (`usage.cost`, adapter `reportsCost`) beats tokens x a price table.
-    if (usage && Number.isFinite(usage.costUsd) && usage.costUsd >= 0) return { usd: usage.costUsd, basis: 'metered', reported: true };
-    const rates = matchPrice(pricing, adapter, model, { upstreamModel, anyAdapter: false });
-    if (rates) return { usd: tokensToUsd(usage, rates), basis: 'metered' };
-  }
-  return { usd: 0, basis: 'unpriced' };
+  const said = why ? mergeReports(usage, unknownUsage(String(why))) : usage === null ? null : (usageOf(usage) ?? zeroUsage());
+  return costOf(said, { basis, rates: basis ? matchPrice(pricing, adapter, model, { upstreamModel, anyAdapter: basis === 'subscription' }) : null });
 }
 
-function isRowUsageUnknown(e) {
-  if (!e || typeof e !== 'object') return false;
+/** The report of an entry that record() stores without counts: it has a reason, no cost, or a null. */
+function isEntryUnknown(e) {
   if (e.status === 'limited' || e.status === 'denied' || e.status === 'blocked' || e.scope === 'denied') return false;
-  if (e.usageReason) return true;
-  if (e.cost && e.cost.usd === null) return true;
-  if ('usage' in e && e.usage === null) return true;
-  if (e.usage && typeof e.usage === 'object' && (e.usage.input === null || e.usage.output === null)) return true;
-  return false;
+  return Boolean(e.usageReason) || e.cost?.usd === null || e.usage === null || Boolean(usageOf(e.usage)?.reason);
+}
+
+/** What a group counts of failed legs, and of tokens known only as a total; `reportedCosts` is for its own use. */
+const NO_LEGS = { failedLegs: 0, failedLegsUnknown: 0, unpricedLegs: 0, lowerBoundCosts: 0, unsplit: 0, reportedCosts: 0 };
+
+/** The fields of a group, or of a report's total, that are there only when above 0. */
+export function legFields(b) {
+  return Object.fromEntries(['failedLegs', 'failedLegsUnknown', 'unpricedLegs', 'lowerBoundCosts', 'unsplit'].filter((k) => b?.[k] > 0).map((k) => [k, b[k]]));
 }
 
 /** UTC month string (`YYYY-MM`) for a timestamp or Date. */
@@ -1687,6 +1617,11 @@ export class UsageLog {
 
   _addRowToSpendState(state, e) {
     if (!state || !e || typeof e.ts !== 'string' || e.ts.slice(0, 7) !== state.month) return;
+    for (const part of rowParts(e)) this._addPartToSpendState(state, part);
+  }
+
+  /** One leg of a row (rowParts), or a whole row written before rows had `own`: its total less its failed legs' cost. */
+  _addPartToSpendState(state, e) {
     const rawAdapter = e.adapter ?? splitTargetModel(e.model).adapter;
     const seenAdapter = typeof rawAdapter === 'string' && rawAdapter ? capDim(rawAdapter) : null;
     if (seenAdapter && (state.adaptersSeen.has(seenAdapter) || state.adaptersSeen.size < MAX_ADAPTERS_SEEN)) {
@@ -2236,7 +2171,7 @@ export class UsageLog {
     row.requests = req && req > 0 ? Math.floor(req) : 1;
     const credits = num(entry.credits);
     if (credits !== null) row.credits = credits;
-    row.usage = { input: num(entry.input) ?? 0, output: num(entry.output) ?? 0 };
+    row.usage = usageOf({ input: num(entry.input) ?? 0, output: num(entry.output) ?? 0 });
     const ms = num(entry.ms);
     if (ms !== null) row.ms = ms;
     const hasAccepted = entry.accepted !== undefined && entry.accepted !== null && entry.accepted !== '';
@@ -2249,7 +2184,7 @@ export class UsageLog {
       if (prior.length) {
         const last = [...prior].reverse().find((r) => r.accepted !== undefined);
         if (hasAccepted && (!last || last.accepted !== row.accepted)) {
-          this.record({ ts: row.ts, face: 'external', adapter: source, source, id: row.id, requests: 1, status: 'ok', amends: true, accepted: row.accepted, usage: { input: 0, output: 0 } });
+          this.record({ ts: row.ts, face: 'external', adapter: source, source, id: row.id, requests: 1, status: 'ok', amends: true, accepted: row.accepted, usage: zeroUsage() });
           return { written: true, amended: true };
         }
         return { written: false, reason: 'already recorded' };
@@ -2325,32 +2260,44 @@ export class UsageLog {
     return ids;
   }
 
+  /**
+   * The row to store for an entry. Its legs (`_legs`) are settled by the contract, and so is one leg's report that
+   * holds more than the counts a row stores (a reason, a bare total, the provider's own cost). A settled row (`own`)
+   * stays as it is.
+   */
+  _settled(entry) {
+    const { _leg, ...row } = entry ?? {};
+    const failed = row._legs?.failed;
+    const isFailed = (leg) => Array.isArray(failed) && failed.some((f) => f === leg || (f && f === leg.usage)); // a leg, or its bare usage
+    const meta = (leg) => (isFailed(leg) ? null : _leg); // `_leg` describes the final leg alone
+    const price = (leg, usage) => computeCost({
+      usage,
+      adapter: leg.adapter ?? splitTargetModel(leg.target).adapter,
+      model: leg.target ?? leg.model,
+      upstreamModel: leg.upstreamModel ?? (meta(leg)?.upstreamModel || meta(leg)?.model || null),
+      kind: leg.kind,
+      costBasis: leg.costBasis ?? (meta(leg)?.costBasis || null),
+      pricing: this.pricing,
+    });
+    if (row._legs !== undefined) return settleRow(row, { price }); // `_legs` that is no object is an unread row
+    if (row.own) return row;
+    const said = row.usageReason && row.usage ? mergeReports(row.usage, unknownUsage(row.usageReason)) : usageOf(row.usage);
+    if (said && ['reason', 'unsplit', 'cacheInclusive', 'costUsd', 'costUsdMin'].some((k) => said[k] !== undefined)) {
+      return settleRow({ ...row, _legs: { own: { usage: said } } }, { price: (leg, usage) => row.cost || price(leg, usage) });
+    }
+    const unknown = isEntryUnknown(row);
+    if (unknown) row.usage = null;
+    if (!row.cost && (row.kind || row.adapter || row.model)) {
+      row.cost = row.usageReason ? computeCost({ usage: null, reason: row.usageReason }) : price(row, unknown ? null : row.usage ?? zeroUsage());
+    }
+    return row;
+  }
+
   record(entry, { requireWrite = false } = {}) {
     try {
       const ts = typeof entry?.ts === 'string' && entry.ts ? entry.ts : this._nowDate().toISOString();
       const month = utcMonth(ts);
-      const withCost = { ...entry };
-      const ownUsage = withCost._ownUsage !== undefined ? withCost._ownUsage : withCost.usage;
-      const isUnknown =
-        isRowUsageUnknown(withCost) ||
-        Boolean(ownUsage && typeof ownUsage === 'object' && (ownUsage.input === null || ownUsage.output === null || ownUsage.reason));
-      if (isUnknown && !withCost.failedLegs?.some((f) => f?.usage)) {
-        withCost.usage = null;
-      }
-      delete withCost._leg;
-      delete withCost._ownUsage;
-      if (!withCost.cost && (withCost.kind || withCost.adapter || withCost.model)) {
-        withCost.cost = computeCost({
-          usage: isUnknown ? null : (ownUsage ?? { input: 0, output: 0 }),
-          usageReason: withCost.usageReason || ownUsage?.reason || null,
-          adapter: withCost.adapter,
-          model: withCost.model,
-          upstreamModel: entry?._leg?.upstreamModel || entry?._leg?.model || null,
-          kind: withCost.kind,
-          costBasis: entry?._leg?.costBasis || null,
-          pricing: this.pricing,
-        });
-      }
+      const withCost = this._settled(entry);
       const clean = redactDeep({ ts, ...withCost });
       const line = redactSecrets(JSON.stringify(clean)) + '\n';
 
@@ -3227,6 +3174,10 @@ export class UsageLog {
 
   _addRowToDayAggregates(e, count = 1) {
     if (!this._dayAggregates || !e || typeof e.ts !== 'string' || e.ts.length < 10) return;
+    for (const part of rowParts(e)) this._addPartToDayAggregates(part, count);
+  }
+
+  _addPartToDayAggregates(e, count) {
     if (e.face === 'external') {
       if (e.amends) return;
       count = externalCount(e);
@@ -3242,7 +3193,6 @@ export class UsageLog {
     const tag = capDim(e.tag ?? null);
     const client = capDim(e.client ?? null);
     const isLimited = e.status === 'limited';
-    const isDenied = e.status === 'denied' || e.scope === 'denied';
     const cellKey = JSON.stringify([key, label, adapter, model, account, tag, client, isLimited ? 1 : 0]);
 
     let dayEntry = this._dayAggregates.get(day);
@@ -3296,7 +3246,7 @@ export class UsageLog {
           this._enforceTotalCellBound();
         }
       }
-      this._AccumulateRowIntoCell(cell, e, isLimited, isDenied, count);
+      this._addPartToBucket(cell, e, count);
     }
 
     if (this._hourAggregates && e.ts.length >= 13) {
@@ -3341,7 +3291,7 @@ export class UsageLog {
             hCell = this._newCell({ day, key, label, adapter, model, account, tag, client, isLimited });
             hourEntry.cells.set(cellKey, hCell);
           }
-          this._AccumulateRowIntoCell(hCell, e, isLimited, isDenied, count);
+          this._addPartToBucket(hCell, e, count);
         }
       }
     }
@@ -3376,6 +3326,7 @@ export class UsageLog {
       blocked: 0,
       unknownUsage: 0,
       knownUsage: 0,
+      ...NO_LEGS,
       input: 0,
       output: 0,
       cacheRead: 0,
@@ -3407,10 +3358,9 @@ export class UsageLog {
 
   /** What the cache saved on one row at list price (price table: this log's, then the default), 0 without cache use. */
   _rowSavings(row) {
-    const u = row?.usage;
-    if (!u || !(u.cacheRead || u.cacheWrite)) return 0;
-    const rates = matchPrice(this.pricing, row.adapter, row.model, { upstreamModel: row.upstreamModel || null, anyAdapter: true });
-    return rates ? cacheSavingsUsd(u, rates) : 0;
+    const { cacheRead, cacheWrite } = rowCounts(row);
+    if (!cacheRead && !cacheWrite) return 0;
+    return savingsOf(row.usage, matchPrice(this.pricing, row.adapter, row.model, { upstreamModel: row.upstreamModel || null, anyAdapter: true }));
   }
 
   /**
@@ -3419,12 +3369,13 @@ export class UsageLog {
    */
   _rowCost(row) {
     const c = row?.cost;
-    const u = row?.usage;
-    if (!c || !u || typeof u !== 'object' || (c.basis !== 'unpriced' && !(c.basis === 'subscription' && typeof c.listUsd !== 'number'))) return c;
+    const { input, output, unsplit } = rowCounts(row);
+    if (!c || !row.usage || (unsplit > 0 && input + output === 0)) return c; // no rate prices a bare total
+    if (c.basis !== 'unpriced' && !(c.basis === 'subscription' && typeof c.listUsd !== 'number')) return c;
     const rates = matchPrice(this.pricing, row.adapter, row.model, { upstreamModel: row.upstreamModel || null, anyAdapter: c.basis === 'subscription' });
     if (!rates || row.face === 'external' || row.kind !== 'http') return c;
-    if (c.basis === 'subscription') return { ...c, listUsd: tokensToUsd(u, rates) };
-    return { usd: tokensToUsd(u, rates), basis: 'metered' };
+    if (c.basis === 'subscription') return { ...c, listUsd: tokensToUsd(row.usage, rates) };
+    return { usd: tokensToUsd(row.usage, rates), basis: 'metered' };
   }
 
   /**
@@ -3432,67 +3383,68 @@ export class UsageLog {
    * row was written as `unpriced`, or it used the cache and the price table has no entry, so no saving can be told.
    */
   _rowUnpriced(row) {
-    const u = row?.usage;
-    if (!u || typeof u !== 'object') return 0;
-    if (!(Number(u.input) > 0 || Number(u.output) > 0 || Number(u.cacheRead) > 0)) return 0;
+    const { input, output, cacheRead, cacheWrite, unsplit } = rowCounts(row);
+    if (!(input > 0 || output > 0 || cacheRead > 0 || unsplit > 0)) return 0;
     if (row.face === 'external') return 0;
     const cost = this._rowCost(row);
     if (cost?.basis === 'unpriced') return 1;
     if (cost?.basis === 'subscription' && typeof cost.listUsd !== 'number') return 1;
-    if (u.cacheRead || u.cacheWrite) {
+    if (cacheRead || cacheWrite) {
       const rates = matchPrice(this.pricing, row.adapter, row.model, { upstreamModel: row.upstreamModel || null, anyAdapter: true });
       if (!rates) return 1;
     }
     return 0;
   }
 
-  _AccumulateRowIntoCell(cell, e, isLimited, isDenied, count = 1) {
+  /** One part of a row (rowParts) into a cell or a bucket. Only the final leg is a request; a failed one adds what it spent. */
+  _addPartToBucket(b, e, count = 1) {
     const n = Math.max(1, Number(count) || 1);
-    if (isLimited) {
-      cell.refused += n;
+    if (e.status === 'limited') {
+      b.refused += n;
       return;
     }
-    cell.requests += n;
-    const plan = this._rowPlan(e);
-    if (plan) {
-      cell.planRequests += n;
-      cell.planTokens += plan.tokens * n;
-      cell.planSavingsUsd = roundUsd(cell.planSavingsUsd + plan.usd * n);
-    }
-    if (e.status !== 'ok') cell.failures += n;
-    if (isDenied) cell.denied += n;
-    if (e.status === 'blocked' || e.guard === 'blocked') cell.blocked += n;
-    if (isRowUsageUnknown(e)) {
-      cell.unknownUsage += n;
-      if (Array.isArray(e.failedLegs)) {
-        for (const f of e.failedLegs) {
-          if (f?.cost?.basis === 'metered' && typeof f.cost.usd === 'number') {
-            cell.meteredUsd = roundUsd(cell.meteredUsd + f.cost.usd * n);
-          }
-          if (typeof f?.cost?.listUsd === 'number') {
-            cell.listUsd = roundUsd(cell.listUsd + f.cost.listUsd * n);
-          }
-        }
-      }
+    const { input, output, cacheRead, cacheWrite, unsplit, known, partial } = rowCounts(e);
+    if (e.failedLeg) {
+      b.failedLegs += n;
+      if (!known && !partial) b.failedLegsUnknown += n;
     } else {
-      cell.knownUsage += n;
-      cell.input += (Number(e.usage?.input) || 0) * n;
-      cell.output += (Number(e.usage?.output) || 0) * n;
-      cell.cacheRead += (Number(e.usage?.cacheRead) || 0) * n;
-      cell.cacheWrite += (Number(e.usage?.cacheWrite) || 0) * n;
-      cell.savingsUsd = roundUsd(cell.savingsUsd + this._rowSavings(e) * n);
-      cell.unpricedRequests += this._rowUnpriced(e) * n;
-      const cost = this._rowCost(e);
-      if (cost?.basis === 'metered' && typeof cost.usd === 'number') {
-        cell.meteredUsd = roundUsd(cell.meteredUsd + cost.usd * n);
+      b.requests += n;
+      const plan = this._rowPlan(e);
+      if (plan) {
+        b.planRequests += n;
+        b.planTokens += plan.tokens * n;
+        b.planSavingsUsd = roundUsd(b.planSavingsUsd + plan.usd * n);
       }
-      if (typeof cost?.listUsd === 'number') {
-        cell.listUsd = roundUsd(cell.listUsd + cost.listUsd * n);
-      }
+      if (e.status !== 'ok') b.failures += n;
+      if (e.status === 'denied' || e.scope === 'denied') b.denied += n;
+      if (e.status === 'blocked' || e.guard === 'blocked') b.blocked += n;
+      if (!known) b.unknownUsage += n;
+      const ms = Number(e.ms) || 0;
+      b.msTotal += ms * n;
+      b.hist[histBucketIndex(ms)] += n;
     }
-    const ms = Number(e.ms) || 0;
-    cell.msTotal += ms * n;
-    cell.hist[histBucketIndex(ms)] += n;
+    const addCost = (cost) => {
+      if (cost?.basis === 'metered' && typeof cost.usd === 'number') b.meteredUsd = roundUsd(b.meteredUsd + cost.usd * n);
+      if (typeof cost?.listUsd === 'number') b.listUsd = roundUsd(b.listUsd + cost.listUsd * n);
+    };
+    b[e.failedLeg ? 'unpricedLegs' : 'unpricedRequests'] += this._rowUnpriced(e) * n;
+    if (e.cost?.partial) b.lowerBoundCosts += n; // its dollars are in the sum, so the sum is a lower bound too
+    if (known || partial) {
+      b.knownUsage += n;
+      b.input += input * n;
+      b.output += output * n;
+      b.cacheRead += cacheRead * n;
+      b.cacheWrite += cacheWrite * n;
+      b.unsplit += unsplit * n;
+      b.savingsUsd = roundUsd(b.savingsUsd + this._rowSavings(e) * n);
+      addCost(this._rowCost(e));
+    } else {
+      if (e.cost?.reported || e.cost?.partial) {
+        b.reportedCosts += n;
+        addCost(e.cost);
+      }
+      if (Array.isArray(e.failedLegs)) for (const f of e.failedLegs) addCost(f?.cost); // a row without `own`
+    }
   }
 
   _enforceTotalCellBound() {
@@ -3542,28 +3494,8 @@ export class UsageLog {
         });
         nextCells.set(ovKey, ov);
       }
-      ov.requests += c.requests;
-      ov.failures += c.failures;
-      ov.refused += c.refused;
+      this._mergeBuckets(ov, c);
       ov.denied += c.denied;
-      ov.blocked += c.blocked || 0;
-      ov.unknownUsage += c.unknownUsage || 0;
-      ov.knownUsage += c.knownUsage || 0;
-      ov.input += c.input;
-      ov.output += c.output;
-      ov.cacheRead += c.cacheRead;
-      ov.cacheWrite += c.cacheWrite;
-      ov.savingsUsd = roundUsd(ov.savingsUsd + (c.savingsUsd || 0));
-      ov.unpricedRequests = (ov.unpricedRequests || 0) + (c.unpricedRequests || 0);
-      ov.planRequests += c.planRequests || 0;
-      ov.planTokens += c.planTokens || 0;
-      ov.planSavingsUsd = roundUsd(ov.planSavingsUsd + (c.planSavingsUsd || 0));
-      ov.meteredUsd = roundUsd(ov.meteredUsd + c.meteredUsd);
-      ov.listUsd = roundUsd(ov.listUsd + c.listUsd);
-      ov.msTotal += c.msTotal;
-      for (let j = 0; j < ov.hist.length; j++) {
-        ov.hist[j] += c.hist[j];
-      }
     }
     entryHolder.cells = nextCells;
     if (trackTotal) {
@@ -3577,9 +3509,11 @@ export class UsageLog {
       requests: 0,
       failures: 0,
       refused: 0,
+      denied: 0,
       blocked: 0,
       unknownUsage: 0,
       knownUsage: 0,
+      ...NO_LEGS,
       input: 0,
       output: 0,
       cacheRead: 0,
@@ -3611,6 +3545,7 @@ export class UsageLog {
     dst.blocked = (dst.blocked || 0) + (src.blocked || 0);
     dst.unknownUsage += src.unknownUsage || 0;
     dst.knownUsage += src.knownUsage || 0;
+    for (const k of Object.keys(NO_LEGS)) dst[k] += src[k] || 0;
     dst.input += src.input;
     dst.output += src.output;
     dst.cacheRead += src.cacheRead;
@@ -3675,7 +3610,7 @@ export class UsageLog {
       }
     };
 
-    if (cell.requests > 0 || cell.refused > 0) {
+    if (cell.requests > 0 || cell.refused > 0 || cell.failedLegs > 0) {
       const vals = agg.dims.map(cellDimValue);
       const rawKey = JSON.stringify(vals);
       let gBucket = agg.groupMap.get(rawKey);
@@ -3725,58 +3660,7 @@ export class UsageLog {
     }
     const n = Math.max(1, Number(count) || Number(e?.count) || 1);
     const isLimited = e.status === 'limited';
-    const addEntryToBucket = (b, row) => {
-      if (row.status === 'limited') {
-        b.refused += n;
-        return;
-      }
-      b.requests += n;
-      const plan = this._rowPlan(row);
-      if (plan) {
-        b.planRequests = (b.planRequests || 0) + n;
-        b.planTokens = (b.planTokens || 0) + plan.tokens * n;
-        b.planSavingsUsd = roundUsd((b.planSavingsUsd || 0) + plan.usd * n);
-      }
-      if (row.status !== 'ok') b.failures += n;
-      if (row.status === 'blocked' || row.guard === 'blocked') b.blocked = (b.blocked || 0) + n;
-      if (isRowUsageUnknown(row)) {
-        b.unknownUsage += n;
-        if (Array.isArray(row.failedLegs)) {
-          for (const f of row.failedLegs) {
-            if (f?.cost?.basis === 'metered' && typeof f.cost.usd === 'number') {
-              b.meteredUsd = roundUsd(b.meteredUsd + f.cost.usd * n);
-            }
-            if (typeof f?.cost?.listUsd === 'number') {
-              b.listUsd = roundUsd(b.listUsd + f.cost.listUsd * n);
-            }
-          }
-        }
-      } else {
-        b.knownUsage += n;
-        const inp = (Number(row.usage?.input) || 0) * n;
-        const out = (Number(row.usage?.output) || 0) * n;
-        const cr = (Number(row.usage?.cacheRead) || 0) * n;
-        const cw = (Number(row.usage?.cacheWrite) || 0) * n;
-        b.input += inp;
-        b.output += out;
-        b.cacheRead += cr;
-        b.cacheWrite += cw;
-        b.savingsUsd = roundUsd((b.savingsUsd || 0) + this._rowSavings(row) * n);
-        b.unpricedRequests = (b.unpricedRequests || 0) + this._rowUnpriced(row) * n;
-        const cost = this._rowCost(row);
-        if (cost?.basis === 'metered' && typeof cost.usd === 'number') {
-          b.meteredUsd = roundUsd(b.meteredUsd + cost.usd * n);
-        }
-        if (typeof cost?.listUsd === 'number') {
-          b.listUsd = roundUsd(b.listUsd + cost.listUsd * n);
-        }
-      }
-      const ms = Number(row.ms) || 0;
-      b.msTotal += ms * n;
-      b.hist[histBucketIndex(ms)] += n;
-    };
-
-    addEntryToBucket(agg.totalBucket, e);
+    this._addPartToBucket(agg.totalBucket, e, n);
 
     {
       const vals = agg.dims.map((d) => dimensionValue(e, d));
@@ -3794,7 +3678,7 @@ export class UsageLog {
         gBucket = agg.newBucket(vals);
         agg.groupMap.set(rawKey, gBucket);
       }
-      addEntryToBucket(gBucket, e);
+      this._addPartToBucket(gBucket, e, n);
     }
 
     if (!isLimited || e.model) {
@@ -3808,7 +3692,7 @@ export class UsageLog {
         mBucket = agg.newBucket([mName]);
         agg.modelMap.set(mKey, mBucket);
       }
-      addEntryToBucket(mBucket, e);
+      this._addPartToBucket(mBucket, e, n);
     }
 
     if (e.key) {
@@ -3818,7 +3702,7 @@ export class UsageLog {
       if (kLabel && !kRow.label) kRow.label = kLabel;
       if (isLimited) {
         kRow.refused += n;
-      } else {
+      } else if (!e.failedLeg) {
         kRow.requests += n;
         if (e.status === 'denied' || e.scope === 'denied') kRow.denied += n;
       }
@@ -3844,12 +3728,12 @@ export class UsageLog {
       const p50 = histPercentile(b.hist, 0.5);
       const p95 = histPercentile(b.hist, 0.95);
       const unknownUsage = b.unknownUsage || 0;
-      const allUnknown = unknownUsage > 0 && (b.knownUsage || 0) === 0;
+      const allUnknown = unknownUsage + b.failedLegsUnknown > 0 && b.knownUsage === 0;
       const input = allUnknown ? null : b.input;
       const output = allUnknown ? null : b.output;
       const cacheRead = allUnknown ? null : b.cacheRead;
       const cacheWrite = allUnknown ? null : b.cacheWrite;
-      const meteredUsd = allUnknown ? null : roundUsd(b.meteredUsd);
+      const meteredUsd = allUnknown && !b.reportedCosts ? null : roundUsd(b.meteredUsd);
       const listUsd = allUnknown ? null : roundUsd(b.listUsd);
       return {
         ...extra,
@@ -3858,6 +3742,7 @@ export class UsageLog {
         refused: b.refused || 0,
         ...(b.blocked ? { blocked: b.blocked } : {}),
         unknownUsage,
+        ...legFields(b),
         input,
         output,
         cacheRead,
@@ -3909,6 +3794,7 @@ export class UsageLog {
       refused: totals.refused,
       ...(totals.blocked ? { blocked: totals.blocked } : {}),
       unknownUsage: totals.unknownUsage,
+      ...legFields(totals),
       unpricedRequests: totals.unpricedRequests,
       input: totals.input,
       output: totals.output,
@@ -4038,13 +3924,14 @@ export class UsageLog {
               if (firstMs == null || t < firstMs) firstMs = t;
               if (lastMs == null || t > lastMs) lastMs = t;
             }
-            if (filter && !filter(e)) return;
             if (rawSinceMs != null || rawUntilMs != null) {
               if (Number.isNaN(t)) return;
               if (rawSinceMs != null && t < rawSinceMs) return;
               if (rawUntilMs != null && t > rawUntilMs) return;
             }
-            this._addEntryToAggregate(agg, e);
+            for (const part of rowParts(e)) {
+              if (!filter || filter(part)) this._addEntryToAggregate(agg, part);
+            }
           } catch {}
         },
         { onError: (err, file) => this._logReadError(err, file) },
@@ -4096,7 +3983,9 @@ function csvCell(v) {
 export function formatUsageCsv(report) {
   const dims = report.by || ['model'];
   const header = [...dims, 'requests', 'failures', 'input', 'output', 'cacheRead', 'cacheWrite', 'meteredUsd', 'listUsd', 'p50Ms', 'p95Ms'];
-  const lines = [header.join(',')];
+  const t = report.totals || report;
+  const more = Object.keys(legFields(t)); // columns at the end, only when the report has them
+  const lines = [[...header, ...more].join(',')];
   for (const g of report.groups || []) {
     const dimCols = dims.map((d) => csvCell(g[d] ?? ''));
     lines.push(
@@ -4112,10 +4001,10 @@ export function formatUsageCsv(report) {
         g.listUsd,
         g.p50Ms,
         g.p95Ms,
+        ...more.map((k) => g[k] ?? 0),
       ].join(','),
     );
   }
-  const t = report.totals || report;
   const totalCols = dims.map((_, i) => (i === 0 ? 'total' : ''));
   lines.push(
     [
@@ -4130,6 +4019,7 @@ export function formatUsageCsv(report) {
       t.listUsd,
       t.p50Ms,
       t.p95Ms,
+      ...more.map((k) => t[k]),
     ].join(','),
   );
   return lines.join('\n');
@@ -4142,18 +4032,25 @@ export function formatUsageTable(report, { spend = [], daily = [], sourceDaily =
   const fmtTok = (n) => (n == null ? 'unknown' : String(n));
   const fmtCellTok = (n) => (n == null ? '-' : String(n));
   const fmtBucketUsd = (n, cell = false) => (n == null ? (cell ? '-' : 'unknown') : fmtUsd(n));
-  // A bucket whose priced spend is nothing but has unpriced rows says so; mixed ones carry a '*'.
+  // A bucket whose priced spend is nothing but has unpriced rows says so; mixed ones carry a '*', a lower bound a '>='.
   const cellUsd = (n, b) => {
-    const base = fmtBucketUsd(n, true);
-    if (!b?.unpricedRequests) return base;
-    return !n ? 'unpriced' : `${base}*`;
+    const base = `${b?.lowerBoundCosts && n != null ? '>=' : ''}${fmtBucketUsd(n, true)}`;
+    if (!b?.unpricedRequests && !b?.unpricedLegs) return base;
+    return !n && !b.lowerBoundCosts ? 'unpriced' : `${base}*`;
   };
   const blkNote = t.blocked ? `, ${t.blocked} blocked` : '';
   const unkNote = t.unknownUsage ? `, ${t.unknownUsage} unknown usage` : '';
   const unpNote = t.unpricedRequests ? ` + ${t.unpricedRequests} unpriced request(s), not counted` : '';
+  const legNotes = [t.failedLegsUnknown ? `${t.failedLegsUnknown} without token counts` : '', t.unpricedLegs ? `${t.unpricedLegs} unpriced, not counted in metered` : ''].filter(Boolean);
   lines.push(
-    `requests: ${t.requests} (${t.failures} failed${blkNote}${unkNote}) · tokens: ${fmtTok(t.input)} in / ${fmtTok(t.output)} out / ${fmtTok(t.cacheRead)} cache read / ${fmtTok(t.cacheWrite)} cache write${t.cacheRead || t.cacheWrite ? ` (cache read share ${t.cacheShare == null ? 'unknown' : `${(t.cacheShare * 100).toFixed(1)}%`}, saved at list price ${fmtBucketUsd(t.cacheSavingsUsd)}${unpNote})` : ''} · metered: ${fmtBucketUsd(t.meteredUsd)}${unpNote} · list-equiv: ${fmtBucketUsd(t.listUsd)} · duration: p50 ${t.p50Ms}ms / p95 ${t.p95Ms}ms`,
+    `requests: ${t.requests} (${t.failures} failed${blkNote}${unkNote}) · tokens: ${fmtTok(t.input)} in / ${fmtTok(t.output)} out / ${fmtTok(t.cacheRead)} cache read / ${fmtTok(t.cacheWrite)} cache write${t.cacheRead || t.cacheWrite ? ` (cache read share ${t.cacheShare == null ? 'unknown' : `${(t.cacheShare * 100).toFixed(1)}%`}, saved at list price ${fmtBucketUsd(t.cacheSavingsUsd)}${unpNote})` : ''} · metered: ${t.lowerBoundCosts ? 'at least ' : ''}${fmtBucketUsd(t.meteredUsd)}${unpNote} · list-equiv: ${fmtBucketUsd(t.listUsd)} · duration: p50 ${t.p50Ms}ms / p95 ${t.p95Ms}ms`,
   );
+  if (t.failedLegs) {
+    lines.push(`failed legs, each counted under its own source and in no request count: ${t.failedLegs}${legNotes.length ? ` (${legNotes.join('; ')})` : ''}`);
+  }
+  if (t.unsplit) {
+    lines.push(`tokens reported only as a total, in neither in nor out: ${t.unsplit} (${(report.groups || []).filter((g) => g.unsplit).map((g) => `${g.group} ${g.unsplit}`).join(', ')})`);
+  }
   if (t.cachePlanRequests) {
     lines.push(`cache dry-run (ESTIMATE, not spent or saved): ${t.cachePlanRequests} request(s) would have cached ~${t.cachePlanTokens} tokens; estimated saving at list price if each request were reused once, write premium not subtracted ${fmtUsd(t.cachePlanSavingsUsd)}`);
   }

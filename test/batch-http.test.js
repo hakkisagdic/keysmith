@@ -91,6 +91,7 @@ async function fixture(t, { enabled = true, auth = true, budget = 1 } = {}) {
   const scoped = (key, usdPerMonth = budget) => ({ key, permissions: ['batch'], usdPerMonth });
   const cfg = {
     ...(enabled ? { batch: { enabled: true } } : {}),
+    limits: { fastRefusalSeconds: 0 },
     auth: {
       enabled: auth, allowQueryApiKey: true,
       keys: [
@@ -214,7 +215,9 @@ test('a pending batch prevents a live over-budget request and settlement still c
   const { request, calls } = await fixture(t);
   const job = JSON.parse(await expectStatus(await request(BATCH, { body: batch(1200) }), 200));
   const live = () => request(LIVE, { body: { ...message(500), model: `test-upstream/${MODEL}` } });
-  await expectStatus(await live(), 429);
+  const refused = await live();
+  await expectStatus(refused, 402);
+  assert.equal(refused.headers.get('retry-after'), null);
   assert.equal(calls.filter((call) => call.endpoint === LIVE).length, 0);
 
   await expectStatus(await request(`${BATCH}/${job.id}/results`), 200);

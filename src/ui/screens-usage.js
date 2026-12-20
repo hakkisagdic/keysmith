@@ -1,7 +1,8 @@
 // Usage, spend-cap and request-log screens (/ui/api/usage, /ui/api/log, /ui/api/log.csv) plus the
 // spend-cap write path (/ui/api/spend, /ui/api/spend/clear). Numbers and metadata only: usage rows
 // never carry prompt or completion bodies, and logRow() projects an explicit 10-column allow-list.
-import { TAIL_RING_MAX, RECENT_STATUSES, entryFilter, fmtUsd, parseFilterNumber } from '../usage.js';
+import { TAIL_RING_MAX, RECENT_STATUSES, entryFilter, fmtUsd, legFields, parseFilterNumber } from '../usage.js';
+import { rowCounts } from '../leg-usage.js';
 import { effectiveCostBasis } from './screens-read.js';
 import { applySpendChange, clearSpend, recordSpendChange, setSpend, SpendAdminError } from '../spend-admin.js';
 
@@ -85,11 +86,21 @@ export function timestampText(ts) {
   return ts.replace('T', ' ').replace(/\.\d+Z$/, 'Z');
 }
 
+/** The request's own counts as the log shows them: null for one the row does not have. */
+function shownCounts(row) {
+  if (!row?.usage || typeof row.usage !== 'object') return null;
+  // Before `own`, a reason beside failed legs was about the answer alone, not about these counts.
+  const usageReason = row.own || !row.failedLegs?.length ? row.usageReason : null;
+  const { input, output, cacheRead, unsplit, reason } = rowCounts({ usage: row.usage, usageReason });
+  const known = (n) => (n === 0 && (reason || (unsplit > 0 && input + output === 0)) ? null : n);
+  return { input: known(input), output: known(output), cacheRead, unsplit };
+}
+
 export function tokenText(row) {
-  if (!row?.usage || typeof row.usage !== 'object') return '—';
-  const input = row.usage.input == null ? '?' : row.usage.input;
-  const output = row.usage.output == null ? '?' : row.usage.output;
-  return `${input} / ${output}`;
+  const c = shownCounts(row);
+  if (!c) return '—';
+  const split = c.unsplit && c.input == null && c.output == null ? '' : `${c.input ?? '?'} / ${c.output ?? '?'}`;
+  return [split, c.unsplit ? `${c.unsplit} toplam` : ''].filter(Boolean).join(' + ');
 }
 
 /** A row's cost: subscriptions say "abonelik", unpriced rows say "fiyatsız", never "$0.00". */
@@ -97,15 +108,23 @@ export function costText(cost) {
   if (!cost || typeof cost !== 'object') return 'bilinmiyor';
   if (cost.basis === 'subscription') return 'abonelik';
   if (cost.basis === 'unpriced' || cost.usd == null || !Number.isFinite(Number(cost.usd))) return 'fiyatsız';
-  return fmtUsd(cost.usd);
+  return cost.partial ? `en az ${fmtUsd(cost.usd)}` : fmtUsd(cost.usd);
 }
 
 export function cacheText(row) {
   if (row?.cache === 'hit') return 'isabet';
-  const input = Number(row?.usage?.input) || 0;
-  const read = Number(row?.usage?.cacheRead) || 0;
-  if (input > 0 && read > 0) return `${((read / input) * 100).toFixed(1)}%`;
+  const c = shownCounts(row);
+  if (c?.input > 0 && c.cacheRead > 0) return `${((c.cacheRead / c.input) * 100).toFixed(1)}%`;
   return '—';
+}
+
+/** Whether a group's dollars leave something out: a request, or a failed leg, without a price. */
+const unpricedIn = (g) => g?.unpricedRequests > 0 || g?.unpricedLegs > 0;
+
+/** The metered sum of a group: "en az" when a cost in it is only a lower bound, `*` when something in it has no price. */
+function sumText(g) {
+  if (unpricedIn(g) && Number(g.meteredUsd) === 0 && !g.lowerBoundCosts) return 'fiyatsız';
+  return `${g.lowerBoundCosts ? 'en az ' : ''}${fmtUsd(g.meteredUsd)}${unpricedIn(g) ? '*' : ''}`;
 }
 
 export function isSubscriptionGroup(group, { cfg = null, gateway = null } = {}) {
@@ -116,20 +135,19 @@ export function isSubscriptionGroup(group, { cfg = null, gateway = null } = {}) 
     const kind = inst?.kind || raw?.kind || (raw?.baseUrl ? 'http' : 'cli');
     return effectiveCostBasis(raw, inst, kind) === 'subscription';
   }
-  return (Number(group?.meteredUsd) || 0) === 0 && Number(group?.listUsd) > 0 && !group?.unpricedRequests;
+  return (Number(group?.meteredUsd) || 0) === 0 && Number(group?.listUsd) > 0 && !unpricedIn(group) && !group?.lowerBoundCosts;
 }
 
 export function bucketCostText(group, opts = {}) {
   if (isSubscriptionGroup(group, opts)) return 'abonelik';
   if (group?.meteredUsd == null) return 'bilinmiyor';
-  if (group.unpricedRequests > 0 && Number(group.meteredUsd) === 0) return 'fiyatsız';
-  if (group.unpricedRequests > 0) return `${fmtUsd(group.meteredUsd)}*`;
-  return fmtUsd(group.meteredUsd);
+  return sumText(group);
 }
 
 /** Allow-listed projection of one usage log row for JSON/UI display (no prompt or body fields). */
 export function logRow(row, cfg = null) {
   const cost = row?.cost && typeof row.cost === 'object' ? row.cost : null;
+  const counts = shownCounts(row);
   return {
     ts: typeof row?.ts === 'string' ? row.ts : null,
     tsText: timestampText(row?.ts),
@@ -139,8 +157,9 @@ export function logRow(row, cfg = null) {
     alias: aliasOf(row, cfg),
     status: typeof row?.status === 'string' ? row.status : null,
     ms: typeof row?.ms === 'number' && Number.isFinite(row.ms) ? row.ms : null,
-    tokensIn: row?.usage?.input ?? null,
-    tokensOut: row?.usage?.output ?? null,
+    tokensIn: counts?.input ?? null,
+    tokensOut: counts?.output ?? null,
+    ...(counts?.unsplit ? { tokensUnsplit: counts.unsplit } : {}),
     tokensText: tokenText(row),
     costUsd: cost && typeof cost.usd === 'number' && Number.isFinite(cost.usd) ? cost.usd : null,
     costBasis: typeof cost?.basis === 'string' ? cost.basis : null,
@@ -206,6 +225,7 @@ export function usageJson({ usage, cfg = {}, keys = [], gateway = null, now = ()
       requests: g.requests || 0,
       failures: g.failures || 0,
       refused: g.refused || 0,
+      ...legFields(g),
       input: g.input ?? null,
       output: g.output ?? null,
       cacheRead: g.cacheRead ?? null,
@@ -226,9 +246,7 @@ export function usageJson({ usage, cfg = {}, keys = [], gateway = null, now = ()
   let totalMeteredText;
   if (allSub) totalMeteredText = 'abonelik';
   else if (rt.meteredUsd == null) totalMeteredText = 'bilinmiyor';
-  else if (rt.unpricedRequests > 0 && Number(rt.meteredUsd) === 0) totalMeteredText = 'fiyatsız';
-  else if (rt.unpricedRequests > 0) totalMeteredText = `${fmtUsd(rt.meteredUsd)}*`;
-  else totalMeteredText = fmtUsd(rt.meteredUsd);
+  else totalMeteredText = sumText(rt);
 
   let spendRaw = [];
   try {
@@ -249,6 +267,7 @@ export function usageJson({ usage, cfg = {}, keys = [], gateway = null, now = ()
       requests: rt.requests || 0,
       failures: rt.failures || 0,
       refused: rt.refused || 0,
+      ...legFields(rt),
       input: rt.input ?? null,
       output: rt.output ?? null,
       cacheRead: rt.cacheRead ?? null,
@@ -339,7 +358,8 @@ export function usageCsv(entries = [], cfg = null) {
   for (const row of entries) {
     const isProjected = row && Object.hasOwn(row, 'tsText') && Object.hasOwn(row, 'tokensText');
     const r = isProjected ? row : logRow(row, cfg);
-    const tok = r.tokensIn != null || r.tokensOut != null ? `${r.tokensIn ?? ''}/${r.tokensOut ?? ''}` : '';
+    const split = r.tokensIn != null || r.tokensOut != null ? `${r.tokensIn ?? ''}/${r.tokensOut ?? ''}` : '';
+    const tok = [split, r.tokensUnsplit ? `${r.tokensUnsplit} toplam` : ''].filter(Boolean).join(' + ');
     lines.push([
       csvCell(r.tsText === '—' ? '' : r.tsText),
       csvCell(r.key || ''),

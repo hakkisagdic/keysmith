@@ -14,7 +14,7 @@ import {
 } from './protocols.js';
 import { AnthropicStream, KEEPALIVE_MS, OpenaiChatStream, ResponsesStream, anthropicMessage, faceCall, openaiCompletion, responsesBody } from './tools/faces.js';
 import { MAX_TOOLS_HARD, anthropicToolMessages, anthropicToolSpec, openaiLegacy, openaiToolCount, openaiToolMessages, openaiToolSpec, responsesStateRefusal, responsesToolCount, responsesToolMessages, responsesToolSpec } from './tools/model.js';
-import { addUsage } from './tools/emulate.js';
+import { kindOf, mergeReports, settleRow, tokensOf, unknownUsage, usageOf, usageOfEvent, zeroUsage } from './leg-usage.js';
 import { loginPage, statusPage } from './status-page.js';
 import { createUiHandler } from './ui/shell.js';
 import { redactSecrets, registerSecrets } from './redact.js';
@@ -43,6 +43,7 @@ import { extractResponseFormatSpec, resolveStructuredConfig } from './structured
 import { noteRateLimits, readRateLimits } from './ratelimits.js';
 import { quotaReport } from './quota-view.js';
 import { attachWsRelay } from './ws-relay.js';
+import { refusalText } from './retry-text.js';
 
 export function isLoopbackHost(host) {
   if (!host) return true;
@@ -58,9 +59,8 @@ export function hasTunnelConfigured(cfg) {
 
 const MAX_BODY = 32 * 1024 * 1024;
 const STREAM_HOLD_MS = 10_000;
-// A daily-cap refusal waits until local midnight (hours away): past this many seconds no
-// retry-after is sent, so a retrying client fails the call now instead of sleeping on it.
-// `limits.fastRefusalSeconds` overrides it; the per-minute limit's 1..60 s always stays.
+// Past this many seconds a quota refusal ends the call rather than backing off.
+// `limits.fastRefusalSeconds` overrides it; per-minute limits always keep their retry-after.
 const FAST_REFUSAL_SECONDS = 300;
 // The answer to a refusal whose wait is longer than that. Not 429 or 408/409/5xx (the ai-sdk's
 // APICallError.isRetryable, the Anthropic and OpenAI SDKs retry those), and not 401/403 (the
@@ -73,33 +73,67 @@ const LONG_REFUSAL_TYPE = 'quota_exceeded_error';
 /** `00:00 local` for a reset within a day of `t`, else `2027-01-01 03:00 local`. */
 function localResetText(resetMs, t) {
   const d = new Date(resetMs);
+  if (!Number.isFinite(d.getTime())) return 'the next window';
   const p = (n) => String(n).padStart(2, '0');
   const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
   return resetMs - t <= 24 * 3600_000 ? `${hm} local` : `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${hm} local`;
 }
 
-/**
- * The error the client is answered with. A key's daily cap (`dailyCap`) or a source's local limit
- * (`localLimit`, catalogue.js) that would make the client wait longer than `fastRefusalSeconds`
- * becomes a 402 with no retry-after, so opencode and the SDKs fail the call now instead of
- * sleeping until the reset. Its text keeps "daily cap" or "local limit reached" (the landing kit's
- * quota pattern) and says when the limit opens. A shorter wait, and every other error, is
- * returned as it is. The adapter's own error stays a 429 for alias failover; this runs only on
- * the answer.
- */
-export function finalRefusal(e, { fastRefusalSeconds = FAST_REFUSAL_SECONDS, now = Date.now() } = {}) {
-  if (!(e instanceof LlmError) || e.status !== 429 || !(e.dailyCap || e.localLimit)) return e;
+function usdLimitHeader(amount, unit = 'USD/month') {
+  return `${fmtUsd(amount).slice(1)} ${unit}`;
+}
+
+function spendRefusalMessage(spend) {
+  const who = `${spend.kind} "${refusalText(spend.target, 'this source')}"`;
+  if (!spend.window) return `spend cap reached for ${who} (resets ${refusalText(spend.resetAt, 'next month')})`;
+  switch (spend.windowStatus) {
+    case 'not open':
+      return `spend cap window for ${who} opens on ${refusalText(spend.window.since, 'its start date')}`;
+    case 'closed':
+      return `spend cap window for ${who} is closed`;
+    default:
+      return `spend cap reached for ${who}; only a config change lifts it`;
+  }
+}
+
+/** A provider's refusal of the account (402): the source's name is left out when a client would retry on it. */
+function closedAccountRefusal(e) {
+  if (!e.provider || refusalText(e.provider, null)) return e;
+  const message = e.message.startsWith(e.provider) ? `this source${e.message.slice(e.provider.length)}` : e.message;
+  return Object.assign(new LlmError(message), e, { provider: null });
+}
+
+// Keep the original 429 for alias failover; change only the answer sent to the client.
+export function finalRefusal(e, { fastRefusalSeconds = FAST_REFUSAL_SECONDS, now = Date.now(), scope = null, includeDailyWait = true } = {}) {
+  if (!(e instanceof LlmError)) return e;
+  if (e.status === LONG_REFUSAL_STATUS && (e.accountClosed || e.accountRefusal)) return closedAccountRefusal(e);
+  if (e.status !== 429) return e;
+  const spend = e.spendCap;
+  if (!(e.dailyCap || e.localLimit || e.budgetResetAt || spend) || e.localLimit?.perMinute || spend?.error) return e;
+  const permanent = spend?.window && spend.windowStatus !== 'not open';
   const wait = Number(e.retryAfter);
-  if (!Number.isFinite(wait) || wait <= fastRefusalSeconds) return e;
-  // No seconds count in the text: opencode retries any error whose text matches /429|500|502|503|504|524/
-  // (session/retry.ts), and a wait such as 15002 s would. There is no retry-after to quote either.
-  const message = e.localLimit
-    ? `${e.localLimit.adapterId}: local limit reached (${e.localLimit.why}); resets at ${localResetText(now + wait * 1000, now)}`
-    : e.message.replace(/ \(retry-after: \d+ s\)$/, '');
-  const out = new LlmError(message, { status: LONG_REFUSAL_STATUS, type: LONG_REFUSAL_TYPE, provider: e.provider ?? null });
+  if (!permanent && (!Number.isFinite(wait) || wait <= fastRefusalSeconds)) return e;
+  let message;
+  if (e.localLimit) {
+    const source = refusalText(e.localLimit.adapterId, 'this source');
+    const why = refusalText(e.localLimit.why, 'its daily limit');
+    const reset = refusalText(localResetText(now + wait * 1000, now), 'the next window');
+    message = `${source}: local limit reached (${why}); resets at ${reset}`;
+  } else if (spend) {
+    message = spendRefusalMessage(spend);
+  } else if (e.budgetResetAt) {
+    message = `this key's monthly budget is spent (resets ${refusalText(e.budgetResetAt, 'next month')})`;
+  } else {
+    let daily = e.message.replace(/ \(retry-after: \d+ s\)$/, '');
+    if (!includeDailyWait) daily = daily.replace(/, in \d+ (?:h(?: \d+ min)?|min)$/, '');
+    message = refusalText(daily, "this key's daily cap is used up for today; it resets at local midnight");
+  }
+  const provider = refusalText(e.provider, null);
+  const out = new LlmError(message, { status: LONG_REFUSAL_STATUS, type: LONG_REFUSAL_TYPE, provider });
   for (const [k, v] of Object.entries(e)) {
     if (!['name', 'status', 'type', 'provider', 'retriable', 'retryAfter', 'code'].includes(k)) out[k] = v;
   }
+  if (spend && !scope) out.limitHeader = usdLimitHeader(spend.cap, spend.window ? 'USD/window' : 'USD/month');
   return out;
 }
 const UHP_DEFAULT_VERSION = '2026-10-19';
@@ -369,9 +403,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
   const holdMs = Number.isFinite(cfg.limits?.streamHoldMs) && cfg.limits.streamHoldMs >= 0 ? cfg.limits.streamHoldMs : STREAM_HOLD_MS;
   // How long an open stream may go without a byte before it gets a keepalive (faces.js); 0: never.
   const keepaliveMs = Number.isFinite(cfg.limits?.streamKeepaliveMs) && cfg.limits.streamKeepaliveMs >= 0 ? cfg.limits.streamKeepaliveMs : KEEPALIVE_MS;
-  // Over this wait a daily-cap refusal carries no retry-after: waiting seconds is fine, waiting
-  // hours is not (a coder sits idle). `limits.fastRefusalSeconds` overrides it.
   const fastRefusalSeconds = Number.isFinite(cfg?.limits?.fastRefusalSeconds) && cfg.limits.fastRefusalSeconds >= 0 ? cfg.limits.fastRefusalSeconds : FAST_REFUSAL_SECONDS;
+  const finalizeRefusal = (err, scope, includeDailyWait) => finalRefusal(err, { fastRefusalSeconds, now: now(), scope, includeDailyWait });
   const guardCfg = guardConfig(cfg);
   for (const e of guardCfg.errors) log(`guard.${e.key}: ${e.message}`);
   // One object for the four handlers: secrets, then pii, then injection (guardRequestBody).
@@ -433,6 +466,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
     identify,
     isDirectLoopback,
     meter,
+    finalizeRefusal,
     makeStamped,
     record,
   });
@@ -842,9 +876,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
       if (route === '/v1/keysmith/decision/models' && req.method === 'GET') return await handleDecisionModels(req, res, gateway, { scope, keyPolicy: who.requireDataPolicy, url });
       return json(res, 404, errorBody(`no route for ${req.method}`, faceName === 'messages' ? 'not_found_error' : 'invalid_request_error', 404, null, faceName));
     } catch (thrown) {
-      // A wait of hours (a daily cap, a source's local day or month limit) is answered so the
-      // client fails the call now instead of sleeping on it; a short wait stays a 429.
-      const e = finalRefusal(thrown, { fastRefusalSeconds, now: now() });
+      const e = finalizeRefusal(thrown, scope);
       const status = e instanceof LlmError ? e.status : 500;
       if (status >= 500) log(`${route} crashed: ${e.stack || e.message}`);
       // The client gets the error the way a log line does: an upstream message can quote
@@ -867,8 +899,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
           res.end();
         }
       } else {
-        // The daily cap's number goes in a header, never in the body: opencode retries a body
-        // that carries 429/500/502/503/504/524, and a 5000 requests/day cap would match.
+        // Keep amounts out of long refusal bodies: the digits can match client retry patterns.
         if (e?.limitHeader) res.setHeader('x-keysmith-limit', String(e.limitHeader));
         // A provider's "retry after N s" is for the client's backoff: pass it on.
         if (e?.retryAfter && !e.noRetryAfter) res.setHeader('retry-after', String(e.retryAfter));
@@ -883,14 +914,13 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
           status: e?.scopeDenied || policyDenied ? 'denied' : 'error',
           ms: Date.now() - meta.t0,
           stream: meta.stream,
-          error: message,
+          // The log keeps the name of a source whose account was refused; only the client's answer hides it.
+          error: thrown?.accountClosed || thrown?.accountRefusal ? redactSecrets(thrown.message) : message,
           client: req.headers['user-agent'],
           ...(pendingErrBody !== null ? { bytesOut: (res._bytesOut || 0) + Buffer.byteLength(pendingErrBody, 'utf8') } : {}),
           ...(meta.via ? { via: meta.via } : {}),
-          ...(e?.leg || meta?.leg ? { _leg: e?.leg || meta.leg } : {}),
-          ...(e?.upstreamId || meta?.upstreamId ? { upstreamId: e?.upstreamId || meta.upstreamId } : {}),
           ...errorMarks(e, meta),
-          ...(policyDenied ? { usage: { input: 0, output: 0 } } : {}),
+          ...(policyDenied ? { usage: zeroUsage() } : {}),
         });
       } else if (meteredRequest && !meta && who?.fp && !e?._keyBudgetRefused) {
         usage?.noteUnloggedFailure?.(who.fp, now(), {
@@ -975,9 +1005,9 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
   function overKeyBudgetMessage(capped) {
     if (capped.pendingUnavailable) return "this key's monthly budget cannot be checked because batch accounting is unavailable";
     if (capped.error) {
-      return `this key's monthly budget of ${fmtUsd(capped.cap)} cannot be checked because the usage log is unreadable (${capped.error}) (resets ${capped.resetAt})`;
+      return `this key's monthly budget cannot be checked because the usage log is unreadable (${capped.error}) (resets ${capped.resetAt})`;
     }
-    return `this key's monthly budget of ${fmtUsd(capped.cap)} is spent (resets ${capped.resetAt})`;
+    return `this key's monthly budget is spent (resets ${capped.resetAt})`;
   }
 
   function refuseKeyBudget(who, capped, route, stamped, req, res = null, { undoMeter = false } = {}) {
@@ -992,6 +1022,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
     const e = new LlmError(message, { status: 429, type: 'rate_limit_error' });
     e.retryAfter = capped.retryAfter;
     e._keyBudgetRefused = true;
+    if (!capped.error && !capped.pendingUnavailable) e.budgetResetAt = capped.resetAt;
+    e.limitHeader = usdLimitHeader(capped.cap);
     throw e;
   }
 
@@ -1683,8 +1715,9 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
       }
     }
     reserveBudget?.({ requested, chain, estArgs: { messages, maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens }, tools });
-    const { text, reasoning, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, leg, upstreamId, structured, failedLegs, virtual: vRoute, finishReason } = await gateway.collect({ model: requested, messages, session: publicId, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens, temperature: body.temperature, includeReasoning: !!body.include_reasoning, scope, dataPolicies, tools, effort, harnessId: upstreamHarness, trace, holdSpend, ...(structuredSpec ? { structured: structuredSpec } : {}), onVirtual, onSkip: meta.onSkip });
+    const { text, reasoning, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, structured, virtual: vRoute, finishReason, ...asked } = await gateway.collect({ model: requested, messages, session: publicId, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens, temperature: body.temperature, includeReasoning: !!body.include_reasoning, scope, dataPolicies, tools, effort, harnessId: upstreamHarness, trace, holdSpend, ...(structuredSpec ? { structured: structuredSpec } : {}), onVirtual, onSkip: meta.onSkip });
     if (vRoute) onVirtual(vRoute);
+    keepLegs(meta, asked);
     if (relayed) {
       // An HTTP leg's answer went out verbatim, with its own usage row.
       meta.done = true;
@@ -1694,7 +1727,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
     // An answer without calls that the provider cut says so to the client and in the row.
     const cut = calls.length ? null : cutReason(finishReason);
     // Written before the row: an answer the face cannot write is the error row, not an `ok` one.
-    const payload = openaiCompletion({ id, model: requested, created, text, usage: faceUsage(u, usageReason), reasoning: body.include_reasoning ? reasoning || null : null, toolCalls: calls, legacy, finishReason });
+    const payload = openaiCompletion({ id, model: requested, created, text, usage: faceUsage(asked.usage), reasoning: body.include_reasoning ? reasoning || null : null, toolCalls: calls, legacy, finishReason });
     // The header carries the session for clients that read headers; the body carries it
     // for the ones that do not (curl, `keysmith chat`), and OpenAI SDKs ignore extras.
     if (sid) payload.keysmith = { session: sid, resumed: !!publicId };
@@ -1706,17 +1739,14 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
     const cacheHeader = cacheKey && cacheGeneration === responseCache.generation && calls.length === 0 && !cutAt && !cut && responseCache.set(cacheKey, payload, semanticMeta) ? 'miss' : null;
     meta.done = true;
     json(res, 200, payload, sid, cacheHeader ? { 'x-keysmith-cache': cacheHeader } : null);
-    const rowFailed = mergeFailedLegs(out.failed, failedLegs);
     const soState = structured ? (structured.healed ? 'healed' : 'valid') : null;
     record(usage, {
       model: requested,
       status: 'ok',
       ms: Date.now() - t0,
-      ...usageMarks(rowFailed, u, usageReason),
+      ...legsEntry(meta),
       stream: false,
       client: req.headers['user-agent'],
-      ...(leg ? { _leg: leg } : {}),
-      ...(upstreamId ? { upstreamId } : {}),
       ...marks({ retries, cutAt, toolMode, toolCalls: calls.length, fallback, bridge, structuredOutput: soState, healed: !!structured?.healed, finishReason: cut }),
       ...effortMarks(ran),
     });
@@ -1739,8 +1769,6 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
   meta.face = face;
   out.face = face;
   face.open();
-  let u = null;
-  let uReason = null;
   let ran = null;
   let sid = null;
   let errMessage = null;
@@ -1749,23 +1777,14 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
   let toolMode = null;
   let fallback = null;
   let bridge = null;
-  let leg = null;
-  let upstreamId = null;
-  let failedLegs = null;
   let finishReason = null;
   for await (const evt of events) {
     if (evt.type === 'relayed') {
       // An HTTP leg took the open stream over (relayLeg) and finished it, row and all.
       meta.done = true;
       return;
-    } else if (evt.type === 'leg') {
-      leg = evt.leg;
-      meta.leg = leg;
-    } else if (evt.type === 'upstream' && evt.upstreamId) {
-      upstreamId = evt.upstreamId;
-      meta.upstreamId = upstreamId;
-    } else if (evt.type === 'failed_legs') {
-      failedLegs = evt.failedLegs;
+    } else if (noteLeg(meta, evt)) {
+      continue;
     } else if (evt.type === 'retry') {
       retries++;
     } else if (evt.type === 'cut') {
@@ -1778,11 +1797,6 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
       face.toolCall(faceCall(evt, 'openai'));
     } else if (evt.type === 'tool_mode') {
       [toolMode, fallback, bridge] = [evt.mode || null, evt.fallback || null, evt.bridge || null];
-    } else if (evt.type === 'usage') {
-      u = mergeUsage(u, evt.usage);
-      meta.partialUsage = u;
-    } else if (evt.type === 'usage_unknown') {
-      uReason ||= evt.reason;
     } else if (evt.type === 'effort') {
       ran = evt;
     } else if (evt.type === 'session') {
@@ -1798,18 +1812,16 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
   // closing chunk as an extra field — unknown keys are ignored by every client,
   // and `x-keysmith-session` is still set on non-streaming responses. An error the
   // engine reported after the answer began replaces that chunk with the error frame.
-  face.finish({ usage: faceUsage(u, uReason), keysmith: sid ? { session: sid, resumed: !!publicId } : null, error: errMessage, finishReason });
+  face.finish({ usage: faceUsage(meta.usage), keysmith: sid ? { session: sid, resumed: !!publicId } : null, error: errMessage, finishReason });
   meta.done = true;
   record(usage, {
     model: requested,
     status: errMessage ? 'error' : 'ok',
     ms: Date.now() - t0,
-    ...usageMarks(mergeFailedLegs(out.failed, failedLegs), u, uReason),
+    ...legsEntry(meta),
     stream: true,
     error: errMessage,
     client: req.headers['user-agent'],
-    ...(leg ? { _leg: leg } : {}),
-    ...(upstreamId ? { upstreamId } : {}),
     ...marks({ retries, cutAt, toolMode, toolCalls: face.calls, fallback, bridge, structuredOutput: structuredSpec ? 'unchecked' : null, finishReason: errMessage || face.calls ? null : cutReason(finishReason) }),
     ...effortMarks(ran),
   });
@@ -1864,8 +1876,9 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
   // The Messages API defaults to a single JSON reply; SSE only when asked.
   reserveBudget?.({ requested, chain, estArgs: { messages, maxTokens: body.max_tokens }, tools });
   if (!stream) {
-    const { text, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, leg, upstreamId, failedLegs, virtual: vRoute, finishReason } = await gateway.collect({ model: requested, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, scope, dataPolicies, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
+    const { text, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, virtual: vRoute, finishReason, ...asked } = await gateway.collect({ model: requested, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, scope, dataPolicies, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
     if (vRoute) onVirtual(vRoute);
+    keepLegs(meta, asked);
     if (relayed) {
       // An anthropic-wire leg's answer went out verbatim, with its own usage row.
       meta.done = true;
@@ -1875,17 +1888,15 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
     if (toolMode) res.setHeader('x-keysmith-mode', toolMode);
     meta.done = true;
     // Session goes out as a header only: Anthropic clients schema-check the body.
-    json(res, 200, anthropicMessage({ id, model: requested, text, usage: faceUsage(u, usageReason), toolCalls: calls, finishReason }), sid);
+    json(res, 200, anthropicMessage({ id, model: requested, text, usage: faceUsage(asked.usage), toolCalls: calls, finishReason }), sid);
     record(usage, {
       model: requested,
       status: 'ok',
       ms: Date.now() - t0,
-      ...usageMarks(mergeFailedLegs(out.failed, failedLegs), u, usageReason),
+      ...legsEntry(meta),
       stream: false,
       client: req.headers['user-agent'] || 'anthropic',
       via: '/v1/messages',
-      ...(leg ? { _leg: leg } : {}),
-      ...(upstreamId ? { upstreamId } : {}),
       ...marks({ retries, cutAt, toolMode, toolCalls: calls.length, fallback, bridge, finishReason: calls.length ? null : cutReason(finishReason) }),
       ...effortMarks(ran),
     });
@@ -1906,8 +1917,6 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
   face.open();
   // Headers are on the wire by now, so a streamed response cannot advertise the session
   // id — use stream=false (or /v1/chat/completions) when you need to continue a CLI thread.
-  let u = null;
-  let uReason = null;
   let ran = null;
   let errMessage = null;
   let retries = 0;
@@ -1915,9 +1924,6 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
   let toolMode = null;
   let fallback = null;
   let bridge = null;
-  let leg = null;
-  let upstreamId = null;
-  let failedLegs = null;
   let finishReason = null;
   for await (const evt of events) {
     if (evt.type === 'relayed') {
@@ -1925,42 +1931,30 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
       meta.done = true;
       return;
     }
-    if (evt.type === 'leg') {
-      leg = evt.leg;
-      meta.leg = leg;
-    } else if (evt.type === 'upstream' && evt.upstreamId) {
-      upstreamId = evt.upstreamId;
-      meta.upstreamId = upstreamId;
-    } else if (evt.type === 'failed_legs') failedLegs = evt.failedLegs;
-    else if (evt.type === 'retry') retries++;
+    if (noteLeg(meta, evt)) continue;
+    if (evt.type === 'retry') retries++;
     else if (evt.type === 'cut') cutAt = evt.tool;
-    else if (evt.type === 'usage_unknown') uReason ||= evt.reason;
     else if (evt.type === 'effort') ran = evt;
     else if (evt.type === 'delta') face.text(evt.text);
     else if (evt.type === 'tool_call') face.toolCall(faceCall(evt, 'anthropic'));
     else if (evt.type === 'tool_mode') [toolMode, fallback, bridge] = [evt.mode || null, evt.fallback || null, evt.bridge || null];
-    else if (evt.type === 'usage') {
-      u = mergeUsage(u, evt.usage);
-      meta.partialUsage = u;
-    } else if (evt.type === 'error') errMessage = redactSecrets(evt.message); // written to the client below
+    else if (evt.type === 'error') errMessage = redactSecrets(evt.message); // written to the client below
     else if (evt.type === 'done') {
       finishReason = evt.finishReason || null;
       break;
     }
   }
-  face.finish({ usage: faceUsage(u, uReason), error: errMessage, finishReason });
+  face.finish({ usage: faceUsage(meta.usage), error: errMessage, finishReason });
   meta.done = true;
   record(usage, {
     model: requested,
     status: errMessage ? 'error' : 'ok',
     ms: Date.now() - t0,
-    ...usageMarks(mergeFailedLegs(out.failed, failedLegs), u, uReason),
+    ...legsEntry(meta),
     stream: true,
     error: errMessage,
     client: req.headers['user-agent'] || 'anthropic',
     via: '/v1/messages',
-    ...(leg ? { _leg: leg } : {}),
-    ...(upstreamId ? { upstreamId } : {}),
     ...marks({ retries, cutAt, toolMode, toolCalls: face.calls, fallback, bridge, finishReason: errMessage || face.calls ? null : cutReason(finishReason) }),
     ...effortMarks(ran),
   });
@@ -2163,11 +2157,12 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
     if (v?.skipped?.length) meta.skipped = v.skipped;
   };
   if (!stream) {
-    const { text, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, leg, upstreamId, structured, failedLegs, virtual: vRoute, finishReason } = await gateway.collect({ model: requestedModel, messages, session, caller, signal: abortSignal(req, res), maxTokens: effectiveBody.max_tokens, maxOutputTokens: effectiveBody.max_output_tokens, scope, dataPolicies, effort, harnessId: upstreamHarness, trace, holdSpend, ...(structuredSpec ? { structured: structuredSpec } : {}), onVirtual, onSkip: meta.onSkip });
+    const { text, effort: ran, session: sid, retries, cutAt, toolCalls, structured, virtual: vRoute, finishReason, ...asked } = await gateway.collect({ model: requestedModel, messages, session, caller, signal: abortSignal(req, res), maxTokens: effectiveBody.max_tokens, maxOutputTokens: effectiveBody.max_output_tokens, scope, dataPolicies, effort, harnessId: upstreamHarness, trace, holdSpend, ...(structuredSpec ? { structured: structuredSpec } : {}), onVirtual, onSkip: meta.onSkip });
     if (vRoute) onVirtual(vRoute);
+    keepLegs(meta, asked);
     if (toolCalls.length) throw noResponsesToolCalls();
     meta.done = true;
-    const payload = responsesResult({ id, model: requestedModel, text, usage: faceUsage(u, usageReason), created, finishReason });
+    const payload = responsesResult({ id, model: requestedModel, text, usage: faceUsage(asked.usage), created, finishReason });
     onStore(payload, sid);
     json(res, 200, payload, sid);
     const soState = structured ? (structured.healed ? 'healed' : 'valid') : null;
@@ -2175,12 +2170,10 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
       model: requestedModel,
       status: 'ok',
       ms: Date.now() - t0,
-      ...usageMarks(failedLegs, u, usageReason),
+      ...legsEntry(meta),
       stream: false,
       client: req.headers['user-agent'],
       via: '/v1/responses',
-      ...(leg ? { _leg: leg } : {}),
-      ...(upstreamId ? { upstreamId } : {}),
       ...marks({ retries, cutAt, structuredOutput: soState, healed: !!structured?.healed, finishReason: cutReason(finishReason) }),
       ...effortMarks(ran),
     });
@@ -2196,56 +2189,39 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
   face.open();
   let full = '';
   let finishReason = null;
-  let u = null;
-  let uReason = null;
   let ran = null;
   let sid = null;
   let errMessage = null;
   let retries = 0;
   let cutAt = null;
-  let leg = null;
-  let upstreamId = null;
-  let failedLegs = null;
   for await (const evt of events) {
-    if (evt.type === 'leg') {
-      leg = evt.leg;
-      meta.leg = leg;
-    } else if (evt.type === 'upstream' && evt.upstreamId) {
-      upstreamId = evt.upstreamId;
-      meta.upstreamId = upstreamId;
-    } else if (evt.type === 'failed_legs') failedLegs = evt.failedLegs;
-    else if (evt.type === 'retry') retries++;
+    if (noteLeg(meta, evt)) continue;
+    if (evt.type === 'retry') retries++;
     else if (evt.type === 'cut') cutAt = evt.tool;
-    else if (evt.type === 'usage_unknown') uReason ||= evt.reason;
     else if (evt.type === 'effort') ran = evt;
     else if (evt.type === 'session') sid = evt.id;
     else if (evt.type === 'delta') {
       full += evt.text;
       face.text(evt.text);
     } else if (evt.type === 'tool_call') throw noResponsesToolCalls();
-    else if (evt.type === 'usage') {
-      u = mergeUsage(u, evt.usage);
-      meta.partialUsage = u;
-    } else if (evt.type === 'error') errMessage = redactSecrets(evt.message); // written to the client below
+    else if (evt.type === 'error') errMessage = redactSecrets(evt.message); // written to the client below
     else if (evt.type === 'done') {
       finishReason = evt.finishReason || null;
       break;
     }
   }
-  if (!errMessage) onStore(responsesResult({ id, model: requestedModel, text: full, usage: faceUsage(u, uReason), created, finishReason }), sid);
-  face.finish({ usage: faceUsage(u, uReason), error: errMessage, finishReason });
+  if (!errMessage) onStore(responsesResult({ id, model: requestedModel, text: full, usage: faceUsage(meta.usage), created, finishReason }), sid);
+  face.finish({ usage: faceUsage(meta.usage), error: errMessage, finishReason });
   meta.done = true;
   record(usage, {
     model: requestedModel,
     status: errMessage ? 'error' : 'ok',
     ms: Date.now() - t0,
-    ...usageMarks(failedLegs, u, uReason),
+    ...legsEntry(meta),
     stream: true,
     error: errMessage,
     client: req.headers['user-agent'],
     via: '/v1/responses',
-    ...(leg ? { _leg: leg } : {}),
-    ...(upstreamId ? { upstreamId } : {}),
     ...marks({ retries, cutAt, structuredOutput: structuredSpec ? 'unchecked' : null, finishReason: errMessage ? null : cutReason(finishReason) }),
     ...effortMarks(ran),
   });
@@ -2269,10 +2245,11 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
     if (v?.skipped?.length) meta.skipped = v.skipped;
   };
   if (!stream) {
-    const { text, usage: u, usageReason, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, leg, upstreamId, failedLegs, virtual: vRoute, finishReason } = await gateway.collect({ model: body.model, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxOutputTokens: body.max_output_tokens, scope, dataPolicies, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
+    const { text, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, virtual: vRoute, finishReason, ...asked } = await gateway.collect({ model: body.model, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxOutputTokens: body.max_output_tokens, scope, dataPolicies, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
     if (vRoute) onVirtual(vRoute);
+    keepLegs(meta, asked);
     const calls = toolCalls.map((c) => faceCall(c, 'responses'));
-    const payload = responsesBody({ id, model: body.model, created, text, usage: faceUsage(u, usageReason), toolCalls: calls, request, finishReason });
+    const payload = responsesBody({ id, model: body.model, created, text, usage: faceUsage(asked.usage), toolCalls: calls, request, finishReason });
     if (toolMode) res.setHeader('x-keysmith-mode', toolMode);
     onStore?.(payload, sid);
     meta.done = true;
@@ -2281,12 +2258,10 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
       model: body.model,
       status: 'ok',
       ms: Date.now() - t0,
-      ...usageMarks(mergeFailedLegs(out.failed, failedLegs), u, usageReason),
+      ...legsEntry(meta),
       stream: false,
       client: req.headers['user-agent'],
       via: '/v1/responses',
-      ...(leg ? { _leg: leg } : {}),
-      ...(upstreamId ? { upstreamId } : {}),
       ...marks({ retries, cutAt, toolMode, toolCalls: calls.length, fallback, bridge, finishReason: calls.length ? null : cutReason(finishReason) }),
       ...effortMarks(ran),
     });
@@ -2297,8 +2272,6 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
   const face = new ResponsesStream(res, { id, model: body.model, created, request, keepaliveMs });
   meta.face = face;
   face.open();
-  let u = null;
-  let uReason = null;
   let ran = null;
   let sid = null;
   let errMessage = null;
@@ -2307,43 +2280,34 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
   let toolMode = null;
   let fallback = null;
   let bridge = null;
-  let leg = null;
-  let upstreamId = null;
-  let failedLegs = null;
   let finishReason = null;
   for await (const evt of events) {
-    if (evt.type === 'leg') leg = evt.leg;
-    else if (evt.type === 'upstream' && evt.upstreamId) upstreamId = evt.upstreamId;
-    else if (evt.type === 'failed_legs') failedLegs = evt.failedLegs;
-    else if (evt.type === 'retry') retries++;
+    if (noteLeg(meta, evt)) continue;
+    if (evt.type === 'retry') retries++;
     else if (evt.type === 'cut') cutAt = evt.tool;
-    else if (evt.type === 'usage_unknown') uReason ||= evt.reason;
     else if (evt.type === 'effort') ran = evt;
     else if (evt.type === 'session') sid = evt.id;
     else if (evt.type === 'delta') face.text(evt.text);
     else if (evt.type === 'tool_call') face.toolCall(faceCall(evt, 'responses'));
     else if (evt.type === 'tool_mode') [toolMode, fallback, bridge] = [evt.mode || null, evt.fallback || null, evt.bridge || null];
-    else if (evt.type === 'usage') u = mergeUsage(u, evt.usage);
     else if (evt.type === 'error') errMessage = redactSecrets(evt.message); // written to the client below
     else if (evt.type === 'done') {
       finishReason = evt.finishReason || null;
       break;
     }
   }
-  face.finish({ usage: faceUsage(u, uReason), error: errMessage, finishReason });
+  face.finish({ usage: faceUsage(meta.usage), error: errMessage, finishReason });
   if (!errMessage && onStore) onStore(face.final, sid);
   meta.done = true;
   record(usage, {
     model: body.model,
     status: errMessage ? 'error' : 'ok',
     ms: Date.now() - t0,
-    ...usageMarks(mergeFailedLegs(out.failed, failedLegs), u, uReason),
+    ...legsEntry(meta),
     stream: true,
     error: errMessage,
     client: req.headers['user-agent'],
     via: '/v1/responses',
-    ...(leg ? { _leg: leg } : {}),
-    ...(upstreamId ? { upstreamId } : {}),
     ...marks({ retries, cutAt, toolMode, toolCalls: face.calls, fallback, bridge, finishReason: errMessage || face.calls ? null : cutReason(finishReason) }),
     ...effortMarks(ran),
   });
@@ -2507,7 +2471,7 @@ async function* relayChunks(body, ended) {
  * here: its `close` event is past, and the upstream would be asked, and paid, for nobody.
  */
 function clientGone(res) {
-  if (res.destroyed) throw new Error('client disconnected');
+  if (res.destroyed) throw Object.assign(new Error('client disconnected'), { notAsked: true });
   const gone = new AbortController();
   res.once('close', () => {
     if (!res.writableEnded) gone.abort(new Error('client disconnected'));
@@ -2528,7 +2492,7 @@ function clientGone(res) {
  * day for some models).
  */
 async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t0, caller = '', requested }) {
-  if (res.headersSent && (!out.face || out.face.wroteData)) throw cannotRelay(adapter.id, 'with another leg\'s frames in it');
+  if (res.headersSent && (!out.face || out.face.wroteData)) throw Object.assign(cannotRelay(adapter.id, 'with another leg\'s frames in it'), { notAsked: true });
   // Running from here: a stream whose hold ends while the upstream is asked opens as passthrough,
   // and its answer carries on in it. After a refusal the next leg names its own engine, and a
   // plain completion none (gateway._toolRoute).
@@ -2596,6 +2560,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
     }
   };
   const uReason = body?.stream && !streamUsageAllowed ? `${adapter.id} has streamUsage false: streamed relay requests no usage from the upstream` : null;
+  const spent = () => extractRelayedUsage(rawText) ?? (uReason ? unknownUsage(uReason) : undefined);
   try {
     for await (const chunk of relayChunks(upstream.body, () => sse && relayEnded(rawText))) {
       if (!answered) answered = true;
@@ -2621,9 +2586,6 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
       try { flushSseEvents(true); } catch {}
     }
     endBrokenRelay(res, e, { sse });
-    const u = extractRelayedUsage(rawText);
-    const relayedReason = u?.unknown || uReason;
-    const effectiveU = u?.unknown ? null : u;
     const row = {
       model: requested,
       ms: Date.now() - t0,
@@ -2631,18 +2593,13 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
       via: 'passthrough',
       client: req.headers['user-agent'],
       toolMode: 'passthrough',
-      _leg: leg,
-      ...(upstreamId ? { upstreamId } : {}),
-      ...usageMarks(out.failed, effectiveU ?? (relayedReason ? null : undefined), relayedReason),
+      ...legsEntry({ leg, upstreamId, usage: spent(), failed: out.failed }),
       ...marks({ retries }),
     };
     record(usage, { ...row, status: 'error', ...(answered ? { answered: true } : {}), error: redactSecrets(e.message || String(e)) });
     return true;
   }
   res.end();
-  const u = extractRelayedUsage(rawText);
-  const relayedReason = u?.unknown || uReason;
-  const effectiveU = u?.unknown ? null : u;
   const row = {
     model: requested,
     ms: Date.now() - t0,
@@ -2650,9 +2607,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
     via: 'passthrough',
     client: req.headers['user-agent'],
     toolMode: 'passthrough',
-    _leg: leg,
-    ...(upstreamId ? { upstreamId } : {}),
-    ...usageMarks(out.failed, effectiveU ?? (relayedReason ? null : undefined), relayedReason),
+    ...legsEntry({ leg, upstreamId, usage: spent(), failed: out.failed }),
     ...marks({ retries }),
   };
   // A provider can answer 200 and then put its error inside the stream: the row says so.
@@ -2672,7 +2627,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
  * only while the face wrote SSE comments alone (AnthropicStream lazy), never after a frame of its own.
  */
 async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage, log, t0, requested }) {
-  if (res.headersSent && (!out.face || out.face.wroteData)) throw cannotRelay(adapter.id, 'with another leg\'s frames in it');
+  if (res.headersSent && (!out.face || out.face.wroteData)) throw Object.assign(cannotRelay(adapter.id, 'with another leg\'s frames in it'), { notAsked: true });
   out.mode = 'passthrough';
   // A client that goes away mid-answer stops the upstream's too: on an API key, an answer nobody
   // reads is still paid for to its last token.
@@ -2699,8 +2654,6 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
   let rawText = '';
   let answered = false;
   const row = (status, extra = {}) => {
-    const u = extractRelayedUsage(rawText);
-    const effectiveU = u?.unknown ? null : u;
     record(usage, {
       model: requested,
       status,
@@ -2709,9 +2662,7 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
       via: 'passthrough',
       client: req.headers['user-agent'] || 'anthropic',
       toolMode: 'passthrough',
-      _leg: leg,
-      ...(upstreamId ? { upstreamId } : {}),
-      ...usageMarks(out.failed, effectiveU, effectiveU ? null : (u?.unknown || null)),
+      ...legsEntry({ leg, upstreamId, usage: extractRelayedUsage(rawText), failed: out.failed }),
       ...marks({ retries }),
       ...extra,
     });
@@ -2831,7 +2782,7 @@ function extractRelayedUsage(rawText) {
               (raw.cache_read_input_tokens != null || raw.cache_creation_input_tokens != null ? cacheRead + cacheWrite : 0),
           );
     const w1h = raw.cache_creation?.ephemeral_1h_input_tokens;
-    u = mergeUsage(u, {
+    u = mergeReports(u, {
       input: rawInput,
       output: raw.completion_tokens ?? raw.output_tokens ?? raw.output ?? 0,
       cacheRead,
@@ -2842,7 +2793,7 @@ function extractRelayedUsage(rawText) {
   const trimmed = rawText.trim();
   if (trimmed.startsWith('{')) {
     try { pull(JSON.parse(trimmed)); } catch {}
-    return u || (unknownReason ? { unknown: unknownReason } : undefined);
+    return u || (unknownReason ? unknownUsage(unknownReason) : undefined);
   }
   for (const line of rawText.split('\n')) {
     if (!line.startsWith('data:')) continue;
@@ -2850,7 +2801,7 @@ function extractRelayedUsage(rawText) {
     if (!data || data === '[DONE]') continue;
     try { pull(JSON.parse(data)); } catch {}
   }
-  return u || (unknownReason ? { unknown: unknownReason } : undefined);
+  return u || (unknownReason ? unknownUsage(unknownReason) : undefined);
 }
 
 /** How much of a provider's error message a relay's usage row keeps. */
@@ -3079,84 +3030,61 @@ function extractW3cTrace(req, res) {
 
 /* ---------------------------------------------------------------------- plumbing */
 
-/**
- * A row's `usage` with what the tool legs that failed before the answer spent added to it
- * (gateway._toolRoute's `state.failed`), and those legs named (`failedLegs`). Added, not merged:
- * mergeUsage keeps the larger of two reports of one run, and these are other runs.
- */
-function mergeFailedLegs(a, b) {
-  if (!a?.length) return b?.length ? b : null;
-  if (!b?.length) return a;
-  return [...a, ...b];
+/** What the gateway says of a request's legs: the one at work, its upstream id and usage, and those that failed before it. */
+function noteLeg(meta, evt) {
+  if (evt.type === 'leg') meta.leg = evt.leg;
+  else if (evt.type === 'upstream') meta.upstreamId = evt.upstreamId || meta.upstreamId;
+  else if (evt.type === 'failed_legs') meta.failed = evt.failedLegs;
+  else if (evt.type === 'usage' || evt.type === 'usage_unknown') meta.usage = mergeReports(meta.usage, usageOfEvent(evt));
+  else return false;
+  return true;
 }
 
-function failedMarks(failed, usage) {
-  if (!failed?.length) return usage === undefined ? {} : { usage, _ownUsage: usage };
+/** The same, of an answer that gateway.collect() gave whole. */
+function keepLegs(meta, { leg, upstreamId, usage, failedLegs }) {
+  Object.assign(meta, { leg, upstreamId, usage, failed: failedLegs });
+}
+
+/**
+ * A row's legs, for stamp: `_legs` when a leg failed before the last one, else the last one's `usage`
+ * (null: it named none; undefined: the row says nothing of it). `asked: false`: the last one was refused
+ * here, before its source heard of it.
+ */
+function legsEntry({ leg, upstreamId, usage, failed, asked = true }) {
+  const own = asked ? { ...leg, upstreamModel: leg?.upstreamModel || leg?.model, usage } : undefined;
   return {
-    usage: failed.reduce((u, f) => addUsage(u, f.usage), usage ?? null) ?? usage,
-    _ownUsage: usage ?? null,
-    failedLegs: failed.map((f) => ({ ...f })),
+    ...(leg ? { _leg: leg } : {}),
+    ...(upstreamId ? { upstreamId } : {}),
+    ...(failed?.length ? { _legs: { own, failed } } : usage === undefined ? {} : { usage }),
   };
 }
 
 /**
- * What a face writes for usage: the counts; `{ unknown: reason }` when the CLI that answered reported
- * none and said why (a `usage_unknown` event) — the face's rule writes 0 where a client requires a
- * number and null where it takes null (src/protocols.js, usageUnknown);
- * null when nothing was said either way (an upstream that sent no usage: the zeros of before).
+ * What a face writes for usage: the counts; `{ unknown: reason }` when the leg that answered named
+ * none and said why, and the face's rule writes 0 where a client requires a number and null where
+ * it takes null (src/protocols.js, usageUnknown); null when nothing was said either way (an
+ * upstream that sent no usage: the zeros of before).
  */
-function faceUsage(u, reason) {
-  return u || (reason ? { unknown: reason } : null);
+function faceUsage(u) {
+  if (u && kindOf(u) === 'unknown') return { unknown: u.reason };
+  return u?.unsplit ? { ...u, total: tokensOf(u) } : u;
 }
 
-/** A row's `usage` (failedMarks), and `usageReason` when the answering leg reported none and said why. */
-function usageMarks(failed, u, reason) {
-  const m = failedMarks(failed, u);
-  if (u == null && reason) {
-    return { ...m, ...(m.usage == null ? { usage: null } : {}), usageReason: reason };
-  }
-  return m;
-}
-
-/** What an error that ends a request says it spent (emulate.js, gateway._toolRoute, partial streams), for its row. */
-function errorMarks(e, meta = null) {
-  const usage = (e && typeof e === 'object' ? e.usage : null) || meta?.partialUsage || null;
-  if ((!e || typeof e !== 'object') && !usage) return {};
-  const failure = failureOf(e);
+/** What a request that ends on an error asked and spent, for its row: the gateway's list of it, else what the face was told. */
+function errorMarks(e, meta) {
+  const err = e && typeof e === 'object' ? e : {};
+  const { last, asked, failed = [] } = err.legs ?? { last: { ...err, failure: failureOf(err) }, failed: meta.failed };
+  const leg = last.adapter ? last : err.leg || meta.leg;
+  // An answer that had begun and named no counts is unknown; a leg that never answered says nothing, as before.
+  const usage = (err.legs ? last.usage : usageOf(err.usage) ?? meta.usage) ?? (last.answered ? null : undefined);
   return {
-    ...(usage ? { usage } : {}),
-    ...(e && typeof e === 'object' && e._ownUsage !== undefined ? { _ownUsage: e._ownUsage } : {}),
-    ...(e && typeof e === 'object' ? marks({ retries: e.retries || 0, toolMode: e.toolMode || null, fallback: e.fallback || null }) : {}),
+    ...legsEntry({ leg, upstreamId: last.upstreamId || meta.upstreamId, usage, failed, asked }),
+    ...marks({ retries: failed.reduce((n, f) => n + (f.retries || 0), last.retries || 0), toolMode: last.toolMode || null, fallback: last.fallback || null }),
     // Why the engine failed, as a code (the bridge's: `foreign_tool` for the tripwire): the
     // security event is in the row, not in the gateway log only.
-    ...(failure ? { failure } : {}),
-    ...(e && typeof e === 'object' && e.answered ? { answered: true } : {}),
-    ...(e && typeof e === 'object' && e.failedLegs?.length ? { failedLegs: e.failedLegs } : {}),
+    ...(last.failure ? { failure: last.failure } : {}),
+    ...(last.answered ? { answered: true } : {}),
   };
-}
-
-function mergeUsage(a, b) {
-  if (!b) return a;
-  if (!a) {
-    const out = { ...b };
-    if (b.cacheInclusive) Object.defineProperty(out, 'cacheInclusive', { value: true, enumerable: false });
-    if (b.total != null) Object.defineProperty(out, 'total', { value: b.total, enumerable: false });
-    return out;
-  }
-  const out = {
-    input: Math.max(a.input || 0, b.input || 0),
-    output: Math.max(a.output || 0, b.output || 0),
-    cacheRead: Math.max(a.cacheRead || 0, b.cacheRead || 0),
-    cacheWrite: Math.max(a.cacheWrite || 0, b.cacheWrite || 0),
-    ...(a.cacheWrite1h || b.cacheWrite1h ? { cacheWrite1h: Math.max(a.cacheWrite1h || 0, b.cacheWrite1h || 0) } : {}),
-    ...(a.costUsd != null || b.costUsd != null ? { costUsd: Math.max(a.costUsd || 0, b.costUsd || 0) } : {}),
-    ...(a.reasoning || b.reasoning ? { reasoning: Math.max(a.reasoning || 0, b.reasoning || 0) } : {}),
-    ...(a.total || b.total ? { total: Math.max(a.total || 0, b.total || 0) } : {}),
-  };
-  if (a.cacheInclusive || b.cacheInclusive) {
-    Object.defineProperty(out, 'cacheInclusive', { value: true, enumerable: false });
-  }
-  return out;
 }
 
 function record(usage, entry) {
@@ -3169,7 +3097,7 @@ function record(usage, entry) {
  * With auth off there is no key or label, and the row omits them as it always did.
  */
 function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
-  const { _leg, _ownUsage, virtualRoute, ...rest } = entry;
+  const { _leg, _legs, virtualRoute, ...rest } = entry;
   const v = virtualRoute || res?._keysmith?.virtual || null;
   const leg = _leg || (v?.chosen ? gateway?.resolveLegMeta?.(v.chosen) : null) || gateway?.resolveLegMeta?.(rest.model) || null;
   const adapter = rest.adapter !== undefined ? rest.adapter : (leg?.adapter ?? null);
@@ -3182,18 +3110,13 @@ function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
   const bytesOut = rest.bytesOut !== undefined ? rest.bytesOut : (res?._bytesOut ?? 0);
   const isLocalOnly = Boolean(rest.model && isLocalOnlyAlias(cfg || gateway?.cfg, rest.model));
   const tag = isLocalOnly ? 'local-only' : (rest.tag !== undefined ? rest.tag : parseTag(req?.headers?.['x-keysmith-tag']));
-  const ownUsage = _ownUsage !== undefined ? _ownUsage : rest.usage;
   const costBasis = leg?.costBasis || null;
-  const cost = isLocalOnly
-    ? { usd: 0, basis: 'local' }
-    : (rest.cost || stampCost(rest, ownUsage, {
-      adapter,
-      upstreamModel,
-      kind,
-      costBasis,
-      pricing: cfg?.pricing,
-      gateway,
-    }));
+  const price = (x, used) => {
+    if (isLocalOnly) return { usd: 0, basis: 'local' };
+    if (_legs?.failed.includes(x)) return computeCost({ ...x, usage: used, model: x.target, pricing: cfg?.pricing });
+    return rest.cost || computeCost({ usage: used, adapter, model: rest.model, upstreamModel, kind, costBasis, pricing: cfg?.pricing });
+  };
+  const said = rest.usageReason ? mergeReports(rest.usage, unknownUsage(rest.usageReason)) : rest.usage;
 
   const virtualFields = v
     ? {
@@ -3214,8 +3137,10 @@ function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
   const catInfo = gateway?.catalogue && adapter ? (gateway.catalogue.info(adapter, upstreamModel) || gateway.catalogue.info(adapter, rest.model)) : null;
   const legSkips = res?._keysmith?.legSkips;
   const plan = cachePlanScope.getStore()?.plan;
-  const base = {
+  // The one place a row's usage and cost are written: every leg at its own source and basis.
+  const base = settleRow({
     ...rest,
+    _legs: _legs ?? { own: said === undefined ? undefined : { usage: said } },
     ...virtualFields,
     ...(plan && rest.cachePlan === undefined ? { cachePlan: plan } : {}),
     ...(req?._guard && rest.guard === undefined ? req._guard : {}),
@@ -3228,9 +3153,8 @@ function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
     bytesIn,
     bytesOut,
     ...(tag ? { tag } : {}),
-    cost,
     ...(catInfo ? { source: catInfo.source, ...(catInfo.tier ? { sourceTier: catInfo.tier } : {}) } : {}),
-  };
+  }, { price });
 
   if (!who?.fp) return base;
   const skipped = res?._keysmith?.skipped;
@@ -3242,84 +3166,6 @@ function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
     scope,
     ...(skipped?.length && scope !== 'denied' ? { skipped } : {}),
   };
-}
-
-/**
- * Price a row's tokens by the leg that spent them: the answering (or failing) leg's own tokens
- * (`ownUsage`) at its own adapter and basis, and each failed tool leg in `failedLegs` at its own
- * adapter's basis (resolved via `gateway.resolveLegMeta`: `metered` for an HTTP leg that bills per
- * token such as `harnessrouter`, `subscription` with `listUsd` for a CLI or a subscription wire
- * such as `traycer`). When the answering leg's count is unknown (`ownCost.usd === null`), the
- * row's cost stays `{usd: null, basis: 'unpriced', reason}` while failed legs are priced on their
- * own.
- */
-function stampCost(rest, ownUsage, { adapter, upstreamModel, kind, costBasis = null, pricing, gateway = null }) {
-  const isUnknown =
-    Boolean(rest.usageReason) ||
-    Boolean(ownUsage?.reason) ||
-    ('usage' in rest && rest.usage === null) ||
-    (rest.status === 'ok' && 'usage' in rest && ownUsage === null) ||
-    Boolean(ownUsage && typeof ownUsage === 'object' && (ownUsage.input === null || ownUsage.output === null));
-  const ownCost = computeCost({
-    usage: isUnknown ? null : (ownUsage ?? { input: 0, output: 0 }),
-    usageReason: rest.usageReason || ownUsage?.reason || null,
-    adapter,
-    model: rest.model,
-    upstreamModel,
-    kind,
-    costBasis,
-    pricing,
-  });
-  if (!rest.failedLegs?.length) return ownCost;
-  const round = (n) => Math.round(n * 1e8) / 1e8;
-  let meteredUsd = ownCost.basis === 'metered' ? (ownCost.usd || 0) : 0;
-  let hasMeteredFailed = false;
-  let listUsd = ownCost.listUsd;
-  for (const f of rest.failedLegs) {
-    if (!f?.usage) continue;
-    const fLeg = gateway?.resolveLegMeta?.(f.target) || null;
-    const slash = String(f.target || '').indexOf('/');
-    const fAdapter = fLeg?.adapter || (slash < 0 ? f.target : f.target.slice(0, slash)) || adapter;
-    const fModel = fLeg?.model || (slash < 0 ? '' : f.target.slice(slash + 1)) || null;
-    const fKind = fLeg?.kind || 'cli';
-    const fCostBasis = fLeg?.costBasis || null;
-    const fAccount = fLeg?.account ?? null;
-    const fc = computeCost({
-      usage: f.usage,
-      adapter: fAdapter,
-      model: f.target || rest.model,
-      upstreamModel: fModel,
-      kind: fKind,
-      costBasis: fCostBasis,
-      pricing,
-    });
-    if (fc.basis === 'metered' || fc.listUsd > 0) {
-      f.cost = fc;
-      if (fAccount) f.account = fAccount;
-    }
-    if (fc.basis === 'metered') {
-      hasMeteredFailed = true;
-      meteredUsd = round(meteredUsd + (fc.usd || 0));
-    }
-    if (fc.listUsd !== undefined) {
-      listUsd = round((listUsd || 0) + fc.listUsd);
-    }
-  }
-  if (ownCost.usd === null) return ownCost;
-  if (ownCost.basis === 'metered' || (hasMeteredFailed && meteredUsd > 0)) {
-    return {
-      usd: meteredUsd,
-      basis: 'metered',
-      ...(listUsd > 0 ? { listUsd } : {}),
-    };
-  }
-  if (ownCost.basis === 'subscription') {
-    return listUsd !== undefined ? { usd: 0, basis: 'subscription', listUsd } : ownCost;
-  }
-  if (listUsd !== undefined) {
-    return { ...ownCost, listUsd };
-  }
-  return ownCost;
 }
 
 function faceFromRoute(route, via = null) {
@@ -3414,7 +3260,7 @@ function sessionFrom(req, body) {
  * for at 1am, so it must not only exist in the client's terminal.
  */
 function track(res, model, stream, t0, via = null) {
-  const meta = { model, stream, t0, done: false, via };
+  const meta = { model, stream, t0, done: false, via, usage: null };
   // The legs the gateway passed by without asking (one that cannot carry the request's tools, one
   // the credit guard holds back): every row this request writes names them (`skippedLegs`).
   Object.defineProperty(meta, 'onSkip', { value: (x) => (meta.legSkips ||= []).push(x), enumerable: false });

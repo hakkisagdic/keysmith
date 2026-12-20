@@ -15,6 +15,7 @@ import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
 import { HTTP_PROFILES } from '../src/profiles.js';
 import { waitFor } from './wait-for.js';
+import { opencodeRetries } from './opencode-retry.js';
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
@@ -24,6 +25,7 @@ const KEY_DISABLED = 'ks_' + crypto.randomBytes(24).toString('base64url');
 const KEY_EXPIRED = 'ks_' + crypto.randomBytes(24).toString('base64url');
 const KEY_LIMITED_MIN = 'ks_' + crypto.randomBytes(24).toString('base64url');
 const KEY_LIMITED_DAY = 'ks_' + crypto.randomBytes(24).toString('base64url');
+const KEY_ZERO_DAY = 'ks_' + crypto.randomBytes(24).toString('base64url');
 const KEY_LIMITED_TOKENS = 'ks_' + crypto.randomBytes(24).toString('base64url');
 const GOOGLE_KEY = 'AIzaSy' + crypto.randomBytes(30).toString('base64url').replace(/[^A-Za-z0-9]/g, 'x').slice(0, 33);
 const GOOGLE_KEY_2 = 'AIzaSy' + crypto.randomBytes(30).toString('base64url').replace(/[^A-Za-z0-9]/g, 'y').slice(0, 33);
@@ -331,6 +333,7 @@ before(async () => {
         { key: KEY_EXPIRED, label: 'expired', expires: '2020-01-01T00:00:00Z' },
         { key: KEY_LIMITED_MIN, label: 'rpm1', perMinute: 1 },
         { key: KEY_LIMITED_DAY, label: 'rpd1', perDay: 1 },
+        { key: KEY_ZERO_DAY, perDay: 0 },
         { key: KEY_LIMITED_TOKENS, label: 'tpd500', tokensPerDay: 500 },
       ],
     },
@@ -355,7 +358,7 @@ before(async () => {
   };
 
   gateway = new Gateway(cfg, { log: (m) => logs.push(m), usage });
-  server = createServer(gateway, cfg, { usage, log: (m) => logs.push(m) });
+  server = createServer(gateway, cfg, { usage, log: (m) => logs.push(m), now: () => new Date(2026, 11, 15, 12).getTime() });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${server.address().port}`;
 });
@@ -549,7 +552,7 @@ test('(c) bidirectional relay, fragmented setup + ping, exact bytes, per-turn us
   assert.ok(row.ms >= 0);
   assert.ok(row.bytesIn > 0);
   assert.ok(row.bytesOut > 0);
-  assert.deepEqual(row.usage, { input: 350, output: 100 });
+  assert.deepEqual(row.usage, { input: 350, output: 100, cacheRead: 0, cacheWrite: 0 });
 
   // Second session with NO usageMetadata -> usage stays null (unknown)
   nextStubBehavior = async (conn) => {
@@ -661,6 +664,21 @@ test('(h) missing or empty ?model= query parameter returns 400 before upgrade', 
   assert.equal(seenUpgrades.length, beforeUpgrades);
 });
 
+test('a zero daily key cap refuses a WebSocket upgrade without a retry or a cap in the body', async () => {
+  const beforeUpgrades = seenUpgrades.length;
+  const r = await wsClientConnect(base, '/v1/live/gemini?model=gemini-2.0-flash-live-001', {
+    headers: { Authorization: `Bearer ${KEY_ZERO_DAY}` },
+  });
+  assert.equal(r.upgraded, false);
+  assert.equal(r.status, 402);
+  assert.equal(r.headers['retry-after'], undefined);
+  assert.equal(r.headers['x-keysmith-limit'], '0 requests/day');
+  assert.equal(JSON.parse(r.body).error.type, 'quota_exceeded_error');
+  assert.doesNotMatch(r.body, /\d/);
+  assert.equal(opencodeRetries(r.status, r.body), false);
+  assert.equal(seenUpgrades.length, beforeUpgrades);
+});
+
 test('key scope deny, disabled, expired, perMinute, and perDay limits are enforced before upgrade', async () => {
   const beforeUpgrades = seenUpgrades.length;
 
@@ -705,7 +723,7 @@ test('key scope deny, disabled, expired, perMinute, and perDay limits are enforc
   assert.equal(m2.status, 429);
   assert.ok(m2.headers['retry-after']);
 
-  // perDay: 1 -> first session succeeds, second returns 429
+  // perDay: 1 -> first session succeeds, second returns 402
   nextStubBehavior = async (conn) => {
     await conn.waitMessage(0);
     conn.sendText(JSON.stringify({ setupComplete: {} }));
@@ -723,8 +741,8 @@ test('key scope deny, disabled, expired, perMinute, and perDay limits are enforc
     headers: { Authorization: `Bearer ${KEY_LIMITED_DAY}` },
   });
   assert.equal(d2.upgraded, false);
-  assert.equal(d2.status, 429);
-  assert.ok(d2.headers['retry-after']);
+  assert.equal(d2.status, 402);
+  assert.equal(d2.headers['retry-after'], undefined);
 });
 
 test('binary upstream frames: usageMetadata populates usage row and key token count uses real value', async () => {
@@ -775,7 +793,7 @@ test('binary upstream frames: usageMetadata populates usage row and key token co
   await waitFor(() => readUsageRows().length === beforeRows + 1, 'binary usage row 1 written');
   const row1 = readUsageRows().at(-1);
   assert.equal(row1.status, 'ok');
-  assert.deepEqual(row1.usage, { input: 120, output: 47 });
+  assert.deepEqual(row1.usage, { input: 120, output: 47, cacheRead: 0, cacheWrite: 0 });
 
   const usageRes1 = await fetch(`${base}/v1/keysmith/usage`, {
     headers: { Authorization: `Bearer ${KEY_ADMIN}` },
@@ -816,7 +834,7 @@ test('binary upstream frames: usageMetadata populates usage row and key token co
   await waitFor(() => readUsageRows().length === beforeRows + 2, 'binary usage row 2 written');
   const row2 = readUsageRows().at(-1);
   assert.equal(row2.status, 'ok');
-  assert.deepEqual(row2.usage, { input: 300, output: 100 });
+  assert.deepEqual(row2.usage, { input: 300, output: 100, cacheRead: 0, cacheWrite: 0 });
 
   const usageRes2 = await fetch(`${base}/v1/keysmith/usage`, {
     headers: { Authorization: `Bearer ${KEY_ADMIN}` },
@@ -827,13 +845,15 @@ test('binary upstream frames: usageMetadata populates usage row and key token co
   assert.equal(d2.tokens, 567);
   assert.equal(d2.tokensEstimated, false);
 
-  // Session 3 is refused with 429 because real token count reached 567 >= 500.
+  // Session 3 is refused because real token count reached 567 >= 500.
   const r3 = await wsClientConnect(base, '/v1/live/gemini?model=gemini-2.0-flash-live-001', {
     headers: { Authorization: `Bearer ${KEY_LIMITED_TOKENS}` },
   });
   assert.equal(r3.upgraded, false);
-  assert.equal(r3.status, 429);
-  assert.ok(r3.headers['retry-after']);
+  assert.equal(r3.status, 402);
+  assert.equal(r3.headers['retry-after'], undefined);
+  assert.equal(r3.headers['x-keysmith-limit'], '500 tokens/day');
+  assert.equal(opencodeRetries(r3.status, r3.body), false);
 });
 
 test('fragmented binary upstream frames: usageMetadata across continuation frames is read and relayed byte-for-byte', async () => {
@@ -888,7 +908,7 @@ test('fragmented binary upstream frames: usageMetadata across continuation frame
   await waitFor(() => readUsageRows().length === beforeRows + 1, 'fragmented binary usage row written');
   const row = readUsageRows().at(-1);
   assert.equal(row.status, 'ok');
-  assert.deepEqual(row.usage, { input: 100, output: 50 });
+  assert.deepEqual(row.usage, { input: 100, output: 50, cacheRead: 0, cacheWrite: 0 });
 });
 
 test('large non-JSON binary frames are relayed unchanged and do not break later usage reading', async () => {
@@ -963,7 +983,7 @@ test('large non-JSON binary frames are relayed unchanged and do not break later 
   await waitFor(() => readUsageRows().length === beforeRows + 1, 'large binary relay usage row written');
   const row = readUsageRows().at(-1);
   assert.equal(row.status, 'ok');
-  assert.deepEqual(row.usage, { input: 100, output: 35 });
+  assert.deepEqual(row.usage, { input: 100, output: 35, cacheRead: 0, cacheWrite: 0 });
 });
 
 test('(i) no provider key, keysmith key, or query string ever appears in logs or usage.jsonl', () => {
@@ -982,7 +1002,7 @@ test('K10 (round 6): the live usage row names the model the stub received, and a
   const wsRig = async (cfg) => {
     const d = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-ws-k10-'));
     const file = path.join(d, 'usage.jsonl');
-    const u = new UsageLog(file);
+    const u = new UsageLog(file, { now: () => Date.parse('2026-12-15T12:00:00Z') });
     const g = new Gateway(cfg, { usage: u, log: () => {} });
     const s = createServer(g, cfg, { usage: u, log: () => {} });
     await new Promise((r) => s.listen(0, '127.0.0.1', r));
@@ -1037,8 +1057,10 @@ test('K10 (round 6): the live usage row names the model the stub received, and a
   });
   const refused = await wsClientConnect(zero.base, '/v1/live/gemini?model=live-zero-client', { headers: { Authorization: `Bearer ${KEY_SCOPED}` } });
   assert.equal(refused.upgraded, false);
-  assert.equal(refused.status, 429);
-  assert.match(refused.body, /spend cap reached for adapter "livezero"/);
+  assert.equal(refused.status, 402);
+  assert.equal(refused.headers['retry-after'], undefined);
+  assert.equal(refused.headers['x-keysmith-limit'], undefined);
+  assert.match(JSON.parse(refused.body).error.message, /spend cap reached for adapter "livezero"/);
   assert.doesNotMatch(refused.body, /spent \$/);
   assert.equal(seenUpgrades.length, beforeUpgrades, 'the stub saw no connection');
 });

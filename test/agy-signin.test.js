@@ -130,7 +130,7 @@ test('agy fails over without emitting a delta when sign-in failure is known befo
   });
   const result = await gateway.collect({ model: 'route', messages });
   assert.equal(result.text, 'Fallback answer.');
-  assert.deepEqual(result.failedLegs, [{ target: 'agy/m', status: 401, failure: 'sign-in required' }]);
+  assert.deepEqual(result.failedLegs, [{ target: 'agy/m', adapter: 'agy', kind: 'cli', account: null, costBasis: 'subscription', upstreamModel: 'm', status: 401, failure: 'sign-in required', usage: null }]);
 });
 
 test('an agy sign-in prompt fails over in under five seconds and records why without creating a pause file', async (t) => {
@@ -164,7 +164,8 @@ test('an agy sign-in prompt fails over in under five seconds and records why wit
   assert.equal(response.status, 200);
   assert.equal((await response.json()).choices[0].message.content.trim(), 'Fallback answer.');
   assert.ok(performance.now() - start < 5_000);
-  assert.deepEqual(usage.tail(1)[0].failedLegs, [{ target: 'agy/m', status: 401, failure: 'sign-in required' }]);
+  const usageReason = 'agy reported no token counts for this run (parser agy-stream-json)';
+  assert.deepEqual(usage.tail(1)[0].failedLegs, [{ target: 'agy/m', adapter: 'agy', status: 401, failure: 'sign-in required', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, usageReason, cost: { usd: null, basis: 'unpriced', reason: usageReason } }]);
   assert.equal(existsSync(pauseFile), false);
 });
 

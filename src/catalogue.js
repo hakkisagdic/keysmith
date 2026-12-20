@@ -152,7 +152,7 @@ export class CatalogueLimiter {
     const { requestsPerMinute: rpm, requestsPerDay: rpd, tokensPerDay: tpd, tokensPerMonth: tpm } = entry.limits;
     s.minute = s.minute.filter((x) => x > t - 60000);
     if (rpm && s.minute.length >= rpm) {
-      return { ok: false, retryAfter: Math.max(1, Math.ceil((s.minute[0] + 60000 - t) / 1000)), why: `${rpm} requests per minute` };
+      return { ok: false, retryAfter: Math.max(1, Math.ceil((s.minute[0] + 60000 - t) / 1000)), why: `${rpm} requests per minute`, perMinute: true };
     }
     const day = dayOf(t);
     if (s.day !== day) { s.day = day; s.dayCount = 0; }
@@ -271,7 +271,7 @@ export function catalogueLimitError(adapterId, d) {
   if (d.limit) err.limitHeader = d.limit;
   // Kept a 429 here so an alias falls through to its next leg (isFallthroughError). Only the
   // answer the client finally gets turns a long wait into a refusal it does not retry (server.js).
-  err.localLimit = { adapterId, why: d.why };
+  err.localLimit = { adapterId, why: d.why, perMinute: d.perMinute };
   return err;
 }
 

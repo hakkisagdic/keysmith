@@ -1824,6 +1824,7 @@ async function cmdDoctor(flags) {
     { resolveCacheConfig },
     { resolveStructuredConfig },
     { dataPolicyError },
+    { matchesClientRetryText },
   ] = await Promise.all([
     buildGateway(cfg),
     import('./secret-guard.js'),
@@ -1838,6 +1839,7 @@ async function cmdDoctor(flags) {
     import('./response-cache.js'),
     import('./structured-output.js'),
     import('./config.js'),
+    import('./retry-text.js'),
   ]);
   const rows = [];
   out(`keysmith ${PKG.version} — config ${rel(configPath())}\n`);
@@ -1847,6 +1849,7 @@ async function cmdDoctor(flags) {
   else if (breakerCfg.enabled || Object.values(breakerCfg.adapters).some((a) => a.enabled)) rows.push(['config', 'circuit breaker', `on: ${breakerCfg.failureThreshold} failures open an adapter for ${Math.round(breakerCfg.cooldownMs / 1000)} s (keysmith status shows the open ones)`]);
 
   for (const [id, raw] of Object.entries(cfg.adapters || {})) {
+    if (matchesClientRetryText(id)) rows.push([redactSecrets(JSON.stringify(id).slice(1, -1)), 'id warning', 'clients retry this adapter ID in an error; rename the adapter to make its name visible in quota refusals']);
     const policy = raw?.dataPolicy;
     const policyError = dataPolicyError(policy);
     if (policyError) {
@@ -1932,7 +1935,7 @@ async function cmdDoctor(flags) {
   for (const [id, state, detail] of rows) {
     // '!' rather than '✗': the route still answers, because the next leg in the chain picks it
     // up. What is broken is the ordering you asked for, and the money you think you are saving.
-    out(`  ${state === 'ok' ? '✓' : state === 'alias warning' || state === 'price warning' || state === 'version warning' || state === 'workspace warning' ? '!' : state === 'disabled' || state === 'dataPolicy' ? '·' : '✗'} ${id.padEnd(w)}  ${state.padEnd(16)} ${detail}`);
+    out(`  ${state === 'ok' ? '✓' : state.endsWith(' warning') ? '!' : state === 'disabled' || state === 'dataPolicy' ? '·' : '✗'} ${id.padEnd(w)}  ${state.padEnd(16)} ${detail}`);
   }
 
   for (const line of await legLatencyLines(cfg, readPid())) out(`  ${line}`);

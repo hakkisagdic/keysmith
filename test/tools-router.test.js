@@ -329,6 +329,9 @@ test('streamed, a refusal inside limits.streamHoldMs keeps its status: EMULATE a
   assert.deepEqual([lastRow().status, lastRow().toolMode, lastRow().retries], ['ok', 'emulate', 1]);
 });
 
+/** A failed leg that named no token counts, as its row entry says it: unknown, never free. */
+const SILENT = { usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, usageReason: 'no token counts were reported', cost: { usd: null, basis: 'unpriced', reason: 'no token counts were reported' } };
+
 test('what failed EMULATE runs spent reaches the usage row: the error\'s row, and the row of the leg the route fell over to', async () => {
   const both = { input: 2100, output: 50, cacheRead: 0, cacheWrite: 0 };
   // One leg, refused twice: the error's row carries both runs, streamed (inside the hold) or not.
@@ -359,14 +362,14 @@ test('what failed EMULATE runs spent reaches the usage row: the error\'s row, an
   assert.equal(r.status, 200, r.text);
   row = lastRow();
   assert.deepEqual([row.toolMode, row.via, row.retries, row.usage], ['passthrough', 'passthrough', 1, both]);
-  assert.deepEqual(row.failedLegs, [{ target: 'agy/gemini-4-argon-high', toolMode: 'emulate', status: 502, fallback: 'no_bridge', retries: 1, usage: both }]);
+  assert.deepEqual(row.failedLegs, [{ target: 'agy/gemini-4-argon-high', adapter: 'agy', toolMode: 'emulate', status: 502, fallback: 'no_bridge', retries: 1, usage: both, cost: { usd: 0, basis: 'subscription' } }]);
 
   // Every leg refused: the error's row has the leg that failed before the last one too.
   r = await chat('emuagy', 'SCENARIO=exit-1');
   assert.equal(r.status, 502, r.text);
   row = lastRow();
   assert.equal(row.status, 'error');
-  assert.deepEqual(row.failedLegs, [{ target: 'emu/m', toolMode: 'emulate', status: 502 }], 'exit-1 spends nothing it reports, and is not asked again');
+  assert.deepEqual(row.failedLegs, [{ target: 'emu/m', adapter: 'emu', toolMode: 'emulate', status: 502, ...SILENT }], 'exit-1 spends nothing it reports, and is not asked again');
 });
 
 test('on a stream, x-keysmith-mode names the engine running when the headers went out: none for the plain completion after the tool walk', async () => {
@@ -653,7 +656,7 @@ test('a bridge failure that ends the route (the tripwire): the next leg is not a
     r = await chat('brgoogle', 'SCENARIO=one-call');
     assert.equal(r.status, 200, r.text);
     assert.equal(hits.length, before + 1);
-    assert.deepEqual(lastRow().failedLegs, [{ target: 'bridged/m', toolMode: 'mcp', status: 502, failure: 'ready_timeout' }]);
+    assert.deepEqual(lastRow().failedLegs, [{ target: 'bridged/m', adapter: 'bridged', toolMode: 'mcp', status: 502, failure: 'ready_timeout', ...SILENT }]);
   } finally {
     gateway.toolEngines.mcp = null;
   }
