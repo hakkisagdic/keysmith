@@ -265,32 +265,35 @@ export function findGoogleLiveSource(gateway, cfg) {
 }
 
 /**
- * What a Gemini Live session used: each turn's reports together (a turn ends at `serverContent.turnComplete`), the
- * turns added up. Null when none reported; a turn that did not, beside one that did, leaves the sum marked.
+ * What a Gemini Live session used: each turn's reports together, the turns added up. Null when none reported; a turn
+ * that did not, beside one that did, leaves the sum marked. A turn ends at `turnComplete`, or when it was `interrupted`
+ * and the next one begins; a report that comes after the end of a turn that gave none is that turn's.
  */
 export function createUsageTracker() {
   let session = null;
-  let turn = null;
-  let answering = false; // a turn has begun and is not complete
-  let turns = 0;
-  let reported = 0;
-  const commit = () => {
-    if (turn) reported += 1;
-    session = sumUsage(session, turn);
+  let silent = false; // a turn before `turn` gave no report
+  let turn = null; // the last turn: { usage, state: 'running' | 'interrupted' | 'complete' }
+  const close = () => {
+    if (!turn) return;
+    session = sumUsage(session, turn.usage);
+    silent ||= !turn.usage;
     turn = null;
   };
   return {
     onMessage(obj) {
-      turn = mergeReports(turn, fromFrame(obj, { dialect: 'gemini-live' }));
-      if (obj?.serverContent?.modelTurn) answering = true;
-      if (!obj?.serverContent?.turnComplete) return;
-      turns += 1;
-      answering = false;
-      commit();
+      const said = fromFrame(obj, { dialect: 'gemini-live' });
+      const { modelTurn, turnComplete, interrupted } = obj?.serverContent || {};
+      const begins = !!(modelTurn || obj?.toolCall);
+      const next = begins ? turn?.state !== 'running' : turn?.state === 'complete' && (turnComplete || (said && turn.usage));
+      if (next) close();
+      if (!turn && !begins && !turnComplete && !said) return;
+      turn ??= { usage: null, state: 'running' };
+      turn.usage = mergeReports(turn.usage, said);
+      if (turnComplete) turn.state = 'complete';
+      else if (interrupted && turn.state === 'running') turn.state = 'interrupted';
     },
     finalize() {
-      commit();
-      const silent = reported < turns + (answering ? 1 : 0);
+      close();
       return session && silent ? sumUsage(session, unknownUsage('a turn reported no token counts')) : session;
     },
   };
@@ -878,10 +881,14 @@ function runSession({ clientSocket, clientHead, found, model, now, log, recordSe
 
     const inspectUsageBuffer = (buf) => {
       if (firstNonWsByte(buf) !== 0x7b) return; // fast check for '{'
+      let obj;
       try {
-        const obj = JSON.parse(buf.toString('utf8'));
-        usageTracker.onMessage(obj);
-      } catch {}
+        obj = JSON.parse(buf.toString('utf8'));
+      } catch {
+        if (!buf.includes('"usageMetadata"')) return;
+        obj = { usageMetadata: 'unread' }; // a report that is there and cannot be read
+      }
+      usageTracker.onMessage(obj);
     };
 
     const onUpData = (chunk) => {
