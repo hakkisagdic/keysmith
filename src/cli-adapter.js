@@ -16,6 +16,11 @@ import { takesEffort } from './effort.js';
 import { CLI_PROFILES, FORMER_PARSERS } from './profiles.js';
 import { credentialAccount } from './usage.js';
 
+/** The client left before a process was started for it: its source was not asked, so the leg cost nothing (`notAsked`, src/gateway.js). */
+export function leftBefore(id, why = 'client disconnected') {
+  return Object.assign(new LlmError(`adapter "${id}": ${why}`, { status: 499, provider: id }), { notAsked: true });
+}
+
 /**
  * Run a coding CLI once per request and turn its stdout into a chat completion.
  *
@@ -31,11 +36,6 @@ import { credentialAccount } from './usage.js';
  *    tools away with the CLI's own switches and run it in an empty workspace keysmith owns;
  *    one whose tools cannot be taken away is marked `unsafeTools` and ships disabled.
  */
-/** The client left before a process was started for it: its source was not asked, so the leg cost nothing (`notAsked`, src/gateway.js). */
-export function leftBefore(id, why = 'client disconnected') {
-  return Object.assign(new LlmError(`adapter "${id}": ${why}`, { status: 499, provider: id }), { notAsked: true });
-}
-
 export class CliAdapter {
   constructor(id, cfg) {
     this.id = id;
