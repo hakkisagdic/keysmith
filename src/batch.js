@@ -24,8 +24,9 @@ import { dataDir } from './config.js';
 import { HttpAdapter } from './http-adapter.js';
 import { prepareAdapter } from './gateway.js';
 import { isKeyExpired, parseKeys, requestDecision } from './keys.js';
-import { matchPrice, batchFactorOf, cacheWrite1hRate, roundUsd, fmtUsd, UsageLog, credentialAccount, utcMonth, parseSpendCaps } from './usage.js';
+import { matchPrice, batchFactorOf, cacheWrite1hRate, roundUsd, fmtUsd, UsageLog, credentialAccount, utcMonth, parseSpendCaps, tokensToUsd } from './usage.js';
 import { headerSecrets, redactSecrets, registerSecrets } from './redact.js';
+import { normalizeReportedUsage } from './reported-usage.js';
 import { spendRefusal, spendCapMessage, windowCapMessage } from './spend-guard.js';
 
 export const MAX_REQUESTS = 100_000;
@@ -184,17 +185,8 @@ export function estimateUsd(requests, pricing, adapter, cachedTokens = new Map()
 
 /** Cost of one succeeded result at half the live price, 1-hour cache writes at the table's 1-hour rate (2x input without one). */
 export function resultUsd(usage, rates) {
-  const u = usage || {};
-  const half = halfRates(rates);
-  const cacheRead = Number(u.cache_read_input_tokens) || 0;
-  const write = Number(u.cache_creation_input_tokens) || 0;
-  const write1h = Math.min(write, Number(u.cache_creation?.ephemeral_1h_input_tokens) || 0);
-  const write5m = write - write1h;
-  const input = Number(u.input_tokens) || 0;
-  const usd =
-    (input * half.input + (Number(u.output_tokens) || 0) * half.output + cacheRead * half.cacheRead + write5m * half.cacheWrite + write1h * half.cacheWrite1h) /
-    1_000_000;
-  return roundUsd(usd);
+  const normalized = normalizeReportedUsage(usage, { cacheExclusive: true });
+  return normalized.usage ? tokensToUsd(normalized.usage, halfRates(rates)) : null;
 }
 
 /** The adapter an id names, only when it can run a batch. */
@@ -707,23 +699,24 @@ export async function fetchResults(cfg, job, { usage = null, adapter = null, max
     }
     written.push(JSON.stringify(ok ? r : { ...r, failed: true }));
     const msg = ok ? r.result.message : null;
-    const u = msg?.usage || {};
+    const rawUsage = msg?.usage;
+    const normalized = normalizeReportedUsage(rawUsage, { cacheExclusive: true });
     const model = msg?.model || null;
     const rates = ok ? matchPrice(cfg.pricing, job.adapter, model || job.models[0], { upstreamModel: model }) : null;
-    const cost = ok ? (rates ? resultUsd(u, rates) : null) : 0;
+    const cost = ok ? (rates && normalized.usage ? tokensToUsd(normalized.usage, halfRates(rates)) : null) : 0;
     if (job.owner && ok && (!Number.isFinite(cost) ||
-      ![u.input_tokens, u.output_tokens, u.cache_read_input_tokens ?? 0, u.cache_creation_input_tokens ?? 0].every((n) => Number.isSafeInteger(n) && n >= 0))) throw incomplete();
+      ![rawUsage?.input_tokens, rawUsage?.output_tokens, rawUsage?.cache_read_input_tokens ?? 0, rawUsage?.cache_creation_input_tokens ?? 0]
+        .every((n) => Number.isSafeInteger(n) && n >= 0))) throw incomplete();
     if (cost) usd += cost;
-    const cr = Number(u.cache_read_input_tokens) || 0;
-    const cw = Number(u.cache_creation_input_tokens) || 0;
     rows.push({
       id: job.owner ? `${job.name}:${crypto.createHash('sha256').update(r.custom_id).digest('hex')}` : null,
       row: {
         face: 'batch', batch: true, adapter: job.adapter, kind: 'http', model, ...(job.key ? { key: job.key } : {}), ...(job.label ? { label: job.label } : {}),
         ...(job.account ? { account: job.account } : {}),
         tag: `batch/${job.name}`.slice(0, 128), requests: 1, status: ok ? 'ok' : type === 'errored' ? 'error' : type || 'error',
-        usage: { input: (Number(u.input_tokens) || 0) + cr + cw, output: Number(u.output_tokens) || 0, cacheRead: cr, cacheWrite: cw },
-        cost: { usd: cost, basis: ok && rates ? 'metered' : 'unpriced', batch: true },
+        usage: ok ? normalized.usage : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        ...(ok && !normalized.usage ? { usageReason: normalized.usageReason || 'upstream batch result did not report token counts' } : {}),
+        cost: { usd: cost, basis: ok && cost !== null ? 'metered' : 'unpriced', batch: true },
       },
     });
   }

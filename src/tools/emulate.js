@@ -227,12 +227,13 @@ export function correction(reason) {
  * and `retries` (how many times the reply was asked for again), for the usage row that reports it.
  */
 export async function* emulate(adapter, opts = {}) {
-  const spent = { usage: opts.carried ?? null, retries: 0 };
+  const spent = { usage: opts.carried ?? null, usageReason: opts.carriedReason ?? null, retries: 0 };
   try {
     yield* engine(adapter, opts, spent);
   } catch (e) {
     if (e && typeof e === 'object') {
-      if (spent.usage) e.usage = spent.usage;
+      if (spent.usage) e.usage = addUsage(spent.usage, e.usage);
+      if (spent.usageReason) e.usageReason = spent.usageReason;
       if (spent.retries) e.retries = spent.retries;
     }
     throw e;
@@ -310,8 +311,9 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
         }
         // `session` and `done` mean nothing here: this path resumes no CLI session.
       }
-      const outcome = await run.done;
       spent.usage = addUsage(spent.usage, runUsage);
+      spent.usageReason ||= runUsageReason;
+      const outcome = await run.done;
       if (signal?.aborted) throw new LlmError(`adapter "${adapter.id}": client disconnected`, { status: 499, provider: adapter.id });
       const abortError = outcome.abortError;
       if (abortError instanceof LlmError) throw abortError;
@@ -350,7 +352,7 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
       if (reply.trim()) {
         const parsed = parseReply(reply, spec);
         if (parsed.ok) {
-          yield* answer(parsed, spent.usage, adapter, runUsageReason);
+          yield* answer(parsed, spent.usage, adapter, spent.usageReason);
           return;
         }
         reason = parsed.reason;
@@ -380,9 +382,10 @@ function* answer(parsed, usage, adapter, usageReason = null) {
   } else if (parsed.final) {
     yield { type: 'delta', text: parsed.final };
   }
+  if (usageReason || !usage) {
+    yield { type: 'usage_unknown', reason: usageReason || (typeof adapter?.usageGap === 'function' ? adapter.usageGap() : `${adapter?.id || 'the CLI'} reported no token counts`) };
+  }
   if (usage) yield { type: 'usage', usage };
-  // No run said what it spent: said so, never a 0 (cli-adapter.js usageGap).
-  else yield { type: 'usage_unknown', reason: usageReason || (typeof adapter?.usageGap === 'function' ? adapter.usageGap() : `${adapter?.id || 'the CLI'} reported no token counts`) };
   yield { type: 'done', finishReason: parsed.calls ? 'tool_calls' : 'stop' };
 }
 

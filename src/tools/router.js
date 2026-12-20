@@ -253,6 +253,7 @@ export async function* toolEvents(
   }
   let fallback = pick.fallback || null;
   let carried = null;
+  let carriedReason = null;
   if (pick.engine === 'uhp') {
     if (state) state.mode = 'uhp';
     const held = [];
@@ -277,6 +278,8 @@ export async function* toolEvents(
           throw Object.assign(new LlmError(evt.message, { status: 502, provider: adapter.id }), {
             fallbackReason: evt.code || null,
             noFallback: !!evt.noFallback,
+            usage: evt.usage,
+            usageReason: evt.usageReason,
           });
         }
         if (!started && evt.type !== 'delta' && evt.type !== 'tool_call') {
@@ -297,9 +300,13 @@ export async function* toolEvents(
       return;
     } catch (e) {
       for (const evt of held) if (evt.type === 'usage') carried = sumUsage(carried, evt.usage);
+      carriedReason = e?.usageReason || held.find((evt) => evt.type === 'usage_unknown')?.reason || null;
       if (e && typeof e === 'object' && e.usage) carried = maxUsage(carried, e.usage);
       if (started || (adapter.toolMode || 'auto') !== 'auto' || signal?.aborted || e?.noFallback) {
-        if (carried && e && typeof e === 'object') e.usage = carried;
+        if (e && typeof e === 'object') {
+          if (carried) e.usage = carried;
+          if (carriedReason) e.usageReason = carriedReason;
+        }
         throw engineFailed(e, 'uhp', fallback);
       }
       fallback = typeof e?.fallbackReason === 'string' && e.fallbackReason ? e.fallbackReason.slice(0, 40) : 'uhp_failed';
@@ -352,7 +359,7 @@ export async function* toolEvents(
     }
   }
   if (state) state.mode = 'emulate';
-  yield* withMode(emulate(adapter, { model, effort, spec, messages, signal, carried }), 'emulate', fallback);
+  yield* withMode(emulate(adapter, { model, effort, spec, messages, signal, carried, carriedReason }), 'emulate', fallback);
 }
 
 /** `tool_mode` in front of the first event that is part of the answer (or its end); a failure marked with the engine's mode. */

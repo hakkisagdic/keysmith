@@ -164,7 +164,8 @@ test('an agy sign-in prompt fails over in under five seconds and records why wit
   assert.equal(response.status, 200);
   assert.equal((await response.json()).choices[0].message.content.trim(), 'Fallback answer.');
   assert.ok(performance.now() - start < 5_000);
-  assert.deepEqual(usage.tail(1)[0].failedLegs, [{ target: 'agy/m', status: 401, failure: 'sign-in required' }]);
+  const [failed] = usage.tail(1)[0].failedLegs;
+  assert.deepEqual([failed.target, failed.status, failed.failure], ['agy/m', 401, 'sign-in required']);
   assert.equal(existsSync(pauseFile), false);
 });
 

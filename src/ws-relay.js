@@ -5,6 +5,7 @@ import { dataPolicyAllows } from './data-policy.js';
 import { HTTP_PROFILES, httpProfileFor } from './profiles.js';
 import { isKeyExpired, requestDecision } from './keys.js';
 import { redactSecrets, registerSecrets } from './redact.js';
+import { normalizeReportedUsage } from './reported-usage.js';
 import { hostOf } from './usage.js';
 
 export const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
@@ -272,12 +273,16 @@ export function createUsageTracker() {
   let totalInput = 0;
   let totalOutput = 0;
   let seenAny = false;
+  let unknown = false;
 
   const commitTurn = () => {
     if (!currentTurn) return;
-    totalInput += currentTurn.input;
-    totalOutput += currentTurn.output;
-    seenAny = true;
+    if (currentTurn.usageReason) unknown = true;
+    else {
+      totalInput += currentTurn.usage.input;
+      totalOutput += currentTurn.usage.output;
+      seenAny = true;
+    }
     currentTurn = null;
   };
 
@@ -286,22 +291,21 @@ export function createUsageTracker() {
       if (!obj || typeof obj !== 'object') return;
       const meta = obj.usageMetadata;
       if (meta && typeof meta === 'object') {
-        const rawIn = meta.promptTokenCount;
-        const rawOut = meta.responseTokenCount ?? meta.candidatesTokenCount;
-        const hasIn = Number.isFinite(rawIn) && rawIn >= 0;
-        const hasOut = Number.isFinite(rawOut) && rawOut >= 0;
-        if (hasIn || hasOut) {
-          currentTurn = {
-            input: hasIn ? rawIn : 0,
-            output: hasOut ? rawOut : 0,
-          };
-        }
+        const report = normalizeReportedUsage({
+          input: meta.promptTokenCount,
+          output_tokens: meta.responseTokenCount,
+          output: meta.candidatesTokenCount,
+          total_tokens: meta.totalTokenCount,
+        });
+        if (report.usage || report.usageReason) currentTurn = report;
       }
       if (obj.serverContent?.turnComplete) commitTurn();
     },
     finalize() {
       commitTurn();
-      return seenAny ? { input: totalInput, output: totalOutput } : null;
+      return seenAny && !unknown
+        ? normalizeReportedUsage({ input: totalInput, output: totalOutput }, { canonical: true }).usage
+        : null;
     },
   };
 }

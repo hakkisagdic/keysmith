@@ -138,6 +138,16 @@ export class DailyQuota {
   }
 }
 
+function reportedTokens(usage, reason) {
+  return !reason && !usage?.reason && Number.isFinite(usage?.input) && Number.isFinite(usage?.output) && usage.input >= 0 && usage.output >= 0
+    ? usage.input + usage.output
+    : null;
+}
+
+function reportedLegTokens(leg) {
+  return reportedTokens(leg?.usage, leg?.usageReason) ?? 0;
+}
+
 /**
  * What one usage row spent, in tokens: `usage.input + usage.output` when the row reports both as
  * numbers; otherwise (usage null, absent or unknown) `max(1, ceil((bytesIn + bytesOut) / 4))`,
@@ -145,10 +155,20 @@ export class DailyQuota {
  */
 export function rowTokens(row) {
   if (!row || typeof row !== 'object') return { tokens: 0, estimated: false };
+  const own = requestTokens(row, Object.hasOwn(row, 'ownUsage') ? row.ownUsage : row.usage);
+  if (Object.hasOwn(row, 'ownUsage')) {
+    return {
+      tokens: own.tokens + (Array.isArray(row.failedLegs) ? row.failedLegs : []).reduce((n, leg) => n + reportedLegTokens(leg), 0),
+      estimated: own.estimated,
+    };
+  }
+  return own;
+}
+
+function requestTokens(row, u) {
   if (row.cache === 'hit' || row.cache === 'hit-semantic') return { tokens: 0, estimated: false };
-  const u = row.usage;
-  if (u && typeof u === 'object' && !u.reason && Number.isFinite(u.input) && Number.isFinite(u.output) && u.input >= 0 && u.output >= 0) {
-    const tokens = u.input + u.output;
+  const tokens = reportedTokens(u, row.usageReason);
+  if (tokens !== null) {
     // A cut answer's first usage frame can carry a placeholder 0/0 (Anthropic's message_start):
     // the start of an answer is not a report of nothing spent. A whole `ok` row's 0/0 is real,
     // and an error row without the `answered` mark (older rows) keeps its real counts.
@@ -169,20 +189,27 @@ export function rowTokens(row) {
 export function sourceTokens(row) {
   const out = new Map();
   if (!row || typeof row !== 'object' || row.status === 'limited') return out;
+  if (Object.hasOwn(row, 'ownUsage')) {
+    const add = (id, tokens) => {
+      if (id && tokens > 0) out.set(id, (out.get(id) || 0) + tokens);
+    };
+    for (const leg of Array.isArray(row.failedLegs) ? row.failedLegs : []) add(failedLegSource(leg), reportedLegTokens(leg));
+    if (row.status === 'ok' || row.answered === true || reportedTokens(row.ownUsage, row.usageReason) > 0) {
+      add(row.adapter, requestTokens(row, row.ownUsage).tokens);
+    }
+    return out;
+  }
   const answered =
     row.status === 'ok' ||
     row.answered === true ||
-    (row.usage && typeof row.usage === 'object' && !row.usage.reason && Number.isFinite(row.usage.input) && Number.isFinite(row.usage.output));
+    reportedTokens(row.usage, row.usageReason) !== null;
   if (!answered) return out;
   const total = rowTokens(row).tokens;
   if (!(total > 0)) return out;
   let rest = total;
   for (const f of Array.isArray(row.failedLegs) ? row.failedLegs : []) {
     if (!(rest > 0)) break;
-    const u = f?.usage;
-    if (!u || typeof u !== 'object' || u.reason) continue;
-    if (!Number.isFinite(u.input) || !Number.isFinite(u.output)) continue;
-    const n = Math.max(0, u.input + u.output);
+    const n = reportedLegTokens(f);
     if (!(n > 0)) continue;
     const id = failedLegSource(f);
     if (!id) continue;
