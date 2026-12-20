@@ -8,7 +8,7 @@ import { FILE_MODE, ensurePrivateDir, openPrivateLog } from './logfiles.js';
 import { fingerprint, redactSecrets } from './redact.js';
 import { capState, dayOf, nextMidnight, rowTokens, sourceTokens, startOfDay } from './quota.js';
 import { formatRateLimitLines } from './ratelimits.js';
-import { cacheSavingsUsd, costOf, roundUsd, rowParts, settleRow, tokensOf, tokensToUsd, usageOf, zeroUsage } from './leg-usage.js';
+import { cacheSavingsUsd, costOf, mergeReports, roundUsd, rowCounts, rowParts, settleRow, tokensOf, tokensToUsd, unknownUsage, usageOf, zeroUsage } from './leg-usage.js';
 
 export { cacheSavingsUsd, cacheWrite1hRate, roundUsd, tokensToUsd } from './leg-usage.js';
 
@@ -793,7 +793,7 @@ export function computeCost(opts = {}) {
   const { usage, usageReason = null, reason = null, adapter = null, model = null, upstreamModel = null, kind = null, costBasis = null, pricing = null } = opts || {};
   const why = usageReason || reason;
   const basis = costBasis || (kind === 'cli' ? 'subscription' : kind === 'http' ? 'metered' : null);
-  const said = why ? usageOf({ ...usageOf(usage), reason: String(why) }) : usage === null ? null : (usageOf(usage) ?? zeroUsage());
+  const said = why ? mergeReports(usage, unknownUsage(String(why))) : usage === null ? null : (usageOf(usage) ?? zeroUsage());
   return costOf(said, { basis, rates: basis ? matchPrice(pricing, adapter, model, { upstreamModel, anyAdapter: basis === 'subscription' }) : null });
 }
 
@@ -2278,16 +2278,17 @@ export class UsageLog {
     if (row._legs !== undefined) return settleRow(row, { price }); // `_legs` that is no object is an unread row
     if (row.own) return row;
     const own = _ownUsage !== undefined ? _ownUsage : row.usage;
-    const said = usageOf(own);
+    const said = row.usageReason && own ? mergeReports(own, unknownUsage(row.usageReason)) : usageOf(own);
     const reason = row.usageReason || said?.reason || null;
     const mixed = row.failedLegs?.some((f) => f?.usage); // `usage` is then the request's total, not the final leg's
-    const informs = said && (tokensOf(said) > 0 || said.costUsd !== undefined || said.costUsdMin !== undefined);
-    if (said && !mixed && (said.unsplit || (reason && (informs || (said.reason && !row.failedLegs?.length))))) {
-      const legs = { own: { usage: usageOf({ ...said, reason }) }, failed: row.failedLegs ?? [] };
+    const informs = tokensOf(said) > 0 || costOf(said, { basis: 'metered' }).usd !== null;
+    if (said && !mixed && (rowCounts({ usage: said }).unsplit || (reason && (informs || !row.failedLegs?.length)))) {
+      const legs = { own: { usage: said }, failed: row.failedLegs ?? [] };
       return settleRow({ ...row, _legs: legs }, { price: (leg, usage) => (!isFailed(leg) && row.cost) || price(leg, usage) });
     }
     const unknown = isRowUsageUnknown(row) || Boolean(said?.reason);
     if (unknown && !mixed) row.usage = null;
+    if (reason) row.usageReason = reason; // also when only the report named it, so the row and its cost agree
     if (!row.cost && (row.kind || row.adapter || row.model)) {
       row.cost = reason ? computeCost({ usage: null, reason }) : price(row, unknown ? null : own ?? zeroUsage());
     }
