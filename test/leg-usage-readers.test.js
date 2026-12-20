@@ -290,7 +290,7 @@ const GROUPS = {
   C12: { a: { failedLegs: 2, input: 40, output: 10, meteredUsd: 0.045 }, b: gB },
   C24: { b: { requests: 1, unsplit: 40, unpricedRequests: 1, msTotal: 9 } },
   C25: { b: { requests: 1, unknownUsage: 1, input: 8, meteredUsd: 0.008, msTotal: 9 } },
-  'a lower bound, the counts unknown': { b: { ...gNone, meteredUsd: 0.02 } },
+  'a lower bound, the counts unknown': { b: { ...gNone, meteredUsd: 0.02, unpricedRequests: 1 } },
   C32: { a: gA, b: { requests: 1, failures: 1, msTotal: 9 } },
 };
 
@@ -370,7 +370,11 @@ test('the request log shows a bare total, and the reports name failed legs only 
   assert.deepEqual(screen(CASES.C24[0]), [null, null, '40 toplam', 'fiyatsız', '—']);
   assert.deepEqual(screen(CASES.C4[0]), [6, 2, '6 / 2 + 40 toplam', '$0.007', '—']);
   assert.deepEqual(screen(CASES.C8[0]), [null, null, '—', 'fiyatsız', '—']);
+  assert.deepEqual(screen(CASES.C25[0]), [8, null, '8 / ?', '$0.008', '—']);
   assert.match(usageCsv([CASES.C24[0]]), /,9,40 toplam,fiyatsız,/);
+  assert.match(usageCsv([CASES.C4[0]]), /,9,6\/2 \+ 40 toplam,/);
+  const bound = reopened([CASES['a lower bound, the counts unknown'][0]]);
+  assert.equal(usageJson({ usage: bound, now: () => NOW }).totals.meteredText, '$0.02*');
   const all = reopened([CASES.C2[0], CASES.C4[0]]);
   const page = usageJson({ usage: all, now: () => NOW });
   assert.deepEqual([page.totals.failedLegs, page.totals.failedLegsUnknown, page.totals.unsplit], [2, 1, 40]);

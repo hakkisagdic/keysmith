@@ -3388,11 +3388,12 @@ export class UsageLog {
    * row was written as `unpriced`, or it used the cache and the price table has no entry, so no saving can be told.
    */
   _rowUnpriced(row) {
+    if (row.cost?.partial) return 1; // a lower bound: some of it has no price, whether or not the counts are known
     const { input, output, cacheRead, cacheWrite, unsplit } = rowCounts(row);
     if (!(input > 0 || output > 0 || cacheRead > 0 || unsplit > 0)) return 0;
     if (row.face === 'external') return 0;
     const cost = this._rowCost(row);
-    if (cost?.basis === 'unpriced' || cost?.partial) return 1; // partial: the part that is known, a lower bound
+    if (cost?.basis === 'unpriced') return 1;
     if (cost?.basis === 'subscription' && typeof cost.listUsd !== 'number') return 1;
     if (cacheRead || cacheWrite) {
       const rates = matchPrice(this.pricing, row.adapter, row.model, { upstreamModel: row.upstreamModel || null, anyAdapter: true });
@@ -3432,6 +3433,7 @@ export class UsageLog {
       if (cost?.basis === 'metered' && typeof cost.usd === 'number') b.meteredUsd = roundUsd(b.meteredUsd + cost.usd * n);
       if (typeof cost?.listUsd === 'number') b.listUsd = roundUsd(b.listUsd + cost.listUsd * n);
     };
+    b[e.failedLeg ? 'unpricedLegs' : 'unpricedRequests'] += this._rowUnpriced(e) * n;
     if (known || partial) {
       b.knownUsage += n;
       b.input += input * n;
@@ -3440,7 +3442,6 @@ export class UsageLog {
       b.cacheWrite += cacheWrite * n;
       b.unsplit += unsplit * n;
       b.savingsUsd = roundUsd(b.savingsUsd + this._rowSavings(e) * n);
-      b[e.failedLeg ? 'unpricedLegs' : 'unpricedRequests'] += this._rowUnpriced(e) * n;
       addCost(this._rowCost(e));
     } else {
       if (e.cost?.reported || e.cost?.partial) {

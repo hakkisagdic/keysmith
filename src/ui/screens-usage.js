@@ -89,7 +89,9 @@ export function timestampText(ts) {
 /** The request's own counts as the log shows them: null for one the row does not have. */
 function shownCounts(row) {
   if (!row?.usage || typeof row.usage !== 'object') return null;
-  const { input, output, cacheRead, unsplit, reason } = rowCounts({ usage: row.usage });
+  // Before `own`, a reason beside failed legs was about the answer alone, not about these counts.
+  const usageReason = row.own || !row.failedLegs?.length ? row.usageReason : null;
+  const { input, output, cacheRead, unsplit, reason } = rowCounts({ usage: row.usage, usageReason });
   const known = (n) => (n === 0 && (reason || (unsplit > 0 && input + output === 0)) ? null : n);
   return { input: known(input), output: known(output), cacheRead, unsplit };
 }
@@ -354,7 +356,8 @@ export function usageCsv(entries = [], cfg = null) {
   for (const row of entries) {
     const isProjected = row && Object.hasOwn(row, 'tsText') && Object.hasOwn(row, 'tokensText');
     const r = isProjected ? row : logRow(row, cfg);
-    const tok = r.tokensIn != null || r.tokensOut != null ? `${r.tokensIn ?? ''}/${r.tokensOut ?? ''}` : r.tokensUnsplit ? r.tokensText : '';
+    const split = r.tokensIn != null || r.tokensOut != null ? `${r.tokensIn ?? ''}/${r.tokensOut ?? ''}` : '';
+    const tok = [split, r.tokensUnsplit ? `${r.tokensUnsplit} toplam` : ''].filter(Boolean).join(' + ');
     lines.push([
       csvCell(r.tsText === '—' ? '' : r.tsText),
       csvCell(r.key || ''),
