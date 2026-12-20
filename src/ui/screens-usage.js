@@ -108,7 +108,7 @@ export function costText(cost) {
   if (!cost || typeof cost !== 'object') return 'bilinmiyor';
   if (cost.basis === 'subscription') return 'abonelik';
   if (cost.basis === 'unpriced' || cost.usd == null || !Number.isFinite(Number(cost.usd))) return 'fiyatsız';
-  return cost.partial ? `${fmtUsd(cost.usd)}*` : fmtUsd(cost.usd);
+  return cost.partial ? `en az ${fmtUsd(cost.usd)}` : fmtUsd(cost.usd);
 }
 
 export function cacheText(row) {
@@ -121,6 +121,12 @@ export function cacheText(row) {
 /** Whether a group's dollars leave something out: a request, or a failed leg, without a price. */
 const unpricedIn = (g) => g?.unpricedRequests > 0 || g?.unpricedLegs > 0;
 
+/** The metered sum of a group: "en az" when a cost in it is only a lower bound, `*` when something in it has no price. */
+function sumText(g) {
+  if (unpricedIn(g) && Number(g.meteredUsd) === 0 && !g.lowerBoundCosts) return 'fiyatsız';
+  return `${g.lowerBoundCosts ? 'en az ' : ''}${fmtUsd(g.meteredUsd)}${unpricedIn(g) ? '*' : ''}`;
+}
+
 export function isSubscriptionGroup(group, { cfg = null, gateway = null } = {}) {
   const id = group?.adapter ?? splitModel({ model: group?.model }).adapter;
   const raw = id && cfg?.adapters && typeof cfg.adapters === 'object' ? cfg.adapters[id] : null;
@@ -129,15 +135,13 @@ export function isSubscriptionGroup(group, { cfg = null, gateway = null } = {}) 
     const kind = inst?.kind || raw?.kind || (raw?.baseUrl ? 'http' : 'cli');
     return effectiveCostBasis(raw, inst, kind) === 'subscription';
   }
-  return (Number(group?.meteredUsd) || 0) === 0 && Number(group?.listUsd) > 0 && !unpricedIn(group);
+  return (Number(group?.meteredUsd) || 0) === 0 && Number(group?.listUsd) > 0 && !unpricedIn(group) && !group?.lowerBoundCosts;
 }
 
 export function bucketCostText(group, opts = {}) {
   if (isSubscriptionGroup(group, opts)) return 'abonelik';
   if (group?.meteredUsd == null) return 'bilinmiyor';
-  if (unpricedIn(group) && Number(group.meteredUsd) === 0) return 'fiyatsız';
-  if (unpricedIn(group)) return `${fmtUsd(group.meteredUsd)}*`;
-  return fmtUsd(group.meteredUsd);
+  return sumText(group);
 }
 
 /** Allow-listed projection of one usage log row for JSON/UI display (no prompt or body fields). */
@@ -242,9 +246,7 @@ export function usageJson({ usage, cfg = {}, keys = [], gateway = null, now = ()
   let totalMeteredText;
   if (allSub) totalMeteredText = 'abonelik';
   else if (rt.meteredUsd == null) totalMeteredText = 'bilinmiyor';
-  else if (unpricedIn(rt) && Number(rt.meteredUsd) === 0) totalMeteredText = 'fiyatsız';
-  else if (unpricedIn(rt)) totalMeteredText = `${fmtUsd(rt.meteredUsd)}*`;
-  else totalMeteredText = fmtUsd(rt.meteredUsd);
+  else totalMeteredText = sumText(rt);
 
   let spendRaw = [];
   try {

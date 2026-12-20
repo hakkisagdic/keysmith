@@ -44,7 +44,7 @@ function live(rows) {
   return log;
 }
 
-const FIELDS = ['requests', 'failures', 'refused', 'blocked', 'failedLegs', 'failedLegsUnknown', 'unknownUsage', 'input', 'output', 'cacheRead', 'cacheWrite', 'unsplit', 'meteredUsd', 'listUsd', 'unpricedRequests', 'unpricedLegs', 'cacheSavingsUsd', 'cachePlanTokens', 'msTotal'];
+const FIELDS = ['requests', 'failures', 'refused', 'blocked', 'failedLegs', 'failedLegsUnknown', 'unknownUsage', 'input', 'output', 'cacheRead', 'cacheWrite', 'unsplit', 'meteredUsd', 'listUsd', 'unpricedRequests', 'unpricedLegs', 'lowerBoundCosts', 'cacheSavingsUsd', 'cachePlanTokens', 'msTotal'];
 const bucket = (b) => Object.fromEntries(FIELDS.filter((k) => b[k] !== 0 && b[k] !== undefined).map((k) => [k, b[k]]));
 
 function report(log, args) {
@@ -305,7 +305,7 @@ const GROUPS = {
   C12: { a: { failedLegs: 2, input: 40, output: 10, meteredUsd: 0.045 }, b: gB },
   C24: { b: { requests: 1, unsplit: 40, unpricedRequests: 1, msTotal: 9 } },
   C25: { b: { requests: 1, unknownUsage: 1, input: 8, meteredUsd: 0.008, msTotal: 9 } },
-  'a lower bound, the counts unknown': { b: { ...gNone, meteredUsd: 0.02, unpricedRequests: 1 } },
+  'a lower bound, the counts unknown': { b: { ...gNone, meteredUsd: 0.02, lowerBoundCosts: 1 } },
   C32: { a: gA, b: { requests: 1, failures: 1, msTotal: 9 } },
 };
 
@@ -355,15 +355,20 @@ test('a filter finds what a source spent as a failed leg, and no request twice',
 
 /* ----------------------------------------------------------------- screens */
 
-test('a cost that is only a lower bound counts in the cap and the report, with the mark of an uncertain number', () => {
+test('a cost that is only a lower bound counts in the cap and the report, and reads as at least that much', () => {
   const r = { ...END, usage: c(26, 7), cost: { ...metered(0.02), partial: true } };
-  const want = { b: { requests: 1, input: 26, output: 7, meteredUsd: 0.02, unpricedRequests: 1, msTotal: 9 } };
+  const want = { b: { requests: 1, input: 26, output: 7, meteredUsd: 0.02, lowerBoundCosts: 1, msTotal: 9 } };
   for (const log of [live([r]), reopened([r])]) {
     assert.equal(log.spendFor({ adapter: 'b' }), 0.02);
     for (const fromDays of [false, true]) assert.deepEqual(report(log, { fromDays }), { groups: want, total: want.b });
-    assert.equal(usageJson({ usage: log, now: () => NOW }).groups[0].meteredText, '$0.02*');
+    assert.equal(usageJson({ usage: log, now: () => NOW }).groups[0].meteredText, 'en az $0.02');
   }
-  assert.deepEqual(screen(r), [26, 7, '26 / 7', '$0.02*', '—']);
+  assert.deepEqual(screen(r), [26, 7, '26 / 7', 'en az $0.02', '—']);
+  const mixed = reopened([r, CASES.C1[0], CASES.C24[0]]); // with an exact cost, and a request without a price
+  assert.equal(usageJson({ usage: mixed, now: () => NOW }).totals.meteredText, 'en az $0.027*');
+  const table = formatUsageTable(mixed.query({ by: ['adapter'] }));
+  assert.match(table, / · metered: at least \$0\.027 \+ 1 unpriced request\(s\), not counted · /);
+  assert.match(table, / >=\$0\.027\* /);
 });
 
 test('on purpose: a negative count of an old row reads as 0 and one null leaves the other count, both marked', () => {
@@ -389,7 +394,7 @@ test('the request log shows a bare total, and the reports name failed legs only 
   assert.match(usageCsv([CASES.C24[0]]), /,9,40 toplam,fiyatsız,/);
   assert.match(usageCsv([CASES.C4[0]]), /,9,6\/2 \+ 40 toplam,/);
   const bound = reopened([CASES['a lower bound, the counts unknown'][0]]);
-  assert.equal(usageJson({ usage: bound, now: () => NOW }).totals.meteredText, '$0.02*');
+  assert.equal(usageJson({ usage: bound, now: () => NOW }).totals.meteredText, 'en az $0.02');
   const all = reopened([CASES.C2[0], CASES.C4[0]]);
   const page = usageJson({ usage: all, now: () => NOW });
   assert.deepEqual([page.totals.failedLegs, page.totals.failedLegsUnknown, page.totals.unsplit], [2, 1, 40]);

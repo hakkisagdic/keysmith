@@ -804,11 +804,11 @@ function isEntryUnknown(e) {
 }
 
 /** What a group counts of failed legs, and of tokens known only as a total; `reportedCosts` is for its own use. */
-const NO_LEGS = { failedLegs: 0, failedLegsUnknown: 0, unpricedLegs: 0, unsplit: 0, reportedCosts: 0 };
+const NO_LEGS = { failedLegs: 0, failedLegsUnknown: 0, unpricedLegs: 0, lowerBoundCosts: 0, unsplit: 0, reportedCosts: 0 };
 
 /** The fields of a group, or of a report's total, that are there only when above 0. */
 export function legFields(b) {
-  return Object.fromEntries(['failedLegs', 'failedLegsUnknown', 'unpricedLegs', 'unsplit'].filter((k) => b?.[k] > 0).map((k) => [k, b[k]]));
+  return Object.fromEntries(['failedLegs', 'failedLegsUnknown', 'unpricedLegs', 'lowerBoundCosts', 'unsplit'].filter((k) => b?.[k] > 0).map((k) => [k, b[k]]));
 }
 
 /** UTC month string (`YYYY-MM`) for a timestamp or Date. */
@@ -3388,7 +3388,6 @@ export class UsageLog {
    * row was written as `unpriced`, or it used the cache and the price table has no entry, so no saving can be told.
    */
   _rowUnpriced(row) {
-    if (row.cost?.partial) return 1; // a lower bound: some of it has no price, whether or not the counts are known
     const { input, output, cacheRead, cacheWrite, unsplit } = rowCounts(row);
     if (!(input > 0 || output > 0 || cacheRead > 0 || unsplit > 0)) return 0;
     if (row.face === 'external') return 0;
@@ -3434,6 +3433,7 @@ export class UsageLog {
       if (typeof cost?.listUsd === 'number') b.listUsd = roundUsd(b.listUsd + cost.listUsd * n);
     };
     b[e.failedLeg ? 'unpricedLegs' : 'unpricedRequests'] += this._rowUnpriced(e) * n;
+    if (e.cost?.partial) b.lowerBoundCosts += n; // its dollars are in the sum, so the sum is a lower bound too
     if (known || partial) {
       b.knownUsage += n;
       b.input += input * n;
@@ -4037,18 +4037,18 @@ export function formatUsageTable(report, { spend = [], daily = [], sourceDaily =
   const fmtTok = (n) => (n == null ? 'unknown' : String(n));
   const fmtCellTok = (n) => (n == null ? '-' : String(n));
   const fmtBucketUsd = (n, cell = false) => (n == null ? (cell ? '-' : 'unknown') : fmtUsd(n));
-  // A bucket whose priced spend is nothing but has unpriced rows says so; mixed ones carry a '*'.
+  // A bucket whose priced spend is nothing but has unpriced rows says so; mixed ones carry a '*', a lower bound a '>='.
   const cellUsd = (n, b) => {
-    const base = fmtBucketUsd(n, true);
+    const base = `${b?.lowerBoundCosts && n != null ? '>=' : ''}${fmtBucketUsd(n, true)}`;
     if (!b?.unpricedRequests && !b?.unpricedLegs) return base;
-    return !n ? 'unpriced' : `${base}*`;
+    return !n && !b.lowerBoundCosts ? 'unpriced' : `${base}*`;
   };
   const blkNote = t.blocked ? `, ${t.blocked} blocked` : '';
   const unkNote = t.unknownUsage ? `, ${t.unknownUsage} unknown usage` : '';
   const unpNote = t.unpricedRequests ? ` + ${t.unpricedRequests} unpriced request(s), not counted` : '';
   const legNotes = [t.failedLegsUnknown ? `${t.failedLegsUnknown} without token counts` : '', t.unpricedLegs ? `${t.unpricedLegs} unpriced, not counted in metered` : ''].filter(Boolean);
   lines.push(
-    `requests: ${t.requests} (${t.failures} failed${blkNote}${unkNote}) · tokens: ${fmtTok(t.input)} in / ${fmtTok(t.output)} out / ${fmtTok(t.cacheRead)} cache read / ${fmtTok(t.cacheWrite)} cache write${t.cacheRead || t.cacheWrite ? ` (cache read share ${t.cacheShare == null ? 'unknown' : `${(t.cacheShare * 100).toFixed(1)}%`}, saved at list price ${fmtBucketUsd(t.cacheSavingsUsd)}${unpNote})` : ''} · metered: ${fmtBucketUsd(t.meteredUsd)}${unpNote} · list-equiv: ${fmtBucketUsd(t.listUsd)} · duration: p50 ${t.p50Ms}ms / p95 ${t.p95Ms}ms`,
+    `requests: ${t.requests} (${t.failures} failed${blkNote}${unkNote}) · tokens: ${fmtTok(t.input)} in / ${fmtTok(t.output)} out / ${fmtTok(t.cacheRead)} cache read / ${fmtTok(t.cacheWrite)} cache write${t.cacheRead || t.cacheWrite ? ` (cache read share ${t.cacheShare == null ? 'unknown' : `${(t.cacheShare * 100).toFixed(1)}%`}, saved at list price ${fmtBucketUsd(t.cacheSavingsUsd)}${unpNote})` : ''} · metered: ${t.lowerBoundCosts ? 'at least ' : ''}${fmtBucketUsd(t.meteredUsd)}${unpNote} · list-equiv: ${fmtBucketUsd(t.listUsd)} · duration: p50 ${t.p50Ms}ms / p95 ${t.p95Ms}ms`,
   );
   if (t.failedLegs) {
     lines.push(`failed legs, each counted under its own source and in no request count: ${t.failedLegs}${legNotes.length ? ` (${legNotes.join('; ')})` : ''}`);
