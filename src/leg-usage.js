@@ -75,7 +75,7 @@ const HARNESS = {
 /**
  * The names each provider uses, in the order they are asked. `cli`: an all-zero report says nothing, because an
  * agent run cannot cost 0 tokens. `exclusive`: the input count leaves the cache out. `thoughts`: the reasoning
- * count stands beside the output count, not in it.
+ * count stands beside the output count, not in it. `tool`: tool-use prompts, billed as input beside the prompt count.
  */
 const DIALECTS = {
   openai: {
@@ -98,13 +98,14 @@ const DIALECTS = {
   },
   harness: HARNESS,
   'harness-exclusive': { ...HARNESS, exclusive: true },
-  'gemini-stats': { cli: true, thoughts: true, input: ['prompt', 'input'], output: ['candidates', 'output'], cacheRead: ['cached'], reasoning: ['thoughts'], total: ['total'] },
+  'gemini-stats': { cli: true, thoughts: true, input: ['prompt', 'input'], output: ['candidates', 'output'], cacheRead: ['cached'], reasoning: ['thoughts'], tool: ['tool'], total: ['total'] },
   'gemini-live': {
     thoughts: true,
     input: ['promptTokenCount'],
     output: ['responseTokenCount', 'candidatesTokenCount'],
     cacheRead: ['cachedContentTokenCount'],
     reasoning: ['thoughtsTokenCount'],
+    tool: ['toolUsePromptTokenCount'],
     total: ['totalTokenCount'],
   },
 };
@@ -148,14 +149,18 @@ function read(raw, opts) {
   const beside = d === DIALECTS.openai && input.key !== 'prompt_tokens' && anthropicCache && [null, 'cache_read_input_tokens'].includes(cacheRead.key);
   const exclusive = d.exclusive || beside;
   // Without a readable input count the cache is the part of it that is known.
-  const inTokens = valid(input.n) ? input.n + (exclusive ? cache : 0) : cache;
+  let inTokens = valid(input.n) ? input.n + (exclusive ? cache : 0) : cache;
   const outTokens = (output.n || 0) + (d.thoughts && output.key !== 'output' ? reasoning.n || 0 : 0);
   const split = valid(input.n) && valid(output.n) && input.n + output.n > 0;
-  const total = split ? undefined : first(raw, d.total).n;
+  const tool = first(raw, d.tool).n;
+  const total = split && !tool ? undefined : first(raw, d.total).n;
+  // Tool prompts are added as far as the total leaves room for them; a total below the other counts proves nothing.
+  const room = total - inTokens - outTokens;
+  inTokens += room >= 0 ? Math.min(tool || 0, room) : tool || 0;
   const unsplit = Math.max(0, (total || 0) - inTokens - outTokens);
   const costUsd = opts.reportsCost ? costNumber(raw.cost) : undefined;
-  const said = [input.n, output.n, total].some(valid) || cache > 0 || outTokens > 0;
-  const malformed = [input.n, output.n, cacheRead.n, cacheWrite.n, write1h.n, reasoning.n, total].some(Number.isNaN);
+  const said = [input.n, output.n, total].some(valid) || inTokens > 0 || outTokens > 0;
+  const malformed = [input.n, output.n, cacheRead.n, cacheWrite.n, write1h.n, reasoning.n, tool, total].some(Number.isNaN);
   let reason = '';
   if (raw.keysmith_usage === 'unknown') reason = reasonOf(raw.reason, SILENT);
   else if (malformed) reason = MALFORMED;
@@ -205,29 +210,34 @@ export function usageOfEvent(evt) {
 
 /* ----------------------------------------------------------------- combine */
 
-function combine(a, b, f, reason) {
+function combine(a, b, f, costUsd, reason) {
   const v = Object.fromEntries(COUNTS.map((k) => [k, f(a[k] || 0, b[k] || 0)]));
-  const costUsd = a.costUsd === undefined ? b.costUsd : b.costUsd === undefined ? a.costUsd : f(a.costUsd, b.costUsd);
   return { ...v, costUsd, reason, cacheInclusive: a.cacheInclusive || b.cacheInclusive };
 }
 
-/** Two reports of the SAME run: per field the larger, and a total that its split follows is counted once. */
+const bothCosts = (a, b, f) => (a.costUsd === undefined ? b.costUsd : b.costUsd === undefined ? a.costUsd : f(a.costUsd, b.costUsd));
+
+/** Two reports of the SAME run: per field the larger; a total that its split follows is counted once; a reason stays. */
 export function mergeReports(a, b) {
   const x = usageOf(a);
   const y = usageOf(b);
   if (!x || !y) return x || y;
-  const counted = [x, y].some((u) => !u.reason && tokensOf(u) > 0);
-  const v = combine(x, y, Math.max, counted ? '' : [x.reason, y.reason].filter(Boolean).sort()[0]);
+  const v = combine(x, y, Math.max, bothCosts(x, y, Math.max), [x.reason, y.reason].filter(Boolean).sort()[0]);
   v.unsplit = Math.max(0, Math.max(tokensOf(x), tokensOf(y)) - v.input - v.output);
   return make(v);
 }
 
-/** DIFFERENT runs, models or legs: every number adds, the first reason stays. */
+/**
+ * DIFFERENT runs, models or legs: every count adds, the first reason stays. The cost stays only when every part
+ * with tokens named one: a sum that holds a part nobody priced has no reported cost.
+ */
 export function sumUsage(a, b) {
   const x = usageOf(a);
   const y = usageOf(b);
   if (!x || !y) return x || y;
-  return make(combine(x, y, (m, n) => m + n, x.reason || y.reason));
+  const add = (m, n) => m + n;
+  const unpriced = [x, y].some((u) => tokensOf(u) > 0 && u.costUsd === undefined);
+  return make(combine(x, y, add, unpriced ? undefined : bothCosts(x, y, add), x.reason || y.reason));
 }
 
 /** What a running total added since `before`; null when nothing. A total that was split since (or the reverse) adds nothing. */

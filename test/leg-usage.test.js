@@ -74,11 +74,18 @@ const INTAKE = {
     ['thoughts are output', { prompt: 100, input: 60, cached: 40, candidates: 10, thoughts: 5, total: 115 }, c(100, 15, { cacheRead: 40, reasoning: 5 })],
     ['total only', { total: 30 }, c(0, 0, { unsplit: 30 })],
     ['all zeros', { prompt: 0, candidates: 0, total: 0 }, null],
+    ['tool prompts are input', { prompt: 100, candidates: 10, thoughts: 5, tool: 20, total: 135 }, c(120, 15, { reasoning: 5 })],
+    ['tool prompts without a total', { prompt: 100, candidates: 10, tool: 20 }, c(120, 10)],
+    ['tool prompts, and a total that holds more', { prompt: 100, candidates: 10, tool: 20, total: 137 }, c(120, 10, { unsplit: 7 })],
+    ['tool prompts the total shows to be in the prompt', { prompt: 100, candidates: 10, tool: 20, total: 110 }, c(100, 10)],
+    ['a total below the split proves nothing', { prompt: 100, candidates: 10, tool: 20, total: 50 }, c(120, 10)],
+    ['malformed tool prompts', { prompt: 100, candidates: 10, tool: -1 }, c(100, 10, { reason: BAD })],
   ],
   'gemini-live': [
     ['a turn', { promptTokenCount: 30, responseTokenCount: 10, totalTokenCount: 40 }, c(30, 10)],
     ['thoughts are output', { promptTokenCount: 30, candidatesTokenCount: 10, thoughtsTokenCount: 5 }, c(30, 15, { reasoning: 5 })],
     ['total only', { totalTokenCount: 40 }, c(0, 0, { unsplit: 40 })],
+    ['tool prompts are input', { promptTokenCount: 30, responseTokenCount: 10, toolUsePromptTokenCount: 8, totalTokenCount: 50 }, c(38, 10, { unsplit: 2 })],
     ['zeros are known', { promptTokenCount: 0, responseTokenCount: 0 }, Z],
   ],
 };
@@ -133,11 +140,13 @@ for (const input of NUMS) for (const output of NUMS) for (const unsplit of NUMS)
   VALUES.push(usageOf({ input, output, unsplit, cacheRead: Math.min(input, 5), reason, ...(unsplit === 7 ? { costUsd: 0.25 } : {}) }));
 }
 
-test('sumUsage keeps every token, cost and mark in any order and grouping', () => {
+test('sumUsage keeps every token and mark in any order and grouping, and a cost only when it is whole', () => {
+  const unpriced = (u) => tokensOf(u) > 0 && u.costUsd === undefined;
   for (const [i, a] of VALUES.entries()) for (const [j, b] of VALUES.entries()) {
     const s = sumUsage(a, b);
     assert.equal(tokensOf(s), tokensOf(a) + tokensOf(b));
-    assert.equal(s?.costUsd ?? 0, (a?.costUsd ?? 0) + (b?.costUsd ?? 0));
+    if (unpriced(a) || unpriced(b)) assert.equal(s.costUsd, undefined, 'a part without a cost is not free');
+    else assert.equal(s?.costUsd ?? 0, (a?.costUsd ?? 0) + (b?.costUsd ?? 0));
     assert.equal(s?.reason, a?.reason ?? b?.reason);
     const d = VALUES[(i * 7 + j) % VALUES.length];
     assert.deepEqual(sumUsage(s, d), sumUsage(a, sumUsage(b, d)));
@@ -152,14 +161,17 @@ test('mergeReports takes the larger report of one run, the same from both sides'
       const m = mergeReports(a, b);
       assert.deepEqual(m, mergeReports(b, a));
       assert.ok(tokensOf(m) >= Math.max(tokensOf(a), tokensOf(b)));
+      assert.equal(Boolean(m?.reason), Boolean(a?.reason || b?.reason), 'a mark of either report stays');
     }
   }
   const total = usageOf({ input: 0, output: 0, unsplit: 40 });
   const split = usageOf({ input: 30, output: 10 });
   assert.deepEqual(mergeReports(total, split), c(30, 10), 'C27');
   assert.deepEqual(mergeReports(split, total), c(30, 10), 'C27, the other way round');
-  assert.deepEqual(mergeReports(split, unknownUsage(WHY)), c(30, 10), 'a counted report answers for the run');
-  assert.deepEqual(mergeReports(zeroUsage(), unknownUsage(WHY)), c(0, 0, { reason: WHY }), 'a 0/0 frame does not');
+  const bad = fromProvider({ output_tokens: -1 }, { dialect: 'anthropic' });
+  assert.deepEqual(mergeReports(split, bad), c(30, 10, { reason: BAD }), 'a good first frame, a malformed last one');
+  assert.equal(kindOf(mergeReports(split, bad)), 'partial');
+  assert.deepEqual(mergeReports(zeroUsage(), unknownUsage(WHY)), c(0, 0, { reason: WHY }));
 });
 
 test('lessUsage gives what was added since, never a token twice', () => {
