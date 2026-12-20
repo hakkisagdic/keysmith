@@ -66,7 +66,7 @@ const HARNESS = {
   cli: true,
   input: ['inputTokens', 'input_tokens', 'prompt_tokens', 'input', 'tokensIn'],
   output: ['outputTokens', 'output_tokens', 'completion_tokens', 'output', 'tokensOut'],
-  cacheRead: ['cacheReadTokens', 'cache_read_input_tokens', 'cache_read_tokens', 'cached_tokens', 'cached', 'cacheReads', 'cacheRead', 'cache.read'],
+  cacheRead: ['cacheReadTokens', 'cache_read_input_tokens', 'cache_read_tokens', 'cached_tokens', 'cached_input_tokens', 'cached', 'cacheReads', 'cacheRead', 'cache.read'],
   cacheWrite: ['cacheWriteTokens', 'cache_creation_input_tokens', 'cache_write_tokens', 'cacheWrites', 'cacheWrite', 'cache.write'],
   reasoning: ['reasoning_output_tokens', 'reasoningTokens', 'reasoning_tokens', 'thoughts'],
   total: ['total', 'total_tokens'],
@@ -193,9 +193,9 @@ export function usageOf(x) {
 function checked(x, withTotal) {
   const v = {};
   for (const k of COUNTS) v[k] = count(x[k]);
-  if (withTotal && !v.input && !v.output && !v.unsplit) v.unsplit = count(x.total); // removed in slice 6
+  if (withTotal && !v.input && !v.output && !Number.isNaN(v.unsplit)) v.unsplit = v.unsplit || (count(x.total) ?? v.unsplit); // removed in slice 6
   const costUsd = costNumber(x.costUsd);
-  const malformed = x.input === null || x.output === null || Object.values(v).some(Number.isNaN);
+  const malformed = COUNTS.some((k) => x[k] === null || Number.isNaN(v[k]));
   const said = costUsd !== undefined || Object.values(v).some((n) => n !== undefined);
   if (!said && !malformed && !x.reason) return null;
   const silent = !Object.values(v).some((n) => n !== undefined);
@@ -251,6 +251,13 @@ export function lessUsage(total, before) {
   v.input = Math.max(0, more('input') - gone('unsplit'));
   v.output = Math.max(0, more('output') - Math.max(0, gone('unsplit') - more('input')));
   v.unsplit = Math.max(0, more('unsplit') - gone('input') - gone('output'));
+  if (gone('unsplit') > 0) {
+    // Tokens taken off above take their cache and reasoning with them: both are parts of what is left.
+    v.cacheRead = Math.min(v.cacheRead, v.input);
+    v.cacheWrite = Math.min(v.cacheWrite, v.input - v.cacheRead);
+    v.cacheWrite1h = Math.min(v.cacheWrite1h, v.cacheWrite);
+    v.reasoning = Math.min(v.reasoning, v.output);
+  }
   const left = COUNTS.some((k) => v[k] > 0) || more('costUsd') > 0;
   if (!left && (!t.reason || t.reason === b.reason)) return null;
   return make({ ...v, costUsd: t.costUsd === undefined ? undefined : more('costUsd'), reason: t.reason, cacheInclusive: t.cacheInclusive });
