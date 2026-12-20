@@ -96,9 +96,18 @@ function spendRefusalMessage(spend) {
   }
 }
 
+/** A provider's refusal of the account (402): the source's name is left out when a client would retry on it. */
+function closedAccountRefusal(e) {
+  if (!e.provider || refusalText(e.provider, null)) return e;
+  const message = e.message.startsWith(e.provider) ? `this source${e.message.slice(e.provider.length)}` : e.message;
+  return Object.assign(new LlmError(message), e, { provider: null });
+}
+
 // Keep the original 429 for alias failover; change only the answer sent to the client.
 export function finalRefusal(e, { fastRefusalSeconds = FAST_REFUSAL_SECONDS, now = Date.now(), scope = null, includeDailyWait = true } = {}) {
-  if (!(e instanceof LlmError) || e.status !== 429) return e;
+  if (!(e instanceof LlmError)) return e;
+  if (e.status === LONG_REFUSAL_STATUS && (e.accountClosed || e.accountRefusal)) return closedAccountRefusal(e);
+  if (e.status !== 429) return e;
   const spend = e.spendCap;
   if (!(e.dailyCap || e.localLimit || e.budgetResetAt || spend) || e.localLimit?.perMinute || spend?.error) return e;
   const permanent = spend?.window && spend.windowStatus !== 'not open';
@@ -905,7 +914,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
           status: e?.scopeDenied || policyDenied ? 'denied' : 'error',
           ms: Date.now() - meta.t0,
           stream: meta.stream,
-          error: message,
+          // The log keeps the name of a source whose account was refused; only the client's answer hides it.
+          error: thrown?.accountClosed || thrown?.accountRefusal ? redactSecrets(thrown.message) : message,
           client: req.headers['user-agent'],
           ...(pendingErrBody !== null ? { bytesOut: (res._bytesOut || 0) + Buffer.byteLength(pendingErrBody, 'utf8') } : {}),
           ...(meta.via ? { via: meta.via } : {}),
