@@ -2705,7 +2705,7 @@ function stripInjectedUsageSseEvent(eventBlock) {
   }
 }
 
-/** The JSON of a relayed body: the whole of it, or each event of its stream. An event that cannot be read stays text. */
+/** The JSON of a relayed body: the whole of it, or each event of its stream. An event, or a body without one, that cannot be read stays text. */
 function relayedFrames(text) {
   const read = (json) => {
     try {
@@ -2716,11 +2716,12 @@ function relayedFrames(text) {
   };
   const whole = read(text.trim());
   if (typeof whole === 'object') return [whole].flat();
-  return text.split(/(?:\r\n|\n|\r){2,}/).flatMap((event) => {
+  const events = text.split(/(?:\r\n|\n|\r){2,}/).flatMap((event) => {
     const data = event.split(/\r\n|\n|\r/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim());
     const joined = read(data.join('\n'));
     return typeof joined === 'object' ? [joined] : data.map(read);
   });
+  return events.length ? events : [whole];
 }
 
 /** What a provider's own words, passed on as they are, say was used: one answer's frames together, or null when they say nothing. */
