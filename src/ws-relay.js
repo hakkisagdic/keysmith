@@ -306,14 +306,15 @@ export function createUsageTracker() {
   };
 }
 
-function rejectUpgrade(socket, status, message, extraHeaders = {}) {
+function rejectUpgrade(socket, status, message, extraHeaders = {}, type = null) {
   if (socket.destroyed) return;
   const reason = http.STATUS_CODES[status] || 'Error';
   const body = redactSecrets(String(message || reason));
-  const bodyBuf = Buffer.from(body, 'utf8');
+  const payloadBody = type ? JSON.stringify({ error: { message: body, type } }) : body;
+  const bodyBuf = Buffer.from(payloadBody, 'utf8');
   const lines = [
     `HTTP/1.1 ${status} ${reason}`,
-    'Content-Type: text/plain; charset=utf-8',
+    `Content-Type: ${type ? 'application/json' : 'text/plain'}; charset=utf-8`,
     `Content-Length: ${bodyBuf.length}`,
     'Connection: close',
   ];
@@ -374,11 +375,21 @@ export function attachWsRelay(server, deps) {
     identify,
     isDirectLoopback,
     meter,
+    finalizeRefusal,
     makeStamped,
     record,
   } = deps;
 
   const activeSessions = new Set();
+
+  function rejectRefusal(socket, thrown, scope) {
+    const err = finalizeRefusal(thrown, scope, false);
+    const headers = {};
+    if (err.limitHeader) headers['x-keysmith-limit'] = String(err.limitHeader);
+    if (err.retryAfter != null && !err.noRetryAfter) headers['Retry-After'] = String(err.retryAfter);
+    const type = err.type === 'quota_exceeded_error' ? err.type : null;
+    return rejectUpgrade(socket, err.status || 429, err.message, headers, type);
+  }
 
   server.on('upgrade', (req, socket, head) => {
     socket.on('error', () => {});
@@ -489,8 +500,7 @@ export function attachWsRelay(server, deps) {
       gateway.checkSpend(found.adapter, model, who.scope, { sent: true });
     } catch (err) {
       recordSession('refused', { ms: 0, bytesIn: 0, bytesOut: 0, tokens: null });
-      const extra = err.retryAfter != null ? { 'Retry-After': String(err.retryAfter) } : {};
-      return rejectUpgrade(socket, err.status || 429, err.message, extra);
+      return rejectRefusal(socket, err, who.scope);
     }
 
     const upgradeHdr = String(req.headers.upgrade || '').toLowerCase();
@@ -502,8 +512,7 @@ export function attachWsRelay(server, deps) {
     try {
       meter(who, pathname, stamped, req);
     } catch (err) {
-      const extra = err.retryAfter != null ? { 'Retry-After': String(err.retryAfter) } : {};
-      return rejectUpgrade(socket, err.status || 429, err.message, extra);
+      return rejectRefusal(socket, err, who.scope);
     }
 
     // Terminate client WebSocket handshake; never negotiate extensions.

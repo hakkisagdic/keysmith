@@ -4,7 +4,7 @@ import { redactSecrets } from './redact.js';
  * The text patterns opencode 1.19.5 (packages/opencode/src/session/retry.ts, read from the
  * v1.19.5 tag; the installed binary is a compiled bundle) retries an error on, even when the
  * status is not one the ai-sdk calls retryable. Copied as they are in that file, kept here
- * once: server.js checks a 402 body against them before it leaves keysmith, `keysmith doctor`
+ * once: server.js checks dynamic quota refusal text against them, `keysmith doctor`
  * checks a configured adapter id, and test/opencode-retry.js checks an answer the same way.
  * A second copy would let a body and its guard drift apart.
  */

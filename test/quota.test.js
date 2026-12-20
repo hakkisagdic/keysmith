@@ -143,15 +143,13 @@ test('monthly source spend cap uses 402 for a long wait, 429 near reset, and hid
   const call = (key) => gw.call(key, '/v1/chat/completions', { model: 'up/m', ...say('hi') });
 
   for (const [role, key, limit] of [['owner', owner, '5000.00 USD/month'], ['scoped', scoped, null]]) {
-    await t.test(role, async () => {
-      const r = await call(key);
-      assert.equal(r.status, 402, r.text);
-      assert.equal(r.json().error.type, 'quota_exceeded_error');
-      assert.equal(r.headers.get('retry-after'), null);
-      assert.equal(r.headers.get('x-keysmith-limit'), limit);
-      assert.doesNotMatch(r.text, /5000|6000/);
-      assert.equal(opencodeRetries(r.status, r.text), false);
-    });
+    const r = await call(key);
+    assert.equal(r.status, 402, `${role}: ${r.text}`);
+    assert.equal(r.json().error.type, 'quota_exceeded_error');
+    assert.equal(r.headers.get('retry-after'), null);
+    assert.equal(r.headers.get('x-keysmith-limit'), limit);
+    assert.doesNotMatch(r.text, /5000|6000/);
+    assert.equal(opencodeRetries(r.status, r.text), false);
   }
 
   clock.t = Date.parse('2026-12-31T23:59:30Z');

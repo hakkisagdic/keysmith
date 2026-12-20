@@ -59,9 +59,8 @@ export function hasTunnelConfigured(cfg) {
 
 const MAX_BODY = 32 * 1024 * 1024;
 const STREAM_HOLD_MS = 10_000;
-// A daily-cap refusal waits until local midnight (hours away): past this many seconds no
-// retry-after is sent, so a retrying client fails the call now instead of sleeping on it.
-// `limits.fastRefusalSeconds` overrides it; the per-minute limit's 1..60 s always stays.
+// Past this many seconds a quota refusal ends the call rather than backing off.
+// `limits.fastRefusalSeconds` overrides it; per-minute limits always keep their retry-after.
 const FAST_REFUSAL_SECONDS = 300;
 // The answer to a refusal whose wait is longer than that. Not 429 or 408/409/5xx (the ai-sdk's
 // APICallError.isRetryable, the Anthropic and OpenAI SDKs retry those), and not 401/403 (the
@@ -80,28 +79,52 @@ function localResetText(resetMs, t) {
   return resetMs - t <= 24 * 3600_000 ? `${hm} local` : `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${hm} local`;
 }
 
-/**
- * The error the client is answered with. A key's daily cap (`dailyCap`) or a source's local limit
- * (`localLimit`, catalogue.js) that would make the client wait longer than `fastRefusalSeconds`
- * becomes a 402 with no retry-after, so opencode and the SDKs fail the call now instead of
- * sleeping until the reset. Its text keeps "daily cap" or "local limit reached" (the landing kit's
- * quota pattern) and says when the limit opens. A shorter wait, and every other error, is
- * returned as it is. The adapter's own error stays a 429 for alias failover; this runs only on
- * the answer.
- */
-export function finalRefusal(e, { fastRefusalSeconds = FAST_REFUSAL_SECONDS, now = Date.now() } = {}) {
-  if (!(e instanceof LlmError) || e.status !== 429 || !(e.dailyCap || e.localLimit) || e.localLimit?.perMinute) return e;
+function usdLimitHeader(amount, unit = 'USD/month') {
+  return `${fmtUsd(amount).slice(1)} ${unit}`;
+}
+
+function spendRefusalMessage(spend) {
+  const who = `${spend.kind} "${refusalText(spend.target, 'this source')}"`;
+  if (!spend.window) return `spend cap reached for ${who} (resets ${refusalText(spend.resetAt, 'next month')})`;
+  switch (spend.windowStatus) {
+    case 'not open':
+      return `spend cap window for ${who} opens on ${refusalText(spend.window.since, 'its start date')}`;
+    case 'closed':
+      return `spend cap window for ${who} is closed`;
+    default:
+      return `spend cap reached for ${who}; only a config change lifts it`;
+  }
+}
+
+// Keep the original 429 for alias failover; change only the answer sent to the client.
+export function finalRefusal(e, { fastRefusalSeconds = FAST_REFUSAL_SECONDS, now = Date.now(), scope = null, includeDailyWait = true } = {}) {
+  if (!(e instanceof LlmError) || e.status !== 429) return e;
+  const spend = e.spendCap;
+  if (!(e.dailyCap || e.localLimit || e.budgetResetAt || spend) || e.localLimit?.perMinute || spend?.error) return e;
+  const permanent = spend?.window && spend.windowStatus !== 'not open';
   const wait = Number(e.retryAfter);
-  if (!Number.isFinite(wait) || wait <= fastRefusalSeconds) return e;
-  const daily = e.message.replace(/ \(retry-after: \d+ s\)$/, '');
-  const message = e.localLimit
-    ? `${refusalText(e.localLimit.adapterId, 'this source')}: local limit reached (${refusalText(e.localLimit.why, 'its daily limit')}); resets at ${refusalText(localResetText(now + wait * 1000, now), 'the next window')}`
-    : refusalText(daily, "this key's daily cap is used up for today; it resets at local midnight");
+  if (!permanent && (!Number.isFinite(wait) || wait <= fastRefusalSeconds)) return e;
+  let message;
+  if (e.localLimit) {
+    const source = refusalText(e.localLimit.adapterId, 'this source');
+    const why = refusalText(e.localLimit.why, 'its daily limit');
+    const reset = refusalText(localResetText(now + wait * 1000, now), 'the next window');
+    message = `${source}: local limit reached (${why}); resets at ${reset}`;
+  } else if (spend) {
+    message = spendRefusalMessage(spend);
+  } else if (e.budgetResetAt) {
+    message = `this key's monthly budget is spent (resets ${refusalText(e.budgetResetAt, 'next month')})`;
+  } else {
+    let daily = e.message.replace(/ \(retry-after: \d+ s\)$/, '');
+    if (!includeDailyWait) daily = daily.replace(/, in \d+ (?:h(?: \d+ min)?|min)$/, '');
+    message = refusalText(daily, "this key's daily cap is used up for today; it resets at local midnight");
+  }
   const provider = refusalText(e.provider, null);
   const out = new LlmError(message, { status: LONG_REFUSAL_STATUS, type: LONG_REFUSAL_TYPE, provider });
   for (const [k, v] of Object.entries(e)) {
     if (!['name', 'status', 'type', 'provider', 'retriable', 'retryAfter', 'code'].includes(k)) out[k] = v;
   }
+  if (spend && !scope) out.limitHeader = usdLimitHeader(spend.cap, spend.window ? 'USD/window' : 'USD/month');
   return out;
 }
 const UHP_DEFAULT_VERSION = '2026-10-19';
@@ -371,9 +394,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
   const holdMs = Number.isFinite(cfg.limits?.streamHoldMs) && cfg.limits.streamHoldMs >= 0 ? cfg.limits.streamHoldMs : STREAM_HOLD_MS;
   // How long an open stream may go without a byte before it gets a keepalive (faces.js); 0: never.
   const keepaliveMs = Number.isFinite(cfg.limits?.streamKeepaliveMs) && cfg.limits.streamKeepaliveMs >= 0 ? cfg.limits.streamKeepaliveMs : KEEPALIVE_MS;
-  // Over this wait a daily-cap refusal carries no retry-after: waiting seconds is fine, waiting
-  // hours is not (a coder sits idle). `limits.fastRefusalSeconds` overrides it.
   const fastRefusalSeconds = Number.isFinite(cfg?.limits?.fastRefusalSeconds) && cfg.limits.fastRefusalSeconds >= 0 ? cfg.limits.fastRefusalSeconds : FAST_REFUSAL_SECONDS;
+  const finalizeRefusal = (err, scope, includeDailyWait) => finalRefusal(err, { fastRefusalSeconds, now: now(), scope, includeDailyWait });
   const guardCfg = guardConfig(cfg);
   for (const e of guardCfg.errors) log(`guard.${e.key}: ${e.message}`);
   // One object for the four handlers: secrets, then pii, then injection (guardRequestBody).
@@ -435,6 +457,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
     identify,
     isDirectLoopback,
     meter,
+    finalizeRefusal,
     makeStamped,
     record,
   });
@@ -844,9 +867,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
       if (route === '/v1/keysmith/decision/models' && req.method === 'GET') return await handleDecisionModels(req, res, gateway, { scope, keyPolicy: who.requireDataPolicy, url });
       return json(res, 404, errorBody(`no route for ${req.method}`, faceName === 'messages' ? 'not_found_error' : 'invalid_request_error', 404, null, faceName));
     } catch (thrown) {
-      // A wait of hours (a daily cap, a source's local day or month limit) is answered so the
-      // client fails the call now instead of sleeping on it; a short wait stays a 429.
-      const e = finalRefusal(thrown, { fastRefusalSeconds, now: now() });
+      const e = finalizeRefusal(thrown, scope);
       const status = e instanceof LlmError ? e.status : 500;
       if (status >= 500) log(`${route} crashed: ${e.stack || e.message}`);
       // The client gets the error the way a log line does: an upstream message can quote
@@ -869,8 +890,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
           res.end();
         }
       } else {
-        // The daily cap's number goes in a header, never in the body: opencode retries a body
-        // that carries 429/500/502/503/504/524, and a 5000 requests/day cap would match.
+        // Keep amounts out of long refusal bodies: the digits can match client retry patterns.
         if (e?.limitHeader) res.setHeader('x-keysmith-limit', String(e.limitHeader));
         // A provider's "retry after N s" is for the client's backoff: pass it on.
         if (e?.retryAfter && !e.noRetryAfter) res.setHeader('retry-after', String(e.retryAfter));
@@ -977,9 +997,9 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
   function overKeyBudgetMessage(capped) {
     if (capped.pendingUnavailable) return "this key's monthly budget cannot be checked because batch accounting is unavailable";
     if (capped.error) {
-      return `this key's monthly budget of ${fmtUsd(capped.cap)} cannot be checked because the usage log is unreadable (${capped.error}) (resets ${capped.resetAt})`;
+      return `this key's monthly budget cannot be checked because the usage log is unreadable (${capped.error}) (resets ${capped.resetAt})`;
     }
-    return `this key's monthly budget of ${fmtUsd(capped.cap)} is spent (resets ${capped.resetAt})`;
+    return `this key's monthly budget is spent (resets ${capped.resetAt})`;
   }
 
   function refuseKeyBudget(who, capped, route, stamped, req, res = null, { undoMeter = false } = {}) {
@@ -994,6 +1014,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
     const e = new LlmError(message, { status: 429, type: 'rate_limit_error' });
     e.retryAfter = capped.retryAfter;
     e._keyBudgetRefused = true;
+    if (!capped.error && !capped.pendingUnavailable) e.budgetResetAt = capped.resetAt;
+    e.limitHeader = usdLimitHeader(capped.cap);
     throw e;
   }
 

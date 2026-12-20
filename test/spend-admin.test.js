@@ -151,7 +151,7 @@ test('clear removes the cap, backs up, and tells a source with no cap that nothi
   assert.match((await cli('spend', 'list')).stdout, /no spend caps/);
 });
 
-test('K4: a source lowered under this month\'s spend is refused with 429, Retry-After and no model call', async () => {
+test('K4: lowering a source cap below this month\'s spend refuses the next request before upstream', async () => {
   let upstreamCalls = 0;
   const upstream = http.createServer((req, res) => {
     req.resume();
@@ -192,9 +192,10 @@ test('K4: a source lowered under this month\'s spend is refused with 429, Retry-
 
     const refused = await chat();
     const body = await refused.json();
-    assert.equal(refused.status, 429);
-    assert.equal(body.error.type, 'rate_limit_error');
-    assert.ok(Number(refused.headers.get('retry-after')) > 0, `retry-after: ${refused.headers.get('retry-after')}`);
+    assert.equal(refused.status, 402);
+    assert.equal(body.error.type, 'quota_exceeded_error');
+    assert.equal(refused.headers.get('retry-after'), null);
+    assert.equal(refused.headers.get('x-keysmith-limit'), '3.00 USD/month');
     assert.equal(upstreamCalls, 1, 'the model was not called');
   } finally {
     await new Promise((r) => server.close(r));

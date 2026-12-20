@@ -552,7 +552,7 @@ export class Gateway {
     if (!this._spendCapSaid) this._spendCapSaid = new Map();
     if (this._spendCapSaid.get(who) === state) return;
     this._spendCapSaid.set(who, state);
-    this.log(`! spend cap hit — ${spendCapMessage(capped, null)}; its requests get 429 rate_limit_error and a route passes it by (limits.spend.${capped.target})`);
+    this.log(`! spend cap hit — ${spendCapMessage(capped, null)}; a route passes it by (limits.spend.${capped.target})`);
   }
 
   isVirtualModel(requested) {

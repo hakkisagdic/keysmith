@@ -723,7 +723,7 @@ test('key scope deny, disabled, expired, perMinute, and perDay limits are enforc
   assert.equal(m2.status, 429);
   assert.ok(m2.headers['retry-after']);
 
-  // perDay: 1 -> first session succeeds, second returns 429
+  // perDay: 1 -> first session succeeds, second returns 402
   nextStubBehavior = async (conn) => {
     await conn.waitMessage(0);
     conn.sendText(JSON.stringify({ setupComplete: {} }));
@@ -741,8 +741,8 @@ test('key scope deny, disabled, expired, perMinute, and perDay limits are enforc
     headers: { Authorization: `Bearer ${KEY_LIMITED_DAY}` },
   });
   assert.equal(d2.upgraded, false);
-  assert.equal(d2.status, 429);
-  assert.ok(d2.headers['retry-after']);
+  assert.equal(d2.status, 402);
+  assert.equal(d2.headers['retry-after'], undefined);
 });
 
 test('binary upstream frames: usageMetadata populates usage row and key token count uses real value', async () => {
@@ -845,13 +845,15 @@ test('binary upstream frames: usageMetadata populates usage row and key token co
   assert.equal(d2.tokens, 567);
   assert.equal(d2.tokensEstimated, false);
 
-  // Session 3 is refused with 429 because real token count reached 567 >= 500.
+  // Session 3 is refused because real token count reached 567 >= 500.
   const r3 = await wsClientConnect(base, '/v1/live/gemini?model=gemini-2.0-flash-live-001', {
     headers: { Authorization: `Bearer ${KEY_LIMITED_TOKENS}` },
   });
   assert.equal(r3.upgraded, false);
-  assert.equal(r3.status, 429);
-  assert.ok(r3.headers['retry-after']);
+  assert.equal(r3.status, 402);
+  assert.equal(r3.headers['retry-after'], undefined);
+  assert.equal(r3.headers['x-keysmith-limit'], '500 tokens/day');
+  assert.equal(opencodeRetries(r3.status, r3.body), false);
 });
 
 test('fragmented binary upstream frames: usageMetadata across continuation frames is read and relayed byte-for-byte', async () => {
@@ -1000,7 +1002,7 @@ test('K10 (round 6): the live usage row names the model the stub received, and a
   const wsRig = async (cfg) => {
     const d = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-ws-k10-'));
     const file = path.join(d, 'usage.jsonl');
-    const u = new UsageLog(file);
+    const u = new UsageLog(file, { now: () => Date.parse('2026-12-15T12:00:00Z') });
     const g = new Gateway(cfg, { usage: u, log: () => {} });
     const s = createServer(g, cfg, { usage: u, log: () => {} });
     await new Promise((r) => s.listen(0, '127.0.0.1', r));
@@ -1055,8 +1057,10 @@ test('K10 (round 6): the live usage row names the model the stub received, and a
   });
   const refused = await wsClientConnect(zero.base, '/v1/live/gemini?model=live-zero-client', { headers: { Authorization: `Bearer ${KEY_SCOPED}` } });
   assert.equal(refused.upgraded, false);
-  assert.equal(refused.status, 429);
-  assert.match(refused.body, /spend cap reached for adapter "livezero"/);
+  assert.equal(refused.status, 402);
+  assert.equal(refused.headers['retry-after'], undefined);
+  assert.equal(refused.headers['x-keysmith-limit'], undefined);
+  assert.match(JSON.parse(refused.body).error.message, /spend cap reached for adapter "livezero"/);
   assert.doesNotMatch(refused.body, /spent \$/);
   assert.equal(seenUpgrades.length, beforeUpgrades, 'the stub saw no connection');
 });
