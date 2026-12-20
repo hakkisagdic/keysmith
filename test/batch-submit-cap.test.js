@@ -14,6 +14,7 @@ const ROOT = fileURLToPath(new URL('..', import.meta.url));
 async function up(t, mode = 'partial') {
   const calls = [];
   let canceled = false;
+  const sockets = new Set();
   const srv = http.createServer((req, res) => {
     let b = '';
     req.on('data', (c) => (b += c));
@@ -34,8 +35,16 @@ async function up(t, mode = 'partial') {
       res.statusCode = 404; res.end('{}');
     });
   });
+  srv.on('connection', (s) => {
+    sockets.add(s);
+    s.on('close', () => sockets.delete(s));
+  });
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-  t.after(() => srv.close());
+  t.after(() => new Promise((resolve) => {
+    srv.close(() => resolve());
+    for (const s of sockets) s.destroy();
+    srv.closeAllConnections?.();
+  }));
   return { calls, port: srv.address().port, posts: () => calls.filter((c) => c === 'POST /v1/messages/batches').length };
 }
 
