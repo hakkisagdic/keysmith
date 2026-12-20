@@ -381,7 +381,7 @@ test('not asked: the client leaves after a leg failed and before the next one is
 });
 
 test('not asked: the client leaves while its request waits for a free CLI process', async () => {
-  const cli = { kind: 'cli', bin: process.execPath, args: [bin, '{prompt}'], emulateArgs: [bin, '{prompt}'], parser: 'agy-stream-json', costBasis: 'metered', toolMode: 'emulate', maxConcurrent: 1 };
+  const cli = { kind: 'cli', bin: process.execPath, args: [bin, '{prompt}'], emulateArgs: [bin, '{prompt}'], parser: 'agy-stream-json', costBasis: 'metered', toolMode: 'emulate', cwd: path.join(dir, 'cli-cwd'), maxConcurrent: 1 };
   for (const face of Object.keys(FACES)) {
     for (const stream of [false, true]) {
       for (const route of [['cli/m'], ['a/m', 'cli/m']]) {
