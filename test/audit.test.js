@@ -4601,7 +4601,8 @@ process.stdout.write(reply + '\\n');
     rows = u.readAll();
     assert.equal(rows.length, 4);
     assert.equal(rows[3].status, 'error');
-    assert.deepEqual(rows[3].cost, { usd: 0.00662, basis: 'metered' });
+    // The CLI was asked and named no counts: what the request cost in all is not known, what `harnessrouter` cost is.
+    assert.deepEqual(rows[3].cost, { usd: null, basis: 'unpriced', reason: 'no token counts were reported' });
     assert.deepEqual(rows[3].failedLegs[0].cost, { usd: 0.00662, basis: 'metered' });
     // `harnessrouter` has now spent $0.00662 + $0.00662 = $0.01324 across two failed legs
     assert.equal(spendOf({ adapter: 'harnessrouter' }), 0.01324);

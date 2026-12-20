@@ -2471,7 +2471,7 @@ async function* relayChunks(body, ended) {
  * here: its `close` event is past, and the upstream would be asked, and paid, for nobody.
  */
 function clientGone(res) {
-  if (res.destroyed) throw new Error('client disconnected');
+  if (res.destroyed) throw Object.assign(new Error('client disconnected'), { notAsked: true });
   const gone = new AbortController();
   res.once('close', () => {
     if (!res.writableEnded) gone.abort(new Error('client disconnected'));
@@ -2492,7 +2492,7 @@ function clientGone(res) {
  * day for some models).
  */
 async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t0, caller = '', requested }) {
-  if (res.headersSent && (!out.face || out.face.wroteData)) throw cannotRelay(adapter.id, 'with another leg\'s frames in it');
+  if (res.headersSent && (!out.face || out.face.wroteData)) throw Object.assign(cannotRelay(adapter.id, 'with another leg\'s frames in it'), { notAsked: true });
   // Running from here: a stream whose hold ends while the upstream is asked opens as passthrough,
   // and its answer carries on in it. After a refusal the next leg names its own engine, and a
   // plain completion none (gateway._toolRoute).
@@ -2627,7 +2627,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
  * only while the face wrote SSE comments alone (AnthropicStream lazy), never after a frame of its own.
  */
 async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage, log, t0, requested }) {
-  if (res.headersSent && (!out.face || out.face.wroteData)) throw cannotRelay(adapter.id, 'with another leg\'s frames in it');
+  if (res.headersSent && (!out.face || out.face.wroteData)) throw Object.assign(cannotRelay(adapter.id, 'with another leg\'s frames in it'), { notAsked: true });
   out.mode = 'passthrough';
   // A client that goes away mid-answer stops the upstream's too: on an API key, an answer nobody
   // reads is still paid for to its last token.

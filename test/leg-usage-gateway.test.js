@@ -176,6 +176,7 @@ const onBoth = { key: 33, tokens: { a: 25, b: 8 }, spend: { a: 0.0225, b: 0.007 
 // `row`: the part of the row the contract names; `told`: the usage the client reads; `http`: the status it gets.
 const CASES = {
   C1: { a: ANSWERS, b: ANSWERS, route: ['b/m'], row: { ...end('b', 'ok'), ...B8 }, ...onB, told: [6, 2] },
+  'C2, C30': { a: { status: 502 }, b: ANSWERS, row: { ...end('b', 'ok'), ...B8, own: B8, failedLegs: [{ ...A, ...silent() }] }, ...onB, told: [6, 2] },
   C3: { a: FAILS, b: ANSWERS, row: { ...end('b', 'ok'), usage: c(26, 7), cost: paid(0.0295), own: B8, failedLegs: [A25] }, ...onBoth, told: [6, 2] },
   C4: {
     a: { fails: true, usage: { total_tokens: 40 } }, b: ANSWERS, told: [6, 2],
@@ -188,11 +189,18 @@ const CASES = {
     ...onB, spend: { a: 0.02, b: 0.007 },
   },
   C6: { a: FAILS, b: { text: 'ok' }, row: { ...end('b', 'ok'), ...silent(), usage: c(20, 5), own: silent(), failedLegs: [A25] }, ...onA, key: 'est+25', tokens: { a: 25, b: 'est' } },
+  C7: { a: FAILS, b: { status: 400 }, row: { ...end('b', 'error'), ...silent(), usage: c(20, 5), own: silent(), failedLegs: [A25] }, ...onA },
+  C8: { a: { status: 502 }, b: { status: 502 }, http: 502, row: { ...end('b', 'error'), ...silent(), usage: null, own: silent(), failedLegs: [{ ...A, ...silent() }] }, key: 'est', tokens: {}, spend: {} },
+  C9: {
+    a: { throws: { status: 429, usage: { input: 20, output: 5 } } }, b: { throws: { status: 400, usage: { input: 6, output: 2 } } }, http: 429,
+    row: { ...end('b', 'error'), usage: c(26, 7), cost: paid(0.0295), own: B8, failedLegs: [{ ...A25, status: 429 }] }, ...onBoth,
+  },
   C12: {
     a: FAILS, b: ANSWERS, route: ['a/m', 'a/n', 'b/m'], told: [6, 2],
     row: { ...end('b', 'ok'), usage: c(46, 12), cost: paid(0.052), own: B8, failedLegs: [A25, { ...A25, target: 'a/n' }] },
     key: 58, tokens: { a: 50, b: 8 }, spend: { a: 0.045, b: 0.007 },
   },
+  C16: { a: { hangs: true }, b: ANSWERS, row: { ...end('b', 'ok'), ...B8, own: B8, failedLegs: [{ ...A, status: 504, ...silent() }] }, ...onB, told: [6, 2] },
   C21: { a: ANSWERS, b: { text: 'ok', usage: { prompt_tokens: 0, completion_tokens: 0 } }, route: ['b/m'], row: { ...end('b', 'ok'), usage: c(0, 0), cost: paid(0) }, key: 0, tokens: {}, spend: {}, told: [0, 0] },
   C23: { a: ANSWERS, b: { text: 'ok' }, route: ['b/m'], faces: ['chat', 'messages', 'responses'], row: { ...end('b', 'ok'), usage: null, cost: { usd: null, basis: 'unpriced' } }, key: 'est', tokens: { b: 'est' }, spend: {} },
 };
@@ -221,6 +229,192 @@ for (const [name, { a, b, route, faces = Object.keys(FACES), http: status, row: 
     }
   });
 }
+
+test('C10, C11, C22: a CLI asked twice in one leg is one leg; a silent second run marks it, and all zeros say nothing', async () => {
+  const gap = 'cli reported no token counts for this run (parser agy-stream-json)';
+  for (const [prompt, want, counts] of [
+    ['DENY', { retries: 1, usage: c(40, 10), cost: paid(0.045) }, { key: 50, tokens: { cli: 50 }, spend: { cli: 0.045 } }],
+    ['DENY SILENT', { retries: 1, usage: c(20, 5), usageReason: gap, cost: paid(0.0225, { reason: gap }) }, { key: 25, tokens: { cli: 25 }, spend: { cli: 0.0225 } }],
+    ['ZEROS', { ...silent(gap), usage: null }, { key: 'est', tokens: { cli: 'est' }, spend: {} }],
+  ]) {
+    for (const stream of [false, true]) {
+      acts = {};
+      const s = await boot({ route: ['cli/m'] });
+      try {
+        await s.ask(...FACES.chat(stream, { messages: [{ role: 'user', content: prompt }] }));
+        assert.deepEqual(part(s.rows()[0]), { ...end('cli', 'ok'), ...want }, `${prompt}, stream=${stream}`);
+        await check(s, s.rows()[0], counts, prompt);
+      } finally {
+        await s.close();
+      }
+    }
+  }
+});
+
+test('every way to ask a leg puts its failure on the one list, in order, and the sources add up to what they reported', async () => {
+  const called = [...messages, { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'look', arguments: '{}' } }] }, { role: 'tool', tool_call_id: 'call_1', content: 'done' }];
+  const B503 = { target: 'b/m', adapter: 'b', status: 503, ...silent() };
+  const ways = {
+    'plain completions': [{}, {}],
+    'a tool history (relay, then a completion)': [{ messages: called }, {}],
+    'tools (relay, then an engine)': [{ tools: TOOLS }, { toolMode: 'uhp' }],
+  };
+  for (const [way, [body, mode]] of Object.entries(ways)) {
+    for (const stream of [false, true]) {
+      acts = { a: FAILS, b: { status: 503 }, c: ANSWERS };
+      const s = await boot({ route: ['b/m', 'a/m', 'c/m'] });
+      try {
+        await s.ask(...FACES.chat(stream, body));
+        assert.deepEqual(part(s.rows()[0]), { ...end('c', 'ok'), usage: c(26, 7), cost: paid(0.0295), own: B8, failedLegs: [B503, { ...A25, ...mode }] }, way);
+        await check(s, s.rows()[0], { key: 33, tokens: { a: 25, c: 8 }, spend: { a: 0.0225, c: 0.007 } }, way);
+      } finally {
+        await s.close();
+      }
+    }
+  }
+  // tool_choice none: after the walk over the engines, the rest of the route answers in text.
+  acts = { a: FAILS };
+  const s = await boot({ route: ['a/m', 'cli/m'] });
+  try {
+    await s.ask(...FACES.chat(false, { tools: TOOLS, tool_choice: 'none' }));
+    const [row] = s.rows();
+    assert.deepEqual([row.adapter, row.own, row.failedLegs.map((f) => [f.target, f.usage])], ['cli', B8, [['a/m', c(20, 5)]]]);
+  } finally {
+    await s.close();
+  }
+});
+
+/* ------------------------------------------------------- the states of one leg */
+
+const usage = (input, output) => ({ type: 'usage', usage: { input, output, cacheRead: 0, cacheWrite: 0 } });
+const unknown = { type: 'usage_unknown', reason: WHY };
+const text = { type: 'delta', text: 'ok' };
+const done = { type: 'done', finishReason: 'stop' };
+const fails = (more) => () => { throw Object.assign(new LlmError('FAKE failure', { status: 502 }), more); };
+const started = { answered: true };
+let client; // the request a script can walk away from
+
+/** The client goes away; the source fails when it hears of it, as an adapter does. */
+const leaves = (more) => async ({ signal }) => {
+  client.abort();
+  if (!signal.aborted) await once(signal, 'abort');
+  fails(more)();
+};
+
+const late = { input: 20, output: 5 };
+const STATES = {
+  'asked, two reports, then an error: one report, the larger': [[usage(20, 1), usage(20, 5), fails()], { failedLegs: [A25] }, onBoth],
+  'asked, an unknown marker, then an error': [[unknown, fails()], { failedLegs: [{ ...A, ...silent(WHY) }] }, onB],
+  'asked, the client leaves (C14)': [[usage(20, 0), leaves()], { ...end('a', 'error'), usage: c(20, 0), cost: paid(0.02) }, { key: 20, tokens: { a: 20 }, spend: { a: 0.02 } }],
+  'answering, reports merge to the larger': [[text, usage(20, 1), usage(20, 5), done], { ...end('a', 'ok'), usage: c(20, 5), cost: paid(0.0225) }, onA],
+  'answering, an unknown marker beside a report': [[text, usage(20, 5), unknown, done], { ...end('a', 'ok'), usage: c(20, 5), usageReason: WHY, cost: paid(0.0225, { reason: WHY }) }, onA],
+  'answering, then an error (C17)': [[text, usage(25, 1), fails(started)], { ...end('a', 'error'), ...started, usage: c(25, 1), cost: paid(0.0255) }, { key: 26, tokens: { a: 26 }, spend: { a: 0.0255 } }],
+  'answering, the client leaves after the 0/0 of a first frame (C15)': [[text, usage(0, 0), leaves(started)], { ...end('a', 'error'), ...started, usage: c(0, 0), cost: paid(0) }, { key: 'est', tokens: { a: 'est' }, spend: {} }],
+  'closed, a late change of its report': [[{ type: 'usage', usage: late }, fails()], { failedLegs: [A25] }, onBoth, [() => { late.input = 999; }, text, usage(6, 2), done]],
+};
+
+for (const [name, [plays, want, counts, next = [text, usage(6, 2), done]]] of Object.entries(STATES)) {
+  test(`the states of a leg: ${name}`, async () => {
+    for (const stream of [false, true]) {
+      late.input = 20;
+      acts = { a: { plays }, b: { plays: next } };
+      client = new AbortController();
+      const s = await boot();
+      try {
+        await s.ask(...FACES.chat(stream), client.signal).catch((e) => assert.ok(client.signal.aborted, e));
+        while (!s.rows().length) await new Promise((r) => setTimeout(r, 5));
+        const answered = { ...end('b', 'ok'), usage: counts === onB ? c(6, 2) : c(26, 7), cost: paid(counts === onB ? 0.007 : 0.0295), own: B8 };
+        assert.deepEqual(part(s.rows()[0]), want.failedLegs ? { ...answered, ...want } : want, `stream=${stream}`);
+        await check(s, s.rows()[0], counts, `stream=${stream}`);
+      } finally {
+        await s.close();
+      }
+    }
+  });
+}
+
+test('not asked: a leg that keysmith passes by or refuses itself is no failed leg (C30), nor one whose client left first', async () => {
+  const pauseFile = path.join(dir, 'paused');
+  fs.writeFileSync(pauseFile, '');
+  const ways = {
+    'the minute limit of its source': { perSource: { a: { requestsPerMinute: 1 } } },
+    'its spend cap': { limits: { spend: { a: 0.001 } } },
+    'an open breaker': { circuitBreaker: { enabled: true, failureThreshold: 1, cooldownMs: 60_000 }, skipped: 'circuit_open', first: { status: 502 } },
+    'its pause file': { adapters: { a: { kind: 'cli', bin: process.execPath, args: [bin, '{prompt}'], pauseFile } }, skipped: 'paused', faces: ['chat'] },
+  };
+  for (const [way, { skipped, first = ANSWERS, faces = ['chat', 'chat with tools'], ...cfg }] of Object.entries(ways)) {
+    acts = { a: { ...first, usage: { input_tokens: 6, output_tokens: 2 } }, b: ANSWERS };
+    const s = await boot(cfg);
+    try {
+      await s.ask(...FACES.chat(false, { model: 'a/m' }));
+      for (const face of faces) {
+        await s.ask(...FACES[face](false));
+        const row = s.rows().at(-1);
+        assert.deepEqual([part(row), row.skippedLegs?.map((x) => x.reason)], [{ ...end('b', 'ok'), ...B8 }, skipped && [skipped]], `${way}, ${face}`);
+      }
+    } finally {
+      await s.close();
+    }
+  }
+  acts = { b: ANSWERS };
+  client = new AbortController();
+  const s = await boot({ route: ['b/m'] });
+  try {
+    s.gateway.adapters.get('b').creditGuard = true;
+    s.gateway.creditGuard = { check: async () => { client.abort(); if (!s.sockets[0].destroyed) await once(s.sockets[0], 'close'); return { ok: true }; } };
+    await s.ask(...FACES['chat with tools'](true), client.signal).catch(() => {});
+    while (!s.rows().length) await new Promise((r) => setTimeout(r, 5));
+    assert.deepEqual([part(s.rows()[0]), hits], [{ ...end('b', 'error'), cost: paid(0) }, []]);
+  } finally {
+    await s.close();
+  }
+});
+
+test('C32: a request that ends on a refusal made here keeps what the failed leg spent, and known zeros for the last one', async () => {
+  for (const face of Object.keys(FACES)) {
+    for (const stream of [false, true]) {
+      acts = { a: FAILS, b: ANSWERS };
+      const s = await boot({ limits: { spend: { b: 0.005 } } });
+      try {
+        await s.ask(...FACES.chat(false, { model: 'b/m' }));
+        const r = await s.ask(...FACES[face](stream));
+        assert.match(r.text, /spend cap/, 'the client gets the refusal of B');
+        const leg = face === 'chat with tools' ? { ...A25, toolMode: 'uhp' } : A25;
+        assert.deepEqual(part(s.rows()[1]), { ...end('b', 'error'), usage: c(20, 5), cost: paid(0.0225), own: { usage: c(0, 0), cost: paid(0) }, failedLegs: [leg] }, `${face}, stream=${stream}`);
+        await check(s, s.rows()[1], onBoth, face);
+      } finally {
+        await s.close();
+      }
+    }
+  }
+});
+
+test("a daily limit and a spend cap refuse the source whose failed legs reached them, and a key's limit counts every leg", async () => {
+  const caps = {
+    'the daily limit of a source': { perSource: { a: { tokensPerDay: 25 }, b: { tokensPerDay: 25 } } },
+    'the spend cap of a source': { limits: { spend: { a: 0.02, b: 0.02 } } },
+    'the spend cap of an account': { limits: { spend: { FAKE_KEY_A: 0.02, b: 0.02 } } },
+    'the daily limit of the key': { key: { tokensPerDay: 33 } },
+  };
+  for (const [cap, cfg] of Object.entries(caps)) {
+    acts = { a: FAILS, b: ANSWERS };
+    const s = await boot(cfg);
+    let again;
+    try {
+      const first = await s.ask(...FACES.chat(false));
+      assert.equal(first.status, 200, first.text);
+      again = await boot({ ...cfg, file: s.file });
+      for (const now of [s, again]) {
+        hits = [];
+        const { status } = await now.ask(...FACES.chat(false, cfg.key ? { model: 'c/m' } : {}));
+        assert.deepEqual([status, hits], cfg.key ? [402, []] : [200, ['b']], `${cap}, ${now === s ? 'running' : 'after a restart'}`);
+      }
+    } finally {
+      await s.close();
+      await again?.close();
+    }
+  }
+});
 
 test("the classifier's row keeps a partial report, and its source counts what the row says", async () => {
   acts = {};
