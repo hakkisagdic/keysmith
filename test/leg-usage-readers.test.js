@@ -164,6 +164,7 @@ const CASES = {
   C12: [row(c(46, 12), metered(0.052), B8, [A25, A25]), [58, false], { a: 50, b: 8 }, { a: 0.045, ACC_A: 0.045, ...spentB, key: 0.052 }],
   C24: [{ ...END, usage: c(0, 0, { unsplit: 40 }), cost: ONLY }, [40, false], { b: 40 }, {}],
   C25: [{ ...END, usage: c(8, 0), ...mark, cost: { ...metered(0.008), reason: WHY } }, [8, false], { b: 8 }, { b: 0.008, ACC_B: 0.008, key: 0.008 }],
+  'a lower bound, the counts unknown': [{ ...END, usage: null, ...mark, cost: { ...metered(0.02), partial: true, reason: WHY } }, [200, true], { b: 200 }, { b: 0.02, ACC_B: 0.02, key: 0.02 }],
   C32: [row(c(20, 5), metered(0.0225), { usage: Z, cost: metered(0) }, [A25], ERR), [25, false], { a: 25 }, { ...spentA, key: 0.0225 }],
 };
 
