@@ -145,15 +145,19 @@ function read(raw, opts) {
   const written = Math.max(cacheWrite.n || 0, write1h.n || 0);
   const cache = (cacheRead.n || 0) + written;
   // Anthropic's cache names beside `input_tokens` mean its uncached count, unless a cache detail says otherwise.
-  const anthropicCache = count(raw.cache_read_input_tokens) > 0 || count(raw.cache_creation_input_tokens) > 0;
-  const beside = d === DIALECTS.openai && input.key !== 'prompt_tokens' && anthropicCache && [null, 'cache_read_input_tokens'].includes(cacheRead.key);
+  const anthropicCache = [count(raw.cache_read_input_tokens), count(raw.cache_creation_input_tokens), write1h.n].some((n) => n > 0 || Number.isNaN(n));
+  const noDetail = [null, 'cache_read_input_tokens'].includes(cacheRead.key) && [null, 'cache_creation_input_tokens'].includes(cacheWrite.key);
+  const beside = d === DIALECTS.openai && input.key !== 'prompt_tokens' && anthropicCache && noDetail;
   const exclusive = d.exclusive || beside;
   // Without a readable input count the cache is the part of it that is known.
   let inTokens = valid(input.n) ? input.n + (exclusive ? cache : 0) : cache;
-  const outTokens = (output.n || 0) + (d.thoughts && output.key !== 'output' ? reasoning.n || 0 : 0);
+  const thoughts = d.thoughts && output.key !== 'output' ? reasoning.n : 0;
+  const outTokens = (output.n || 0) + (thoughts || 0);
   const split = valid(input.n) && valid(output.n) && input.n + output.n > 0;
   const tool = first(raw, d.tool).n;
-  const total = split && !tool ? undefined : first(raw, d.total).n;
+  // Beside a whole split the total says nothing new, unless a count that adds to the split is there or malformed.
+  const lost = [tool, thoughts, ...(exclusive ? [cacheRead.n, cacheWrite.n, write1h.n] : [])].some(Number.isNaN);
+  const total = split && !(tool > 0) && !lost ? undefined : first(raw, d.total).n;
   // Tool prompts are added as far as the total leaves room for them; a total below the other counts proves nothing.
   const room = total - inTokens - outTokens;
   inTokens += room >= 0 ? Math.min(tool || 0, room) : tool || 0;
@@ -193,9 +197,10 @@ export function usageOf(x) {
 function checked(x, withTotal) {
   const v = {};
   for (const k of COUNTS) v[k] = count(x[k]);
-  if (withTotal && !v.input && !v.output && !Number.isNaN(v.unsplit)) v.unsplit = v.unsplit || (count(x.total) ?? v.unsplit); // removed in slice 6
+  const nan = COUNTS.some((k) => x[k] === null || Number.isNaN(v[k]));
+  if (withTotal && !v.input && !v.output) v.unsplit = v.unsplit || (count(x.total) ?? v.unsplit); // removed in slice 6
   const costUsd = costNumber(x.costUsd);
-  const malformed = COUNTS.some((k) => x[k] === null || Number.isNaN(v[k]));
+  const malformed = nan || Number.isNaN(v.unsplit);
   const said = costUsd !== undefined || Object.values(v).some((n) => n !== undefined);
   if (!said && !malformed && !x.reason) return null;
   const silent = !Object.values(v).some((n) => n !== undefined);
