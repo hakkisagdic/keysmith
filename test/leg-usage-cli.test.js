@@ -104,6 +104,16 @@ test('claude per message: growth adds up to the last report, also past a report 
   assert.equal(tokensOf(events.map(usageOfEvent).reduce(sumUsage, null)), 108);
 });
 
+test('several reports of one run keep the largest per field: no split is lost to a later total, nor a count to a smaller report', async () => {
+  const split = { type: 'message', message: { usage: { input_tokens: 400, output_tokens: 112 } } };
+  const total = { type: 'complete', total_tokens: 512 };
+  for (const lines of [[split, total], [total, split]]) assert.deepEqual(said(await parse('harness-json', lines)), c(400, 112));
+  const cline = (u) => ({ type: 'say', say: 'api_req_started', text: JSON.stringify(u) });
+  assert.deepEqual(said(await parse('harness-json', [cline({ tokensIn: 100, tokensOut: 20, cacheReads: 40 }), cline({ tokensIn: 30, tokensOut: 5 })])), c(100, 20, { cacheRead: 40 }));
+  const kiro = (tokenUsage) => ({ type: 'metadata', data: { tokenUsage } });
+  assert.deepEqual(said(await parse('kiro-stream-json', [kiro({ inputTokens: 100, outputTokens: 20 }), kiro({ inputTokens: 30, outputTokens: 5 })])), c(100, 20));
+});
+
 test('C18: Gemini stats of two models, one with only a total, in both orders', async () => {
   const one = { tokens: { prompt: 100, cached: 40, candidates: 10, thoughts: 5 } };
   const two = { tokens: { total: 30 } };

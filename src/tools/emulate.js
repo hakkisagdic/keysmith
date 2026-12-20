@@ -230,7 +230,8 @@ export function correction(reason) {
  */
 export async function* emulate(adapter, opts = {}) {
   // `usage`: what is spent so far; `run`: what the run going on now reported, `running` while there is one.
-  const spent = { usage: usageOf(opts.carried), run: null, running: false, said: !!opts.carried, retries: 0 };
+  const carried = usageOf(opts.carried);
+  const spent = { usage: carried, run: null, running: false, said: !!carried, retries: 0 };
   try {
     yield* engine(adapter, opts, spent);
   } catch (e) {

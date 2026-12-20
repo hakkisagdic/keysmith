@@ -61,9 +61,6 @@ function firstReport(...raws) {
 /** The numbers a line carries itself, for one that is its own report: text under a count's name is no count there. */
 const numbersOf = (line) => Object.fromEntries(Object.entries(line).filter(([, v]) => typeof v === 'number'));
 
-/** The last report of a run stands; one that could not be read in full does not take the earlier one's counts away. */
-const lastReport = (before, now) => (now?.reason ? mergeReports(before, now) : now || before);
-
 function json(line) {
   try {
     const v = JSON.parse(line);
@@ -354,7 +351,7 @@ export async function* kiroStreamJson(lines) {
       yield EV.session(data.sessionId);
     }
     if (d.type === 'metadata') {
-      usage = lastReport(usage, firstReport(data.tokenUsage, data.usage, numbersOf(data)));
+      usage = mergeReports(usage, firstReport(data.tokenUsage, data.usage, numbersOf(data)));
     } else if (d.type === 'sessionUpdate') {
       const up = data.update && typeof data.update === 'object' ? data.update : data;
       const text = acpText(up.content);
@@ -550,7 +547,7 @@ export async function* harnessJson(lines) {
       d.meta?.agentMeta?.usage,
       d.type === 'complete' ? numbersOf(d) : null,
     );
-    lastUsage = lastReport(lastUsage, kindOf(u) === 'unknown' ? geminiStats(d.stats) || u : u);
+    lastUsage = mergeReports(lastUsage, kindOf(u) === 'unknown' ? geminiStats(d.stats) || u : u);
 
     // 3. Cline (`type: "say"`)
     if (d.type === 'say') {
@@ -561,7 +558,7 @@ export async function* harnessJson(lines) {
         yield* emitTool(tj?.tool || tj?.name || 'tool', tj?.id);
       } else if (d.say === 'api_req_started' && typeof d.text === 'string') {
         const uj = json(d.text);
-        lastUsage = lastReport(lastUsage, harness(uj));
+        lastUsage = mergeReports(lastUsage, harness(uj));
       } else if ((d.say === 'text' || !d.say) && typeof d.text === 'string' && d.text) {
         const b = blocks('cline_say', d.text);
         if (b.text) {
