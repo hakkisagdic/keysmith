@@ -245,6 +245,39 @@ test('relay: over a chain of three sources the counters hold exactly what the fa
   }
 });
 
+test('relay and embeddings: a body that is no stream and is cut off in its report is marked, an answer\'s and a refusal\'s', async () => {
+  const embeddings = ['/v1/embeddings', { model: 'b/m', input: 'hi' }];
+  for (const [wire, request] of [['openai', FACES.openai(false)], ['anthropic', FACES.anthropic(false)], ['openai', embeddings]]) {
+    for (const status of [200, 502]) {
+      acts = { b: { status, body: '{"id":"c1","choices":[],"usage":{"prompt_tokens":20' } };
+      const s = await boot({ wire, route: ['b/m'] });
+      const at = `${request[0]}, ${status}`;
+      try {
+        await s.ask(...request);
+        assert.deepEqual(part(s.rows()[0]), { ...end('b', status === 200 ? 'ok' : 'error'), usage: null, usageReason: UNREAD, cost: none(UNREAD) }, at);
+        await check(s, s.rows()[0], { key: 'est', ...(status === 200 ? { tokens: { b: 'est' } } : {}) }, at);
+      } finally {
+        await s.close();
+      }
+    }
+  }
+});
+
+test('Messages relay: the input and cache of `message_start` and the output of `message_delta` are one report', async () => {
+  const [start, text, ...rest] = frames('anthropic', [{ output_tokens: 20 }]);
+  const opened = JSON.parse(start.split('data: ')[1]);
+  opened.message.usage = { input_tokens: 20, cache_read_input_tokens: 40, output_tokens: 1 };
+  acts = { b: { chunks: [`event: message_start\ndata: ${JSON.stringify(opened)}\n\n`, text, ...rest] } };
+  const s = await boot({ wire: 'anthropic', route: ['b/m'] });
+  try {
+    assert.deepEqual(await s.ask(...FACES.anthropic(true)), { status: 200, text: sent });
+    assert.deepEqual(part(s.rows()[0]), { ...end('b'), usage: c(60, 20, { cacheRead: 40 }), cost: paid(0.03) });
+    await check(s, s.rows()[0], { key: 80, tokens: { b: 80 }, spend: { b: 0.03 } }, 'message_start');
+  } finally {
+    await s.close();
+  }
+});
+
 test('C8 on the translated faces: a source that is asked alone, fails and says nothing is unknown, never free', async () => {
   for (const [face, request] of Object.entries(TRANSLATED)) {
     for (const stream of [false, true]) {
