@@ -43,8 +43,8 @@ function make(v) {
     const n = k === 'cacheWrite1h' ? Math.min(finite(v[k]), out.cacheWrite) : finite(v[k]);
     if (n > 0 || ALWAYS.has(k)) out[k] = n;
   }
-  if (v.costUsd != null) out.costUsd = finite(v.costUsd);
-  else if (v.costUsdMin != null) out.costUsdMin = finite(v.costUsdMin);
+  if (v.costUsd != null) out.costUsd = finite(roundUsd(v.costUsd));
+  else if (v.costUsdMin != null) out.costUsdMin = finite(roundUsd(v.costUsdMin));
   if (v.reason) out.reason = reasonOf(v.reason, SILENT);
   if (v.cacheInclusive) out.cacheInclusive = true;
   made.add(Object.freeze(out));
@@ -247,7 +247,7 @@ function summedCost(a, b) {
 /** What the cost grew by, never more than it did: after a part that was not priced, the new cost may be that part's, so the bound is 0. */
 function grownCost(t, b) {
   if (named(t) === undefined) return {};
-  const grown = isPriced(b) ? Math.max(0, named(t) - (named(b) ?? 0)) : 0;
+  const grown = isPriced(b) ? Math.max(0, roundUsd(named(t) - (named(b) ?? 0))) : 0;
   return t.costUsd !== undefined && isPriced(b) ? { costUsd: grown } : { costUsdMin: grown };
 }
 
@@ -394,8 +394,10 @@ function asLeg(x) {
 }
 
 function priced(price, leg, usage) {
-  const cost = typeof price === 'function' ? safely(() => price(leg, usage), null) : costOf(usage);
-  return isObject(cost) ? cost : { ...UNPRICED };
+  return safely(() => {
+    const cost = typeof price === 'function' ? price(leg, usage) : costOf(usage);
+    return cost.usd === null || (Number.isFinite(cost.usd) && cost.usd >= 0) ? cost : null;
+  }, null) ?? { ...UNPRICED };
 }
 
 /** The request's cost: the final leg's, with what failed legs cost beside it. Unknown when the final leg's is. */
@@ -454,7 +456,7 @@ export function settleRow(entry, opts) {
   return safely(() => {
     if (!isObject(entry)) return entry;
     const legs = safely(() => entry._legs, UNREADABLE);
-    if (legs == null) return entry;
+    if (legs === undefined) return entry;
     const rest = Object.fromEntries(Object.keys(entry).filter((k) => !SETTLED.has(k)).map((k) => [k, entry[k]]));
     const { adapter, model, account, kind } = rest;
     const row = isObject(legs) ? safely(() => fields(legs.own, legs.failed, opts?.price, { adapter, model, account, kind }), null) : null;

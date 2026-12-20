@@ -188,10 +188,10 @@ test('a value is frozen, apart from its source, and passes the door as itself', 
 /* ----------------------------------------------------------------- algebra */
 
 const NUMS = [0, 1, 7, 40];
-const VALUES = [null, unknownUsage(WHY), unknownUsage('another FAKE reason', { costUsd: 0.5 }), usageOf(c(3, 1, { costUsdMin: 0.125 })), usageOf(c(3, 1, { costUsdMin: 0 }))];
+const VALUES = [null, unknownUsage(WHY), unknownUsage('another FAKE reason', { costUsd: 0.2 }), usageOf(c(3, 1, { costUsdMin: 0.3 })), usageOf(c(3, 1, { costUsdMin: 0 }))];
 const named = (u) => u?.costUsd ?? u?.costUsdMin;
 for (const input of NUMS) for (const output of NUMS) for (const unsplit of NUMS) for (const reason of ['', WHY]) {
-  VALUES.push(usageOf({ input, output, unsplit, cacheRead: Math.min(input, 5), reason, ...(unsplit === 7 ? { costUsd: 0.25 } : {}) }));
+  VALUES.push(usageOf({ input, output, unsplit, cacheRead: Math.min(input, 5), reason, ...(unsplit === 7 ? { costUsd: 0.1 } : {}) }));
 }
 
 test('sumUsage keeps every token and mark in any order and grouping, and a cost only when it is whole', () => {
@@ -199,9 +199,9 @@ test('sumUsage keeps every token and mark in any order and grouping, and a cost 
   for (const [i, a] of VALUES.entries()) for (const [j, b] of VALUES.entries()) {
     const s = sumUsage(a, b);
     assert.equal(tokensOf(s), tokensOf(a) + tokensOf(b));
-    assert.equal(named(s) ?? 0, (named(a) ?? 0) + (named(b) ?? 0), 'what was named is never lost');
+    assert.equal(named(s) ?? 0, L.roundUsd((named(a) ?? 0) + (named(b) ?? 0)), 'what was named is never lost');
     if (unpriced(a) || unpriced(b)) assert.equal(s.costUsd, undefined, 'a part without a cost is not free');
-    else assert.equal(s?.costUsd ?? 0, (a?.costUsd ?? 0) + (b?.costUsd ?? 0));
+    else assert.equal(s?.costUsd ?? 0, L.roundUsd((a?.costUsd ?? 0) + (b?.costUsd ?? 0)));
     assert.equal(s?.reason, a?.reason ?? b?.reason);
     const d = VALUES[(i * 7 + j) % VALUES.length];
     assert.deepEqual(sumUsage(s, d), sumUsage(a, sumUsage(b, d)));
@@ -258,6 +258,8 @@ test('costUsdMin: what some runs named, a lower bound that is never too high', (
   assert.deepEqual(lessUsage(more({ costUsd: 0.75 }), c(20, 5)), min(0), 'also when that part named none');
   assert.deepEqual(lessUsage(more({ costUsd: 0.75 }), whole(0.25)), whole(0.5));
   assert.deepEqual(lessUsage(more({ costUsd: 0.75 }), Z), c(40, 10, { costUsd: 0.75 }));
+  assert.equal(lessUsage(sumUsage(c(10, 0, { costUsd: 0.1 }), c(10, 0, { costUsd: 0.2 })), c(20, 0, { costUsd: 0.3 })), null, 'decimal costs leave no rest');
+  assert.deepEqual(costOf(sumUsage(sumUsage(c(300, 0, { costUsd: 0.1 }), c(0, 0, { costUsd: 0.2 })), c(0, 0, { unsplit: 1 })), { basis: 'metered', rates: RATES }).partial, undefined, 'a bound equal to the table price is not above it');
   assert.deepEqual(sumUsage(whole(0.02), unk), c(20, 5, { costUsdMin: 0.02, reason: WHY }), 'a silent run is not free');
   assert.deepEqual(costOf(sumUsage(whole(0.02), unk), { basis: 'metered' }), { usd: 0.02, basis: 'metered', partial: true, reason: WHY });
   assert.deepEqual(lessUsage(more({ costUsdMin: 0.75 }), whole(0.5)), min(0.25));
@@ -443,12 +445,15 @@ test('a leg record that cannot be read is an unknown row, never a free one', () 
   const unread = { usage: null, usageReason: 'the usage report could not be read', cost: unpriced('the leg could not be priced') };
   const entry = { adapter: 'b', status: 'ok', bytesIn: 400, bytesOut: 400 };
   const getter = Object.defineProperty({ ...entry }, '_legs', { enumerable: true, get() { throw new Error('FAKE'); } });
-  for (const e of [{ ...entry, _legs: trap }, { ...entry, _legs: { own: trap } }, { ...entry, _legs: { own: c(6, 2), failed: [trap] } }, { ...entry, _legs: { own: c(6, 2), failed: {} } }, { ...entry, _legs: 'bad' }, getter]) {
+  for (const e of [{ ...entry, _legs: trap }, { ...entry, _legs: { own: trap } }, { ...entry, _legs: { own: c(6, 2), failed: [trap] } }, { ...entry, _legs: { own: c(6, 2), failed: {} } }, { ...entry, _legs: 'bad' }, { ...entry, _legs: null }, getter]) {
     const row = settleRow(e, { price });
     assert.deepEqual(row, { ...entry, ...unread });
     assert.deepEqual(limitTokens(row), { tokens: 200, estimated: true });
   }
   for (const x of [trap, null, undefined, 'bad']) assert.deepEqual(rowFields(x), unread);
+  for (const cost of [{ usd: NaN, basis: 'metered' }, { usd: -1, basis: 'metered' }, {}, 'bad', null, trap]) {
+    assert.deepEqual(rowFields({ own: c(6, 2), failed: [A(c(20, 5))], price: () => cost }).cost, unread.cost, 'a price that is no number is not 0');
+  }
 });
 
 /* ---------------------------------------------------------------- old rows */
