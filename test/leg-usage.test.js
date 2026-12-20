@@ -1,19 +1,28 @@
 /**
- * The usage contract (src/leg-usage.js): what each provider report becomes, and that adding never loses or
- * invents a token. C1 to C32 are the case numbers of the contract's design (FAB-5758). Every report here is
- * made by hand.
+ * The usage contract (src/leg-usage.js): what each provider report becomes, that adding never loses or
+ * invents a token, what a row stores, and that the limits read old rows exactly as before. C1 to C32 are
+ * the case numbers of the contract's design (FAB-5758). Every report here is made by hand.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import * as L from '../src/leg-usage.js';
+import { rowTokens, sourceTokens } from '../src/quota.js';
+import * as U from '../src/usage.js';
 
-const { fromProvider, unknownUsage, zeroUsage, usageOf, usageOfEvent, mergeReports, sumUsage, lessUsage, kindOf, tokensOf } = L;
+const { fromProvider, unknownUsage, zeroUsage, usageOf, usageOfEvent, mergeReports, sumUsage, lessUsage, kindOf, tokensOf, costOf, savingsOf } = L;
+const { rowFields, settleRow, rowParts, rowCounts, limitTokens, limitTokensBySource } = L;
 
 const c = (input, output, more = {}) => ({ input, output, cacheRead: 0, cacheWrite: 0, ...more });
 const Z = c(0, 0);
 const WHY = 'FAKE reason';
 const BAD = 'a token count was malformed';
 const SILENT = 'no token counts were reported';
+const ONLY = 'only a total was reported';
+const PART = 'some tokens were reported only as a total';
+const RATES = { input: 1000, output: 500 };
 const INC = { cacheInclusive: true };
 
 /* ------------------------------------------------------------------ intake */
@@ -184,10 +193,169 @@ test('lessUsage gives what was added since, never a token twice', () => {
   assert.deepEqual(lessUsage(unknownUsage(WHY), c(30, 10)), c(0, 0, { reason: WHY }));
 });
 
+/* -------------------------------------------------------------------- cost */
+
+test('costOf: every line of the rule', () => {
+  const m = (u, rates = RATES) => costOf(u, { basis: 'metered', rates });
+  const s = (u, rates = RATES) => costOf(u, { basis: 'subscription', rates });
+  assert.deepEqual(costOf(unknownUsage(WHY), { basis: 'local' }), { usd: 0, basis: 'local' });
+  assert.deepEqual(m(c(6, 2)), { usd: 0.007, basis: 'metered' }, 'C1');
+  assert.deepEqual(m(c(20, 5)), { usd: 0.0225, basis: 'metered' }, 'C3');
+  assert.deepEqual(m(usageOf({ unsplit: 40 })), { usd: null, basis: 'unpriced', reason: ONLY }, 'C4');
+  assert.deepEqual(m(unknownUsage(WHY, { costUsd: 0.02 })), { usd: 0.02, basis: 'metered', reported: true }, 'C5');
+  assert.deepEqual(m(c(40, 10)), { usd: 0.045, basis: 'metered' }, 'C10');
+  assert.deepEqual(m(c(8, 0, { reason: BAD })), { usd: 0.008, basis: 'metered', reason: BAD }, 'C25');
+  assert.deepEqual(m(c(6, 2, { unsplit: 3 })), { usd: 0.007, basis: 'metered', reason: PART });
+  assert.deepEqual(m(c(6, 2), null), { usd: 0, basis: 'unpriced' });
+  assert.deepEqual(m(null), { usd: null, basis: 'unpriced' });
+  assert.deepEqual(m(unknownUsage(WHY)), { usd: null, basis: 'unpriced', reason: WHY });
+  assert.deepEqual(s(c(6, 2, { costUsd: 9 })), { usd: 0, basis: 'subscription', listUsd: 0.007 });
+  assert.deepEqual(s(c(6, 2), null), { usd: 0, basis: 'subscription' });
+  assert.deepEqual(s(usageOf({ unsplit: 40 })), { usd: 0, basis: 'subscription' });
+  assert.deepEqual(s(unknownUsage(WHY)), { usd: null, basis: 'unpriced', reason: WHY });
+});
+
+test('the price arithmetic is the one src/usage.js has', () => {
+  const rates = { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 };
+  const u = c(1000, 50, { cacheRead: 400, cacheWrite: 300, cacheWrite1h: 100 });
+  assert.equal(L.tokensToUsd(u, rates), 0.00312);
+  assert.equal(savingsOf(u, rates), 0.00063);
+  for (const r of [rates, { ...rates, cacheWrite1h: 7 }, {}, null]) {
+    assert.equal(L.tokensToUsd(u, r), U.tokensToUsd(u, r));
+    assert.equal(L.cacheSavingsUsd(u, r), U.cacheSavingsUsd(u, r));
+    if (r) assert.equal(L.cacheWrite1hRate(r), U.cacheWrite1hRate(r));
+  }
+  for (const n of [0.1 + 0.2, '1.5', null, 'x']) assert.equal(L.roundUsd(n), U.roundUsd(n));
+});
+
+/* -------------------------------------------------------------------- rows */
+
+const price = (_leg, u) => costOf(u, { basis: 'metered', rates: RATES });
+const A = (usage, status = 502) => ({ target: 'a/m', adapter: 'a', account: 'ACC_A', status, usage });
+const metered = (usd) => ({ usd, basis: 'metered' });
+const unpriced = (reason) => ({ usd: null, basis: 'unpriced', reason });
+const failedA = (usage, cost, more = {}) => ({ target: 'a/m', status: 502, adapter: 'a', account: 'ACC_A', usage, ...more, cost });
+const unk = unknownUsage(WHY);
+const mark = { usageReason: WHY };
+const ERR = { status: 'error' };
+
+// name, own leg, failed legs, the rest of the entry, stored fields, tokens per source, tokens of the key, estimated
+const ROWS = [
+  ['C1', c(6, 2), [], {}, { usage: c(6, 2), cost: metered(0.007) }, { b: 8 }, 8, false],
+  ['C2', c(6, 2), [A(unk)], {}, { usage: c(6, 2), cost: metered(0.007), own: { usage: c(6, 2), cost: metered(0.007) }, failedLegs: [failedA(Z, unpriced(WHY), mark)] }, { b: 8 }, 8, false],
+  ['C3', c(6, 2), [A(c(20, 5))], {}, { usage: c(26, 7), cost: metered(0.0295), own: { usage: c(6, 2), cost: metered(0.007) }, failedLegs: [failedA(c(20, 5), metered(0.0225))] }, { a: 25, b: 8 }, 33, false],
+  ['C4', c(6, 2), [A(usageOf({ unsplit: 40 }))], {}, { usage: c(6, 2, { unsplit: 40 }), cost: metered(0.007), own: { usage: c(6, 2), cost: metered(0.007) }, failedLegs: [failedA(c(0, 0, { unsplit: 40 }), unpriced(ONLY))] }, { a: 40, b: 8 }, 48, false],
+  ['C5', c(6, 2), [A(unknownUsage(WHY, { costUsd: 0.02 }))], {}, { usage: c(6, 2), cost: metered(0.027), own: { usage: c(6, 2), cost: metered(0.007) }, failedLegs: [failedA(Z, { ...metered(0.02), reported: true }, mark)] }, { b: 8 }, 8, false],
+  ['C6', unk, [A(c(20, 5))], {}, { usage: c(20, 5), ...mark, cost: unpriced(WHY), own: { usage: Z, ...mark, cost: unpriced(WHY) }, failedLegs: [failedA(c(20, 5), metered(0.0225))] }, { a: 25, b: 200 }, 225, true],
+  ['C7', unk, [A(c(20, 5))], ERR, { usage: c(20, 5), ...mark, cost: unpriced(WHY), own: { usage: Z, ...mark, cost: unpriced(WHY) }, failedLegs: [failedA(c(20, 5), metered(0.0225))] }, { a: 25 }, 25, false],
+  ['C8', unk, [A(null)], ERR, { usage: null, ...mark, cost: unpriced(WHY), own: { usage: Z, ...mark, cost: unpriced(WHY) }, failedLegs: [failedA(Z, unpriced(SILENT), { usageReason: SILENT })] }, {}, 200, true],
+  ['C9', c(6, 2), [A(c(20, 5), 429)], ERR, { usage: c(26, 7), cost: metered(0.0295), own: { usage: c(6, 2), cost: metered(0.007) }, failedLegs: [{ ...failedA(c(20, 5), metered(0.0225)), status: 429 }] }, { a: 25, b: 8 }, 33, false],
+  ['C11', sumUsage(c(20, 5), unk), [], { retries: 1 }, { usage: c(20, 5), ...mark, cost: { ...metered(0.0225), reason: WHY } }, { b: 25 }, 25, false],
+  ['C12', c(6, 2), [A(c(20, 5)), A(c(20, 5))], {}, { usage: c(46, 12), cost: metered(0.052), own: { usage: c(6, 2), cost: metered(0.007) }, failedLegs: [failedA(c(20, 5), metered(0.0225)), failedA(c(20, 5), metered(0.0225))] }, { a: 50, b: 8 }, 58, false],
+  ['C24', usageOf({ unsplit: 40 }), [], {}, { usage: c(0, 0, { unsplit: 40 }), cost: unpriced(ONLY) }, { b: 40 }, 40, false],
+  ['C28', c(6, 2), [], { cache: 'hit' }, { usage: c(6, 2), cost: metered(0.007) }, {}, 0, false],
+  ['C32', undefined, [A(c(20, 5))], ERR, { usage: c(20, 5), cost: metered(0.0225), own: { usage: Z, cost: metered(0) }, failedLegs: [failedA(c(20, 5), metered(0.0225))] }, { a: 25 }, 25, false],
+  ['a leg with its own cost, then one without', c(6, 2), [A(c(20, 5, { costUsd: 0.02 }))], {}, { usage: c(26, 7), cost: metered(0.027), own: { usage: c(6, 2), cost: metered(0.007) }, failedLegs: [failedA(c(20, 5), { ...metered(0.02), reported: true })] }, { a: 25, b: 8 }, 33, false],
+  ['two runs of one leg, one with its own cost', sumUsage(c(20, 5, { costUsd: 0.02 }), c(6, 2)), [], {}, { usage: c(26, 7), cost: metered(0.0295) }, { b: 33 }, 33, false],
+  ['C23, nothing said', null, [], {}, { usage: null, cost: { usd: null, basis: 'unpriced' } }, { b: 200 }, 200, true],
+  ['C15 after a failed leg', c(0, 0), [A(c(20, 5))], { ...ERR, answered: true }, { usage: c(20, 5), cost: metered(0.0225), own: { usage: Z, cost: metered(0) }, failedLegs: [failedA(c(20, 5), metered(0.0225))] }, { a: 25, b: 200 }, 225, true],
+];
+
+test('a row stores every leg, and the limits read each on its own source', () => {
+  for (const [name, own, failed, more, want, bySource, key, estimated] of ROWS) {
+    const entry = { adapter: 'b', model: 'b/m', status: 'ok', bytesIn: 400, bytesOut: 400, ...more };
+    assert.deepEqual(rowFields({ own, failed, price }), want, name);
+    const row = JSON.parse(JSON.stringify(settleRow({ ...entry, _legs: { own, failed } }, { price })));
+    assert.deepEqual(row, { ...entry, ...want }, `${name}: settled and read back`);
+    assert.deepEqual(Object.fromEntries(limitTokensBySource(row)), bySource, `${name}: per source`);
+    assert.deepEqual(limitTokens(row), { tokens: key, estimated }, `${name}: per key`);
+  }
+});
+
+test('a leg with its own cost and one without both reach the spend of their source', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-leg-usage-'));
+  try {
+    const log = new U.UsageLog(path.join(dir, 'usage.jsonl'));
+    log.record(settleRow({ adapter: 'b', model: 'b/m', status: 'ok', _legs: { own: c(6, 2), failed: [A(c(20, 5, { costUsd: 0.02 }))] } }, { price }));
+    const reopened = new U.UsageLog(path.join(dir, 'usage.jsonl'));
+    for (const l of [log, reopened]) assert.deepEqual([l.spendFor({ adapter: 'a' }), l.spendFor({ adapter: 'b' })], [0.02, 0.007]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('rowParts gives one part per leg of a new row, and only the last carries the request', () => {
+  const entry = { ts: 'T', key: 'fp:FAKE', tag: 't', adapter: 'b', account: 'ACC_B', model: 'alias', status: 'ok', ms: 9, bytesIn: 400, cachePlan: {}, _legs: { own: c(6, 2), failed: [A(c(20, 5)), A(unk)] } };
+  const row = settleRow(entry, { price });
+  const parts = rowParts(row);
+  const shared = { ts: 'T', key: 'fp:FAKE', tag: 't' };
+  const leg = { ...shared, model: 'a/m', adapter: 'a', account: 'ACC_A', status: 'error', legStatus: 502, failedLeg: true };
+  assert.deepEqual(parts, [
+    { ...leg, usage: c(20, 5), cost: metered(0.0225) },
+    { ...leg, usage: Z, usageReason: WHY, cost: unpriced(WHY) },
+    { ...shared, adapter: 'b', account: 'ACC_B', model: 'alias', status: 'ok', ms: 9, bytesIn: 400, cachePlan: {}, usage: c(6, 2), cost: metered(0.007) },
+  ]);
+  const counts = (n, more) => ({ ...n, unsplit: 0, known: true, partial: false, reason: null, ...more });
+  assert.deepEqual(parts.map(rowCounts), [counts(c(20, 5)), counts(Z, { known: false, reason: WHY }), counts(c(6, 2))]);
+  assert.ok(Object.isFrozen(rowCounts(row)));
+  assert.deepEqual(rowCounts({ usage: c(8, 0), usageReason: BAD }), counts(c(8, 0), { known: false, partial: true, reason: BAD }));
+  const old = { usage: c(20, 5), usageReason: WHY, failedLegs: [{ target: 'a/m', usage: c(20, 5) }] };
+  assert.deepEqual(rowParts(old), [old], 'a row without `own` is one part');
+  assert.deepEqual(rowCounts(old), counts(Z, { known: false, reason: WHY }), 'and reads as unknown, as before');
+  assert.deepEqual(rowCounts({ status: 'limited' }), counts(Z));
+});
+
+test('settleRow leaves other entries alone and tells the caller whose price it asks for', () => {
+  const plain = { adapter: 'b', usage: c(1, 1) };
+  assert.equal(settleRow(plain, { price }), plain);
+  const asked = [];
+  settleRow({ adapter: 'b', model: 'x', _legs: { own: { usage: c(1, 1), upstreamModel: 'up' }, failed: [A(c(2, 2))] } }, { price: (leg) => { asked.push([leg.adapter, leg.target ?? leg.upstreamModel]); throw new Error('FAKE'); } });
+  assert.deepEqual(asked.sort(), [['a', 'a/m'], ['b', 'up']]);
+  assert.deepEqual(settleRow({ adapter: 'b', status: 'error', _legs: {} }, { price }), { adapter: 'b', status: 'error', cost: metered(0) }, 'C30: no leg ran, so no usage');
+});
+
+/* ---------------------------------------------------------------- old rows */
+
+const LEG = { target: 'a/m', status: 502, usage: c(20, 5) };
+const b = { adapter: 'b', status: 'ok', bytesIn: 400, bytesOut: 400 };
+const OLD = [
+  ['plain', { ...b, usage: c(6, 2) }, 8, false, { b: 8 }],
+  ['a known zero', { ...b, usage: Z }, 0, false, {}],
+  ['usage null', { ...b, usage: null, usageReason: WHY }, 200, true, { b: 200 }],
+  ['usage absent, refused', { ...b, ...ERR }, 200, true, {}],
+  ['a total', { ...b, usage: { ...Z, total: 40 } }, 0, false, {}],
+  ['a failed leg without cost', { ...b, usage: c(26, 7), failedLegs: [LEG] }, 33, false, { a: 25, b: 8 }],
+  ['a failed leg with adapter and cost', { ...b, usage: c(26, 7), failedLegs: [{ ...LEG, adapter: 'a2', cost: metered(0.02) }] }, 33, false, { a2: 25, b: 8 }],
+  ['a failed leg larger than the row', { ...b, usage: c(6, 2), failedLegs: [LEG] }, 8, false, { a: 8 }],
+  ['a reason beside counts', { ...b, usage: c(20, 5), usageReason: WHY, failedLegs: [LEG] }, 25, false, { a: 25 }],
+  ['a reason inside the usage', { ...b, usage: { ...c(20, 5), reason: WHY } }, 200, true, { b: 200 }],
+  ['one count null', { ...b, usage: { input: 3, output: null } }, 200, true, { b: 200 }],
+  ['a negative count', { ...b, usage: c(3, -1) }, 200, true, { b: 200 }],
+  ['a cut answer with 0/0', { ...b, ...ERR, answered: true, usage: Z }, 200, true, { b: 200 }],
+  ['an error with counts', { ...b, ...ERR, usage: c(6, 2) }, 8, false, { b: 8 }],
+  ['a cache hit', { ...b, cache: 'hit', usage: c(6, 2) }, 0, false, {}],
+  ['a semantic hit', { ...b, cache: 'hit-semantic' }, 0, false, {}],
+  ['limited', { ...b, status: 'limited' }, 200, true, {}],
+  ['external', { face: 'external', adapter: 'b', status: 'ok', requests: 3, usage: { input: 9, output: 1 } }, 10, false, { b: 10 }],
+  ['batch', { ...b, face: 'batch', usage: c(100, 10, { cacheRead: 40, cacheWrite1h: 5 }), cost: metered(0.01) }, 110, false, { b: 110 }],
+  ['no bytes', { adapter: 'b', status: 'ok' }, 1, true, { b: 1 }],
+  ['no adapter', { status: 'ok', usage: c(6, 2) }, 8, false, {}],
+  ['no row', null, 0, false, {}],
+];
+
+test('C31: an old row counts as src/quota.js counts it, and as these numbers say', () => {
+  for (const [name, row, tokens, estimated, bySource] of OLD) {
+    assert.deepEqual(limitTokens(row), { tokens, estimated }, name);
+    assert.deepEqual(limitTokens(row), rowTokens(row), `${name}: rowTokens`);
+    assert.deepEqual(Object.fromEntries(limitTokensBySource(row)), bySource, `${name}: per source`);
+    assert.deepEqual([...limitTokensBySource(row)], [...sourceTokens(row)], `${name}: sourceTokens`);
+  }
+});
+
 /* ------------------------------------------------------------- whole module */
 
 test('the module exports the contract and nothing else, and none of it throws', () => {
-  const names = ['fromProvider', 'kindOf', 'lessUsage', 'mergeReports', 'sumUsage', 'tokensOf', 'unknownUsage', 'usageOf', 'usageOfEvent', 'zeroUsage'];
+  const names = ['cacheSavingsUsd', 'cacheWrite1hRate', 'costOf', 'fromProvider', 'kindOf', 'lessUsage', 'limitTokens', 'limitTokensBySource', 'mergeReports', 'roundUsd', 'rowCounts', 'rowFields', 'rowParts', 'savingsOf', 'settleRow', 'sumUsage', 'tokensOf', 'tokensToUsd', 'unknownUsage', 'usageOf', 'usageOfEvent', 'zeroUsage'];
   assert.deepEqual(Object.keys(L).sort(), names);
   const trap = new Proxy({}, { get() { throw new Error('FAKE'); }, has() { throw new Error('FAKE'); }, ownKeys() { throw new Error('FAKE'); } });
   const odd = [undefined, null, 0, -1, NaN, '', 'x', true, Symbol('FAKE'), 10n, [], {}, () => {}, trap, { usage: trap }, { own: trap, failed: [trap], price: trap }, { own: {}, failedLegs: trap }, { _legs: trap }, { input: Symbol('FAKE') }, { type: 'usage', usage: trap }];

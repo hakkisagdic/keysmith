@@ -19,6 +19,8 @@ const SILENT = 'no token counts were reported';
 const NULLS = 'the token counts were null';
 const MALFORMED = 'a token count was malformed';
 const UNREADABLE = 'the usage report could not be read';
+const ONLY_TOTAL = 'only a total was reported';
+const PART_TOTAL = 'some tokens were reported only as a total';
 const made = new WeakSet(); // the values built here: no other object is taken for one unchecked
 
 const isObject = (x) => x !== null && typeof x === 'object';
@@ -268,4 +270,263 @@ export function kindOf(u) {
 export function tokensOf(u) {
   const v = usageOf(u);
   return v ? finite(v.input + v.output + (v.unsplit || 0)) : 0;
+}
+
+export function roundUsd(n) {
+  return safely(() => Math.round((Number(n) || 0) * 1e9) / 1e9, 0);
+}
+
+/** The 1-hour cache write rate: the table's `cacheWrite1h`, else 2x the input rate (Anthropic's list). */
+export function cacheWrite1hRate(rates) {
+  return safely(() => Number(rates.cacheWrite1h) || 2 * (Number(rates.input) || 0), 0);
+}
+
+function priceParts(usage, rates) {
+  const n = (x) => Math.max(0, Number(x) || 0);
+  const cacheRead = n(usage?.cacheRead);
+  const cacheWrite = n(usage?.cacheWrite);
+  const rate = { input: Number(rates.input) || 0, output: Number(rates.output) || 0, cacheRead: Number(rates.cacheRead) || 0, cacheWrite: Number(rates.cacheWrite) || 0, write1h: cacheWrite1hRate(rates) };
+  return { cacheRead, cacheWrite, write1h: Math.min(cacheWrite, n(usage?.cacheWrite1h)), rate };
+}
+
+export function tokensToUsd(usage, rates) {
+  return safely(() => {
+    if (!isObject(rates)) return 0;
+    const { cacheRead, cacheWrite, write1h, rate } = priceParts(usage, rates);
+    const uncached = Math.max(0, (Number(usage?.input) || 0) - cacheRead - cacheWrite);
+    return roundUsd((uncached * rate.input + (Number(usage?.output) || 0) * rate.output + cacheRead * rate.cacheRead + (cacheWrite - write1h) * rate.cacheWrite + write1h * rate.write1h) / 1_000_000);
+  }, 0);
+}
+
+/** What the cache saved at list price: each token read at the cache rate, less the premium of each token written. */
+export function cacheSavingsUsd(usage, rates) {
+  return safely(() => {
+    if (!isObject(rates) || !usage) return 0;
+    const { cacheRead, cacheWrite, write1h, rate } = priceParts(usage, rates);
+    if (!cacheRead && !cacheWrite) return 0;
+    return roundUsd((cacheRead * (rate.input - rate.cacheRead) - (cacheWrite - write1h) * (rate.cacheWrite - rate.input) - write1h * (rate.write1h - rate.input)) / 1_000_000);
+  }, 0);
+}
+
+export function savingsOf(u, rates) {
+  return cacheSavingsUsd(usageOf(u), rates);
+}
+
+const UNPRICED = Object.freeze({ usd: null, basis: 'unpriced', reason: 'the leg could not be priced' });
+
+/** A row's `cost` for one leg. `basis`: `metered`, `subscription` or `local`; `rates`: its line of the price table. */
+export function costOf(u, opts) {
+  return safely(() => {
+    const { basis = null, rates = null } = opts ?? {};
+    const v = usageOf(u);
+    if (basis === 'local') return { usd: 0, basis };
+    if (basis === 'metered' && v?.costUsd !== undefined) return { usd: v.costUsd, basis, reported: true };
+    if (kindOf(v) === 'unknown') return { usd: null, basis: 'unpriced', ...(v ? { reason: v.reason } : {}) };
+    const onlyTotal = v.unsplit > 0 && v.input + v.output === 0;
+    if (basis === 'subscription') return { usd: 0, basis, ...(isObject(rates) && !onlyTotal ? { listUsd: tokensToUsd(v, rates) } : {}) };
+    if (basis !== 'metered') return { usd: 0, basis: 'unpriced' };
+    if (onlyTotal) return { usd: null, basis: 'unpriced', reason: ONLY_TOTAL };
+    if (!isObject(rates)) return { usd: 0, basis: 'unpriced' };
+    const reason = v.reason || (v.unsplit > 0 ? PART_TOTAL : '');
+    return { usd: tokensToUsd(v, rates), basis, ...(reason ? { reason } : {}) };
+  }, { ...UNPRICED });
+}
+
+/* --------------------------------------------------------------------- row */
+
+/** The counts of a value as a row stores them: no cost, reason or wire mark. */
+const stored = (u) => Object.fromEntries(COUNTS.filter((k) => u[k] !== undefined).map((k) => [k, u[k]]));
+const marks = (u) => (u.reason ? { usageReason: u.reason } : {});
+
+/** A leg as a record. A bare usage is taken for a leg that has only that, so it is never read as silence. */
+function asLeg(x) {
+  if (!isObject(x) || made.has(x) || (!('usage' in x) && ('input' in x || 'output' in x))) return { usage: x };
+  return x;
+}
+
+function priced(price, leg, usage) {
+  const cost = typeof price === 'function' ? safely(() => price(leg, usage), null) : costOf(usage);
+  return isObject(cost) ? cost : { ...UNPRICED };
+}
+
+/** The request's cost: the final leg's, with what failed legs cost beside it. Unknown when the final leg's is. */
+function totalCost(own, failed) {
+  if (own.usd === null) return own;
+  const add = (costs, k) => costs.reduce((n, c) => roundUsd(n + (c[k] || 0)), 0);
+  const metered = [own, ...failed].filter((c) => c.basis === 'metered');
+  const lists = [own, ...failed].filter((c) => c.listUsd !== undefined);
+  const listUsd = add(lists, 'listUsd');
+  const usd = add(metered, 'usd');
+  if (own.basis === 'metered' || usd > 0) return { usd, basis: 'metered', ...(listUsd > 0 ? { listUsd } : {}), ...(own.reason ? { reason: own.reason } : {}) };
+  return lists.length ? { ...own, listUsd } : own;
+}
+
+/**
+ * The usage part of a row. `own`: the final leg, undefined when it was refused before it was asked; `failed`: the
+ * legs before it. Each is a leg record with its `usage`. `price(leg, usage)` gives one leg's cost (costOf).
+ */
+export function rowFields(legs) {
+  return safely(() => fields(legs?.own, legs?.failed, legs?.price, {}), { usage: null, usageReason: UNREADABLE, cost: { ...UNPRICED } });
+}
+
+function fields(own, failed, price, identity) {
+  const leg = { ...identity, ...asLeg(own) };
+  const ran = own !== undefined;
+  const said = ran ? usageOf(leg.usage) : zeroUsage();
+  const cost = priced(price, leg, said);
+  const unknown = kindOf(said) === 'unknown';
+  if (!Array.isArray(failed) || !failed.length) {
+    if (!ran) return { cost };
+    return { usage: unknown ? null : stored(said), ...(said ? marks(said) : {}), cost };
+  }
+  const legs = failed.map((f) => {
+    const x = asLeg(f) ?? {};
+    const usage = usageOf(x.usage) ?? unknownUsage();
+    const kept = Object.fromEntries(['target', 'status', 'failure', 'toolMode', 'fallback', 'retries'].filter((k) => x[k] !== undefined).map((k) => [k, x[k]]));
+    return { usage, row: { ...kept, adapter: sourceOf(x), ...(x.account ? { account: x.account } : {}), usage: stored(usage), ...marks(usage), cost: priced(price, x, usage) } };
+  });
+  const last = said ?? unknownUsage();
+  const counted = [...legs.map((l) => l.usage), ...(ran ? [last] : [])].some((u) => kindOf(u) !== 'unknown');
+  const reason = last.reason || (counted ? '' : legs[0].usage.reason);
+  return {
+    usage: counted ? stored(legs.reduce((sum, l) => sumUsage(sum, l.usage), last)) : null,
+    ...(reason ? { usageReason: reason } : {}),
+    cost: totalCost(cost, legs.map((l) => l.row.cost)),
+    own: { usage: stored(last), ...marks(last), cost },
+    failedLegs: legs.map((l) => l.row),
+  };
+}
+
+/** An entry with `_legs: {own, failed}` as the row to store; any other entry unchanged. The entry names the final leg for `price`. */
+export function settleRow(entry, opts) {
+  return safely(() => {
+    if (!isObject(entry) || !isObject(entry._legs)) return entry;
+    const { _legs, usage, usageReason, own, failedLegs, cost, ...rest } = entry;
+    const { adapter, model, account, kind } = entry;
+    const row = safely(() => fields(_legs.own, _legs.failed, opts?.price, { adapter, model, account, kind }), null);
+    return { ...rest, ...(row ?? rowFields(null)), ...(row ? {} : { usage: null, usageReason: UNREADABLE }) };
+  }, entry);
+}
+
+/** The source a failed leg names: its adapter, else the adapter part of `adapter/model`. */
+function sourceOf(f) {
+  if (typeof f?.adapter === 'string' && f.adapter) return f.adapter;
+  return (typeof f?.target === 'string' ? f.target.split('/')[0] : '') || null;
+}
+
+const severalLegs = (row) => isObject(row) && isObject(row.own);
+const failedOf = (row) => (Array.isArray(row.failedLegs) ? row.failedLegs : []);
+
+/** The usage a stored leg or row holds; an old row's `total` is not read, as before. */
+function storedUsage(leg) {
+  const u = isObject(leg?.usage) ? checked({ ...leg.usage, reason: leg.usageReason || leg.usage.reason }, false) : null;
+  return u ?? unknownUsage(leg?.usageReason);
+}
+
+/** What a failed leg's part takes from its request: who asked and how. Time, bytes and plans stay with the final leg. */
+const SHARED = ['ts', 'key', 'keyLabel', 'label', 'scope', 'tag', 'client', 'face', 'via', 'stream'];
+
+/** One part per leg of a new row, the final leg last; `[row]` for any other row. A failed leg's part has `failedLeg: true`. */
+export function rowParts(row) {
+  return safely(() => {
+    if (!severalLegs(row)) return [row];
+    const { own, failedLegs, usage, usageReason, cost, ...request } = row;
+    const shared = Object.fromEntries(SHARED.filter((k) => row[k] !== undefined).map((k) => [k, row[k]]));
+    const spent = (x) => ({ usage: x?.usage ?? null, ...(x?.usageReason ? { usageReason: x.usageReason } : {}), cost: x?.cost });
+    return [
+      ...failedOf(row).map((f) => ({ ...shared, model: f?.target, adapter: sourceOf(f), account: f?.account ?? null, status: 'error', legStatus: f?.status, failedLeg: true, ...spent(f) })),
+      { ...request, ...spent(own) },
+    ];
+  }, [row]);
+}
+
+/** Frozen counts of a part (or a whole row) for reports and the UI. An old row reads as it always did. */
+export function rowCounts(part) {
+  const u = safely(() => partUsage(part), unknownUsage(UNREADABLE));
+  const { input, output, cacheRead, cacheWrite, unsplit = 0, reason = null } = u;
+  return Object.freeze({ input, output, cacheRead, cacheWrite, unsplit, known: !reason, partial: kindOf(u) === 'partial', reason });
+}
+
+function partUsage(row) {
+  const noCost = row?.cost?.usd === null;
+  const marked = Boolean(row?.usageReason) || noCost;
+  // Before `own`, a mark on a row with failed legs meant that the answer's own counts are unknown.
+  if (!severalLegs(row) && failedOf(row ?? {}).length && marked) return unknownUsage(row.usageReason);
+  const refused = ['limited', 'denied', 'blocked'].includes(row?.status) || row?.scope === 'denied';
+  if (row?.usage == null && !row?.usageReason && (refused || (row?.usage === undefined && !noCost))) return zeroUsage();
+  return storedUsage(row);
+}
+
+/* ------------------------------------------------------------------ limits */
+
+const isHit = (row) => row.cache === 'hit' || row.cache === 'hit-semantic';
+const extra = (u) => (Number.isFinite(u.unsplit) && u.unsplit > 0 ? u.unsplit : 0); // no old row has it
+
+function estimate(row) {
+  const bytes = (Number.isFinite(row.bytesIn) ? row.bytesIn : 0) + (Number.isFinite(row.bytesOut) ? row.bytesOut : 0);
+  return { tokens: Math.max(1, Math.ceil(bytes / 4)), estimated: true };
+}
+
+/** A new row's legs as [source, tokens], the final one last; `estimated` when that one's are made from bytes. */
+function legTokens(row) {
+  if (isHit(row) || row.status === 'limited') return { legs: [], answered: true, estimated: false };
+  const legs = failedOf(row).map((f) => [sourceOf(f) ?? row.adapter, tokensOf(storedUsage(f))]);
+  const answered = row.status === 'ok' || row.answered === true;
+  const own = storedUsage(row.own);
+  // A cut answer's 0/0 can be the placeholder of its first frame, as in a row of one leg.
+  const estimated = answered && (kindOf(own) === 'unknown' || (tokensOf(own) === 0 && row.status !== 'ok'));
+  legs.push([row.adapter, estimated ? estimate(row).tokens : tokensOf(own)]);
+  return { legs, answered, estimated };
+}
+
+/**
+ * What a row counts toward a key's daily tokens: `{tokens, estimated}`. Counts when it has them, else an estimate
+ * from its bytes (tool-heavy JSON over-counts, the safe direction). A cache hit counts 0.
+ */
+export function limitTokens(row) {
+  return safely(() => {
+    if (!isObject(row) || isHit(row)) return { tokens: 0, estimated: false };
+    if (severalLegs(row)) {
+      const { legs, answered, estimated } = legTokens(row);
+      if (row.usage == null && !answered) return estimate(row);
+      return { tokens: finite(legs.reduce((n, [, t]) => n + t, 0)), estimated };
+    }
+    const u = row.usage;
+    if (isObject(u) && !u.reason && Number.isFinite(u.input) && Number.isFinite(u.output) && u.input >= 0 && u.output >= 0) {
+      const tokens = u.input + u.output + extra(u);
+      // A cut answer's first usage frame can carry a placeholder 0/0 (Anthropic's message_start): the start of an
+      // answer is not a report of nothing spent. A whole `ok` row's 0/0 is real, and an error row without the
+      // `answered` mark (older rows) keeps its real counts.
+      if (tokens > 0 || row.status === 'ok' || row.answered !== true) return { tokens, estimated: false };
+    }
+    return estimate(row);
+  }, { tokens: 1, estimated: true });
+}
+
+/**
+ * What a row counts toward each source, a Map of adapter id to tokens. A new row: each leg on its own source. An
+ * old one, when it was answered: a failed leg's counts on the source its target names, the rest on `row.adapter`,
+ * never more than the row's own total.
+ */
+export function limitTokensBySource(row) {
+  const out = new Map();
+  const add = (id, n) => {
+    if (n > 0 && typeof id === 'string' && id) out.set(id, (out.get(id) || 0) + n);
+  };
+  safely(() => {
+    if (!isObject(row) || row.status === 'limited') return;
+    if (severalLegs(row)) return legTokens(row).legs.forEach(([id, n]) => add(id, n));
+    const counts = (u) => isObject(u) && !u.reason && Number.isFinite(u.input) && Number.isFinite(u.output);
+    if (row.status !== 'ok' && row.answered !== true && !counts(row.usage)) return;
+    let rest = limitTokens(row).tokens;
+    for (const f of failedOf(row)) {
+      const id = sourceOf(f);
+      if (!id || !counts(f?.usage)) continue;
+      const take = Math.min(Math.max(0, f.usage.input + f.usage.output + extra(f.usage)), rest);
+      add(id, take);
+      rest -= take;
+    }
+    add(row.adapter, rest);
+  }, undefined);
+  return out;
 }
