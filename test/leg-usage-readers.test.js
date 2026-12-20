@@ -249,6 +249,15 @@ test('record() keeps a partial report and a bare total of the final leg beside f
   }
 });
 
+test('record() keeps the reason that only the report of the final leg named, beside failed legs', () => {
+  const leg = { target: 'a/m', adapter: 'a', account: 'ACC_A', status: 502 };
+  const own = { ...Z, reason: WHY };
+  for (const entry of [{ usage: own, failedLegs: [leg] }, { usage: c(20, 5), _ownUsage: own, failedLegs: [{ ...leg, usage: c(20, 5) }] }]) {
+    const [stored] = live([{ ...END, ...entry }]).readAll();
+    assert.deepEqual([stored.usageReason, stored.cost], [WHY, unpriced(WHY)]);
+  }
+});
+
 test("a failed leg that names no source is never priced as the final leg's", () => {
   for (const [costBasis, kind, usage] of [['subscription', 'http', c(20, 5)], ['metered', 'cli', c(20, 5, { costUsd: 0.5 })]]) {
     for (const leg of [{ status: 502, kind, usage }, usage]) {
