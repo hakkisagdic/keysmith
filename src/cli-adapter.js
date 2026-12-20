@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
-import { mergeReports, sumUsage, usageOfEvent } from './leg-usage.js';
+import { mergeReports, sumUsage, unknownUsage, usageOfEvent } from './leg-usage.js';
 import { getParser, toLines, usageEvent } from './parsers.js';
 import { expand, resolveSecret } from './config.js';
 import { registerSecrets } from './redact.js';
@@ -31,6 +31,11 @@ import { credentialAccount } from './usage.js';
  *    tools away with the CLI's own switches and run it in an empty workspace keysmith owns;
  *    one whose tools cannot be taken away is marked `unsafeTools` and ships disabled.
  */
+/** The client left before a process was started for it: its source was not asked, so the leg cost nothing (`notAsked`, src/gateway.js). */
+export function leftBefore(id, why = 'client disconnected') {
+  return Object.assign(new LlmError(`adapter "${id}": ${why}`, { status: 499, provider: id }), { notAsked: true });
+}
+
 export class CliAdapter {
   constructor(id, cfg) {
     this.id = id;
@@ -418,7 +423,7 @@ export class CliAdapter {
     const release = await this._sem.acquire();
     if (signal?.aborted) {
       release();
-      throw new LlmError(`adapter "${this.id}": client disconnected while queued for a free process`, { status: 499, provider: this.id });
+      throw leftBefore(this.id, 'client disconnected while queued for a free process');
     }
     return release;
   }
@@ -493,12 +498,14 @@ export class CliAdapter {
     // closed tab). Its abort already fired, and an AbortSignal does not re-fire for a late
     // listener — spawning now would run a whole agent for nobody while holding the slot.
     const release = await this.acquire(signal);
+    let carried = null; // what a refused-and-retried run cost, added to every usage report of the next
+    let told = null; // what the run going on now reported, with `carried` in it
+    let running = false;
     try {
       const parse = getParser(this.parser);
       // A retry spends the same budget as the first run: one request never takes longer
       // than `timeoutMs`, however it got its answer.
       const deadline = Date.now() + this.timeoutMs;
-      let carried = null; // what a refused-and-retried run cost, added to every usage report of the next
       for (let attempt = 0; ; attempt++) {
         const retryable = attempt === 0 && !!this.toolDenialRetry;
         const text = attempt === 0 ? body : `${this.toolDenialRetry}\n\n${body}`;
@@ -511,6 +518,7 @@ export class CliAdapter {
           scratchDir,
           model,
         });
+        running = true;
         let emitted = false;
         // While a run may still be retried, everything but text is held back: a refused run's
         // session, usage and error must not reach the client if a second run replaces it.
@@ -576,8 +584,12 @@ export class CliAdapter {
           if (timedOut) {
             evt = { ...evt, status: 504, message: `${this.id} was stopped by keysmith (${timedOut}); the last error it reported: ${truncate(evt.message || 'none', 300)}` };
           }
-          const report = carried && usageOfEvent(evt);
-          if (report) evt = usageEvent(sumUsage(carried, report), evt.scope ? { scope: evt.scope } : {});
+          const report = usageOfEvent(evt);
+          if (report) {
+            const whole = sumUsage(carried, report);
+            if (carried) evt = usageEvent(whole, evt.scope ? { scope: evt.scope } : {});
+            told = mergeReports(told, whole);
+          }
           const isText = evt.type === 'delta' && !!evt.text;
           if (evt.type === 'done') {
             pendingDone ??= evt;
@@ -603,7 +615,9 @@ export class CliAdapter {
         if (outcome.abortError?.code === 'cli_sign_in_required') throw outcome.abortError;
         const denial = held.find((e) => e.type === 'error' && e.code === 'tool_denied');
         if (retryable && !emitted && denial && !signal?.aborted && deadline - Date.now() > MIN_RETRY_BUDGET_MS) {
-          carried = held.map(usageOfEvent).reduce(mergeReports, null);
+          carried = told ?? unknownUsage(this.usageGap());
+          told = null;
+          running = false;
           // Not an answer and not an error: a marker the gateway logs and the usage log counts,
           // so a retried refusal is never mistaken for a model that behaved.
           yield { type: 'retry', reason: 'tool_denied', message: denial.message };
@@ -647,6 +661,11 @@ export class CliAdapter {
         if (pendingDone && !sawParserError) yield pendingDone;
         return;
       }
+    } catch (e) {
+      // An event held back tells nobody, and a refused run before this one is spent all the same: the failure says both.
+      const spent = told ?? (carried && running ? sumUsage(carried, unknownUsage(this.usageGap())) : carried);
+      if (spent && e && typeof e === 'object') e.usage = mergeReports(spent, e.usage);
+      throw e;
     } finally {
       release();
     }
@@ -853,7 +872,7 @@ export class CliAdapter {
         await preflightOpencodePermissions(this, { runCwd, childEnv, mode: 'text', argv: args, signal });
       }
       if (signal?.aborted) {
-        throw new LlmError(`adapter "${this.id}": client disconnected`, { status: 499, provider: this.id });
+        throw leftBefore(this.id);
       }
       child = spawnCli(this.id, which(this.bin) || this.bin, args, {
         cwd: runCwd,
@@ -2177,11 +2196,11 @@ function getCachedOrgConfig(cacheKey, now = Date.now()) {
 function raceWithAbortSignal(promise, signal, adapterId) {
   if (!signal) return promise;
   if (signal.aborted) {
-    return Promise.reject(new LlmError(`adapter "${adapterId}": client disconnected`, { status: 499, provider: adapterId }));
+    return Promise.reject(leftBefore(adapterId));
   }
   return new Promise((resolve, reject) => {
     const onAbort = () => {
-      reject(new LlmError(`adapter "${adapterId}": client disconnected`, { status: 499, provider: adapterId }));
+      reject(leftBefore(adapterId));
     };
     signal.addEventListener('abort', onAbort, { once: true });
     promise.then(
@@ -2243,7 +2262,7 @@ async function fetchActiveOrgConfigAsync({ url, accessToken, orgId, timeoutMs = 
 async function resolveActiveOrgConfig(adapter, orgState, { signal = null } = {}) {
   const adapterId = adapter?.id || 'oc';
   if (signal?.aborted) {
-    throw new LlmError(`adapter "${adapterId}": client disconnected`, { status: 499, provider: adapterId });
+    throw leftBefore(adapterId);
   }
   const ttlMs = Number(adapter?.orgConfigCacheTtlMs ?? OPENCODE_ORG_CONFIG_TTL_MS);
   const timeoutMs = Number(adapter?.orgConfigFetchTimeoutMs ?? OPENCODE_ORG_CONFIG_TIMEOUT_MS);
@@ -3450,7 +3469,7 @@ export async function preflightOpencodePermissions(
 ) {
   const adapterId = adapter?.id || 'oc';
   if (signal?.aborted) {
-    throw new LlmError(`adapter "${adapterId}": client disconnected`, { status: 499, provider: adapterId });
+    throw leftBefore(adapterId);
   }
   let probedVersionThisCall = false;
   let freshVersion = null;

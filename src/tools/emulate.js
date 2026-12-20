@@ -397,16 +397,3 @@ function* answer(parsed, usage) {
   yield usageEvent(usage);
   yield { type: 'done', finishReason: parsed.calls ? 'tool_calls' : 'stop' };
 }
-
-/**
- * The sum src/gateway.js and src/server.js still take of two legs, until they use the contract (FAB-5758,
- * slice 3). Not `sumUsage`: that would write fields into their rows which they keep hidden today.
- */
-export function addUsage(a, b) {
-  if (!b) return a || null;
-  const out = {};
-  for (const k of new Set([...Object.keys(a || {}), ...Object.keys(b)])) {
-    if (k !== 'reason' && k !== 'cacheInclusive') out[k] = (a?.[k] || 0) + (b[k] || 0); // no counts: they do not add
-  }
-  return out;
-}

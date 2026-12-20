@@ -250,13 +250,13 @@ test('a value without a count keeps its cost, whole or a lower bound, as an even
 
 const KEY = 'ks_FAKE_leg_usage_cli';
 
-/** A CLI that prints `first` on its first run and `second` when it is asked again. */
-function cli(first, second = first, extra = {}) {
+/** A CLI that prints `first` on its first run and `second` when it is asked again, which then ends with the code `exit`. */
+function cli(first, second = first, extra = {}, exit = 0) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-legcli-'));
   cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
   const bin = path.join(dir, 'fake-cli');
   const print = (lines) => JSON.stringify(lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
-  fs.writeFileSync(bin, `#!/usr/bin/env node\nprocess.stdout.write(process.argv.at(-1).startsWith('RETRY:') ? ${print(second)} : ${print(first)});\n`, { mode: 0o755 });
+  fs.writeFileSync(bin, `#!/usr/bin/env node\nconst again = process.argv.at(-1).startsWith('RETRY:');\nprocess.exitCode = again ? ${exit} : 0;\nprocess.stdout.write(again ? ${print(second)} : ${print(first)});\n`, { mode: 0o755 });
   return new CliAdapter('fake', { bin, args: ['{prompt}'], parser: 'agy-stream-json', toolDenialRetry: 'RETRY: text only.', timeoutMs: 120_000, ...extra });
 }
 const agyStep = (usage) => ({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'DONE', usage } });
@@ -283,6 +283,12 @@ test('CLI adapter: a retry that never starts keeps what the refused run spent', 
   };
   const { error } = await drive(adapter.complete({ model: '', messages: [{ role: 'user', content: 'go' }] }));
   assert.deepEqual(error.usage, c(20, 5));
+});
+
+test('CLI adapter: a retry that fails: what both runs spent is on the failure, and a silent one is marked', async () => {
+  const failed = async (second) => (await drive(cli(refused(RUN), second, {}, 1).complete({ model: '', messages: [{ role: 'user', content: 'go' }] }))).error.usage;
+  assert.deepEqual(await failed([agyStep(RUN)]), c(40, 10));
+  assert.deepEqual(await failed([]), c(20, 5, { reason: 'fake reported no token counts for this run (parser agy-stream-json)' }));
 });
 
 /** One chat request through a running gateway: the answer's usage and the row. */

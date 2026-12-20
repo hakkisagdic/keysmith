@@ -2,7 +2,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { LlmError, truncate } from '../util.js';
 import { dataDir, expand } from '../config.js';
-import { kindOf, lessUsage, mergeReports, sumUsage, usageOfEvent } from '../leg-usage.js';
+import { kindOf, lessUsage, mergeReports, sumUsage, unknownUsage, usageOfEvent } from '../leg-usage.js';
 import { usageEvent } from '../parsers.js';
 import { renderPrompt } from '../tools/emulate.js';
 import { isPlainObject, newToolCallId } from '../tools/model.js';
@@ -311,7 +311,7 @@ export class McpBridge {
       if (s.closed) {
         await proc.stop('session closed');
         driver.cleanup(adapter, s);
-        throw bridgeError(adapter, 'spawn_failed', 499, `bridge ${s.server}: session closed before spawn finished`);
+        throw bridgeError(adapter, 'spawn_failed', 499, `bridge ${s.server}: session closed before spawn finished`, { usage: unknownUsage(`${adapter.id} was stopped before it reported token counts`) });
       }
       this._pump(adapter, driver, s, proc);
     } catch (e) {

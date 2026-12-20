@@ -1,4 +1,4 @@
-import { mergeReports, usageOfEvent } from '../leg-usage.js';
+import { mergeReports, unknownUsage, usageOfEvent } from '../leg-usage.js';
 import { LlmError } from '../util.js';
 import { emulate, renderPrompt } from './emulate.js';
 import { MAX_TOOLS_HARD } from './model.js';
@@ -297,12 +297,14 @@ export async function* toolEvents(
       }
       return;
     } catch (e) {
-      carried = turnUsage(held, e);
+      const told = turnUsage(held, e);
       if (started || (adapter.toolMode || 'auto') !== 'auto' || signal?.aborted || e?.noFallback) {
-        if (carried && e && typeof e === 'object') e.usage = carried;
+        if (told && e && typeof e === 'object') e.usage = told;
         throw engineFailed(e, 'uhp', fallback);
       }
       fallback = typeof e?.fallbackReason === 'string' && e.fallbackReason ? e.fallbackReason.slice(0, 40) : 'uhp_failed';
+      const refusedHere = ['localLimit', 'accountClosed', 'notAsked', 'clientError'].some((k) => e?.[k]);
+      carried = told ?? (refusedHere ? null : silentTurn(adapter, 'uhp'));
       log(`${adapter.id}/${model}: native UHP tools failed before any call (${fallback}: ${String(e?.message || e).slice(0, 160)}); this request runs as EMULATE`);
     }
   }
@@ -341,12 +343,13 @@ export async function* toolEvents(
       // bridge reports a turn's spend on its failure (`usage`: every model step of the turn so
       // far), or in a usage event before it: two reports of one turn, so per field the larger
       // (the gateway's rule for one run), never their sum.
-      carried = turnUsage(held, e);
+      const told = turnUsage(held, e);
       if (started || (adapter.toolMode || 'off') !== 'auto' || signal?.aborted || e?.noFallback) {
-        if (carried && e && typeof e === 'object') e.usage = carried;
+        if (told && e && typeof e === 'object') e.usage = told;
         throw engineFailed(e, 'mcp', fallback);
       }
       fallback = typeof e?.fallbackReason === 'string' && e.fallbackReason ? e.fallbackReason.slice(0, 40) : 'bridge_failed';
+      carried = told ?? (bridge ? silentTurn(adapter, 'mcp') : null); // no `bridge` event: no CLI was started
       log(`${adapter.id}/${model}: the MCP bridge failed before any call (${fallback}: ${String(e?.message || e).slice(0, 160)}); this request runs as EMULATE`);
     }
   }
@@ -380,6 +383,9 @@ function engineFailed(e, mode, fallback) {
 
 /** What an engine's failed turn spent: its held usage events and the usage its error carries are reports of one turn. */
 const turnUsage = (held, e) => mergeReports(held.map(usageOfEvent).reduce(mergeReports, null), e?.usage);
+
+/** An engine that was asked, failed and named no counts: unknown, so what the next engine counts is not taken for all of it. */
+const silentTurn = (adapter, mode) => unknownUsage(`${adapter.id} reported no token counts before it failed (${mode})`);
 
 async function* dropSessions(events) {
   for await (const evt of events) if (evt.type !== 'session') yield evt;

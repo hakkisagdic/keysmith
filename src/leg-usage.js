@@ -22,6 +22,7 @@ const MALFORMED = 'a token count was malformed';
 const UNREADABLE = 'the usage report could not be read';
 const ONLY_TOTAL = 'only a total was reported';
 const PART_TOTAL = 'some tokens were reported only as a total';
+const LATE_COST = 'a cost was named for tokens that were reported before';
 const made = new WeakSet(); // the values built here: no other object is taken for one unchecked
 
 const isObject = (x) => x !== null && typeof x === 'object';
@@ -185,7 +186,8 @@ function read(raw, opts) {
 }
 
 export function unknownUsage(reason, opts) {
-  return make({ reason: reasonOf(reason, SILENT), costUsd: safely(() => costNumber(opts?.costUsd), undefined) });
+  const cost = (k) => safely(() => costNumber(opts?.[k]), undefined);
+  return make({ reason: reasonOf(reason, SILENT), costUsd: cost('costUsd'), costUsdMin: cost('costUsdMin') });
 }
 
 export function zeroUsage() {
@@ -244,11 +246,14 @@ function summedCost(a, b) {
   return isPriced(a) && isPriced(b) ? { costUsd: sum } : { costUsdMin: sum };
 }
 
-/** What the cost grew by, never more than it did: after a part that was not priced, the new cost may be that part's, so the bound is 0. */
+/** Whether all that a part cost is booked as it was named: it named it, or it has no tokens that a price table could have priced. */
+const isBooked = (u) => isPriced(u) || tokensOf(u) === 0;
+
+/** What the cost grew by, never more than it did: after tokens that named no cost, the new cost may be theirs, which the table priced, so the bound is 0. */
 function grownCost(t, b) {
   if (named(t) === undefined) return {};
-  const grown = isPriced(b) ? Math.max(0, roundUsd(named(t) - (named(b) ?? 0))) : 0;
-  return t.costUsd !== undefined && isPriced(b) ? { costUsd: grown } : { costUsdMin: grown };
+  const grown = isBooked(b) ? Math.max(0, roundUsd(named(t) - (named(b) ?? 0))) : 0;
+  return t.costUsd !== undefined && isBooked(b) ? { costUsd: grown } : { costUsdMin: grown };
 }
 
 /** Two reports of the SAME run: per field the larger; a total that its split follows is counted once; a reason stays. */
@@ -292,8 +297,9 @@ export function lessUsage(total, before) {
   }
   const cost = grownCost(t, b);
   const left = COUNTS.some((k) => v[k] > 0) || named(cost) > 0;
-  if (!left && (!t.reason || t.reason === b.reason)) return null;
-  return make({ ...v, ...cost, reason: t.reason, cacheInclusive: t.cacheInclusive });
+  const late = !isBooked(b) && named(t) > (named(b) ?? 0) ? LATE_COST : ''; // a cost nothing can be booked for is marked, not dropped
+  if (!left && !late && (!t.reason || t.reason === b.reason)) return null;
+  return make({ ...v, ...cost, reason: t.reason || (left ? '' : late), cacheInclusive: t.cacheInclusive });
 }
 
 /* -------------------------------------------------------------------- read */

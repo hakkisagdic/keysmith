@@ -40,8 +40,8 @@ const EV = {
 /** A usage value as an event: `usage`, or `usage_unknown` when it holds no count. */
 export function usageEvent(usage, extra = {}) {
   if (kindOf(usage) !== 'unknown') return { type: 'usage', usage, ...extra };
-  const { reason, costUsd } = usage;
-  return { type: 'usage_unknown', reason, ...(costUsd === undefined ? {} : { costUsd }) };
+  const { reason, costUsd, costUsdMin } = usage;
+  return { type: 'usage_unknown', reason, ...(costUsd === undefined ? {} : { costUsd }), ...(costUsdMin === undefined ? {} : { costUsdMin }) };
 }
 
 const harness = (raw) => fromProvider(raw, { dialect: 'harness' });
@@ -456,7 +456,7 @@ export async function* codexJson(lines, { finalOnly = false } = {}) {
     } else if (d.type === 'turn.completed') {
       held = null;
       yield* flush();
-      const usage = harness(d.usage && { ...d.usage, cached: d.usage.cached_input_tokens });
+      const usage = harness(d.usage);
       if (usage) yield usageEvent(usage, { scope: 'run' });
     } else if (d.type === 'turn.failed') {
       const why = typeof d.error === 'string' && d.error ? d.error : d.error?.message || held || 'turn failed';
