@@ -2112,7 +2112,7 @@ export class Gateway {
           effort = evt;
           continue;
         }
-        if (!committed && (evt.type === 'usage' || evt.type === 'usage_unknown')) {
+        if (!committed && ['usage', 'usage_unknown', 'upstream'].includes(evt.type)) {
           waiting.push(evt);
           continue;
         }
@@ -2850,13 +2850,13 @@ function failedLeg(leg, err) {
 
 /**
  * The error that ends a route, with the legs that failed before it (other than itself, or the failure
- * it stands for). One that named no usage counts as not asked, a known zero, as it always did.
+ * it stands for). One that named no usage and had not begun to answer counts as not asked, a known zero.
  */
 function withFailedLegs(e, failed) {
   const others = failed.filter((f) => f.error !== e && f.error !== e?.cause);
   if (!others.length || !e || typeof e !== 'object') return e;
   const last = legRecord(e);
-  return withLegs(e, last, others, Boolean(last.usage));
+  return withLegs(e, last, others, Boolean(last.usage || last.answered));
 }
 
 /** A request the key's scope does not cover: 403, marked so the usage log says `denied`. */

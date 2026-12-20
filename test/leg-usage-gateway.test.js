@@ -53,7 +53,7 @@ console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'c', st
     const act = [acts[id]].flat()[Math.min(hits.filter((h) => h === id).length, [acts[id]].flat().length) - 1];
     if (act.hangs) return;
     if (act.status) return res.writeHead(act.status, { 'content-type': 'application/json' }).end('{"error":{"message":"FAKE refusal"}}');
-    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.writeHead(200, { 'content-type': 'text/event-stream', ...(act.id ? { 'x-request-id': act.id } : {}) });
     const out = frames(wire, act);
     if (!act.cut) return res.end(out.join('') + 'data: [DONE]\n\n');
     res.write(out.slice(0, -1).join(''), () => setTimeout(() => res.destroy(), 20));
@@ -221,6 +221,47 @@ for (const [name, { a, b, route, faces = Object.keys(FACES), http: status, row: 
     }
   });
 }
+
+test('an answer that is cut without counts is unknown, alone and behind a failed leg (C17)', async () => {
+  const cut = { ...end('b', 'error'), answered: true };
+  const ways = [
+    [['b/m'], { ...cut, usage: null, cost: { usd: null, basis: 'unpriced' } }, { key: 'est', tokens: { b: 'est' }, spend: {} }],
+    [['a/m', 'b/m'], { ...cut, ...silent(), usage: c(20, 5), own: silent(), failedLegs: [A25] }, { key: 'est+25', tokens: { a: 25, b: 'est' }, spend: onA.spend }, [true]],
+  ];
+  for (const face of ['chat', 'messages', 'responses']) {
+    for (const [route, row, counts, streams = [false, true]] of ways) {
+      for (const stream of streams) {
+        acts = { a: FAILS, b: { text: 'ok', cut: true } };
+        const s = await boot({ route });
+        try {
+          await s.ask(...FACES[face](stream)).catch(() => {});
+          while (!s.rows().length) await new Promise((done) => setTimeout(done, 5));
+          const at = `${face}, ${route}, stream=${stream}`;
+          assert.deepEqual(part(s.rows()[0]), row, at);
+          await check(s, s.rows()[0], counts, at);
+        } finally {
+          await s.close();
+        }
+      }
+    }
+  }
+});
+
+test("a row names its own leg's upstream id, never a failed leg's", async () => {
+  for (const id of [undefined, 'FAKE-id-b']) {
+    for (const stream of [false, true]) {
+      acts = { b: { ...FAILS, id: 'FAKE-id-failed' }, c: { ...ANSWERS, id } };
+      const s = await boot({ route: ['b/m', 'c/m'] });
+      try {
+        await s.ask(...FACES.chat(stream));
+        const [row] = s.rows();
+        assert.deepEqual([row.adapter, row.upstreamId, row.failedLegs.map((f) => f.adapter)], ['c', id, ['b']], `stream=${stream}`);
+      } finally {
+        await s.close();
+      }
+    }
+  }
+});
 
 test("the classifier's row keeps a partial report, and its source counts what the row says", async () => {
   acts = {};

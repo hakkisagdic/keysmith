@@ -3074,8 +3074,9 @@ function faceUsage(u) {
 function errorMarks(e, meta) {
   const err = e && typeof e === 'object' ? e : {};
   const { last, asked, failed = [] } = err.legs ?? { last: { ...err, failure: failureOf(err) }, failed: meta.failed };
-  const leg = err.legs ? last : err.leg || meta.leg;
-  const usage = (err.legs ? last.usage : usageOf(err.usage) ?? meta.usage) ?? undefined;
+  const leg = last.adapter ? last : err.leg || meta.leg;
+  // An answer that had begun and named no counts is unknown; a leg that never answered says nothing, as before.
+  const usage = (err.legs ? last.usage : usageOf(err.usage) ?? meta.usage) ?? (last.answered ? null : undefined);
   return {
     ...legsEntry({ leg, upstreamId: last.upstreamId || meta.upstreamId, usage, failed, asked }),
     ...marks({ retries: failed.reduce((n, f) => n + (f.retries || 0), last.retries || 0), toolMode: last.toolMode || null, fallback: last.fallback || null }),
