@@ -246,8 +246,8 @@ function summedCost(a, b) {
   return isPriced(a) && isPriced(b) ? { costUsd: sum } : { costUsdMin: sum };
 }
 
-/** Whether all that a part cost is booked as it was named: it named it, or it has no tokens that a price table could have priced. */
-const isBooked = (u) => isPriced(u) || tokensOf(u) === 0;
+/** Whether all that a part cost is booked as it was named: it named it, or it has no tokens that a price table could have priced (a total alone has no price). */
+const isBooked = (u) => isPriced(u) || u.input + u.output === 0;
 
 /** What the cost grew by, never more than it did: after tokens that named no cost, the new cost may be theirs, which the table priced, so the bound is 0. */
 function grownCost(t, b) {
@@ -297,9 +297,9 @@ export function lessUsage(total, before) {
   }
   const cost = grownCost(t, b);
   const left = COUNTS.some((k) => v[k] > 0) || named(cost) > 0;
-  const late = !isBooked(b) && named(t) > (named(b) ?? 0) ? LATE_COST : ''; // a cost nothing can be booked for is marked, not dropped
+  const late = !isBooked(b) && named(t) > (named(b) ?? 0) ? LATE_COST : ''; // the table priced those tokens: the cost is marked, not booked again and not dropped
   if (!left && !late && (!t.reason || t.reason === b.reason)) return null;
-  return make({ ...v, ...cost, reason: t.reason || (left ? '' : late), cacheInclusive: t.cacheInclusive });
+  return make({ ...v, ...cost, reason: t.reason || late, cacheInclusive: t.cacheInclusive });
 }
 
 /* -------------------------------------------------------------------- read */
