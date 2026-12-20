@@ -2275,7 +2275,7 @@ export class UsageLog {
       costBasis: leg.costBasis ?? (meta(leg)?.costBasis || null),
       pricing: this.pricing,
     });
-    if (row._legs) return settleRow(row, { price });
+    if (row._legs !== undefined) return settleRow(row, { price }); // `_legs` that is no object is an unread row
     if (row.own) return row;
     const own = _ownUsage !== undefined ? _ownUsage : row.usage;
     const said = usageOf(own);

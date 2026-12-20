@@ -257,6 +257,21 @@ test("a failed leg that names no source is never priced as the final leg's", () 
   }
 });
 
+test('record() writes an entry whose legs cannot be read as unknown, never as a cost of 0', () => {
+  for (const _legs of [null, 'FAKE', { own: { usage: c(6, 2) }, failed: 'FAKE' }]) {
+    const [stored] = live([{ ...END, usage: c(6, 2), _legs }]).readAll();
+    assert.deepEqual([stored.usage, typeof stored.usageReason, stored.cost.usd, '_legs' in stored], [null, 'string', null, false]);
+  }
+});
+
+test('a request whose cost is null still counts what its failed leg cost toward the cap', () => {
+  const [entry] = CASES.C6;
+  for (const log of [live([entry]), reopened([entry])]) {
+    assert.equal(log.readAll()[0].cost.usd, null);
+    assert.equal(log.checkSpendCap({ a: 0.0225 }, { id: 'a', kind: 'http' })?.spent, 0.0225);
+  }
+});
+
 test('computeCost prices by the contract', () => {
   const at = (usage, more = {}) => computeCost({ usage, adapter: 'b', model: 'b/m', kind: 'http', pricing: PRICING, ...more });
   assert.deepEqual(at(c(6, 2)), metered(0.007));
