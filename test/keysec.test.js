@@ -484,6 +484,7 @@ describe('Security fixes M1-M6 and L1-L6', () => {
       host: '127.0.0.1',
       auth: { enabled: true, keys: [{ key: k, label: 'spend', allow: ['*'] }] },
       limits: {
+        fastRefusalSeconds: 0,
         spend: { stub: 0.01 },
       },
       pricing: {
@@ -508,8 +509,8 @@ describe('Security fixes M1-M6 and L1-L6', () => {
         req(port, 'POST', '/v1/chat/completions', { authorization: `Bearer ${k}` }, body),
         req(port, 'POST', '/v1/chat/completions', { authorization: `Bearer ${k}` }, body),
       ]);
-      const statuses = [r1.status, r2.status].sort();
-      assert.deepEqual(statuses, [200, 429], `expected one request to succeed and concurrent overshoot to be rejected with 429, got ${statuses}`);
+      const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+      assert.deepEqual(statuses, [200, 402], `expected one request to succeed and concurrent overshoot to be rejected with 402, got ${statuses}`);
     } finally {
       srv.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -867,6 +868,7 @@ describe('Security fixes M1-M6 and L1-L6', () => {
       host: '127.0.0.1',
       auth: { enabled: true, keys: [{ key: k, label: 'spend' }] },
       limits: {
+        fastRefusalSeconds: 0,
         spend: { 'relay-up': 0.04 },
       },
       pricing: {
@@ -916,7 +918,7 @@ describe('Security fixes M1-M6 and L1-L6', () => {
 
       const [r1, r2] = await Promise.all([p1, p2]);
       const statuses = [r1.status, r2.status].sort((a, b) => a - b);
-      assert.deepEqual(statuses, [200, 429], `expected tool-call passthrough relay to reserve realistic prompt spend and reject 2nd request with 429, got ${statuses}`);
+      assert.deepEqual(statuses, [200, 402], `expected tool-call passthrough relay to reserve realistic prompt spend and reject 2nd request with 402, got ${statuses}`);
     } finally {
       releaseUpstream();
       srv.close();
