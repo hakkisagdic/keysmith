@@ -43,6 +43,7 @@ import { extractResponseFormatSpec, resolveStructuredConfig } from './structured
 import { noteRateLimits, readRateLimits } from './ratelimits.js';
 import { quotaReport } from './quota-view.js';
 import { attachWsRelay } from './ws-relay.js';
+import { refusalText } from './retry-text.js';
 
 export function isLoopbackHost(host) {
   if (!host) return true;
@@ -73,6 +74,7 @@ const LONG_REFUSAL_TYPE = 'quota_exceeded_error';
 /** `00:00 local` for a reset within a day of `t`, else `2027-01-01 03:00 local`. */
 function localResetText(resetMs, t) {
   const d = new Date(resetMs);
+  if (!Number.isFinite(d.getTime())) return 'the next window';
   const p = (n) => String(n).padStart(2, '0');
   const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
   return resetMs - t <= 24 * 3600_000 ? `${hm} local` : `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${hm} local`;
@@ -88,15 +90,15 @@ function localResetText(resetMs, t) {
  * the answer.
  */
 export function finalRefusal(e, { fastRefusalSeconds = FAST_REFUSAL_SECONDS, now = Date.now() } = {}) {
-  if (!(e instanceof LlmError) || e.status !== 429 || !(e.dailyCap || e.localLimit)) return e;
+  if (!(e instanceof LlmError) || e.status !== 429 || !(e.dailyCap || e.localLimit) || e.localLimit?.perMinute) return e;
   const wait = Number(e.retryAfter);
   if (!Number.isFinite(wait) || wait <= fastRefusalSeconds) return e;
-  // No seconds count in the text: opencode retries any error whose text matches /429|500|502|503|504|524/
-  // (session/retry.ts), and a wait such as 15002 s would. There is no retry-after to quote either.
+  const daily = e.message.replace(/ \(retry-after: \d+ s\)$/, '');
   const message = e.localLimit
-    ? `${e.localLimit.adapterId}: local limit reached (${e.localLimit.why}); resets at ${localResetText(now + wait * 1000, now)}`
-    : e.message.replace(/ \(retry-after: \d+ s\)$/, '');
-  const out = new LlmError(message, { status: LONG_REFUSAL_STATUS, type: LONG_REFUSAL_TYPE, provider: e.provider ?? null });
+    ? `${refusalText(e.localLimit.adapterId, 'this source')}: local limit reached (${refusalText(e.localLimit.why, 'its daily limit')}); resets at ${refusalText(localResetText(now + wait * 1000, now), 'the next window')}`
+    : refusalText(daily, "this key's daily cap is used up for today; it resets at local midnight");
+  const provider = refusalText(e.provider, null);
+  const out = new LlmError(message, { status: LONG_REFUSAL_STATUS, type: LONG_REFUSAL_TYPE, provider });
   for (const [k, v] of Object.entries(e)) {
     if (!['name', 'status', 'type', 'provider', 'retriable', 'retryAfter', 'code'].includes(k)) out[k] = v;
   }
