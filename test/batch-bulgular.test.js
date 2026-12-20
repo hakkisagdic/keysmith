@@ -14,10 +14,20 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fmtUsd } from '../src/usage.js';
+import { armExitWatchdog } from './exit-watchdog.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const cleanups = [];
+const children = new Map();
 after(async () => {
+  armExitWatchdog({ label: 'batch-bulgular.test.js' });
+  const running = [...children.entries()];
+  for (const [c] of running) {
+    if (c.exitCode === null && c.signalCode === null) {
+      try { c.kill('SIGKILL'); } catch {}
+    }
+  }
+  await Promise.all(running.map(([, closed]) => closed));
   for (const fn of cleanups.splice(0).reverse()) await fn();
 });
 
@@ -53,12 +63,17 @@ if (flip) {
 /** A stub Message Batches endpoint. `answer(req)` may return { status, delayMs }; the default is a taken job. */
 async function upstream(answer = null) {
   let posts = 0;
+  const sockets = new Set();
+  const timers = new Set();
   const server = http.createServer((req, res) => {
     req.on('data', () => {});
     req.on('end', async () => {
       if (req.method === 'POST' && /\/messages\/batches$/.test(req.url)) posts++;
       const a = (answer && (await answer(req))) || null;
-      if (a?.delayMs) await new Promise((r) => setTimeout(r, a.delayMs));
+      if (a?.delayMs) await new Promise((r) => {
+        const t = setTimeout(() => { timers.delete(t); r(); }, a.delayMs);
+        timers.add(t);
+      });
       if (a?.status) {
         res.writeHead(a.status, { 'content-type': 'application/json' });
         return res.end(JSON.stringify({ error: { message: 'stub upstream refused' } }));
@@ -67,8 +82,20 @@ async function upstream(answer = null) {
       res.end(JSON.stringify({ id: 'mb_FAKE_taken', processing_status: 'in_progress', request_counts: {} }));
     });
   });
+  server.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  cleanups.push(() => new Promise((r) => server.close(r)));
+  cleanups.push(() => new Promise((resolve) => {
+    for (const t of timers) clearTimeout(t);
+    timers.clear();
+    let done = false;
+    const finish = () => { if (!done) { done = true; resolve(); } };
+    server.close(finish);
+    for (const socket of sockets) socket.destroy();
+    server.closeAllConnections?.();
+  }));
   return { port: server.address().port, posts: () => posts };
 }
 
@@ -102,7 +129,13 @@ function sandbox(doc) {
     let all = '';
     c.stdout.on('data', (d) => (all += d));
     c.stderr.on('data', (d) => (all += d));
-    c.on('close', (status) => resolve({ status, all }));
+    let closed;
+    children.set(c, new Promise((r) => { closed = r; }));
+    c.on('close', (status) => {
+      children.delete(c);
+      closed();
+      resolve({ status, all });
+    });
   });
   const submit = (clock = {}, ...args) => run(clock, '--name', 'new', ...args);
   const wrote = (name = 'new') => fs.existsSync(path.join(dir, `${name}.json`));
