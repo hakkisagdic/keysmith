@@ -243,7 +243,8 @@ test('record() keeps a partial report and a bare total of the final leg beside f
     [c(8, 0), mark, { usage: c(8, 0), ...mark, cost: { ...metered(0.008), reason: WHY } }, 8],
     [c(0, 0, { total: 40 }), {}, { usage: c(0, 0, { unsplit: 40 }), cost: ONLY }, 40],
   ]) {
-    const [stored] = live([{ ...END, usage, ...more, failedLegs: [{ target: 'a/m', adapter: 'a', account: 'ACC_A', status: 502 }] }]).readAll();
+    const legs = { own: { usage: { ...usage, reason: more.usageReason } }, failed: [{ target: 'a/m', adapter: 'a', account: 'ACC_A', status: 502 }] };
+    const [stored] = live([{ ...END, _legs: legs }]).readAll();
     assert.deepEqual(stored, stamped({ ...END, ...own, own, failedLegs: [silent] }));
     assert.deepEqual([...sourceTokens(stored)], [['b', tokens]]);
   }
@@ -251,9 +252,9 @@ test('record() keeps a partial report and a bare total of the final leg beside f
 
 test('record() keeps the reason that only the report of the final leg named, beside failed legs', () => {
   const leg = { target: 'a/m', adapter: 'a', account: 'ACC_A', status: 502 };
-  const own = { ...Z, reason: WHY };
-  for (const entry of [{ usage: own, failedLegs: [leg] }, { usage: c(20, 5), _ownUsage: own, failedLegs: [{ ...leg, usage: c(20, 5) }] }]) {
-    const [stored] = live([{ ...END, ...entry }]).readAll();
+  const own = { usage: { ...Z, reason: WHY } };
+  for (const failed of [leg, { ...leg, usage: c(20, 5) }]) {
+    const [stored] = live([{ ...END, _legs: { own, failed: [failed] } }]).readAll();
     assert.deepEqual([stored.usageReason, stored.cost], [WHY, unpriced(WHY)]);
   }
 });

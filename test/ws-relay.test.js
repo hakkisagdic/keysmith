@@ -552,7 +552,7 @@ test('(c) bidirectional relay, fragmented setup + ping, exact bytes, per-turn us
   assert.ok(row.ms >= 0);
   assert.ok(row.bytesIn > 0);
   assert.ok(row.bytesOut > 0);
-  assert.deepEqual(row.usage, { input: 350, output: 100 });
+  assert.deepEqual(row.usage, { input: 350, output: 100, cacheRead: 0, cacheWrite: 0 });
 
   // Second session with NO usageMetadata -> usage stays null (unknown)
   nextStubBehavior = async (conn) => {
@@ -793,7 +793,7 @@ test('binary upstream frames: usageMetadata populates usage row and key token co
   await waitFor(() => readUsageRows().length === beforeRows + 1, 'binary usage row 1 written');
   const row1 = readUsageRows().at(-1);
   assert.equal(row1.status, 'ok');
-  assert.deepEqual(row1.usage, { input: 120, output: 47 });
+  assert.deepEqual(row1.usage, { input: 120, output: 47, cacheRead: 0, cacheWrite: 0 });
 
   const usageRes1 = await fetch(`${base}/v1/keysmith/usage`, {
     headers: { Authorization: `Bearer ${KEY_ADMIN}` },
@@ -834,7 +834,7 @@ test('binary upstream frames: usageMetadata populates usage row and key token co
   await waitFor(() => readUsageRows().length === beforeRows + 2, 'binary usage row 2 written');
   const row2 = readUsageRows().at(-1);
   assert.equal(row2.status, 'ok');
-  assert.deepEqual(row2.usage, { input: 300, output: 100 });
+  assert.deepEqual(row2.usage, { input: 300, output: 100, cacheRead: 0, cacheWrite: 0 });
 
   const usageRes2 = await fetch(`${base}/v1/keysmith/usage`, {
     headers: { Authorization: `Bearer ${KEY_ADMIN}` },
@@ -908,7 +908,7 @@ test('fragmented binary upstream frames: usageMetadata across continuation frame
   await waitFor(() => readUsageRows().length === beforeRows + 1, 'fragmented binary usage row written');
   const row = readUsageRows().at(-1);
   assert.equal(row.status, 'ok');
-  assert.deepEqual(row.usage, { input: 100, output: 50 });
+  assert.deepEqual(row.usage, { input: 100, output: 50, cacheRead: 0, cacheWrite: 0 });
 });
 
 test('large non-JSON binary frames are relayed unchanged and do not break later usage reading', async () => {
@@ -983,7 +983,7 @@ test('large non-JSON binary frames are relayed unchanged and do not break later 
   await waitFor(() => readUsageRows().length === beforeRows + 1, 'large binary relay usage row written');
   const row = readUsageRows().at(-1);
   assert.equal(row.status, 'ok');
-  assert.deepEqual(row.usage, { input: 100, output: 35 });
+  assert.deepEqual(row.usage, { input: 100, output: 35, cacheRead: 0, cacheWrite: 0 });
 });
 
 test('(i) no provider key, keysmith key, or query string ever appears in logs or usage.jsonl', () => {

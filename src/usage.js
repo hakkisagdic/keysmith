@@ -2261,13 +2261,13 @@ export class UsageLog {
   }
 
   /**
-   * The row to store for an entry. Its legs (`_legs`) are settled by the contract, and so is a final leg whose report
-   * is partial, a bare total or a cost without counts, unless `usage` also holds what failed legs spent. A settled
-   * row (`own`) stays as it is.
+   * The row to store for an entry. Its legs (`_legs`) are settled by the contract, and so is one leg's report that
+   * holds more than the counts a row stores (a reason, a bare total, the provider's own cost). A settled row (`own`)
+   * stays as it is.
    */
   _settled(entry) {
-    const { _leg, _ownUsage, ...row } = entry ?? {};
-    const failed = row._legs?.failed ?? row.failedLegs;
+    const { _leg, ...row } = entry ?? {};
+    const failed = row._legs?.failed;
     const isFailed = (leg) => Array.isArray(failed) && failed.some((f) => f === leg || (f && f === leg.usage)); // a leg, or its bare usage
     const meta = (leg) => (isFailed(leg) ? null : _leg); // `_leg` describes the final leg alone
     const price = (leg, usage) => computeCost({
@@ -2281,20 +2281,14 @@ export class UsageLog {
     });
     if (row._legs !== undefined) return settleRow(row, { price }); // `_legs` that is no object is an unread row
     if (row.own) return row;
-    const own = _ownUsage !== undefined ? _ownUsage : row.usage;
-    const said = row.usageReason && own ? mergeReports(own, unknownUsage(row.usageReason)) : usageOf(own);
-    const reason = row.usageReason || said?.reason || null;
-    const mixed = row.failedLegs?.some((f) => f?.usage); // `usage` is then the request's total, not the final leg's
-    const informs = tokensOf(said) > 0 || costOf(said, { basis: 'metered' }).usd !== null;
-    if (said && !mixed && (rowCounts({ usage: said }).unsplit || (reason && (informs || !row.failedLegs?.length)))) {
-      const legs = { own: { usage: said }, failed: row.failedLegs ?? [] };
-      return settleRow({ ...row, _legs: legs }, { price: (leg, usage) => (!isFailed(leg) && row.cost) || price(leg, usage) });
+    const said = row.usageReason && row.usage ? mergeReports(row.usage, unknownUsage(row.usageReason)) : usageOf(row.usage);
+    if (said && ['reason', 'unsplit', 'cacheInclusive', 'costUsd', 'costUsdMin'].some((k) => said[k] !== undefined)) {
+      return settleRow({ ...row, _legs: { own: { usage: said } } }, { price: (leg, usage) => row.cost || price(leg, usage) });
     }
-    const unknown = isEntryUnknown(row) || Boolean(said?.reason);
-    if (unknown && !mixed) row.usage = null;
-    if (reason) row.usageReason = reason; // also when only the report named it, so the row and its cost agree
+    const unknown = isEntryUnknown(row);
+    if (unknown) row.usage = null;
     if (!row.cost && (row.kind || row.adapter || row.model)) {
-      row.cost = reason ? computeCost({ usage: null, reason }) : price(row, unknown ? null : own ?? zeroUsage());
+      row.cost = row.usageReason ? computeCost({ usage: null, reason: row.usageReason }) : price(row, unknown ? null : row.usage ?? zeroUsage());
     }
     return row;
   }
