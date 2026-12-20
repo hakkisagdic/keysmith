@@ -68,6 +68,7 @@ const INTAKE = {
   ],
   harness: [
     ['full split', { inputTokens: 20, outputTokens: 5, cacheReadTokens: 8, reasoningTokens: 2 }, c(20, 5, { cacheRead: 8, reasoning: 2 })],
+    ['Codex: the cached tokens are in the input, once', { input_tokens: 100, cached_input_tokens: 40, output_tokens: 20, reasoning_output_tokens: 8 }, c(100, 20, { cacheRead: 40, reasoning: 8 })],
     ['nested cache', { input: 20, output: 5, cache: { read: 8, write: 1 } }, c(20, 5, { cacheRead: 8, cacheWrite: 1 })],
     ['total only', { total: 40 }, c(0, 0, { unsplit: 40 })],
     ['C22 all zeros', { input: 0, output: 0, total: 0 }, null],
@@ -106,6 +107,37 @@ for (const [dialect, rows] of Object.entries(INTAKE)) {
   });
 }
 
+const NAMES = {
+  openai: ['prompt_tokens', 'completion_tokens', 'total_tokens'],
+  anthropic: ['input_tokens', 'output_tokens', 'total_tokens'],
+  harness: ['inputTokens', 'outputTokens', 'total'],
+  'harness-exclusive': ['input_tokens', 'output_tokens', 'total_tokens'],
+  'gemini-stats': ['prompt', 'candidates', 'total'],
+  'gemini-live': ['promptTokenCount', 'responseTokenCount', 'totalTokenCount'],
+};
+
+test('every dialect follows the same rules for one count, a total, a marker and a cost', () => {
+  for (const [dialect, [i, o, t]] of Object.entries(NAMES)) {
+    const is = (raw, want, name) => {
+      const { cacheInclusive, ...got } = fromProvider(raw, { dialect, reportsCost: true });
+      assert.deepEqual(got, want, `${dialect}: ${name}`);
+    };
+    const marker = { keysmith_usage: 'unknown', reason: WHY };
+    is({ [i]: 20, [o]: 5 }, c(20, 5), 'full split');
+    is({ [i]: 20, [o]: 5, [t]: 90 }, c(20, 5), 'total beside a split');
+    is({ [i]: 20 }, c(20, 0), 'input only');
+    is({ [o]: 5 }, c(0, 5), 'output only');
+    is({ [t]: 40 }, c(0, 0, { unsplit: 40 }), 'total only');
+    is({ [i]: '20', [o]: '5' }, c(20, 5), 'digit strings');
+    for (const bad of [-1, NaN, 'many', {}]) is({ [i]: 20, [o]: bad }, c(20, 0, { reason: BAD }), `malformed: ${bad}`);
+    is({ [i]: null, [o]: null }, c(0, 0, { reason: 'the token counts were null' }), 'null counts');
+    is(marker, c(0, 0, { reason: WHY }), 'marker');
+    is({ ...marker, cost: 0.02 }, c(0, 0, { costUsd: 0.02, reason: WHY }), 'marker and cost');
+    is({ [i]: 20, [o]: 5, cost: 0 }, c(20, 5, { costUsd: 0 }), 'cost 0');
+    is({ [i]: 20, [o]: 5, cost: 'cheap' }, c(20, 5), 'cost as text');
+  }
+});
+
 test('a reason is redacted before it is cut at 200 characters', () => {
   assert.equal(unknownUsage('FAKE '.repeat(100)).reason.length, 200);
   const key = 'ks_' + 'FAKE'.repeat(8);
@@ -133,6 +165,9 @@ test('a value is frozen, apart from its source, and passes the door as itself', 
   assert.deepEqual(usageOf({ input: 3, output: -4, cacheRead: 1 }), c(3, 0, { cacheRead: 1, reason: BAD }));
   assert.deepEqual(usageOf({ input: 3, output: null }), c(3, 0, { reason: BAD }), 'a canonical count is never null');
   assert.deepEqual(usageOf({ input: 0, output: 0, total: 40 }), c(0, 0, { unsplit: 40 }));
+  assert.deepEqual(usageOf({ input: 0, output: 0, unsplit: -5 }), c(0, 0, { reason: BAD }), 'a malformed count is not a zero');
+  assert.deepEqual(usageOf({ unsplit: 0 }), Z);
+  assert.deepEqual(usageOf({ input: 3, output: 1, cacheRead: null }), c(3, 1, { reason: BAD }));
   assert.deepEqual(usageOf({ input: 3, output: 4, total: 40 }), c(3, 4));
   const hidden = Object.defineProperties({ input: 9, output: 1 }, { total: { value: 10 }, cacheInclusive: { value: true } });
   assert.deepEqual(usageOf(hidden), c(9, 1, INC));
@@ -189,6 +224,8 @@ test('lessUsage gives what was added since, never a token twice', () => {
   assert.equal(lessUsage(c(30, 10), c(30, 10)), null);
   assert.equal(lessUsage(null, c(30, 10)), null);
   assert.equal(lessUsage(c(30, 10), usageOf({ unsplit: 40 })), null, 'the split of a total counted before');
+  assert.equal(lessUsage(c(30, 10, { cacheRead: 20, cacheWrite: 5, reasoning: 4 }), usageOf({ unsplit: 40 })), null, 'nor its cache and reasoning');
+  assert.deepEqual(lessUsage(c(60, 10, { cacheRead: 50 }), usageOf({ unsplit: 40 })), c(20, 10, { cacheRead: 20 }));
   assert.equal(tokensOf(lessUsage(usageOf({ unsplit: 60 }), c(30, 10))), 20);
   assert.deepEqual(lessUsage(unknownUsage(WHY), c(30, 10)), c(0, 0, { reason: WHY }));
 });
