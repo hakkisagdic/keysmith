@@ -2726,10 +2726,7 @@ function relayedFrames(text) {
 
 /** What a provider's own words, passed on as they are, say was used: one answer's frames together, or null when they say nothing. */
 function relayedUsage(text, { reportsCost = false } = {}) {
-  return relayedFrames(text || '').reduce((u, frame) => {
-    const unread = typeof frame === 'string' && frame.includes('"usage"'); // a report that is there and cannot be read
-    return mergeReports(u, fromFrame(unread ? { usage: frame } : frame, { dialect: 'openai', reportsCost }));
-  }, null);
+  return relayedFrames(text || '').reduce((u, frame) => mergeReports(u, fromFrame(frame, { dialect: 'openai', reportsCost })), null);
 }
 
 /** A relay's refusal by its source, with what the refusal says was used. */

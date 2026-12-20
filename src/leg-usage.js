@@ -186,11 +186,15 @@ function read(raw, opts) {
 
 const IN_FRAME = { 'gemini-live': ['usageMetadata'] };
 
-/** The report a provider's frame (or whole body) holds, read by `fromProvider` with the same options; null when it holds none. */
+/**
+ * The report a provider's frame (or whole body) holds, read by `fromProvider` with the same options; null when it holds
+ * none. A frame that could not be parsed is given as its text: when that names a report, there is one nobody can read.
+ */
 export function fromFrame(frame, opts) {
   return safely(() => {
-    if (!isObject(frame)) return null;
     const places = Object.hasOwn(IN_FRAME, opts?.dialect) ? IN_FRAME[opts.dialect] : ['usage', 'message.usage'];
+    if (typeof frame === 'string') return frame.includes(`"${places[0]}"`) ? unknownUsage(UNREADABLE) : null;
+    if (!isObject(frame)) return null;
     return places.reduce((u, place) => mergeReports(u, fromProvider(at(frame, place), opts)), null);
   }, unknownUsage(UNREADABLE));
 }

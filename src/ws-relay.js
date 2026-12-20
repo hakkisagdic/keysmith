@@ -881,13 +881,10 @@ function runSession({ clientSocket, clientHead, found, model, now, log, recordSe
 
     const inspectUsageBuffer = (buf) => {
       if (firstNonWsByte(buf) !== 0x7b) return; // fast check for '{'
-      let obj;
+      let obj = buf.toString('utf8');
       try {
-        obj = JSON.parse(buf.toString('utf8'));
-      } catch {
-        if (!buf.includes('"usageMetadata"')) return;
-        obj = { usageMetadata: 'unread' }; // a report that is there and cannot be read
-      }
+        obj = JSON.parse(obj);
+      } catch {} // stays text: the tracker marks a report that cannot be read
       usageTracker.onMessage(obj);
     };
 
