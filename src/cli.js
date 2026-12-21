@@ -53,8 +53,8 @@ function helpText() {
                                      the filters keep --tail's recent rows only, and need --tail
   keysmith batch submit <file.jsonl> --adapter A --name N --cap-usd X [--key fp:<8 hex>|label] [--cache] [--dry-run]
   keysmith batch status [name] | results <name> | cancel <name>
-                                     work that can wait, at half price, on an anthropic-wire adapter; off
-                                     unless "batch": { "enabled": true } is in the config (see README)
+                                     work that can wait, at half price, on an anthropic-wire adapter; submit
+                                     is off unless "batch": { "enabled": true } is in the config (see README)
   keysmith price list [<model>] | set <adapter/model pattern> --input N --output N --cache-read N --cache-write-5m N [--cache-write-1h N] [--batch-factor F] [--dry-run]
                                      the price table (USD per million tokens, with the page and date it was read);
                                      set writes one entry to the config after a dated backup, 0600; the running
@@ -2056,7 +2056,10 @@ async function cmdBatch(flags) {
     { expand },
     { fmtUsd },
   ] = await Promise.all([import('./batch.js'), import('./config.js'), import('./usage.js')]);
-  if (!batchEnabled(cfg)) {
+  // The flag holds back new spend. A job sent before it was turned off can still be asked for, read
+  // and cancelled: none of the three sends a request that costs money.
+  const sent = ['status', 'results', 'cancel'].includes(sub);
+  if (!batchEnabled(cfg) && !(sent && listJobs().some((job) => !job.owner))) {
     const note = typeof cfg?.batch?.note === 'string' ? cfg.batch.note.trim() : '';
     fail(note ? `batch is off: ${note}` : 'batch is off (set "batch": { "enabled": true } in the config)');
   }
