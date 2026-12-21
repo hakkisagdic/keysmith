@@ -138,6 +138,19 @@ test('a faster remote leg never passes a server on this machine, even a free one
   assert.deepEqual((await g.explainRoute('route', 'hello', { orderMs: (t) => ms[t] ?? null })).candidates, ['here/m', 'away/m', 'far/m']);
 });
 
+test('a loopback relay the config calls paid or a subscription never passes a server on this machine', async () => {
+  const here = { kind: 'http', wire: 'openai', baseUrl: 'http://127.0.0.1:11434/v1', apiKey: false, models: ['m'] };
+  for (const cost of [{ paid: true }, { costBasis: 'paid' }, { reportsCost: true }, { costBasis: 'subscription' }]) {
+    const g = new Gateway({
+      adapters: { here, relay: { ...here, baseUrl: 'http://127.0.0.1:8080/v1', ...cost } },
+      aliases: { route: ['here/m', 'relay/m'] },
+      routing: { order: 'latency' },
+    });
+    const ms = { 'here/m': 900, 'relay/m': 20 };
+    assert.deepEqual((await g.explainRoute('route', 'hello', { orderMs: (t) => ms[t] ?? null })).candidates, ['here/m', 'relay/m'], JSON.stringify(cost));
+  }
+});
+
 test('a failing fast leg falls through, and its failures are not speed', async () => {
   const g = rig({ slow: { ms: 900 }, fast: { ms: 20 } });
   await g.measure('slow', 'fast');

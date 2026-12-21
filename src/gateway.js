@@ -2053,11 +2053,13 @@ export class Gateway {
   /** What a leg costs, as far as the config, the catalogue and the price table say: legs of two classes never trade places. */
   #costClass({ adapter, model, target }) {
     const raw = own(this.cfg?.adapters, adapter.id) ? this.cfg.adapters[adapter.id] : null;
-    // A server on this machine is a class of its own: speed alone never sends a prompt off it first.
-    if (checkLocalOnlyLeg(this.cfg, target, { adapters: this.adapters }).ok) return 'local';
-    if (this.catalogue?.info(adapter.id, model)?.tier === 'free') return 'free';
     const facts = [adapter.id, raw?.profile].map((name) => own(SOURCE_FACTS, name) && SOURCE_FACTS[name]).find(Boolean);
     const basis = adapter.costBasis || raw?.costBasis;
+    // A server on this machine is a class of its own: speed alone never sends a prompt off it first. A loopback address the
+    // config calls paid or a subscription is a relay to somewhere else, and keeps the class of what it costs.
+    const relay = raw?.paid === true || facts?.paid || basis === 'subscription';
+    if (!relay && checkLocalOnlyLeg(this.cfg, target, { adapters: this.adapters }).ok) return 'local';
+    if (this.catalogue?.info(adapter.id, model)?.tier === 'free') return 'free';
     if (raw?.paid === true || adapter.reportsCost === true || raw?.reportsCost === true || facts?.paid || basis === 'paid') return 'paid';
     if (basis === 'free' || basis === 'subscription') return basis;
     if (adapter.freeOnly === true) return 'free';
