@@ -1238,7 +1238,7 @@ keysmith key add ada --allow agy,alias:argon --out ~/.config/ada/keysmith.key
 
 ## Batch jobs: work that can wait, at half the price
 
-Off by default. The CLI and gateway batch routes are available only when `batch.enabled` is `true`. Restart the gateway to apply a change to this flag.
+Off by default. The CLI and gateway batch routes are available only when `batch.enabled` is `true`. Restart the gateway to apply a change to this flag. While it is off nothing new can be submitted, but the CLI still answers `status`, `results` and `cancel` for a job it sent before.
 
 ```
 keysmith batch submit jobs.jsonl --adapter anthropic --name eval-1 --cap-usd 5 [--key fp:<8 hex>|<label>] [--cache]
