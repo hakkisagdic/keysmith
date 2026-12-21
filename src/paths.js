@@ -13,6 +13,14 @@ export function configPath() {
   );
 }
 
+/**
+ * The shutoff file (src/closed-sources.js): `closed-sources.json` in the config file's own
+ * directory, or `$KEYSMITH_CLOSED_SOURCES`.
+ */
+export function closedSourcesPath(config = configPath()) {
+  return process.env.KEYSMITH_CLOSED_SOURCES || path.join(path.dirname(config), 'closed-sources.json');
+}
+
 export function dataDir() {
   // Note: the launchd plist (`src/service.js`) only sets PATH and writes to `~/.local/share/keysmith`.
   // Running CLI commands with a custom $KEYSMITH_DATA or $XDG_DATA_HOME reads both `usage.jsonl`

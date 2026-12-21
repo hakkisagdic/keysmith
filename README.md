@@ -193,6 +193,12 @@ Requests already using an old instance finish on it. If a block fails to build,
 the gateway logs the refusal and keeps the previous instance, if one exists.
 Prices, other startup settings, and code updates still need a restart.
 
+If `config.json` breaks while the gateway runs (invalid JSON, or JSON that is not an object), the
+gateway keeps the last good config in memory, logs it once per change of the file and tries again
+on every request; it does not stop. Whatever was open then stays open, and `disabled` cannot be
+set until the file is repaired: close a source with the [shutoff file](#shutoff-file-close-a-source-whatever-the-config-says)
+instead. A gateway *started* on a broken config exits with the error.
+
 Failover can hide a typo in a chain: a leg naming an adapter
 you do not have gets skipped, and a leg naming a model the adapter never heard of gets
 rejected upstream and failover'd — both look like a slightly slow provider, while quietly
@@ -220,6 +226,43 @@ load); credentials are not resolved for that check, so a key only launchd can se
 What an entry has, and the rest of these commands: [Changing an attached adapter](#changing-an-attached-adapter).
 
 For `agy` text and EMULATE runs, a sign-in prompt fails the leg without writing a `pauseFile`, and a silent start is stopped after `firstEventTimeoutMs` (45 seconds by default, `0` to disable).
+
+## Shutoff file: close a source whatever the config says
+
+```bash
+keysmith close my-api --reason "over budget"   # a source, an alias or a virtual model; no restart
+keysmith closed                                # what is closed, since when and why (exit 1: the file is broken)
+keysmith open my-api
+```
+
+`closed-sources.json`, next to `config.json` (or `$KEYSMITH_CLOSED_SOURCES`), names what is refused
+even when the config says otherwise or cannot be read:
+
+```json
+{ "closed": { "my-api": { "reason": "over budget", "at": "2027-01-31T10:00:00.000Z" } } }
+```
+
+It is checked every time a source is about to be used, so the next request sees a change. A closed
+name gets a `403` `permission_error` with code `source_closed` (not the `503` of a disabled source,
+which clients retry), on every face, relayed or not, and at batch submit; its models are not listed
+or probed. In an alias or a virtual model a closed leg is passed by like a disabled one and the next
+leg answers. Closing an alias refuses that name only: its sources still answer when named. A request
+already sent finishes, an open Gemini Live session ends within about a second, and a batch already
+sent can still be read and cancelled.
+
+No file means nothing is closed. A file that is there but cannot be read, is not valid JSON or does
+not have this shape closes **every source that can spend money**, plus every name the running gateway
+last read from it; `keysmith status`, `keysmith doctor`, the status page and one log line say so.
+Which sources can spend is a rule in the code (`canSpend` in `src/gateway.js`), not a setting: every
+HTTP source and decision runtime, except a keyless one on a loopback address that is not a known
+forwarder. `costBasis`, `freeOnly` or a price of 0 do not exempt a source. CLIs and local servers keep
+answering. Two things the rule cannot see, so close them by name: a CLI whose own sign-in bills per
+token, and a keyless proxy you run on loopback (or mark that one `relays: true`).
+
+A script that writes the file should do what `keysmith close` does: hold `closed-sources.json.lock`
+(created exclusively), write a temp file with mode `0600` in the same directory, rename it over the
+old one. `close` and `open` refuse to write onto a broken file, since that would drop entries nobody
+can read; `--force` replaces it, keeps a dated copy and loses the entries.
 
 ## Virtual models: automatic complexity & congestion routing
 

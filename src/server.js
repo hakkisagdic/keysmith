@@ -289,6 +289,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
           return false;
         }
         const disk = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+        // Valid JSON that is no config (`null`, `[]`, a string): kept out like invalid JSON, and said.
+        if (!disk || typeof disk !== 'object' || Array.isArray(disk)) throw new Error('the config is not a JSON object; the previous one stays in use');
         lastMtimeMs = st.mtimeMs;
         lastSize = st.size;
         lastIno = st.ino;
@@ -597,6 +599,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
           usageErrors: usage?.readErrors?.() || [],
           startedAt,
           loadErrors: visibleEntries(gateway.loadErrors, (id) => gateway.adapterVisible(id, scope)),
+          closed: gateway.closedNow(),
           aliasIssues: gateway.aliasIssuesFor(scope),
           viewer: viewer.entry
             ? {
@@ -725,7 +728,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
       if (harnessModelsMatch && req.method === 'GET') {
         const hid = decodeURIComponent(harnessModelsMatch[1]);
         const adapter = gateway.adapters.get(hid);
-        if (!adapter || adapter.disabled || adapter.kind === 'decision' || !gateway.adapterVisible(hid, scope)) {
+        if (!adapter || adapter.disabled || gateway.closedError(adapter) || adapter.kind === 'decision' || !gateway.adapterVisible(hid, scope)) {
           throw new LlmError(`unknown harness "${hid}"`, { status: 404, type: 'not_found_error' });
         }
         const { models } = await gateway.listModels({ refresh: url.searchParams.has('refresh'), scope, dataPolicies: who.requireDataPolicy ? [who.requireDataPolicy] : null });
@@ -736,7 +739,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
       if (harnessMatch && req.method === 'GET') {
         const hid = decodeURIComponent(harnessMatch[1]);
         const adapter = gateway.adapters.get(hid);
-        if (!adapter || adapter.disabled || adapter.kind === 'decision' || !gateway.adapterVisible(hid, scope)) {
+        if (!adapter || adapter.disabled || gateway.closedError(adapter) || adapter.kind === 'decision' || !gateway.adapterVisible(hid, scope)) {
           throw new LlmError(`unknown harness "${hid}"`, { status: 404, type: 'not_found_error' });
         }
         return json(res, 200, describeHarness(adapter));
@@ -753,6 +756,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
       if (route === '/v1/keysmith/routes' && req.method === 'GET') {
         const vms = gateway.virtualModelsFor(scope);
         const vmIssues = gateway.virtualModelIssuesFor(scope);
+        const closed = scope ? null : gateway.closedNow();
         return json(res, 200, {
           adapters: describeAdapters(gateway, scope).filter((a) => gateway.adapterVisible(a.id, scope)),
           failed_to_load: visibleEntries(gateway.loadErrors, (id) => gateway.adapterVisible(id, scope)),
@@ -761,6 +765,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
           ...(Object.keys(vms).length ? { virtual_models: vms, virtualModels: vms } : {}),
           ...(Object.keys(vmIssues).length ? { virtual_model_warnings: vmIssues } : {}),
           limits: visibleLimits(cfg, gateway, scope),
+          ...(closed ? { closed } : {}),
           ...visibleCreditGuards(gateway, scope),
         });
       }
@@ -2038,6 +2043,11 @@ async function handleCountTokens(req, res, gateway, { usage, scope = null, keyPo
   let lastError = null;
   const chain = dataPolicies.length ? gateway.filterDataPolicy(eligible, dataPolicies) : eligible;
   for (const { adapter, model } of chain) {
+    const closed = gateway.closedError(adapter);
+    if (closed) {
+      lastError ||= closed;
+      continue;
+    }
     try {
       const upstream = await adapter.rawCountTokens({ ...body, model }, { beta: req.headers['anthropic-beta'], signal });
       if (upstream.ok) {
@@ -2409,6 +2419,9 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
   }
   const adapter = gateway.adapters.get(adapterId);
   if (!adapter || adapter.kind !== 'http') throw new LlmError('embeddings need an HTTP adapter', { status: 400 });
+  if (adapter.disabled) throw new LlmError(`adapter "${adapterId}" is disabled`, { status: 503, provider: adapterId });
+  const closed = gateway.closedError(adapter);
+  if (closed) throw closed;
   if (!dataPolicyAllows(gateway.cfg, adapterId, dataPolicies)) throw dataPolicyRefusal();
   // One modelMap rewrite. Scope, spend and the usage row keep the name the client sent.
   const sent = adapter.upstreamModel(upstreamModel);
