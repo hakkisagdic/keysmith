@@ -227,12 +227,13 @@ export function correction(reason) {
  * and `retries` (how many times the reply was asked for again), for the usage row that reports it.
  */
 export async function* emulate(adapter, opts = {}) {
-  const spent = { usage: opts.carried ?? null, retries: 0 };
+  const spent = { usage: opts.carried ?? null, usageReason: null, retries: 0 };
   try {
     yield* engine(adapter, opts, spent);
   } catch (e) {
     if (e && typeof e === 'object') {
       if (spent.usage) e.usage = spent.usage;
+      else if (spent.usageReason) e.usageReason = spent.usageReason;
       if (spent.retries) e.retries = spent.retries;
     }
     throw e;
@@ -288,11 +289,15 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
           const isUnexpected =
             adapter._ownsOpencodeWorkspace && evt.errorType !== 'DeniedError' && evt.errorType !== 'UnavailableToolError';
           if (isUnexpected && (!cutErrorType || cutErrorType === 'DeniedError' || cutErrorType === 'UnavailableToolError')) {
-            cut = toolName;
-            cutError = evt.error || null;
-            cutErrorType = evt.errorType || 'unknown';
-            cutAfterText = !!reply.trim();
-            run.stop(`stopped at a call to ${cut}: unexpected tool outcome ${cutErrorType}`);
+            const errorType = evt.errorType || 'unknown';
+            const stopped = run.stop(`stopped at a call to ${toolName}: unexpected tool outcome ${errorType}`);
+            // False with no cut of ours before it: the timeout had ended the run, and it is the answer.
+            if (stopped !== false || cut) {
+              cut = toolName;
+              cutError = evt.error || null;
+              cutErrorType = errorType;
+              cutAfterText = !!reply.trim();
+            }
           } else if (adapter.stopAtToolCall && !cut && (reply.trim() || adapter.stopAtToolCall === 'always')) {
             const afterText = !!reply.trim();
             const stopped = run.stop(afterText ? `reply complete, stopped at a call to ${toolName}` : `stopped at a call to ${toolName} before any text`);
@@ -312,6 +317,7 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
       }
       const outcome = await run.done;
       spent.usage = addUsage(spent.usage, runUsage);
+      spent.usageReason ||= runUsageReason;
       if (signal?.aborted) throw new LlmError(`adapter "${adapter.id}": client disconnected`, { status: 499, provider: adapter.id });
       const abortError = outcome.abortError;
       if (abortError instanceof LlmError) throw abortError;

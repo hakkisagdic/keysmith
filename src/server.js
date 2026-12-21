@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { LlmError } from './util.js';
+import { LlmError, truncate } from './util.js';
 import {
   chatId,
   openaiMessages,
@@ -33,6 +33,7 @@ import { isAccountRefusal, noteSourceTokens } from './catalogue.js';
 import { requestEffort } from './effort.js';
 import { creditGuardLines, creditGuardRows, recentSkips, skipLines } from './failover-report.js';
 import { TAIL_RING_MAX, RECENT_STATUSES, UsageLog, computeCost, credentialAccount, entryFilter, fmtUsd, parseFilterNumber, parseSpendCaps, parseSpendWindow, parseTag, utcMonth } from './usage.js';
+import { rowCounts, usageOf } from './leg-usage.js';
 import { formatPrometheus, PROMETHEUS_CONTENT_TYPE } from './metrics.js';
 import { cachePlanScope } from './prompt-cache.js';
 import { applySecretGuard, findSecrets, guardConfig } from './secret-guard.js';
@@ -445,17 +446,21 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
         // Count toward the source BEFORE the row hits the log: a day-boundary re-seed reads the
         // log, so a request admitted before midnight and answered after it must not be counted
         // in both the seed and the answer. The source count does not depend on the log being on.
-        if (row) noteSourceTokens(gateway?.catalogue, row);
+        const counted = row && withTotals(row);
+        if (row) noteSourceTokens(gateway?.catalogue, counted);
         if (usage && row) {
           usage.record(row);
           if (row.status !== 'limited') {
-            const r = rowTokens(row);
+            const r = rowTokens(counted);
             if (who?.fp) {
               quota.addTokens(who.fp, r.tokens, r.estimated);
               if (who.tokensPerDay != null) logCapWarnings(who, 'tokens', quota.tokensToday(who.fp).tokens, who.tokensPerDay);
             }
           }
         }
+      } catch (e) {
+        // The answer, or the refusal still to be sent, never depends on its usage row.
+        log(`usage row not written: ${truncate(e?.message || String(e), 200)}`);
       } finally {
         if (releaseHeldSpend) releaseHeldSpend();
       }
@@ -3164,8 +3169,11 @@ function errorMarks(e, meta = null) {
   const usage = (e && typeof e === 'object' ? e.usage : null) || meta?.partialUsage || null;
   if ((!e || typeof e !== 'object') && !usage) return {};
   const failure = failureOf(e);
+  // The leg that ended the request ran and had no counts: said so, whatever the legs before it spent.
+  const reason = (e?._ownUsage !== undefined ? e._ownUsage : usage) == null ? e?.usageReason : null;
   return {
-    ...(usage ? { usage } : {}),
+    ...(usage ? { usage } : reason ? { usage: null } : {}),
+    ...(reason ? { usageReason: reason } : {}),
     ...(e && typeof e === 'object' && e._ownUsage !== undefined ? { _ownUsage: e._ownUsage } : {}),
     ...(e && typeof e === 'object' ? marks({ retries: e.retries || 0, toolMode: e.toolMode || null, fallback: e.fallback || null }) : {}),
     // Why the engine failed, as a code (the bridge's: `foreign_tool` for the tripwire): the
@@ -3198,6 +3206,16 @@ function mergeUsage(a, b) {
     Object.defineProperty(out, 'cacheInclusive', { value: true, enumerable: false });
   }
   return out;
+}
+
+/** A fresh row as the limits count it: tokens a leg named only as a total are counted, as its stored row has them. */
+function withTotals(row) {
+  const whole = (x) => {
+    const said = usageOf(x);
+    return rowCounts({ usage: said }).unsplit ? said : x;
+  };
+  const failedLegs = row.failedLegs?.map((f) => ({ ...f, usage: whole(f?.usage) }));
+  return { ...row, usage: whole(row.usage), ...(failedLegs ? { failedLegs } : {}) };
 }
 
 function record(usage, entry) {

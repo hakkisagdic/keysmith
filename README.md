@@ -530,7 +530,8 @@ never an argument or a result. What a tool engine spent is in the row even when 
 model step and then failed before any call (`auto` answering the same request with EMULATE) is
 counted in that answer's `usage`, the client's included; when a tool leg failed and a later leg
 answered (or failed too), `usage` and `retries` count every leg, and `failedLegs` names each
-tool leg that failed before — target, engine, status, `failure`, its own `retries` and `usage`.
+tool leg that failed before — target, engine, status, `failure`, its own `retries` and `usage`,
+or `usageReason` when it ran and named no counts.
 `GET /v1/keysmith/routes` lists each adapter's `tool_mode`, and the status page marks it.
 
 `keysmith set <adapter> toolMode auto` (or `emulate`) on an adapter attached before toolMode

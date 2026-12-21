@@ -417,8 +417,8 @@ test('CreditGuard: a reading that never comes back is given up on at runDeadline
   assert.equal(guard.snapshot()[0].inflight, true);
   await sleep(120);
   const [s] = guard.snapshot();
-  assert.deepEqual([s.inflight, s.error], [false, 'no answer after 0 s']);
-  assert.ok(logs.some((l) => /failed: no answer after 0 s — not held back/.test(l)), logs.join('\n'));
+  assert.deepEqual([s.inflight, s.error], [false, 'Kiro /usage gave no answer after 60 ms (possible slow start under machine load)']);
+  assert.ok(logs.some((l) => /failed: Kiro \/usage gave no answer after 60 ms \(possible slow start under machine load\) — not held back/.test(l)), logs.join('\n'));
   // Ten minutes on, the next attempt runs and holds the adapter back.
   t += CREDIT_GUARD_TTL_MS;
   await guard.refresh(kiro);

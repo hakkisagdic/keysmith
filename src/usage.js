@@ -2283,7 +2283,8 @@ export class UsageLog {
     if (row.own) return row;
     const own = _ownUsage !== undefined ? _ownUsage : row.usage;
     const said = row.usageReason && own ? mergeReports(own, unknownUsage(row.usageReason)) : usageOf(own);
-    const reason = row.usageReason || said?.reason || null;
+    // A provider's own words: cut and redacted as the contract does it.
+    const reason = row.usageReason ? unknownUsage(String(row.usageReason)).reason : said?.reason || null;
     const mixed = row.failedLegs?.some((f) => f?.usage); // `usage` is then the request's total, not the final leg's
     const informs = tokensOf(said) > 0 || costOf(said, { basis: 'metered' }).usd !== null;
     if (said && !mixed && (rowCounts({ usage: said }).unsplit || (reason && (informs || !row.failedLegs?.length)))) {
