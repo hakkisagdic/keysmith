@@ -259,7 +259,7 @@ test('costUsdMin: what some runs named, a lower bound that is never too high', (
   assert.deepEqual(lessUsage(more({ costUsd: 0.75 }), whole(0.25)), whole(0.5));
   assert.deepEqual(lessUsage(more({ costUsd: 0.75 }), Z), c(40, 10, { costUsd: 0.75 }));
   assert.equal(lessUsage(sumUsage(c(10, 0, { costUsd: 0.1 }), c(10, 0, { costUsd: 0.2 })), c(20, 0, { costUsd: 0.3 })), null, 'decimal costs leave no rest');
-  assert.deepEqual(costOf(sumUsage(sumUsage(c(300, 0, { costUsd: 0.1 }), c(0, 0, { costUsd: 0.2 })), c(0, 0, { unsplit: 1 })), { basis: 'metered', rates: RATES }).partial, undefined, 'a bound equal to the table price is not above it');
+  assert.deepEqual(costOf(sumUsage(sumUsage(c(100, 0, { costUsd: 0.1 }), c(100, 0, { costUsd: 0.2 })), c(100, 0)), { basis: 'metered', rates: RATES }).partial, undefined, 'a bound equal to the table price is not above it');
   assert.deepEqual(sumUsage(whole(0.02), unk), c(20, 5, { costUsdMin: 0.02, reason: WHY }), 'a silent run is not free');
   assert.deepEqual(costOf(sumUsage(whole(0.02), unk), { basis: 'metered' }), { usd: 0.02, basis: 'metered', partial: true, reason: WHY });
   assert.deepEqual(lessUsage(more({ costUsdMin: 0.75 }), whole(0.5)), min(0.25));
@@ -278,8 +278,9 @@ test('costOf: every line of the rule', () => {
   assert.deepEqual(m(usageOf({ unsplit: 40 })), { usd: null, basis: 'unpriced', reason: ONLY }, 'C4');
   assert.deepEqual(m(unknownUsage(WHY, { costUsd: 0.02 })), { usd: 0.02, basis: 'metered', reported: true }, 'C5');
   assert.deepEqual(m(c(40, 10)), { usd: 0.045, basis: 'metered' }, 'C10');
-  assert.deepEqual(m(c(8, 0, { reason: BAD })), { usd: 0.008, basis: 'metered', reason: BAD }, 'C25');
-  assert.deepEqual(m(c(6, 2, { unsplit: 3 })), { usd: 0.007, basis: 'metered', reason: PART });
+  assert.deepEqual(m(c(8, 0, { reason: BAD })), { usd: 0.008, basis: 'metered', partial: true, reason: BAD }, 'C25: a count is missing, so the price is a lower bound');
+  assert.deepEqual(m(c(6, 2, { unsplit: 3 })), { usd: 0.007, basis: 'metered', partial: true, reason: PART });
+  assert.deepEqual(m(c(6, 2, { costUsdMin: 0.001, reason: WHY })), { usd: 0.007, basis: 'metered', partial: true, reason: WHY }, 'the table says more, and still not all');
   assert.deepEqual(m(c(6, 2), null), { usd: 0, basis: 'unpriced' });
   assert.deepEqual(m(c(6, 2, { costUsdMin: 0.02 })), { usd: 0.02, basis: 'metered', partial: true }, 'more than the table says');
   assert.deepEqual(m(c(20, 5, { costUsdMin: 0.02 })), { usd: 0.0225, basis: 'metered' }, 'the table says more');
@@ -294,6 +295,11 @@ test('costOf: every line of the rule', () => {
   assert.deepEqual(s(c(6, 2), null), { usd: 0, basis: 'subscription' });
   assert.deepEqual(s(usageOf({ unsplit: 40 })), { usd: 0, basis: 'subscription' });
   assert.deepEqual(s(unknownUsage(WHY)), { usd: null, basis: 'unpriced', reason: WHY });
+});
+
+test('a negative count never lowers a price', () => {
+  assert.equal(L.tokensToUsd({ input: 8, output: -4 }, RATES), 0.008);
+  assert.equal(L.tokensToUsd({ input: -8, output: 4 }, RATES), 0.002);
 });
 
 test('the price arithmetic is the one src/usage.js has', () => {
@@ -331,7 +337,7 @@ const ROWS = [
   ['C7', unk, [A(c(20, 5))], ERR, { usage: c(20, 5), ...mark, cost: unpriced(WHY), own: { usage: Z, ...mark, cost: unpriced(WHY) }, failedLegs: [failedA(c(20, 5), metered(0.0225))] }, { a: 25 }, 25, false],
   ['C8', unk, [A(null)], ERR, { usage: null, ...mark, cost: unpriced(WHY), own: { usage: Z, ...mark, cost: unpriced(WHY) }, failedLegs: [failedA(Z, unpriced(SILENT), { usageReason: SILENT })] }, {}, 200, true],
   ['C9', c(6, 2), [A(c(20, 5), 429)], ERR, { usage: c(26, 7), cost: metered(0.0295), own: { usage: c(6, 2), cost: metered(0.007) }, failedLegs: [{ ...failedA(c(20, 5), metered(0.0225)), status: 429 }] }, { a: 25, b: 8 }, 33, false],
-  ['C11', sumUsage(c(20, 5), unk), [], { retries: 1 }, { usage: c(20, 5), ...mark, cost: { ...metered(0.0225), reason: WHY } }, { b: 25 }, 25, false],
+  ['C11', sumUsage(c(20, 5), unk), [], { retries: 1 }, { usage: c(20, 5), ...mark, cost: { ...metered(0.0225), partial: true, reason: WHY } }, { b: 25 }, 25, false],
   ['C12', c(6, 2), [A(c(20, 5)), A(c(20, 5))], {}, { usage: c(46, 12), cost: metered(0.052), own: { usage: c(6, 2), cost: metered(0.007) }, failedLegs: [failedA(c(20, 5), metered(0.0225)), failedA(c(20, 5), metered(0.0225))] }, { a: 50, b: 8 }, 58, false],
   ['C24', usageOf({ unsplit: 40 }), [], {}, { usage: c(0, 0, { unsplit: 40 }), cost: unpriced(ONLY) }, { b: 40 }, 40, false],
   ['C28', c(6, 2), [], { cache: 'hit' }, { usage: c(6, 2), cost: metered(0.007) }, {}, 0, false],

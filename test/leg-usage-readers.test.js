@@ -141,7 +141,7 @@ const metered = (usd) => ({ usd, basis: 'metered' });
 const unpriced = (reason) => ({ usd: null, basis: 'unpriced', reason });
 const ONLY = unpriced('only a total was reported');
 const END = { model: 'alias', status: 'ok', ms: 9, adapter: 'b', account: 'ACC_B', kind: 'http', bytesIn: 400, bytesOut: 400 };
-const failed = (usage, cost, more = {}) => ({ target: 'a/m', status: 502, adapter: 'a', account: 'ACC_A', usage, ...more, cost });
+const failed = (usage, cost, more = {}) => ({ target: 'a/m', kind: 'http', status: 502, adapter: 'a', account: 'ACC_A', usage, ...more, cost });
 const A25 = failed(c(20, 5), metered(0.0225));
 const B8 = { usage: c(6, 2), cost: metered(0.007) };
 const BNONE = { usage: Z, ...mark, cost: unpriced(WHY) };
@@ -212,12 +212,12 @@ test('record() prices each leg of an entry and stores the row of the contract', 
 
 test('record() keeps a partial report, and a bare total, of an entry that has one leg', () => {
   const bad = 'a token count was malformed';
-  const partial = { usage: c(8, 0), usageReason: WHY, cost: { ...metered(0.008), reason: WHY } };
+  const partial = { usage: c(8, 0), usageReason: WHY, cost: { ...metered(0.008), partial: true, reason: WHY } };
   const total = { usage: c(0, 0, { unsplit: 40 }), cost: ONLY };
   const ENTRIES = [
     ['the reason in the usage', { usage: { ...c(8, 0), reason: WHY } }, partial, 8],
     ['the reason beside it', { usage: c(8, 0), usageReason: WHY }, partial, 8],
-    ['a negative count', { usage: c(8, -1) }, { usage: c(8, 0), usageReason: bad, cost: { ...metered(0.008), reason: bad } }, 8],
+    ['a negative count', { usage: c(8, -1) }, { usage: c(8, 0), usageReason: bad, cost: { ...metered(0.008), partial: true, reason: bad } }, 8],
     ['a bare total', { usage: c(0, 0, { unsplit: 40 }) }, total, 40],
     ['a bare total under its old name', { usage: c(0, 0, { total: 40 }) }, total, 40],
     ['no count, its own cost', { usage: { ...Z, reason: WHY, costUsd: 0.02 } }, { usage: null, ...mark, cost: { ...metered(0.02), reported: true } }, 200],
@@ -238,9 +238,9 @@ test('record() keeps a partial report, and a bare total, of an entry that has on
 
 test('record() keeps a partial report and a bare total of the final leg beside failed legs that said nothing', () => {
   const said = 'no token counts were reported';
-  const silent = failed(Z, unpriced(said), { usageReason: said });
+  const { kind: _kind, ...silent } = failed(Z, unpriced(said), { usageReason: said });
   for (const [usage, more, own, tokens] of [
-    [c(8, 0), mark, { usage: c(8, 0), ...mark, cost: { ...metered(0.008), reason: WHY } }, 8],
+    [c(8, 0), mark, { usage: c(8, 0), ...mark, cost: { ...metered(0.008), partial: true, reason: WHY } }, 8],
     [c(0, 0, { total: 40 }), {}, { usage: c(0, 0, { unsplit: 40 }), cost: ONLY }, 40],
   ]) {
     const [stored] = live([{ ...END, usage, ...more, failedLegs: [{ target: 'a/m', adapter: 'a', account: 'ACC_A', status: 502 }] }]).readAll();
@@ -289,7 +289,7 @@ test('computeCost prices by the contract', () => {
   assert.deepEqual(at(undefined), metered(0));
   assert.deepEqual(at(null), { usd: null, basis: 'unpriced' });
   assert.deepEqual(at(null, { usageReason: WHY }), unpriced(WHY));
-  assert.deepEqual(at(c(8, 0), { usageReason: WHY }), { ...metered(0.008), reason: WHY });
+  assert.deepEqual(at(c(8, 0), { usageReason: WHY }), { ...metered(0.008), partial: true, reason: WHY });
   assert.deepEqual(at(c(0, 0, { unsplit: 40 })), ONLY);
   assert.deepEqual(at(c(6, 2), { kind: 'cli' }), { usd: 0, basis: 'subscription', listUsd: 0.007 });
   assert.deepEqual(at(c(6, 2), { adapter: 'nobody' }), { usd: 0, basis: 'unpriced' });
@@ -390,6 +390,44 @@ test('repricing incomplete token counts adds a lower bound, not an unpriced requ
       });
     }
   }
+});
+
+test('a recorded answer with incomplete counts is at least its price in the report and on the screen', () => {
+  for (const usage of [{ ...c(8, 0), reason: WHY }, c(8, 0, { unsplit: 40 })]) {
+    const log = live([{ ...END, usage }]);
+    for (const fromDays of [false, true]) {
+      const { meteredUsd, lowerBoundCosts } = log.query({ fromDays }).totals;
+      assert.deepEqual({ meteredUsd, lowerBoundCosts }, { meteredUsd: 0.008, lowerBoundCosts: 1 });
+    }
+    assert.equal(usageJson({ usage: log, now: () => NOW }).totals.meteredText, 'en az $0.008');
+  }
+});
+
+test('repricing an old row reads its counts, never the raw numbers', () => {
+  const old = (usage, cost = { usd: 0, basis: 'unpriced' }) => reopened([{ ...END, model: 'b/m', usage, cost }]);
+  const spent = (log, fromDays) => {
+    const { meteredUsd, listUsd, lowerBoundCosts } = log.query({ fromDays }).totals;
+    return [meteredUsd, listUsd, lowerBoundCosts ?? 0];
+  };
+  for (const fromDays of [false, true]) {
+    assert.deepEqual(spent(old(c(8, -20)), fromDays), [0.008, 0, 1], 'not 0.008 less 0.01');
+    assert.deepEqual(spent(old(c(-8, 4)), fromDays), [0.002, 0, 1]);
+    assert.deepEqual(spent(old(c(-8, -20)), fromDays), [null, null, 0], 'no count can be read: it stays unpriced');
+    assert.deepEqual(spent(old(c(8, -20), { usd: 0, basis: 'subscription' }), fromDays), [0, 0.008, 0]);
+    assert.deepEqual(spent(old(c(6, 2)), fromDays), [0.007, 0, 0]);
+  }
+});
+
+test('a failed leg keeps its kind, so a price added later reaches it too', () => {
+  const leg = { target: 'a/m', kind: 'http', status: 502, usage: c(20, 5) };
+  const dir = fs.mkdtempSync(path.join(root, 'k-'));
+  const file = path.join(dir, 'usage.jsonl');
+  new UsageLog(file, { pricing: { 'a/*': null }, now: () => NOW }).record(stamped({ ...END, usage: undefined, _legs: { own: { usage: c(6, 2) }, failed: [leg] } }));
+  const [stored] = fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(stored.failedLegs[0].kind, 'http');
+  assert.equal(stored.failedLegs[0].cost.basis, 'unpriced');
+  const { groups } = report(open(dir), {});
+  assert.deepEqual([groups.a.meteredUsd, groups.a.unpricedLegs, groups.b.meteredUsd], [0.0225, undefined, 0.007]);
 });
 
 test('on purpose: a negative count of an old row reads as 0 and one null leaves the other count, both marked', () => {

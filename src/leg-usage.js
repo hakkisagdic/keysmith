@@ -332,7 +332,7 @@ export function tokensToUsd(usage, rates) {
     if (!isObject(rates)) return 0;
     const { cacheRead, cacheWrite, write1h, rate } = priceParts(usage, rates);
     const uncached = Math.max(0, (Number(usage?.input) || 0) - cacheRead - cacheWrite);
-    return roundUsd((uncached * rate.input + (Number(usage?.output) || 0) * rate.output + cacheRead * rate.cacheRead + (cacheWrite - write1h) * rate.cacheWrite + write1h * rate.write1h) / 1_000_000);
+    return roundUsd((uncached * rate.input + Math.max(0, Number(usage?.output) || 0) * rate.output + cacheRead * rate.cacheRead + (cacheWrite - write1h) * rate.cacheWrite + write1h * rate.write1h) / 1_000_000);
   }, 0);
 }
 
@@ -354,7 +354,8 @@ const UNPRICED = Object.freeze({ usd: null, basis: 'unpriced', reason: 'the leg 
 
 /**
  * A row's `cost` for one leg. `basis`: `metered`, `subscription` or `local`; `rates`: its line of the price table.
- * `partial: true`: `usd` is a lower bound, what some of the leg's runs named and the table does not reach.
+ * `partial: true`: `usd` is a lower bound. Some of the leg's runs named a cost the table does not reach, or the
+ * table priced token counts that are incomplete (`reason` says why).
  */
 export function costOf(u, opts) {
   return safely(() => {
@@ -367,14 +368,14 @@ export function costOf(u, opts) {
     if (basis === 'metered' && v?.costUsdMin !== undefined) {
       const table = isObject(rates) && !onlyTotal && kindOf(v) !== 'unknown' ? tokensToUsd(v, rates) : null;
       const bound = table === null || v.costUsdMin > table;
-      return { usd: bound ? v.costUsdMin : table, basis, ...(bound ? { partial: true } : {}), ...(reason ? { reason } : {}) };
+      return { usd: bound ? v.costUsdMin : table, basis, ...(bound || reason ? { partial: true } : {}), ...(reason ? { reason } : {}) };
     }
     if (kindOf(v) === 'unknown') return { usd: null, basis: 'unpriced', ...(v ? { reason: v.reason } : {}) };
     if (basis === 'subscription') return { usd: 0, basis, ...(isObject(rates) && !onlyTotal ? { listUsd: tokensToUsd(v, rates) } : {}) };
     if (basis !== 'metered') return { usd: 0, basis: 'unpriced' };
     if (onlyTotal) return { usd: null, basis: 'unpriced', reason: ONLY_TOTAL };
     if (!isObject(rates)) return { usd: 0, basis: 'unpriced' };
-    return { usd: tokensToUsd(v, rates), basis, ...(reason ? { reason } : {}) };
+    return { usd: tokensToUsd(v, rates), basis, ...(reason ? { partial: true, reason } : {}) };
   }, { ...UNPRICED });
 }
 
@@ -435,7 +436,7 @@ function fields(own, failed, price, identity) {
   const legs = failed.map((f) => {
     const x = asLeg(f) ?? {};
     const usage = usageOf(x.usage) ?? unknownUsage();
-    const kept = Object.fromEntries(['target', 'status', 'failure', 'toolMode', 'fallback', 'retries'].filter((k) => x[k] !== undefined).map((k) => [k, x[k]]));
+    const kept = Object.fromEntries(['target', 'kind', 'status', 'failure', 'toolMode', 'fallback', 'retries'].filter((k) => x[k] !== undefined).map((k) => [k, x[k]]));
     return { usage, row: { ...kept, adapter: sourceOf(x), ...(x.account ? { account: x.account } : {}), usage: stored(usage), ...marks(usage), cost: priced(price, x, usage) } };
   });
   const counted = [...legs.map((l) => l.usage), ...(ran ? [said] : [])].some((u) => kindOf(u) !== 'unknown');
@@ -490,7 +491,7 @@ export function rowParts(row) {
     const shared = Object.fromEntries(SHARED.filter((k) => row[k] !== undefined).map((k) => [k, row[k]]));
     const spent = (x) => ({ usage: x?.usage ?? null, ...(x?.usageReason ? { usageReason: x.usageReason } : {}), cost: x?.cost });
     return [
-      ...failedOf(row).map((f) => ({ ...shared, model: f?.target, adapter: sourceOf(f), account: f?.account ?? null, status: 'error', legStatus: f?.status, failedLeg: true, ...spent(f) })),
+      ...failedOf(row).map((f) => ({ ...shared, model: f?.target, adapter: sourceOf(f), account: f?.account ?? null, ...(f?.kind ? { kind: f.kind } : {}), status: 'error', legStatus: f?.status, failedLeg: true, ...spent(f) })),
       { ...request, ...spent(own) },
     ];
   }, [row]);

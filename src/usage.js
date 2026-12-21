@@ -3371,17 +3371,20 @@ export class UsageLog {
 
   /**
    * A row's cost for a report. A row written as `unpriced` before the price table had its model is
-   * priced now from its own token counts (the log is not rewritten); one still without a price stays unpriced.
+   * priced now from its own token counts, read as rowCounts reads them (the log is not rewritten); one still
+   * without a price, or without a single count that can be read, keeps the cost it has.
    */
   _rowCost(row) {
     const c = row?.cost;
-    const { input, output, unsplit, partial } = rowCounts(row);
-    if (!c || !row.usage || (unsplit > 0 && input + output === 0)) return c; // no rate prices a bare total
+    const { input, output, unsplit, known, partial } = rowCounts(row);
+    if (!c || !row.usage || (!known && !partial)) return c;
+    if (unsplit > 0 && input + output === 0) return c; // no rate prices a bare total
     if (c.basis !== 'unpriced' && !(c.basis === 'subscription' && typeof c.listUsd !== 'number')) return c;
     const rates = matchPrice(this.pricing, row.adapter, row.model, { upstreamModel: row.upstreamModel || null, anyAdapter: c.basis === 'subscription' });
     if (!rates || row.face === 'external' || row.kind !== 'http') return c;
-    if (c.basis === 'subscription') return { ...c, listUsd: tokensToUsd(row.usage, rates) };
-    return { usd: tokensToUsd(row.usage, rates), basis: 'metered', ...(partial || unsplit > 0 || c.partial ? { partial: true } : {}) };
+    const counts = usageOf(row.usage); // never the raw counts: a negative one would lower the cost
+    if (c.basis === 'subscription') return { ...c, listUsd: tokensToUsd(counts, rates) };
+    return { usd: tokensToUsd(counts, rates), basis: 'metered', ...(partial || unsplit > 0 || c.partial ? { partial: true } : {}) };
   }
 
   /**
