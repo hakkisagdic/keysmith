@@ -61,23 +61,23 @@ function makeSandbox() {
 function makeFakeSecrets(root) {
   const mintedKey = 'ks_' + crypto.randomBytes(24).toString('base64url');
   const scopedKey = 'ks_' + crypto.randomBytes(24).toString('base64url');
-  const literalApiKey = 'tok_' + 'fakeLiteralSecretValue9911';
-  const bearerToken = 'tok_' + 'fakeBearerHeaderValue8822';
-  const headerApiKey = 'hdr_' + 'fakeHeaderSecretValue7733';
-  const envSecret = 'env_' + 'fakeEnvSecretValue6644';
-  const providerPrefixed = 'sk-' + 'fakeProviderKeyPartA' + 'fakeProviderKeyPartB';
-  const keychainSvc = 'fake-kc-service-901';
-  const keychainAcct = 'fake-kc-account-902';
+  const literalApiKey = 'tok_FAKELiteralSecretValue9911';
+  const bearerToken = 'tok_FAKEBearerHeaderValue8822';
+  const headerApiKey = 'hdr_FAKEHeaderSecretValue7733';
+  const envSecret = 'env_FAKEEnvSecretValue6644';
+  const providerPrefixed = 'sk-FAKE-ProviderKeyPartA-ProviderKeyPartB';
+  const keychainSvc = 'FAKE-kc-service-901';
+  const keychainAcct = 'FAKE-kc-account-902';
   const execInner = `/usr/bin/security find-generic-password -s ${keychainSvc} -a ${keychainAcct} -w`;
   const jsonFile = path.join(root, 'fake-store-903', 'creds.json');
   const jsonInner = `${jsonFile}#provider.secretField`;
   const fileInner = path.join(root, 'fake-store-903', 'api-token.txt');
   const dotenvFile = path.join(root, 'fake-store-903', '.env.local');
   const dotenvInner = `${dotenvFile}#DOTENV_FAKE_KEY`;
-  const cfAccountId = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+  const cfAccountId = 'a1b2c3d4e5f60718293a4b5c6d7e8f90'; // made up; a Cloudflare account id is 32 hex digits, so it cannot say FAKE
   const workspaceContent = 'WS_FAKE_CONTENT_SECRET_904_DO_NOT_LEAK';
-  const reqBody = '{"prompt":"REQ_BODY_SECRET_905"}';
-  const resBody = '{"answer":"RES_BODY_SECRET_906"}';
+  const reqBody = '{"prompt":"FAKE_REQ_BODY_SECRET_905"}';
+  const resBody = '{"answer":"FAKE_RES_BODY_SECRET_906"}';
 
   const config = {
     host: '127.0.0.1',
@@ -162,8 +162,8 @@ function makeFakeSecrets(root) {
     workspaceContent,
     reqBody,
     resBody,
-    'REQ_BODY_SECRET_905',
-    'RES_BODY_SECRET_906',
+    'FAKE_REQ_BODY_SECRET_905',
+    'FAKE_RES_BODY_SECRET_906',
   ];
 
   return {
@@ -239,9 +239,9 @@ test('JSON-RPC lifecycle: initialize, notifications/initialized, ping, tools/lis
   await server.handle({ jsonrpc: '2.0', id: 4, method: 'server/discover' });
   assert.equal(replies[4].error.code, -32601);
 
-  await server.handleLine('{bad json with SECRET_BAD_JSON_MARKER');
+  await server.handleLine('{bad json with FAKE_SECRET_BAD_JSON_MARKER');
   assert.equal(replies[5].error.code, -32700);
-  assert.ok(!JSON.stringify(replies[5]).includes('SECRET_BAD_JSON_MARKER'));
+  assert.ok(!JSON.stringify(replies[5]).includes('FAKE_SECRET_BAD_JSON_MARKER'));
 
   await server.handle('not-an-object');
   assert.equal(replies[6].error.code, -32600);

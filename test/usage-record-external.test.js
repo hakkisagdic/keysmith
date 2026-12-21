@@ -9,7 +9,7 @@ import { spawnSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
-const KEY = 'sk-slice3-stub-key-0123456789';
+const KEY = 'sk-slice3-FAKE-stub-key-0123456789';
 
 function box(t, extra = {}, adapters = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-s3-'));

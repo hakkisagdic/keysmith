@@ -14,8 +14,8 @@ import { UsageLog } from '../src/usage.js';
 import { HTTP_PROFILES } from '../src/profiles.js';
 import { discoveredPath, writeDiscovered } from '../src/catalogue.js';
 
-const KEY = 'sk-test-' + 'a1b2c3d4e5f6a7b8c9d0e1f2';
-const GW = 'ks_testgatewaykey_0123456789abcdef0123456789';
+const KEY = 'sk-test-FAKE-a1b2c3d4e5f6a7b8c9d0e1f2';
+const GW = 'ks_FAKEgatewaykey_0123456789abcdef0123456789';
 
 let dir, upstream, prevData, hits, stub429;
 const logs = [];

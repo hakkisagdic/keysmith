@@ -21,6 +21,8 @@ const KEY = 'ks_' + crypto.randomBytes(24).toString('base64url');
 const usageOf = (used, limit = 10000) => `Estimated Usage | resets on 2026-12-01 | KIRO POWER\nCredits (${used} of ${limit} covered in plan), ${((used / limit) * 100).toFixed(1)}%\n`;
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'ks-pause-'));
 const WATCHDOG_MS = 30_000;
+/** For a test whose own waits (20 s each) should report first. */
+const TREE_WATCHDOG_MS = 2 * WATCHDOG_MS;
 
 /**
  * A fake CLI named `kiro-cli`: it appends its argv to `starts.log` on every start. `usage` and
@@ -93,16 +95,26 @@ function waitForExit(pid) {
 }
 
 // Drive the selected deadline explicitly without replacing the real SIGKILL grace timer.
+// A deadline the code under test has cleared cannot expire: `expire` fails instead.
 function holdDeadline(t, target, method, deadlineMs) {
   const setTimer = target[method];
-  let fire;
-  const timer = t.mock.method(target, method, (fn, ms, ...args) => {
-    if (ms !== deadlineMs) return setTimer(fn, ms, ...args);
-    fire = fn;
+  const { clearTimeout: clearTimer } = globalThis;
+  const handle = {};
+  let fire = null;
+  let cleared = false;
+  const timer = t.mock.method(target, method, function (fn, ms, ...args) {
+    if (ms !== deadlineMs) return setTimer.call(this, fn, ms, ...args);
+    fire = () => fn(...args);
+    return handle;
+  });
+  t.mock.method(globalThis, 'clearTimeout', (id) => {
+    if (id === handle) cleared = true;
+    else clearTimer(id);
   });
   return {
     expire() {
       assert.equal(typeof fire, 'function', 'the deadline was armed');
+      assert.equal(cleared, false, 'the deadline is still armed');
       fire();
     },
     restore: () => timer.mock.restore(),
@@ -139,16 +151,25 @@ async function serve(dir, adapters, { guard = null, aliases = {} } = {}) {
   };
 }
 
+function kill(pid) {
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {}
+}
+
+/** Every start of each fake, by group and by pid: a run that was not detached has no group of its own. */
 async function cleanup(ctx, fakes = []) {
-  await ctx?.close?.();
   for (const f of fakes) {
-    const leader = f.leaderPid ?? Number(started(f)[0]?.split(' ')[0]);
-    if (leader) {
-      try {
-        process.kill(-leader, 'SIGKILL');
-      } catch {}
+    const pids = new Set([f.leaderPid, ...started(f).map((l) => Number(l.split(' ')[0]))]);
+    for (const pid of pids) {
+      if (!pid) continue;
+      kill(-pid);
+      kill(pid);
     }
+    const child = childOf(f);
+    if (child) kill(child);
   }
+  await ctx?.close?.();
 }
 
 test('K1: while the pause file exists the guard starts no kiro-cli, a request is a 403 permission_error with no retry-after, and neither names the path', async () => {
@@ -250,7 +271,7 @@ test('K3: the pause file gone, the next request starts the CLI and answers', { t
   }
 });
 
-test('K4: a run that times out takes its child with it', async (t) => {
+test('K4: a run that times out takes its child with it', { timeout: TREE_WATCHDOG_MS }, async (t) => {
   const dir = tmp();
   const fake = fakeKiro(dir, { usage: 'hang' });
   try {
@@ -266,7 +287,7 @@ test('K4: a run that times out takes its child with it', async (t) => {
   }
 });
 
-test('K5: a request that times out, or whose client leaves, takes the process tree with it', async (t) => {
+test('K5: a request that times out, or whose client leaves, takes the process tree with it', { timeout: TREE_WATCHDOG_MS }, async (t) => {
   for (const how of ['timeout', 'abort']) {
     const dir = tmp();
     const fake = fakeKiro(dir, { request: 'hang' });
@@ -297,7 +318,7 @@ test('K5: a request that times out, or whose client leaves, takes the process tr
   }
 });
 
-test('K6: a reading silent at startup can finish; a stalled reading takes its child with it; the defaults are 30 s and 45 s', async (t) => {
+test('K6: a reading silent at startup can finish; a stalled reading takes its child with it; the defaults are 30 s and 45 s', { timeout: TREE_WATCHDOG_MS }, async (t) => {
   assert.equal(STALL_TIMEOUT_MS, 30_000);
   assert.equal(RUN_TIMEOUT_MS, 45_000);
   const lateDir = tmp();

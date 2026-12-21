@@ -41,7 +41,7 @@ for (const stream of [false, true]) {
     await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
     t.after(() => { upstream.close(); fs.rmSync(home, { recursive: true, force: true }); });
     const config = path.join(home, 'config.json');
-    const cfg = { port: 8787, auth: { enabled: false, keys: [] }, adapters: { paid: { kind: 'http', wire: 'openai', baseUrl: `http://127.0.0.1:${upstream.address().port}/v1`, apiKey: 'test-key-0123456789', costBasis: 'metered', reportsCost: true, explicitOnly: true } } };
+    const cfg = { port: 8787, auth: { enabled: false, keys: [] }, adapters: { paid: { kind: 'http', wire: 'openai', baseUrl: `http://127.0.0.1:${upstream.address().port}/v1`, apiKey: 'FAKE-test-key-0123456789', costBasis: 'metered', reportsCost: true, explicitOnly: true } } };
     fs.writeFileSync(config, JSON.stringify(cfg), { mode: 0o600 });
     const data = path.join(home, 'data');
     const env = { ...process.env, HOME: home, KEYSMITH_CONFIG: config, KEYSMITH_DATA: data };
