@@ -823,7 +823,8 @@ export class Gateway {
     return eligible;
   }
 
-  _policyVirtualChoice(vspec, gate, messages, promptText, hasTools) {
+  /** The label a request gets without asking the classifier; `why` says why it was not asked. */
+  _policyVirtualChoice(vspec, gate, messages, promptText, hasTools, why = 'data_policy') {
     if (gate.congested) {
       return {
         label: vspec.tierLegs.congested ? 'congested' : 'medium',
@@ -831,7 +832,7 @@ export class Gateway {
       };
     }
     const rule = matchVirtualRule(vspec, { promptText, hasTools, hasMedia: messagesCarryMedia(messages) });
-    return { label: rule?.label || 'medium', reason: rule ? `rule:${rule.rule}` : 'data_policy (defaulted to medium)' };
+    return { label: rule?.label || 'medium', reason: rule ? `rule:${rule.rule}` : `${why} (defaulted to medium)` };
   }
 
   /** Resolve a route without calling its virtual classifier. */
@@ -1365,7 +1366,7 @@ export class Gateway {
   /**
    * Perform the virtual model routing decision for a single request (`loadGate` -> `classifier` -> tier candidates).
    */
-  async routeVirtual(requested, { messages = [], prompt = '', session = null, exclude = null, scope = null, signal = null, hasTools = false, dataPolicies = null } = {}) {
+  async routeVirtual(requested, { messages = [], prompt = '', session = null, exclude = null, scope = null, signal = null, hasTools = false, dataPolicies = null, offline = false } = {}) {
     if (!this.isVirtualModel(requested)) {
       throw new LlmError(`unknown virtual model "${requested}"`, { status: 404 });
     }
@@ -1387,6 +1388,9 @@ export class Gateway {
     if (dataPolicies?.length) {
       // A classifier call could spend money and send the prompt before an empty chain is known.
       ({ label, reason: baseReason } = this._policyVirtualChoice(vspec, gate, messages, promptText, hasTools));
+    } else if (offline) {
+      // The panel's dry run: asking the classifier is a model call with its own usage row.
+      ({ label, reason: baseReason } = this._policyVirtualChoice(vspec, gate, messages, promptText, hasTools, 'classifier not asked'));
     } else if (gate.congested) {
       label = vspec.tierLegs.congested ? 'congested' : 'medium';
       baseReason = `congested (${gate.detail})`;
@@ -1516,9 +1520,9 @@ export class Gateway {
 
   /**
    * Dry-run a virtual model or alias routing decision (`keysmith route explain <vm|alias> "<prompt>"`)
-   * without calling the target adapter/model.
+   * without calling the target adapter/model. `offline` leaves a virtual model's classifier unasked too.
    */
-  async explainRoute(requested, prompt = '', { messages = null, scope = null, session = null, signal = null, hasTools = false, orderMs = null } = {}) {
+  async explainRoute(requested, prompt = '', { messages = null, scope = null, session = null, signal = null, hasTools = false, orderMs = null, offline = false } = {}) {
     const t0 = Date.now();
     const msgs = Array.isArray(messages) && messages.length ? messages : [{ role: 'user', content: String(prompt || '') }];
     if (!this.isVirtualModel(requested) && own(this.cfg?.aliases, requested)) {
@@ -1615,6 +1619,7 @@ export class Gateway {
       scope,
       signal,
       hasTools,
+      offline,
     });
     // routing.respectQuota passes the same legs by here as a real request would.
     const { chain, skips: quotaSkips } = await this._quotaPass(requested, routed.chain, true);
