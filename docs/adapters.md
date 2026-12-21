@@ -1130,9 +1130,9 @@ keysmith config set routing.order latency   # default: declared; needs a restart
 An alias or a virtual model then asks its faster legs first, within what the declared order means:
 
 - Legs trade places only inside a run of consecutive legs of the same tier **and** the same cost
-  class: free, subscription, paid, or no known price. A class comes from the catalogue tier, `costBasis`,
+  class: local (a server on this machine), free, subscription, paid, or no known price. A class comes from the catalogue tier, `costBasis`,
   `freeOnly`, the source's kind and the price table. So tiers keep their order and a paid leg never
-  passes a free one. Scope, data policy, local-only, disabled and explicit-only legs are filtered
+  passes a free one, and a remote leg never passes a local one. Scope, data policy, local-only, disabled and explicit-only legs are filtered
   first; the breaker, the credit guard and failover work on the reordered chain as before.
 - A leg is measured once it has 5 answers. Measured legs are sorted by the p50 of their last 100
   answers among the places they hold; a leg with fewer keeps its declared place. Failed attempts are
