@@ -816,17 +816,23 @@ for (const [name, firstOutput, expected] of [
 ]) {
   test(`runKiroUsage reports a stall timeout with ${name}`, async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    const pending = runKiroUsage({ bin: 'fake-kiro' }, {
-      spawnImpl: () => {
-        const child = new EventEmitter();
-        child.stdout = new EventEmitter();
-        child.kill = () => setImmediate(() => child.emit('close', null, 'SIGTERM'));
-        if (firstOutput) queueMicrotask(() => child.stdout.emit('data', firstOutput));
-        return child;
-      },
-    });
-    await Promise.resolve();
-    t.mock.timers.tick(STALL_TIMEOUT_MS);
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    let stopped = false;
+    child.kill = () => {
+      stopped = true;
+      setImmediate(() => child.emit('close', null, 'SIGTERM'));
+    };
+    const pending = runKiroUsage({ bin: 'fake-kiro' }, { spawnImpl: () => child });
+    pending.catch(() => {});
+    if (firstOutput) {
+      // Part of the wait is gone when the output comes: only a re-armed timer gives it all back.
+      t.mock.timers.tick(STALL_TIMEOUT_MS / 3);
+      child.stdout.emit('data', firstOutput);
+    }
+    t.mock.timers.tick(STALL_TIMEOUT_MS - 1);
+    assert.equal(stopped, false, 'the full stall time has not passed since the last output');
+    t.mock.timers.tick(1);
     await assert.rejects(pending, expected);
   });
 }
