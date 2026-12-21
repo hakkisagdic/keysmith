@@ -53,7 +53,14 @@ function env0(t, base) {
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const config = path.join(home, 'config.json');
   fs.writeFileSync(config, JSON.stringify(base || { port: 8787, auth: { enabled: false, keys: [] }, adapters: { keep: { kind: 'http', baseUrl: 'http://x/v1', apiKey: '{env:X}' } }, aliases: { fast: ['keep/m'] } }, null, 2) + '\n', { mode: 0o600 });
-  const env = { ...process.env, KEYSMITH_CONFIG: config, KEYSMITH_DATA: path.join(home, 'data'), KEYSMITH_SECURITY_BIN: kc.bin };
+  const env = {
+    ...process.env,
+    HOME: home,
+    KEYSMITH_CONFIG: config,
+    KEYSMITH_DATA: path.join(home, 'data'),
+    KEYSMITH_RATELIMITS_FILE: path.join(home, 'ratelimits.json'),
+    KEYSMITH_SECURITY_BIN: kc.bin,
+  };
   const run = (...a) => spawnSync(process.execPath, [CLI, ...a], { env, encoding: 'utf8' });
   return { home, config, env, run, cfg: () => JSON.parse(fs.readFileSync(config, 'utf8')), baks: () => fs.readdirSync(home).filter((f) => f.includes('.bak-')) };
 }
@@ -120,7 +127,7 @@ test('K4/K5/K6: enable with a temporary Keychain item, refuse a missing one, dis
   assert.equal(c.adapters.tokenrouter.freeOnly, true);
   assert.equal(c.discovery.enabled, true);
   for (const [k, v] of Object.entries(c.aliases)) assert.ok(!JSON.stringify(v).includes('tokenrouter'), k);
-  const cat = JSON.parse(fs.readFileSync(c.catalogue.replace(/^~/, os.homedir()), 'utf8'));
+  const cat = JSON.parse(fs.readFileSync(c.catalogue.replace(/^~/, home), 'utf8'));
   assert.ok(cat.sources.some((s) => s.reach.keysmith === 'tokenrouter' && s.limits));
   assert.ok(!r.stdout.includes('qa-dummy-value'));
   // the stored reference names the system tool, and its arguments, as stored, resolve the item
@@ -136,7 +143,7 @@ test('K4/K5/K6: enable with a temporary Keychain item, refuse a missing one, dis
   assert.equal(c2.adapters.tokenrouter, undefined);
   assert.deepEqual(c2.adapters.keep, c.adapters.keep);
   assert.deepEqual(c2.aliases, c.aliases);
-  const cat2 = JSON.parse(fs.readFileSync(c.catalogue.replace(/^~/, os.homedir()), 'utf8'));
+  const cat2 = JSON.parse(fs.readFileSync(c.catalogue.replace(/^~/, home), 'utf8'));
   assert.ok(!cat2.sources.some((s) => s.reach.keysmith === 'tokenrouter'));
   assert.notEqual(orig, '');
 });

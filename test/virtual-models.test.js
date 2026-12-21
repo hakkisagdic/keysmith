@@ -1014,8 +1014,10 @@ test('observability & explain: records {virtual, label, chosen, fallbacks, reaso
       {
         env: {
           ...withoutKeysmithEnv(process.env),
+          HOME: tmpDir,
           XDG_CONFIG_HOME: path.join(tmpDir, 'config'),
           KEYSMITH_DATA: tmpDir,
+          KEYSMITH_RATELIMITS_FILE: path.join(tmpDir, 'ratelimits.json'),
         },
         encoding: 'utf8',
         timeout: HANG_GUARD_MS,

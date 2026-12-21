@@ -380,6 +380,7 @@ describe('keysmith usage recent-row filters', () => {
     fs.writeFileSync(path.join(dir, 'usage.jsonl'), ROWS.map((r) => JSON.stringify(r)).join('\n') + '\n', { mode: 0o600 });
     env = {
       ...process.env,
+      HOME: dir,
       KEYSMITH_DATA: dir,
       KEYSMITH_CONFIG: path.join(dir, 'no-such-config.json'),
       KEYSMITH_RATELIMITS_FILE: path.join(dir, 'ratelimits.json'),
