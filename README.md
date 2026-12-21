@@ -1403,7 +1403,7 @@ With it on, an alias or an `auto/*` virtual model passes a leg by when the panel
 
 ### Latency order: `routing.order` (off by default)
 
-`keysmith config set routing.order latency` lets an alias or an `auto/*` virtual model ask its faster legs first: legs with at least 5 answers are sorted by p50, only among consecutive legs of the same tier and the same cost class (free, subscription, paid), so the tier order and free-before-paid hold. A leg with fewer answers keeps its declared place. Details and limits: [docs/adapters.md](docs/adapters.md#latency-order-routingorder-off-by-default).
+`keysmith config set routing.order latency` lets an alias or an `auto/*` virtual model ask its faster legs first: legs with at least 5 answers are sorted by p50, only among consecutive legs of the same tier and the same cost class (local, free, subscription, paid), so the tier order and free-before-paid hold. A leg with fewer answers keeps its declared place. Details and limits: [docs/adapters.md](docs/adapters.md#latency-order-routingorder-off-by-default).
 
 ## Exact response cache
 

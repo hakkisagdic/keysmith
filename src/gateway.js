@@ -2053,12 +2053,14 @@ export class Gateway {
   /** What a leg costs, as far as the config, the catalogue and the price table say: legs of two classes never trade places. */
   #costClass({ adapter, model, target }) {
     const raw = own(this.cfg?.adapters, adapter.id) ? this.cfg.adapters[adapter.id] : null;
+    // A server on this machine is a class of its own: speed alone never sends a prompt off it first.
+    if (checkLocalOnlyLeg(this.cfg, target, { adapters: this.adapters }).ok) return 'local';
     if (this.catalogue?.info(adapter.id, model)?.tier === 'free') return 'free';
     const facts = [adapter.id, raw?.profile].map((name) => own(SOURCE_FACTS, name) && SOURCE_FACTS[name]).find(Boolean);
     const basis = adapter.costBasis || raw?.costBasis;
     if (raw?.paid === true || adapter.reportsCost === true || raw?.reportsCost === true || facts?.paid || basis === 'paid') return 'paid';
     if (basis === 'free' || basis === 'subscription') return basis;
-    if (adapter.freeOnly === true || checkLocalOnlyLeg(this.cfg, target, { adapters: this.adapters }).ok) return 'free';
+    if (adapter.freeOnly === true) return 'free';
     const upstreamModel = typeof adapter.upstreamModel === 'function' ? adapter.upstreamModel(model) : null;
     const rate = matchPrice(this.cfg?.pricing, adapter.id, model, { upstreamModel });
     return hasNonZeroPriceRate(rate) ? 'paid' : rate ? 'free' : 'unpriced';

@@ -124,6 +124,20 @@ test('a paid leg never passes a free, a subscription or an unpriced one', async 
   assert.deepEqual((await g.ask()).asked, ['zero']);
 });
 
+test('a faster remote leg never passes a server on this machine, even a free one', async () => {
+  const g = new Gateway({
+    adapters: {
+      here: { kind: 'http', wire: 'openai', baseUrl: 'http://127.0.0.1:11434/v1', apiKey: false, models: ['m'] },
+      away: { kind: 'http', wire: 'openai', baseUrl: 'https://api.example.test/v1', apiKey: 'FAKE-key-0123456789', costBasis: 'free', models: ['m'] },
+      far: { kind: 'http', wire: 'openai', baseUrl: 'https://far.example.test/v1', apiKey: 'FAKE-key-9876543210', costBasis: 'free', models: ['m'] },
+    },
+    aliases: { route: ['here/m', 'far/m', 'away/m'] },
+    routing: { order: 'latency' },
+  });
+  const ms = { 'here/m': 900, 'far/m': 400, 'away/m': 20 };
+  assert.deepEqual((await g.explainRoute('route', 'hello', { orderMs: (t) => ms[t] ?? null })).candidates, ['here/m', 'away/m', 'far/m']);
+});
+
 test('a failing fast leg falls through, and its failures are not speed', async () => {
   const g = rig({ slow: { ms: 900 }, fast: { ms: 20 } });
   await g.measure('slow', 'fast');
