@@ -1355,6 +1355,10 @@ keysmith config set routing.respectQuota true
 
 With it on, an alias or an `auto/*` virtual model passes a leg by when the panel says its source is out: a keysmith source row in state `out`, or, for a provider with several accounts (the Claude CLI), every account `out` or, by pace, `rest`. The usage row's `skippedLegs` has `reason: "quota"`. A request that names an adapter is never refused by this, a one-leg alias is left alone, a source with no reading is never passed by, and when every leg of a route is out the route is asked as written. The panel is read at most once a minute; a read older than five minutes (keyflipd went quiet) is not acted on, nor is an `out` row with no reset time that is older than an hour. `keysmith route explain` lists the legs it would pass by as `quotaSkipped`. The quota pass runs before the credit guard, the circuit breaker and the tool-capability check: when those then rule out the legs that are left, the request fails as it would have with those legs alone, so turn it on for routes whose remaining legs can carry the traffic.
 
+### Latency order: `routing.order` (off by default)
+
+`keysmith config set routing.order latency` lets an alias or an `auto/*` virtual model ask its faster legs first: legs with at least 5 answers are sorted by p50, only among consecutive legs of the same tier and the same cost class (free, subscription, paid), so the tier order and free-before-paid hold. A leg with fewer answers keeps its declared place. Details and limits: [docs/adapters.md](docs/adapters.md#latency-order-routingorder-off-by-default).
+
 ## Exact response cache
 
 Off unless the config says so. A repeated non-streaming `POST /v1/chat/completions` can be answered from memory, at no upstream cost, when the same caller sends the same request again.

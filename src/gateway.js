@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { HttpAdapter, checkHttpAdapterPolicy } from './http-adapter.js';
 import { CliAdapter, adapterPaused, which } from './cli-adapter.js';
-import { HTTP_PROFILES, httpProfileFor, isLoopbackUrl } from './profiles.js';
+import { HTTP_PROFILES, SOURCE_FACTS, httpProfileFor, isLoopbackUrl } from './profiles.js';
 import { LlmError, routeError, truncate } from './util.js';
 import { aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, dataPolicyError, isLocalOnlyAlias, resolveSecret } from './config.js';
 import { dataPolicyAllows, dataPolicyRefusal } from './data-policy.js';
@@ -16,7 +16,7 @@ import { CatalogueLimiter, accountClosedError, catalogueSettings, loadCatalogue,
 import { CreditGuard, creditGuardError } from './credit-guard.js';
 import { QuotaHint, sourceVerdict } from './quota-view.js';
 import { CircuitBreakerRegistry, countsAsFailure, resolveBreakerConfig, retryAfterMs } from './circuit-breaker.js';
-import { LegLatency } from './leg-latency.js';
+import { LegLatency, latencyOrder, orderText, resolveRoutingOrder } from './leg-latency.js';
 import { checkPromptCache } from './prompt-cache.js';
 import { MAX_STRUCTURED_CHARS, enforceStructuredOutput, prependStructuredInstruction } from './structured-output.js';
 import { DRIVERS } from './bridge/drivers.js';
@@ -41,6 +41,9 @@ import {
 import { kindOf, own } from './util.js';
 
 export { kindOf, own };
+
+/** Refusals of the request itself, whichever leg gets it. */
+const REQUEST_FAULTS = new Set([400, 413, 422]);
 
 const configObject = (value) => value != null && typeof value === 'object' && !Array.isArray(value);
 
@@ -246,7 +249,11 @@ export class Gateway {
   }
 
   legLatencySnapshot() {
-    return this.#legLatency.snapshot();
+    return this.#legLatency.snapshot({ orderAt: this.#latencyOrdered ? this.now() : null });
+  }
+
+  get #latencyOrdered() {
+    return resolveRoutingOrder(this.cfg).order === 'latency';
   }
 
   _buildCatalogue(path) {
@@ -1456,7 +1463,7 @@ export class Gateway {
    * Dry-run a virtual model or alias routing decision (`keysmith route explain <vm|alias> "<prompt>"`)
    * without calling the target adapter/model.
    */
-  async explainRoute(requested, prompt = '', { messages = null, scope = null, session = null, signal = null, hasTools = false } = {}) {
+  async explainRoute(requested, prompt = '', { messages = null, scope = null, session = null, signal = null, hasTools = false, orderMs = null } = {}) {
     const t0 = Date.now();
     const msgs = Array.isArray(messages) && messages.length ? messages : [{ role: 'user', content: String(prompt || '') }];
     if (!this.isVirtualModel(requested) && own(this.cfg?.aliases, requested)) {
@@ -1514,6 +1521,7 @@ export class Gateway {
         rawChain.push({ adapter, model: modelName || adapter.defaultModel || '', target: entry });
       }
       const { chain, skips: quotaSkips } = await this._quotaPass(requested, rawChain, false);
+      const order = this.#orderPass(chain, { hasTools, orderMs });
       const latency = Math.max(0, Date.now() - t0);
       const first = chain[0] || null;
       const fallbacks = chain.slice(1).map((c) => c.target);
@@ -1532,6 +1540,7 @@ export class Gateway {
         skippedLegs,
         ...(scopeSkipped.length ? { scopeSkipped } : {}),
         ...(quotaSkips.length ? { quotaSkipped: quotaSkips.map((q) => ({ target: q.leg.target, reason: q.reason })) } : {}),
+        ...(order ? { order } : {}),
         ...(localOnly && !chain.length ? { error: 'local_only_no_leg' } : {}),
         latency,
         dryRun: true,
@@ -1547,6 +1556,7 @@ export class Gateway {
     });
     // routing.respectQuota passes the same legs by here as a real request would.
     const { chain, skips: quotaSkips } = await this._quotaPass(requested, routed.chain, true);
+    const order = this.#orderPass(chain, { hasTools, orderMs });
     const latency = Math.max(0, Date.now() - t0);
     const first = chain[0] || null;
     const fallbacks = chain.slice(1).map((c) => c.target);
@@ -1571,6 +1581,7 @@ export class Gateway {
       fallbacksTried: [],
       skipped: routed.skipped,
       ...(quotaSkips.length ? { quotaSkipped: quotaSkips.map((q) => ({ target: q.leg.target, reason: q.reason })) } : {}),
+      ...(order ? { order } : {}),
       latency,
       dryRun: true,
     };
@@ -1632,6 +1643,7 @@ export class Gateway {
       chain = routed.chain;
       disabledSkips = routed.skippedLegs;
       ({ chain, skips: quotaSkips } = await this._quotaPass(model, chain, true));
+      this.#orderPass(chain, { known, hasTools: !!tools, asked: true });
       const first = chain[0] || null;
       virtualState = {
         virtual: model,
@@ -1658,6 +1670,7 @@ export class Gateway {
     } else {
       chain = this.resolve(model, { exclude, scope, dataPolicies });
       ({ chain, skips: quotaSkips } = await this._quotaPass(model, chain, false));
+      this.#orderPass(chain, { known, hasTools: !!tools, asked: true });
     }
 
     const localHeld = [];
@@ -1941,6 +1954,50 @@ export class Gateway {
   }
 
   /**
+   * routing.order "latency" (default "declared"): `chain`, already filtered, permuted in place, so
+   * the faster leg of a tier and cost class is asked first (src/leg-latency.js latencyOrder). The leg
+   * holding the request's CLI session (`known`) stays ahead of its run; a leg whose place matters to
+   * a provider cache or a tool loop, like one without enough answers, keeps its own. `orderMs`
+   * replaces this process's figures; `asked` marks a request, which counts toward measuring a leg
+   * left behind anew. Returns one `{ target, p50Ms | held }` per leg that had a figure, or null.
+   */
+  #orderPass(chain, { known = null, hasTools = false, orderMs = null, asked = false } = {}) {
+    if (!this.#latencyOrdered) return null;
+    const now = this.now();
+    const keyOf = (leg) => `${leg.adapter.id}/${leg.model}`;
+    const figures = new Map();
+    for (const leg of chain) {
+      const ms = keepsPlace(leg.adapter, hasTools) ? null : orderMs ? orderMs(keyOf(leg)) : this.#legLatency.orderMs(keyOf(leg), now);
+      if (ms != null) figures.set(leg, ms);
+    }
+    const first = known?.upstreamSession ? chain.find((leg) => leg.target === known.target && leg.adapter.resumable && known.adapter.deref() === leg.adapter) : null;
+    if (figures.size > 1 || first) {
+      const groups = new Map(chain.map((leg) => [leg, `${leg.tier || ''}:${this.#costClass(leg)}`]));
+      const declared = [...chain];
+      const ordered = latencyOrder(chain, { groupOf: (leg) => groups.get(leg), msOf: (leg) => figures.get(leg), first });
+      ordered.forEach((leg, i) => {
+        chain[i] = leg;
+        if (asked && figures.has(leg) && i > declared.indexOf(leg)) this.#legLatency.keptBehind(keyOf(leg));
+      });
+    }
+    return chain.filter((leg) => figures.has(leg)).map((leg) => ({ target: leg.target, ...(figures.get(leg) === Infinity ? { held: true } : { p50Ms: figures.get(leg) }) }));
+  }
+
+  /** What a leg costs, as far as the config, the catalogue and the price table say: legs of two classes never trade places. */
+  #costClass({ adapter, model, target }) {
+    const raw = own(this.cfg?.adapters, adapter.id) ? this.cfg.adapters[adapter.id] : null;
+    if (this.catalogue?.info(adapter.id, model)?.tier === 'free') return 'free';
+    const facts = [adapter.id, raw?.profile].map((name) => own(SOURCE_FACTS, name) && SOURCE_FACTS[name]).find(Boolean);
+    const basis = adapter.costBasis || raw?.costBasis;
+    if (raw?.paid === true || adapter.reportsCost === true || raw?.reportsCost === true || facts?.paid || basis === 'paid') return 'paid';
+    if (basis === 'free' || basis === 'subscription') return basis;
+    if (adapter.freeOnly === true || checkLocalOnlyLeg(this.cfg, target, { adapters: this.adapters }).ok) return 'free';
+    const upstreamModel = typeof adapter.upstreamModel === 'function' ? adapter.upstreamModel(model) : null;
+    const rate = matchPrice(this.cfg?.pricing, adapter.id, model, { upstreamModel });
+    return hasNonZeroPriceRate(rate) ? 'paid' : rate ? 'free' : 'unpriced';
+  }
+
+  /**
    * A leg passed by without being asked: kept on the request (`run.skips`, once per leg and
    * reason) for its usage row's `skippedLegs`, and logged.
    */
@@ -2063,11 +2120,13 @@ export class Gateway {
   #startLegLatency({ adapter, model }, signal) {
     const started = this.now();
     let finished = false;
-    return (err) => {
+    // A request the upstream calls malformed says nothing about how the leg is doing: `ok` null.
+    return (err, ok = !err || (REQUEST_FAULTS.has(err.upstreamStatus ?? err.status) ? null : false)) => {
       if (finished) return;
       finished = true;
       if (!signal?.aborted && !err?.localFailure && !err?.clientError && !err?.scopeDenied) {
-        this.#legLatency.record(`${adapter.id}/${model}`, this.now() - started);
+        const at = this.now();
+        this.#legLatency.record(`${adapter.id}/${model}`, at - started, { ok, at });
       }
     };
   }
@@ -2076,7 +2135,7 @@ export class Gateway {
     const finishLatency = this.#startLegLatency(leg, signal);
     try {
       const relayed = await relay(leg);
-      if (relayed) finishLatency();
+      if (relayed) finishLatency(null, relayed !== 'broken');
       return relayed;
     } catch (err) {
       finishLatency(err);
@@ -2113,7 +2172,7 @@ export class Gateway {
     try {
       for await (const evt of events) {
         // Streaming faces can stop iterating at the terminal event without draining the generator.
-        if (evt.type === 'done' || evt.type === 'error') finishLatency();
+        if (evt.type === 'done' || evt.type === 'error') finishLatency(null, evt.type === 'done');
         if (evt.type === 'usage' && evt.usage) seenUsage = addUsage(seenUsage, evt.usage);
         if (evt.type === 'upstream' && evt.upstreamId) seenUpstreamId = evt.upstreamId;
         if (evt.type === 'effort') {
@@ -2190,7 +2249,7 @@ export class Gateway {
         if (evt.type === 'session') {
           if (!sessions) continue;
           if (evt.id) {
-            this._remember(run.sessionKey || run.publicId, { adapter: new WeakRef(adapter), upstreamSession: evt.id });
+            this._remember(run.sessionKey || run.publicId, { adapter: new WeakRef(adapter), upstreamSession: evt.id, target });
             if (!run.reportedSession) {
               run.reportedSession = true;
               yield { type: 'session', id: run.publicId, resumed: canResume };
@@ -2920,6 +2979,16 @@ export function keptOutOfAliases(id, adapter) {
     : `adapter "${id}" is explicit-only: it answers a request that names it, never an alias leg`;
 }
 
+/**
+ * Whether `routing.order: "latency"` leaves a leg where it was declared: a leg keysmith asks to cache
+ * the prompt, and, with tools, one that holds the loop's own state (an MCP bridge session, a
+ * provider's thought signatures), which the next turn has to find in the same place.
+ */
+function keepsPlace(adapter, hasTools) {
+  if (adapter.promptCache?.mode === 'on') return true;
+  return hasTools && (!!adapter.thoughtSignatures || (adapter.kind === 'cli' && (adapter.toolMode === 'mcp' || adapter.toolMode === 'auto')));
+}
+
 function hasNonZeroPriceRate(rate) {
   if (!rate || typeof rate !== 'object') return false;
   for (const field of ['input', 'output', 'cacheRead', 'cacheWrite', 'cacheWrite1h']) {
@@ -3054,6 +3123,7 @@ export function formatRouteExplain(explanation) {
     if (explanation.quotaSkipped?.length) {
       lines.push(`quotaSkipped:  ${explanation.quotaSkipped.map((q) => `${q.target} (${q.reason})`).join('; ')}`);
     }
+    if (explanation.order) lines.push(`order:         ${orderText(explanation.order)}`);
     if (explanation.error) {
       lines.push(`error:         ${explanation.error}`);
     }

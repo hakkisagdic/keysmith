@@ -2671,7 +2671,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
       ...marks({ retries }),
     };
     record(usage, { ...row, status: 'error', ...(answered ? { answered: true } : {}), error: redactSecrets(e.message || String(e)) });
-    return true;
+    return 'broken';
   }
   res.end();
   const u = extractRelayedUsage(rawText);
@@ -2692,7 +2692,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
   // A provider can answer 200 and then put its error inside the stream: the row says so.
   const relayedError = extractRelayedError(rawText);
   record(usage, relayedError ? { ...row, status: 'error', answered: true, error: relayedError } : { ...row, status: 'ok' });
-  return true;
+  return relayedError ? 'broken' : true;
 }
 
 /**
@@ -2762,14 +2762,14 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
     log(`passthrough via ${adapter.id} failed after it had started answering: ${e.message}`);
     endBrokenRelay(res, e, { sse, anthropic: true });
     row('error', { ...(answered ? { answered: true } : {}), error: redactSecrets(e.message || String(e)) });
-    return true;
+    return 'broken';
   }
   res.end();
   // A provider can answer 200 and then send an `error` event inside the stream: the row says so.
   const relayedError = extractRelayedError(rawText);
   if (relayedError) row('error', { answered: true, error: relayedError });
   else row('ok');
-  return true;
+  return relayedError ? 'broken' : true;
 }
 
 /**
