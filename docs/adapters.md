@@ -1085,7 +1085,7 @@ Every virtual model entry is validated at config load time:
    unasked), and it writes its own usage row once its reply ends (the label is used as soon as
    it arrives).
 3. **Tier & cross-tier fallthrough**: Candidates in the selected tier are tried in declared
-   order. On `429` / quota / spend cap / timeout / `5xx`, keysmith falls through to the next
+   order (or by speed, see [`routing.order`](#latency-order-routingorder-off-by-default)). On `429` / quota / spend cap / timeout / `5xx`, keysmith falls through to the next
    candidate in the tier and then escalates to the next tier up (`simple` → `medium` →
    `complex`) while nothing has been streamed to the client yet.
 4. **Scope enforcement on concrete targets**: A key whose scope allows `auto/*` (or
@@ -1117,8 +1117,41 @@ completed attempts per leg, including upstream failures. Skipped legs, cache hit
 classifier calls do not add samples. Legs with no samples have no figures.
 
 The gateway keeps the 256 most recently sampled legs in memory. A restart clears the window;
-the usage log does not refill it. These figures do not change which leg runs first.
+the usage log does not refill it. These figures change which leg runs first only with
+`routing.order: "latency"` (below).
 With authentication enabled, the live report requires an unscoped key.
+
+### Latency order: `routing.order` (off by default)
+
+```sh
+keysmith config set routing.order latency   # default: declared; needs a restart
+```
+
+An alias or a virtual model then asks its faster legs first, within what the declared order means:
+
+- Legs trade places only inside a run of consecutive legs of the same tier **and** the same cost
+  class: free, subscription, paid, or no known price. A class comes from the catalogue tier, `costBasis`,
+  `freeOnly`, the source's kind and the price table. So tiers keep their order and a paid leg never
+  passes a free one. Scope, data policy, local-only, disabled and explicit-only legs are filtered
+  first; the breaker, the credit guard and failover work on the reordered chain as before.
+- A leg is measured once it has 5 answers. Measured legs are sorted by the p50 of their last 100
+  answers among the places they hold; a leg with fewer keeps its declared place. Failed attempts are
+  not speed: after one the leg goes behind the other measured legs for a minute, after three in a
+  row it counts as unmeasured.
+- A leg kept behind its declared place for 100 requests is measured anew: it returns to that place
+  until it has 5 fresh answers.
+- A CLI conversation (`x-keysmith-session`) stays on the leg that holds it, ahead of the legs of its
+  run. A leg with `promptCache` mode `on` keeps its declared place, and so does, on a request
+  with tools, a CLI leg on the MCP bridge or a leg that stores thought signatures.
+
+`keysmith route explain` shows the order by the running gateway's figures. An unknown value is a
+`keysmith doctor` config error and leaves the declared order.
+
+Limits: a leg declared later is measured only when something asks it (failover, another route, a
+request that names it), so its speed is unknown until then. A leg written with an effort suffix
+(`codex/<model>-high`) is never measured under that name and keeps its place. A provider's own
+automatic prompt cache is not tracked: a long conversation can move between two legs of similar speed.
+The `x-keysmith-route` header of an alias lists its legs as declared.
 
 ## Prompt caching (`promptCache`)
 

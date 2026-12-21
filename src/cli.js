@@ -1060,6 +1060,7 @@ async function cmdServe(flags) {
     { resolveCacheConfig },
     { resolveBreakerConfig },
     { resolveStructuredConfig },
+    { resolveRoutingOrder },
   ] = await Promise.all([
     import('./keys.js'),
     import('./server.js'),
@@ -1068,6 +1069,7 @@ async function cmdServe(flags) {
     import('./response-cache.js'),
     import('./circuit-breaker.js'),
     import('./structured-output.js'),
+    import('./leg-latency.js'),
   ]);
   if (flags.port) cfg.port = Number(flags.port);
   if (flags.host) cfg.host = flags.host;
@@ -1107,6 +1109,8 @@ async function cmdServe(flags) {
   else if (cacheResolved.warning) warn(`! cache: ${cacheResolved.warning}`);
   const breakerResolved = resolveBreakerConfig(cfg?.circuitBreaker, cfg?.adapters);
   if (breakerResolved.error) warn(`! circuitBreaker: ${breakerResolved.error}`);
+  const orderResolved = resolveRoutingOrder(cfg);
+  if (orderResolved.error) warn(`! ${orderResolved.error}`);
   const structuredResolved = resolveStructuredConfig(cfg?.structuredOutput);
   if (structuredResolved.error) warn(`! structuredOutput: ${structuredResolved.error}`);
   if (!process.env.KEYSMITH_VERBOSE || !gateway._warnedExecMigration) {
@@ -1518,17 +1522,17 @@ async function liveBreakers(cfg, port) {
   }
 }
 
-async function legLatencyLines(cfg, rec) {
+/** The running gateway's leg latencies: undefined when none runs on this config, null when it cannot be asked. */
+async function liveLegLatency(cfg, rec) {
   if (!Number.isInteger(rec?.pid) || rec.pid <= 0 || !alive(rec.pid)
-    || typeof rec.config !== 'string' || path.resolve(rec.config) !== path.resolve(configPath())) return [];
-  const unavailable = ['latency : live report unavailable'];
-  if (!Number.isInteger(rec.port) || rec.port <= 0 || rec.port > 65535) return unavailable;
+    || typeof rec.config !== 'string' || path.resolve(rec.config) !== path.resolve(configPath())) return undefined;
+  if (!Number.isInteger(rec.port) || rec.port <= 0 || rec.port > 65535) return null;
   const { authEnabled, isKeyExpired, parseKeys } = await import('./keys.js');
   let key;
   if (authEnabled(cfg)) {
     const { entries } = parseKeys(Array.isArray(cfg.auth?.keys) ? cfg.auth.keys : []);
     key = entries.find((e) => e.key && !e.scope && !e.disabled && !isKeyExpired(e.expires))?.key;
-    if (!key) return unavailable;
+    if (!key) return null;
   }
   try {
     const r = await fetch(`http://127.0.0.1:${rec.port}/v1/keysmith/leg-latency`, {
@@ -1536,15 +1540,21 @@ async function legLatencyLines(cfg, rec) {
       redirect: 'error',
       signal: AbortSignal.timeout(3000),
     });
-    if (!r.ok) return unavailable;
+    if (!r.ok) return null;
     const { legs } = await r.json();
-    if (!Array.isArray(legs)) return unavailable;
-    if (!legs.length) return ['latency : no leg samples since startup'];
-    return legs.map(({ target, count, p50Ms, p95Ms }) =>
-      `latency : ${target} — p50 ${p50Ms} ms / p95 ${p95Ms} ms (${count} ${count === 1 ? 'sample' : 'samples'})`);
+    return Array.isArray(legs) ? legs : null;
   } catch {
-    return unavailable;
+    return null;
   }
+}
+
+async function legLatencyLines(cfg, rec) {
+  const legs = await liveLegLatency(cfg, rec);
+  if (legs === undefined) return [];
+  if (!legs) return ['latency : live report unavailable'];
+  if (!legs.length) return ['latency : no leg samples since startup'];
+  return legs.map(({ target, count, p50Ms, p95Ms }) =>
+    `latency : ${target} — p50 ${p50Ms} ms / p95 ${p95Ms} ms (${count} ${count === 1 ? 'sample' : 'samples'})`);
 }
 
 async function cmdUi(flags) {
@@ -1732,11 +1742,14 @@ async function cmdRoute(flags) {
   }
   const prompt = promptParts.join(' ');
   const cfg = await loadOrFail();
-  const [{ gateway }, { formatRouteExplain }] = await Promise.all([
+  const [{ gateway }, { formatRouteExplain }, { orderMsFrom, resolveRoutingOrder }] = await Promise.all([
     buildGateway(cfg, { deferAdapterChecks: true }),
     import('./gateway.js'),
+    import('./leg-latency.js'),
   ]);
-  const explanation = await gateway.explainRoute(targetName, prompt);
+  // The samples are the running gateway's; this process has none.
+  const legs = resolveRoutingOrder(cfg).order === 'latency' ? await liveLegLatency(cfg, readPid()) : null;
+  const explanation = await gateway.explainRoute(targetName, prompt, { orderMs: orderMsFrom(legs || []) });
   // The classifier call writes its usage row once its reply has ended.
   await gateway.settleClassifierCalls();
   if (flags.json || flags.format === 'json') {
@@ -1827,6 +1840,7 @@ async function cmdDoctor(flags) {
   const [
     { gateway, usage, log },
     { guardConfig },
+    { resolveRoutingOrder },
     { resolveBreakerConfig },
     { which },
     { DEFAULT_HEALTH_TIMEOUT_MS, probeHttpHealth },
@@ -1843,6 +1857,7 @@ async function cmdDoctor(flags) {
   ] = await Promise.all([
     buildGateway(cfg),
     import('./secret-guard.js'),
+    import('./leg-latency.js'),
     import('./circuit-breaker.js'),
     import('./cli-adapter.js'),
     import('./http-adapter.js'),
@@ -1860,6 +1875,8 @@ async function cmdDoctor(flags) {
   const rows = [];
   out(`keysmith ${PKG.version} — config ${rel(configPath())}\n`);
   for (const e of guardConfig(cfg).errors) rows.push(['config', 'config error', `guard.${e.key}: ${e.message}`]);
+  const orderCfg = resolveRoutingOrder(cfg);
+  if (orderCfg.error) rows.push(['config', 'config error', orderCfg.error]);
   const breakerCfg = resolveBreakerConfig(cfg?.circuitBreaker, cfg?.adapters);
   if (breakerCfg.error) rows.push(['config', 'config error', `circuitBreaker: ${breakerCfg.error}`]);
   else if (breakerCfg.enabled || Object.values(breakerCfg.adapters).some((a) => a.enabled)) rows.push(['config', 'circuit breaker', `on: ${breakerCfg.failureThreshold} failures open an adapter for ${Math.round(breakerCfg.cooldownMs / 1000)} s (keysmith status shows the open ones)`]);

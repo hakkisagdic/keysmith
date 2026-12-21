@@ -42,6 +42,7 @@ export const SCHEMA = {
   'batch.enabled': T.bool,
   'structuredOutput.mode': T.oneOf(['off', 'heal']),
   'routing.respectQuota': T.bool,
+  'routing.order': T.oneOf(['declared', 'latency']),
   'keyflip.url': T.loopbackHttp,
 };
 const DISCOVERY_LEAF = /^discovery\.([A-Za-z0-9_-]+)\.(inputPricePath|outputPricePath|pricingUrl)$/;
