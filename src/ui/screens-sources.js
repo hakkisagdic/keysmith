@@ -67,13 +67,14 @@ export function sourceSettings(ctx) {
   }
 }
 
-function audit(file, now, kind, adapter) {
+/** Append one line to the panel's audit file; `fields` name what changed. */
+export function audit(file, now, kind, fields) {
   try {
     const flags = fs.constants;
     const fd = fs.openSync(path.join(path.dirname(file), 'ui-audit.jsonl'), flags.O_WRONLY | flags.O_APPEND | flags.O_CREAT | flags.O_NOFOLLOW, 0o600);
     try {
       fs.fchmodSync(fd, 0o600);
-      fs.writeFileSync(fd, `${JSON.stringify({ schema: 'arsenal-kayit/1', ts: new Date(now).toISOString(), kind, adapter })}\n`);
+      fs.writeFileSync(fd, `${JSON.stringify({ schema: 'arsenal-kayit/1', ts: new Date(now).toISOString(), kind, ...fields })}\n`);
     } finally {
       fs.closeSync(fd);
     }
@@ -126,7 +127,7 @@ export function createSourceWriter(ctx) {
       if (result.isError) return sourceWriteFailure(result.structuredContent.code);
       const { changed } = result;
       const kind = route === MODELS ? 'source.models' : enabled ? 'source.enable' : 'source.disable';
-      const audited = !changed || audit(configFile, ctx.now(), kind, source);
+      const audited = !changed || audit(configFile, ctx.now(), kind, { adapter: source });
       return { status: 200, payload: { ok: true, changed, audited, reloadRequired: changed } };
     },
   };
