@@ -194,7 +194,7 @@ test('checks 1, 2 & 9: perMinute admits N requests in 60 s, refuses N+1 with 429
 
   // Refused requests did not count toward perDay either: 4 admitted total out of perDay: 10.
   const u = (await gw.call(FREE, '/v1/keysmith/usage')).json();
-  assert.equal(u.daily.find((d) => d.fp === fingerprint(LIMITED)).requests, 4);
+  assert.equal(u.daily.find((d) => d.label === 'runner').requests, 4);
 
   for (const k of [LIMITED, FREE]) {
     assertNoKey(fs.readFileSync(gw.usageFile, 'utf8') + gw.log.join('\n') + sb.outputs.join('\n'), k, 'logs and CLI');
@@ -275,7 +275,7 @@ test('check 4: disabled: true refuses with 403 permission_error; keysmith key sc
   assert.equal(rOk.status, 200, rOk.text);
   // Disabled refusals before restart did not consume perDay: only 1 of 5 used.
   const usageResp = (await second.call(KEY, '/v1/keysmith/usage')).json();
-  assert.equal(usageResp.daily.find((d) => d.fp === fp).requests, 2, '1 chat + 1 /v1/keysmith/usage, disabled refusals excluded');
+  assert.equal(usageResp.daily.find((d) => d.label === 'agent1').requests, 2, '1 chat + 1 /v1/keysmith/usage, disabled refusals excluded');
   await second.close();
 
   assertNoKey(sb.outputs.join('\n'), KEY, 'CLI --enable');
@@ -437,9 +437,9 @@ test('check 8: /status (unscoped) and keysmith usage show expired/disabled next 
   // `keysmith usage` lists keys that have only expires, disabled or perMinute (without perDay).
   const usageOut = sb.run('usage');
   assert.equal(usageOut.status, 0, usageOut.stderr);
-  assert.match(usageOut.stdout, new RegExp(`fp:${fingerprint(EXPIRED)}.*expired`));
-  assert.match(usageOut.stdout, new RegExp(`fp:${fingerprint(DISABLED)}.*disabled`));
-  assert.match(usageOut.stdout, new RegExp(`fp:${fingerprint(RPM_ONLY)}.*12/min`));
+  assert.match(usageOut.stdout, /old-ci.*expired/);
+  assert.match(usageOut.stdout, /paused.*disabled/);
+  assert.match(usageOut.stdout, /burst.*12\/min/);
 
   for (const k of [OWNER, EXPIRED, DISABLED, RPM_ONLY]) {
     assertNoKey(page.text + usageOut.stdout, k, 'status page and keysmith usage');
@@ -513,4 +513,50 @@ test('order of refusals (disabled -> expired -> perMinute -> perDay), MinuteLimi
     const scrubbed = JSON.stringify(redactMcpValue(obj));
     assertNoKey(scrubbed, k, 'redactMcpValue');
   }
+});
+
+/* ----------------------------------------------------- FAB-4812: daily report names keys by label */
+
+test('FAB-4812: GET /v1/keysmith/usage and keysmith usage name a daily key by label, never by fingerprint', async (t) => {
+  const upRoot = await upstreamServer(t);
+  const A = `ks_FAKE-${crypto.randomUUID()}`;
+  const B = `ks_FAKE-${crypto.randomUUID()}`;
+  const fpA = fingerprint(A);
+  const fpB = fingerprint(B);
+  const keys = [{ key: A, label: 'ada', perDay: 5 }, { key: B, perDay: 5 }];
+  const sb = sandbox(keys);
+  t.after(sb.cleanup);
+  const clock = { t: at(2026, 10, 20, 12, 0, 0) };
+  const gw = await gateway(t, { keys, dir: sb.data, clock, upRoot });
+
+  const chat = await gw.call(A, '/v1/chat/completions', say('hi'));
+  assert.equal(chat.status, 200, chat.text);
+
+  const usage = await gw.call(B, '/v1/keysmith/usage');
+  assert.equal(usage.status, 200, usage.text);
+  const body = usage.json();
+  assert.equal(body.daily.length, 2);
+  assert.equal(JSON.stringify(body.daily).includes('fp:'), false, 'no fp: key in the daily block');
+  assert.equal(JSON.stringify(body.daily).includes(fpA), false, 'no ada fingerprint in the daily block');
+  assert.equal(JSON.stringify(body.daily).includes(fpB), false, 'no unlabelled fingerprint in the daily block');
+  assert.equal(body.daily[0].label, 'ada');
+  assert.equal(body.daily[1].label, undefined);
+  assert.equal(body.daily[0].requests, 1);
+
+  const table = sb.run('usage');
+  assert.equal(table.status, 0, table.stderr);
+  assert.match(table.stdout, /ada\s+\d+ \/ 5 requests/);
+  assert.match(table.stdout, /\(unlabelled #2\)/);
+  assert.doesNotMatch(table.stdout, /fp:/);
+  assert.equal(table.stdout.includes(fpA), false, 'table never carries ada fingerprint');
+  assert.equal(table.stdout.includes(fpB), false, 'table never carries the unlabelled fingerprint');
+
+  const json = sb.run('usage', '--format', 'json');
+  assert.equal(json.status, 0, json.stderr);
+  const daily = JSON.parse(json.stdout).daily;
+  for (const row of daily) {
+    assert.equal('fp' in row, false, 'usage --format json daily row carries no fp');
+    assert.equal('key' in row, false, 'usage --format json daily row carries no key');
+  }
+  assert.equal(table.stdout.includes('spend caps'), false, 'no usdPerMonth, so no spend caps section');
 });

@@ -1,8 +1,7 @@
 /**
  * FAB-4781: the `daily` block this item added to the keysmith_usage and keysmith_quota MCP reports names each key by
- * its label only. The shared UsageLog.dailySummary still carries `fp` and `key: "fp:…"` for the
- * CLI and the status page, so the MCP tool maps them out; a key with no label shows
- * `(unlabelled key)`. Nothing here talks to a real gateway or a real config: HOME is a temp folder.
+ * its label only. The shared UsageLog.dailySummary now carries neither `fp` nor `key: "fp:…"`, so the MCP tool only
+ * names an unlabelled key `(unlabelled key)`. Nothing here talks to a real gateway or a real config: HOME is a temp folder.
  */
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';

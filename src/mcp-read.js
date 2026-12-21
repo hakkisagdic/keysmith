@@ -941,12 +941,12 @@ async function handleApproved(args, ctx) {
 /**
  * Per-key daily caps from the config and the gateway's daily sidecar, when it has run today:
  * `requests`, `cap`, the tokens and a `state` of `ok`, `near` (80 %) or `out` (at the cap),
- * for keysmith_usage and keysmith_quota alike. A key is named by its label only: the fingerprint
- * (`fp`/`key: fp:…`) the sidecar carries stays out of a report a client reads. The UsageLog holds
- * the injected clock, so `dailySummary` uses it.
+ * for keysmith_usage and keysmith_quota alike. A key is named by its label only, and one without a
+ * label is `(unlabelled key)`: its `position` in the key list is for the CLI's table. The UsageLog
+ * holds the injected clock, so `dailySummary` uses it.
  */
 function dailyByLabel(usage, cfg) {
-  return usage.dailySummary(parseKeys(cfg?.auth?.keys).entries).map(({ fp, key, label, ...rest }) => ({
+  return usage.dailySummary(parseKeys(cfg?.auth?.keys).entries).map(({ label, position, ...rest }) => ({
     ...rest,
     label: typeof label === 'string' && label ? label : '(unlabelled key)',
   }));
