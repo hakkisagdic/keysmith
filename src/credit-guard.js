@@ -30,10 +30,19 @@ import { LlmError, truncate } from './util.js';
  * after it fail (a timeout, a login prompt, another version's wording) — stale, and said so by
  * doctor and status — until the plan resets. A failure with no reading of this period never
  * blocks: the adapter stays available, and the failure is logged.
+ *
+ * A reading that hangs until it is stopped is what a sign-in that waits for its owner looks like, and
+ * every one starts a kiro-cli that hangs again. After STALLS_BEFORE_WIDER in a row the next readings of
+ * that login are an hour, then six hours apart, until one comes back (with or without an answer) or the
+ * adapter is paused (`pauseFile`). `keysmith doctor` reads at the ten-minute rate all along.
  */
 
 export const CREDIT_GUARD_TTL_MS = 10 * 60_000;
 export const DEFAULT_CREDIT_THRESHOLD = 0.9;
+/** Fewer hung readings in a row than this are a loaded machine, not a sign-in: the interval stays the TTL. */
+export const STALLS_BEFORE_WIDER = 3;
+// The interval after that many hung readings, then after one more and every later one, in TTLs: 1 h, 6 h.
+const WIDER_TTLS = [6, 36];
 /**
  * There is no highest threshold. Past 1 the adapter runs into Kiro's overage (credits billed beyond
  * the plan, `Credits (11200 of 10000 covered in plan)`), which the account's overage setting pays
@@ -207,6 +216,11 @@ function formatWait(ms) {
   return ms >= 1000 && ms % 1000 === 0 ? `${ms / 1000} s` : `${ms} ms`;
 }
 
+/** An error of a reading that had to be stopped: it hung, where a failure that came back by itself did not. */
+function hungError(message) {
+  return Object.assign(new Error(message), { hung: true });
+}
+
 export function runKiroUsage(
   adapter,
   { timeoutMs = RUN_TIMEOUT_MS, stallMs = STALL_TIMEOUT_MS, killAfterMs = KILL_AFTER_MS, settleAfterMs = 2_000, spawnImpl = spawn, onSpawn = null } = {},
@@ -274,7 +288,7 @@ export function runKiroUsage(
           const diag = firstDiagnosticLine(stderr, stdout, adapter, lookedAt);
           stallMsg = `Kiro /usage stall timeout after ${formatWait(stallMs)} (${stdout ? 'no new stdout' : 'no first stdout'}; ${loadHint})${diag ? `: ${diag}` : ''}`;
           stopGroup(child, { killGraceMs: killAfterMs });
-          addTimer(setTimeout(() => settle(reject, new Error(stallMsg)), killAfterMs + settleAfterMs));
+          addTimer(setTimeout(() => settle(reject, hungError(stallMsg)), killAfterMs + settleAfterMs));
         }, stallMs),
       );
     };
@@ -294,11 +308,11 @@ export function runKiroUsage(
       }, timeoutMs),
     );
     // A child that outlives SIGKILL (or a grandchild holding its pipes) never pins a reading.
-    addTimer(setTimeout(() => settle(reject, new Error(stallMsg || `${runTimeoutMsg}, and kiro-cli did not exit when stopped`)), timeoutMs + killAfterMs + settleAfterMs));
+    addTimer(setTimeout(() => settle(reject, hungError(stallMsg || `${runTimeoutMsg}, and kiro-cli did not exit when stopped`)), timeoutMs + killAfterMs + settleAfterMs));
     child.on('error', (e) => settle(reject, e?.code === 'ENOENT' ? notFoundErr() : new Error(scrubGuardText(e?.message || String(e), adapter, lookedAt))));
     child.on('close', (code, signal) => {
-      if (stallMsg) return settle(reject, new Error(stallMsg));
-      if (timedOut) return settle(reject, new Error(`${runTimeoutMsg}${why()}`));
+      if (stallMsg) return settle(reject, hungError(stallMsg));
+      if (timedOut) return settle(reject, hungError(`${runTimeoutMsg}${why()}`));
       if (code !== 0) return settle(reject, new Error(`exited ${code ?? signal}${why()}`));
       settle(resolve, stdout);
     });
@@ -344,7 +358,7 @@ export class CreditGuard {
     this.runDeadlineMs = runDeadlineMs;
     this.statePath = statePath;
     this.log = log;
-    this.entries = new Map(); // login key -> { bin, adapters, reading, at, error, lastAttemptAt, inflight, said }
+    this.entries = new Map(); // login key -> { bin, adapters, reading, at, error, lastAttemptAt, stalls, stallsAt, inflight, said, paused }
     this._fileStamp = null; // the state file as last read or written: inode, mtime and size
     this._sync({ force: true });
   }
@@ -364,33 +378,57 @@ export class CreditGuard {
     const key = this.keyOf(adapter);
     let e = this.entries.get(key);
     if (!e) {
-      e = { bin, adapters: [], reading: null, at: 0, error: null, lastAttemptAt: 0, inflight: null, said: {} };
+      e = { bin, adapters: [], reading: null, at: 0, error: null, lastAttemptAt: 0, stalls: 0, stallsAt: 0, inflight: null, said: {}, paused: new Set() };
       this.entries.set(key, e);
     }
     if (adapter.id && !e.adapters.includes(adapter.id)) e.adapters.push(adapter.id);
     return e;
   }
 
+  /** How long after an attempt the next one of login `e` is due: the TTL, wider once its readings keep hanging. */
+  _interval(e) {
+    const wider = e.stalls - STALLS_BEFORE_WIDER;
+    return wider < 0 ? this.ttlMs : this.ttlMs * WIDER_TTLS[Math.min(wider, WIDER_TTLS.length - 1)];
+  }
+
+  /** The hung readings in a row of login `e`, and when that was last known (another process keeps the newer). */
+  _setStalls(e, stalls) {
+    e.stalls = stalls;
+    e.stallsAt = this.now();
+  }
+
   /**
    * A reading of `adapter`'s plan when the cached one is older than the TTL and no attempt — this
-   * process's or another's, by the state file — started inside it: the promise, or null.
+   * process's or another's, by the state file — started inside its interval: the promise, or null.
+   * `asked`: someone asked for it now (doctor), so hung readings before it do not put it off past the TTL.
    */
-  refresh(adapter) {
+  refresh(adapter, { asked = false } = {}) {
     // A paused source has no sign-in to read: no attempt, no state write, and (every keepFresh
     // tick) no log line. The gateway still holds its requests back through _heldBack.
-    if (adapterPaused(adapter)) return null;
+    // A pause that starts is its owner's answer to a hung sign-in: after it the readings are a TTL apart again.
     const e = this._entry(adapter);
+    if (adapterPaused(adapter)) {
+      if (!e.paused.has(adapter.id)) {
+        e.paused.add(adapter.id);
+        if (e.stalls) {
+          this._setStalls(e, 0);
+          this._save();
+        }
+      }
+      return null;
+    }
+    e.paused.delete(adapter.id);
     if (e.inflight) return e.inflight;
     this._sync();
     const now = this.now();
     if (e.reading && now - e.at < this.ttlMs) return null;
-    if (e.lastAttemptAt && now - e.lastAttemptAt < this.ttlMs) return null;
+    if (e.lastAttemptAt && now - e.lastAttemptAt < (asked ? this.ttlMs : this._interval(e))) return null;
     e.lastAttemptAt = now;
     // Said before it runs: another process that looks now leaves this attempt to this one.
     this._save();
     let deadline;
     const late = new Promise((_, reject) => {
-      deadline = setTimeout(() => reject(new Error(`no answer after ${Math.round(this.runDeadlineMs / 1000)} s`)), this.runDeadlineMs);
+      deadline = setTimeout(() => reject(hungError(`no answer after ${Math.round(this.runDeadlineMs / 1000)} s`)), this.runDeadlineMs);
       // A real reading's child keeps the process alive while it runs; this timer never does.
       deadline.unref?.();
     });
@@ -402,11 +440,13 @@ export class CreditGuard {
         e.reading = reading;
         e.at = this.now();
         e.error = null;
+        this._setStalls(e, 0);
       } catch (err) {
+        this._setStalls(e, err?.hung ? e.stalls + 1 : 0);
         e.error = truncate(err?.message || String(err), 200);
         const g = guardState(e, adapter.creditGuard?.off ? null : adapter.creditGuard?.threshold ?? DEFAULT_CREDIT_THRESHOLD, this.now());
         const kept = g.state === 'unknown' ? 'not held back' : `going by the reading of ${minutes(this.now() - e.at)} ago (${describeReading(e.reading)}${g.state === 'held back' ? ', held back' : ''}) until one succeeds`;
-        this.log(`kiro credit guard: reading the plan of ${e.adapters.join(', ') || adapter.id} (kiro-cli ${kiroUsageArgs(adapter).join(' ')}) failed: ${e.error} — ${kept}; the next reading is in ${Math.round(this.ttlMs / 60_000)} min`);
+        this.log(`kiro credit guard: reading the plan of ${e.adapters.join(', ') || adapter.id} (kiro-cli ${kiroUsageArgs(adapter).join(' ')}) failed: ${e.error} — ${kept}; the next reading is in ${Math.round(this._interval(e) / 60_000)} min${e.stalls >= STALLS_BEFORE_WIDER ? `: ${e.stalls} in a row hung, so its sign-in may be waiting for you (keysmith doctor reads it sooner)` : ''}`);
       } finally {
         clearTimeout(deadline);
         e.inflight = null;
@@ -498,7 +538,9 @@ export class CreditGuard {
       stale: !!(e.error && e.lastAttemptAt > e.at),
       inflight: !!e.inflight,
       lastAttemptAt: e.lastAttemptAt ? new Date(e.lastAttemptAt).toISOString() : null,
-      nextReadingAt: e.lastAttemptAt ? new Date(Math.max(e.lastAttemptAt, e.at) + this.ttlMs).toISOString() : null,
+      nextReadingAt: e.lastAttemptAt ? new Date(Math.max(e.lastAttemptAt, e.at) + this._interval(e)).toISOString() : null,
+      // Readings in a row that hung, once they have widened the interval.
+      ...(e.stalls >= STALLS_BEFORE_WIDER ? { stalls: e.stalls } : {}),
     }));
   }
 
@@ -550,10 +592,12 @@ export class CreditGuard {
       const at = Number(s.at) || 0;
       const lastAttemptAt = Number(s.lastAttemptAt) || 0;
       const error = typeof s.error === 'string' ? s.error : null;
+      const stalls = Number.isSafeInteger(s.stalls) && s.stalls > 0 ? s.stalls : 0;
+      const stallsAt = Number(s.stallsAt) || 0;
       const adapters = Array.isArray(s.adapters) ? s.adapters.filter((a) => typeof a === 'string') : [];
       let e = this.entries.get(key);
       if (!e) {
-        this.entries.set(key, { bin: String(s.bin || ''), adapters, reading, at, error, lastAttemptAt, inflight: null, said: {} });
+        this.entries.set(key, { bin: String(s.bin || ''), adapters, reading, at, error, lastAttemptAt, stalls, stallsAt, inflight: null, said: {}, paused: new Set() });
         continue;
       }
       for (const a of adapters) if (!e.adapters.includes(a)) e.adapters.push(a);
@@ -565,6 +609,10 @@ export class CreditGuard {
         e.lastAttemptAt = lastAttemptAt;
         e.error = error;
       }
+      if (stallsAt > e.stallsAt) {
+        e.stalls = stalls;
+        e.stallsAt = stallsAt;
+      }
     }
   }
 
@@ -573,7 +621,7 @@ export class CreditGuard {
     // Another process's newer reading or attempt is merged in first, never written over.
     this._sync({ force: true });
     const logins = {};
-    for (const [key, e] of this.entries) logins[key] = { bin: e.bin, adapters: e.adapters, reading: e.reading, at: e.at, error: e.error, lastAttemptAt: e.lastAttemptAt };
+    for (const [key, e] of this.entries) logins[key] = { bin: e.bin, adapters: e.adapters, reading: e.reading, at: e.at, error: e.error, lastAttemptAt: e.lastAttemptAt, ...(e.stallsAt ? { stalls: e.stalls, stallsAt: e.stallsAt } : {}) };
     try {
       fs.mkdirSync(path.dirname(this.statePath), { recursive: true, mode: 0o700 });
       const tmp = `${this.statePath}.${process.pid}.tmp`;
