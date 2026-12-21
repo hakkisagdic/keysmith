@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { httpsServer, selfSigned } from './tls-helper.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
-const SECRET = 'sk-discover-secret-0123456789abcdef';
+const SECRET = 'sk-discover-FAKE-secret-0123456789abcdef';
 
 async function setup(t, { enabled, status = 200, body }) {
   const hits = [];

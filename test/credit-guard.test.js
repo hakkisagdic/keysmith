@@ -770,7 +770,7 @@ test('runKiroUsage and CreditGuard expand ~ in bin, run stub in temp HOME, and p
 test('CreditGuard fails fast on missing expanded binary without leaking env values and records error in state file', async () => {
   const prevHome = process.env.HOME;
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-cg-missing-'));
-  const secretVal = 'sec_' + 'env_val_987654';
+  const secretVal = 'sec_FAKE_env_val_987654';
   try {
     process.env.HOME = tmpHome;
     const missingExpanded = path.join(tmpHome, 'missing-dir', 'kiro-cli');
@@ -834,7 +834,7 @@ for (const [name, firstOutput, expected] of [
 test('runKiroUsage fails at ~stallMs with scrubbed first stderr line on login prompt hang and on silent hang', async () => {
   assert.equal(STALL_TIMEOUT_MS, 30_000);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-cg-stall-'));
-  const bearerSecret = 'tok_' + 'prompt_12345';
+  const bearerSecret = 'tok_FAKE_prompt_12345';
   const pids = [];
   const closes = [];
   const pidGone = (pid) => {
