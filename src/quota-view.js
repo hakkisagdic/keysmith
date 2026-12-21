@@ -22,6 +22,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { redactSecrets } from './redact.js';
 import { findSecrets } from './secret-guard.js';
+import { legFields } from './usage.js';
 
 export const DEFAULT_KEYFLIP_URL = 'http://127.0.0.1:47821';
 export const KEYFLIP_TIMEOUT_MS = 1500;
@@ -303,8 +304,9 @@ export function ownNumbers({ cfg = null, stats = null, rateLimits = {}, credits 
       requests: g ? g.requests : 0,
       failures: g ? g.failures : 0,
       refused: g ? g.refused || 0 : 0,
-      tokens: g ? (g.tokens ? { input: g.input, output: g.output, total: (g.input || 0) + (g.output || 0) } : null) : { input: 0, output: 0, total: 0 },
+      tokens: g ? (g.tokens ? { input: g.input, output: g.output, total: (g.input || 0) + (g.output || 0) + (g.unsplit || 0) } : null) : { input: 0, output: 0, total: 0 },
       unknownUsage: g ? g.unknownUsage || 0 : 0,
+      ...legFields(g),
       rateLimit: rl
         ? {
             capturedAt: pick(rl.captured_at),

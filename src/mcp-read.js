@@ -29,7 +29,7 @@ import { redactSecrets, registerSecrets } from './redact.js';
 import { isLoaded, labels, launchdPid } from './service.js';
 import { sourceNames } from './source.js';
 import { isPlainObject } from './tools/model.js';
-import { UsageLog, credentialAccount } from './usage.js';
+import { UsageLog, credentialAccount, legFields } from './usage.js';
 import { readRateLimits } from './ratelimits.js';
 import { readCreditState } from './credit-guard.js';
 import { quotaReport, readKeyflip } from './quota-view.js';
@@ -838,7 +838,7 @@ async function handleUsage(args, ctx) {
               output: bucket.output,
               cacheRead: bucket.cacheRead,
               cacheWrite: bucket.cacheWrite,
-              total: (bucket.input || 0) + (bucket.output || 0),
+              total: (bucket.input || 0) + (bucket.output || 0) + (bucket.unsplit || 0),
             }
           : null
         : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
@@ -848,6 +848,7 @@ async function handleUsage(args, ctx) {
         requests: bucket ? bucket.requests : 0,
         failures: bucket ? bucket.failures : 0,
         refused: bucket ? bucket.refused : 0,
+        ...legFields(bucket),
         tokens,
         spendUsd: bucket ? bucket.meteredUsd : 0,
         listUsd: bucket ? bucket.listUsd : 0,
@@ -863,7 +864,7 @@ async function handleUsage(args, ctx) {
           output: stats.output,
           cacheRead: stats.cacheRead,
           cacheWrite: stats.cacheWrite,
-          total: (stats.input || 0) + (stats.output || 0),
+          total: (stats.input || 0) + (stats.output || 0) + (stats.unsplit || 0),
         }
       : null;
 
@@ -877,6 +878,7 @@ async function handleUsage(args, ctx) {
         requests: stats.requests,
         failures: stats.failures,
         refused: stats.refused,
+        ...legFields(stats),
         tokens: totalTokens,
         spendUsd: stats.meteredUsd,
         listUsd: stats.listUsd,
