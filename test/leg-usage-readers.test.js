@@ -380,12 +380,24 @@ test('a cost that is only a lower bound counts in the cap and the report, and re
   assert.match(table, / >=\$0\.027\* /);
 });
 
+test('repricing incomplete token counts adds a lower bound, not an unpriced request', () => {
+  for (const fields of [mark, { usage: c(8, 0, { unsplit: 40 }) }]) {
+    const log = reopened([{ ...END, usage: c(8, 0), cost: unpriced(WHY), ...fields }]);
+    for (const fromDays of [false, true]) {
+      const { meteredUsd, lowerBoundCosts, unpricedRequests } = log.query({ fromDays }).totals;
+      assert.deepEqual({ meteredUsd, lowerBoundCosts, unpricedRequests }, {
+        meteredUsd: 0.008, lowerBoundCosts: 1, unpricedRequests: 0,
+      });
+    }
+  }
+});
+
 test('on purpose: a negative count of an old row reads as 0 and one null leaves the other count, both marked', () => {
   const old = (usage, cost) => ({ ...END, model: 'b/m', usage, cost });
   const part = (more) => ({ b: { requests: 1, unknownUsage: 1, ...more, msTotal: 9 } });
   const ROWS = [
     [old(c(8, -1), metered(0.008)), part({ input: 8, meteredUsd: 0.008 }), [8, null, '8 / ?', '$0.008', '—']],
-    [old({ input: 3, output: null }, { usd: null, basis: 'unpriced' }), part({ input: 3, meteredUsd: 0.003 }), [3, null, '3 / ?', 'fiyatsız', '—']],
+    [old({ input: 3, output: null }, { usd: null, basis: 'unpriced' }), part({ input: 3, meteredUsd: 0.003, lowerBoundCosts: 1 }), [3, null, '3 / ?', 'fiyatsız', '—']],
   ];
   for (const [r, groups, shown] of ROWS) {
     const log = reopened([r]);

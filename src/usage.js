@@ -3375,24 +3375,23 @@ export class UsageLog {
    */
   _rowCost(row) {
     const c = row?.cost;
-    const { input, output, unsplit } = rowCounts(row);
+    const { input, output, unsplit, partial } = rowCounts(row);
     if (!c || !row.usage || (unsplit > 0 && input + output === 0)) return c; // no rate prices a bare total
     if (c.basis !== 'unpriced' && !(c.basis === 'subscription' && typeof c.listUsd !== 'number')) return c;
     const rates = matchPrice(this.pricing, row.adapter, row.model, { upstreamModel: row.upstreamModel || null, anyAdapter: c.basis === 'subscription' });
     if (!rates || row.face === 'external' || row.kind !== 'http') return c;
     if (c.basis === 'subscription') return { ...c, listUsd: tokensToUsd(row.usage, rates) };
-    return { usd: tokensToUsd(row.usage, rates), basis: 'metered' };
+    return { usd: tokensToUsd(row.usage, rates), basis: 'metered', ...(partial || unsplit > 0 || c.partial ? { partial: true } : {}) };
   }
 
   /**
    * 1 when a row with known tokens has no price: its cost is "unpriced" (not zero dollars). Either the
    * row was written as `unpriced`, or it used the cache and the price table has no entry, so no saving can be told.
    */
-  _rowUnpriced(row) {
+  _rowUnpriced(row, cost) {
     const { input, output, cacheRead, cacheWrite, unsplit } = rowCounts(row);
     if (!(input > 0 || output > 0 || cacheRead > 0 || unsplit > 0)) return 0;
     if (row.face === 'external') return 0;
-    const cost = this._rowCost(row);
     if (cost?.basis === 'unpriced') return 1;
     if (cost?.basis === 'subscription' && typeof cost.listUsd !== 'number') return 1;
     if (cacheRead || cacheWrite) {
@@ -3433,8 +3432,9 @@ export class UsageLog {
       if (cost?.basis === 'metered' && typeof cost.usd === 'number') b.meteredUsd = roundUsd(b.meteredUsd + cost.usd * n);
       if (typeof cost?.listUsd === 'number') b.listUsd = roundUsd(b.listUsd + cost.listUsd * n);
     };
-    b[e.failedLeg ? 'unpricedLegs' : 'unpricedRequests'] += this._rowUnpriced(e) * n;
-    if (e.cost?.partial) b.lowerBoundCosts += n; // its dollars are in the sum, so the sum is a lower bound too
+    const cost = this._rowCost(e);
+    b[e.failedLeg ? 'unpricedLegs' : 'unpricedRequests'] += this._rowUnpriced(e, cost) * n;
+    if (cost?.partial) b.lowerBoundCosts += n; // its dollars are in the sum, so the sum is a lower bound too
     if (known || partial) {
       b.knownUsage += n;
       b.input += input * n;
@@ -3443,7 +3443,7 @@ export class UsageLog {
       b.cacheWrite += cacheWrite * n;
       b.unsplit += unsplit * n;
       b.savingsUsd = roundUsd(b.savingsUsd + this._rowSavings(e) * n);
-      addCost(this._rowCost(e));
+      addCost(cost);
     } else {
       if (e.cost?.reported || e.cost?.partial) {
         b.reportedCosts += n;
