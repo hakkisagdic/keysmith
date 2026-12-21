@@ -258,7 +258,7 @@ export class Gateway {
       catalogue: loadCatalogue(path, { log: this.log }),
       now: this.now,
       seedMonthTokens: (id) => this.usage?.monthTokensByAdapter?.()?.[id] ?? 0,
-      seedDayTokens: (id) => this.usage?.dayTokensByAdapter?.()?.[id] ?? 0,
+      seedDayTokens: (id, boundary) => this.usage?.dayTokensByAdapter?.(boundary)?.[id] ?? 0,
       log: this.log,
     }) : null;
   }

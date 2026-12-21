@@ -1839,6 +1839,7 @@ async function cmdDoctor(flags) {
     { resolveStructuredConfig },
     { dataPolicyError },
     { matchesClientRetryText },
+    { catalogueLimitLines, catalogueSettings, loadCatalogue },
   ] = await Promise.all([
     buildGateway(cfg),
     import('./secret-guard.js'),
@@ -1854,6 +1855,7 @@ async function cmdDoctor(flags) {
     import('./structured-output.js'),
     import('./config.js'),
     import('./retry-text.js'),
+    import('./catalogue.js'),
   ]);
   const rows = [];
   out(`keysmith ${PKG.version} — config ${rel(configPath())}\n`);
@@ -2002,6 +2004,15 @@ async function cmdDoctor(flags) {
   for (const issue of keyIssues) out(`             ✗ ${issue}`);
   for (const w of scopeWarnings(cfg, keyEntries)) out(`             ! ${w.message}`);
   if (Number(cfg?.limits?.maxConcurrent) === 4) out(`  limits     ! ${LEGACY_MAX_CONCURRENT_WARNING}`);
+  const cataloguePath = catalogueSettings(cfg).path;
+  if (cataloguePath) {
+    const problems = [];
+    const lines = catalogueLimitLines(loadCatalogue(cataloguePath, { log: (m) => problems.push(m) }).get());
+    out('  catalogue  local limits per source, and where each comes from:');
+    for (const m of problems) out(`             ✗ ${m}`);
+    for (const l of lines) out(`             ${l.mark} ${l.text}`);
+    if (!problems.length && !lines.length) out('             · no source has a limit');
+  }
   const cacheResolved = resolveCacheConfig(cfg?.cache);
   if (cacheResolved.error) out(`  cache      ✗ cache: ${cacheResolved.error}`);
   else if (cacheResolved.warning) out(`  cache      ! cache: ${cacheResolved.warning}`);

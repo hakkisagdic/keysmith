@@ -6,7 +6,7 @@ import { dataDir } from './config.js';
 import { CLAUDE_PRICING, PRICE_SOURCE } from './prices.js';
 import { FILE_MODE, ensurePrivateDir, openPrivateLog } from './logfiles.js';
 import { fingerprint, redactSecrets } from './redact.js';
-import { capState, dayOf, nextMidnight, rowTokens, sourceTokens, startOfDay } from './quota.js';
+import { capState, dayKey, dayOf, nextMidnight, rowTokens, sourceTokens, startOfDay } from './quota.js';
 import { formatRateLimitLines } from './ratelimits.js';
 import { costOf, mergeReports, roundUsd, rowCounts, rowParts, savingsOf, settleRow, tokensOf, tokensToUsd, unknownUsage, usageOf, zeroUsage } from './leg-usage.js';
 
@@ -1820,11 +1820,14 @@ export class UsageLog {
     return path.join(path.dirname(this.file), `.${path.basename(this.file)}.source-quota`);
   }
 
-  sourceQuotaSnapshot(day) {
+  /** Every stored source row, each with the day it counts (`dayKey`); the caller drops past ones. */
+  sourceQuotaSnapshot() {
     try {
       const snapshot = JSON.parse(fs.readFileSync(this._sourceQuotaSidecarFile(), 'utf8'));
-      if (snapshot.day === day && Array.isArray(snapshot.sources)) {
-        return new Map(snapshot.sources.filter((row) => Array.isArray(row) && typeof row[0] === 'string' && row[1] && typeof row[1] === 'object'));
+      if (Array.isArray(snapshot.sources)) {
+        return new Map(snapshot.sources
+          .filter((row) => Array.isArray(row) && typeof row[0] === 'string' && row[1] && typeof row[1] === 'object')
+          .map(([id, row]) => [id, { day: snapshot.day, ...row }])); // a row of an older file has no day of its own
       }
     } catch {}
     return new Map();
@@ -1847,21 +1850,22 @@ export class UsageLog {
 
   sourceDailySummary(catalogue) {
     const now = this._nowDate().getTime();
-    const day = dayOf(now);
-    const snapshot = this.sourceQuotaSnapshot(day);
-    const resetsAt = new Date(nextMidnight(now)).toISOString();
+    const snapshot = this.sourceQuotaSnapshot();
     const meter = (used, limit) => limit > 0 ? { used, limit, percent: used * 100 / limit } : null;
-    let tokenSeed;
+    const tokenSeeds = {}; // by day boundary
     const rows = [];
-    for (const [adapter, { source, limits }] of catalogue) {
+    for (const [adapter, { source, limits, limitsSource, dayBoundary }] of catalogue) {
       const { requestsPerDay, tokensPerDay } = limits;
       if (!requestsPerDay && !tokensPerDay) continue;
-      const counts = snapshot.get(adapter);
+      const stored = snapshot.get(adapter);
+      const counts = stored?.day === dayKey(now, dayBoundary) ? stored : null;
       const requests = meter(counts?.requests ?? 0, requestsPerDay);
       // Before its first use, the limiter would seed the token counter from today's usage rows.
-      if (tokensPerDay && counts?.tokens == null) tokenSeed ??= this.dayTokensByAdapter();
+      const tokenSeed = tokensPerDay && counts?.tokens == null ? (tokenSeeds[dayBoundary] ??= this.dayTokensByAdapter(dayBoundary)) : null;
       const tokens = meter(counts?.tokens ?? (Object.hasOwn(tokenSeed ?? {}, adapter) ? tokenSeed[adapter] : 0), tokensPerDay);
-      rows.push({ source, adapter, day, resetsAt, ...(requests ? { requests } : {}), ...(tokens ? { tokens } : {}) });
+      const day = dayOf(now, dayBoundary);
+      const resetsAt = new Date(nextMidnight(now, dayBoundary)).toISOString();
+      rows.push({ source, adapter, day, ...(dayBoundary === 'utc' ? { dayBoundary } : {}), resetsAt, ...(limitsSource ? { limitsSource } : {}), ...(requests ? { requests } : {}), ...(tokens ? { tokens } : {}) });
     }
     return rows;
   }
@@ -2229,10 +2233,9 @@ export class UsageLog {
     return out;
   }
 
-  /** Today's (local day) tokens per source, as `monthTokensByAdapter` counts the month. */
-  dayTokensByAdapter() {
-    const now = this._nowDate();
-    const since = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  /** Today's tokens per source, as `monthTokensByAdapter` counts the month; `boundary`: `local` or `utc` day. */
+  dayTokensByAdapter(boundary = 'local') {
+    const since = startOfDay(this._nowDate().getTime(), boundary);
     const out = {};
     for (const row of this.rowsSince(since)) {
       for (const [id, n] of sourceTokens(row)) {
@@ -4133,12 +4136,14 @@ export function formatUsageTable(report, { spend = [], daily = [], sourceDaily =
     }
   }
   if (sourceDaily.length) {
-    lines.push('', `source daily caps (${sourceDaily[0].day}, resets at local midnight):`);
-    for (const { source, adapter, requests, tokens } of sourceDaily) {
+    const local = sourceDaily.find((r) => r.dayBoundary !== 'utc');
+    lines.push('', local ? `source daily caps (${local.day}, resets at local midnight):` : 'source daily caps:');
+    for (const { source, adapter, requests, tokens, day, dayBoundary, resetsAt } of sourceDaily) {
       const name = source === adapter ? source : `${source} (${adapter})`;
       const parts = [];
       if (requests) parts.push(`${requests.used} / ${requests.limit} requests (${requests.percent.toFixed(1)}%)`);
       if (tokens) parts.push(`${tokens.used} / ${tokens.limit} tokens (${tokens.percent.toFixed(1)}%)`);
+      if (dayBoundary === 'utc') parts.push(`UTC day ${day}, resets ${resetsAt}`);
       lines.push(`  ${name}  ${parts.join(' · ')}`);
     }
   }

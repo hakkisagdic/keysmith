@@ -8,7 +8,7 @@ import path from 'node:path';
 import { expand } from './config.js';
 import { LlmError } from './util.js';
 import { utcMonth, nextMonthStartUtc } from './usage.js';
-import { dayOf, nextMidnight, sourceTokens, SourceDailyQuota } from './quota.js';
+import { dayKey, dayOf, nextMidnight, sourceTokens, SourceDailyQuota } from './quota.js';
 
 const DEFAULT_COOLDOWN_SEC = 60;
 const DEFAULT_PRICE_PATHS = { inputPricePath: 'pricing.prompt', outputPricePath: 'pricing.completion' };
@@ -35,7 +35,44 @@ const posInt = (v) => (Number.isFinite(v) && v > 0 ? Math.floor(v) : null);
 
 const hasLimits = (entry) => Boolean(entry && Object.values(entry.limits).some((v) => Number.isFinite(v) && v > 0));
 
-function normalise(doc) {
+const text = (v) => (typeof v === 'string' ? v.trim() : '');
+
+function isDate(v) {
+  if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
+  const t = Date.parse(`${v}T00:00:00Z`);
+  return Number.isFinite(t) && new Date(t).toISOString().startsWith(v);
+}
+
+/**
+ * Where a source's limits come from: `{ url, read }`, the provider's document and the day it was
+ * read, or `{ estimate: true, by, read }`, a guess, who made it and when. Either may carry a
+ * `note`, e.g. how the day boundary was measured. Throws on any other shape, never quoting it.
+ */
+function parseLimitsSource(v) {
+  const o = v && typeof v === 'object' && !Array.isArray(v) ? v : null;
+  if (!o || (o.url !== undefined) === (o.estimate !== undefined)) {
+    throw new Error('limitsSource must be { url, read } or { estimate: true, by, read }');
+  }
+  if (!isDate(o.read)) throw new Error('limitsSource.read must be a date, YYYY-MM-DD');
+  if (o.note !== undefined && !text(o.note)) throw new Error('limitsSource.note must be text');
+  const rest = { read: o.read, ...(o.note !== undefined ? { note: text(o.note) } : {}) };
+  if (o.estimate !== undefined) {
+    if (o.estimate !== true || !text(o.by)) throw new Error('limitsSource must say "estimate": true and "by", who estimated it');
+    return { estimate: true, by: text(o.by), ...rest };
+  }
+  const url = URL.canParse(o.url) ? new URL(o.url) : null;
+  if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
+    throw new Error('limitsSource.url must be an http(s) address without a login in it');
+  }
+  return { url: url.href, ...rest };
+}
+
+function parseDayBoundary(v) {
+  if (v !== 'utc' && v !== 'local') throw new Error('dayBoundary must be "utc" or "local"');
+  return v;
+}
+
+function normalise(doc, problem = () => {}) {
   const sources = new Map();
   if (!doc || typeof doc !== 'object' || doc.version !== 1 || !Array.isArray(doc.sources)) {
     throw new Error('expected { version: 1, sources: [...] }');
@@ -44,6 +81,11 @@ function normalise(doc) {
     const id = s?.reach?.keysmith;
     if (typeof id !== 'string' || !id) continue;
     const l = s.limits || {};
+    // A wrong shape is named and left out; the limits themselves still hold.
+    const optional = (key, parse, missing) => {
+      if (s[key] === undefined) return missing;
+      try { return parse(s[key]); } catch (e) { problem(`source ${JSON.stringify(id)}: ${e.message}`); return missing; }
+    };
     const models = new Map();
     for (const m of Array.isArray(s.models) ? s.models : []) {
       if (m && typeof m.id === 'string') models.set(m.id, typeof m.tier === 'string' ? m.tier : null);
@@ -57,6 +99,8 @@ function normalise(doc) {
         tokensPerDay: posInt(l.tokensPerDay),
         tokensPerMonth: posInt(l.tokensPerMonth),
       },
+      limitsSource: optional('limitsSource', parseLimitsSource, null),
+      dayBoundary: optional('dayBoundary', parseDayBoundary, 'local'),
       models,
     });
   }
@@ -82,7 +126,7 @@ export function loadCatalogue(file, { log = (m) => console.warn(m) } = {}) {
       if (stamp === mtime) return cached;
       mtime = stamp;
       try {
-        cached = normalise(JSON.parse(fs.readFileSync(file, 'utf8')));
+        cached = normalise(JSON.parse(fs.readFileSync(file, 'utf8')), (m) => log(`catalogue: ${path.basename(file)}: ${m}; ignoring that field`));
         warnedFor = null;
       } catch (e) {
         cached = new Map();
@@ -91,6 +135,23 @@ export function loadCatalogue(file, { log = (m) => console.warn(m) } = {}) {
       return cached;
     },
   };
+}
+
+/** For doctor: each source with limits, its provider's day and where the limits come from. */
+export function catalogueLimitLines(sources) {
+  const lines = [];
+  const units = { requestsPerMinute: 'requests/min', requestsPerDay: 'requests/day', tokensPerDay: 'tokens/day', tokensPerMonth: 'tokens/month' };
+  for (const [id, entry] of sources) {
+    if (!hasLimits(entry)) continue;
+    const { limits, limitsSource: from, dayBoundary } = entry;
+    const parts = [Object.entries(units).filter(([k]) => limits[k]).map(([k, unit]) => `${limits[k]} ${unit}`).join(', ')];
+    if (limits.requestsPerDay || limits.tokensPerDay) parts.push(`${dayBoundary === 'utc' ? 'UTC' : 'local'} day`);
+    if (!from) parts.push('no limitsSource: nothing says where these limits come from');
+    else parts.push(from.estimate ? `estimate by ${from.by}, ${from.read}` : `${from.url} (read ${from.read})`);
+    if (from?.note) parts.push(from.note);
+    lines.push({ mark: from ? '·' : '!', text: `${id}: ${parts.join(' · ')}` });
+  }
+  return lines;
 }
 
 /**
@@ -154,13 +215,14 @@ export class CatalogueLimiter {
     if (rpm && s.minute.length >= rpm) {
       return { ok: false, retryAfter: Math.max(1, Math.ceil((s.minute[0] + 60000 - t) / 1000)), why: `${rpm} requests per minute`, perMinute: true };
     }
-    const day = dayOf(t);
+    const boundary = entry.dayBoundary;
+    const day = dayOf(t, boundary);
     if (s.day !== day) { s.day = day; s.dayCount = 0; }
     if (rpd && s.dayCount >= rpd) {
-      return { ok: false, retryAfter: Math.max(1, Math.ceil((nextMidnight(t) - t) / 1000)), why: 'requests per day', limit: `${rpd} requests/day` };
+      return { ok: false, retryAfter: Math.max(1, Math.ceil((nextMidnight(t, boundary) - t) / 1000)), why: 'requests per day', limit: `${rpd} requests/day` };
     }
-    if (tpd && this._dayTokens(adapterId, s, t) >= tpd) {
-      return { ok: false, retryAfter: Math.max(1, Math.ceil((nextMidnight(t) - t) / 1000)), why: 'tokens per day', limit: `${tpd} tokens/day` };
+    if (tpd && this._dayTokens(adapterId, s, t, boundary) >= tpd) {
+      return { ok: false, retryAfter: Math.max(1, Math.ceil((nextMidnight(t, boundary) - t) / 1000)), why: 'tokens per day', limit: `${tpd} tokens/day` };
     }
     if (tpm) {
       const used = this._monthTokens(adapterId, s, t);
@@ -186,15 +248,18 @@ export class CatalogueLimiter {
     return s.monthTokens;
   }
 
-  /** Today's tokens (local day, as requestsPerDay counts it); a restart re-seeds from the usage log. */
-  _dayTokens(id, s, t) {
-    const d = dayOf(t);
+  /**
+   * Today's tokens (the source's own day, as requestsPerDay counts it); a restart, or a changed
+   * `dayBoundary`, re-seeds from the usage log's rows.
+   */
+  _dayTokens(id, s, t, boundary) {
+    const d = dayKey(t, boundary);
     if (s.tokenDay !== d) {
       s.tokenDay = d;
       let seed = 0;
-      try { seed = Number(this.seedDayTokens(id)) || 0; } catch { seed = 0; }
+      try { seed = Number(this.seedDayTokens(id, boundary)) || 0; } catch { seed = 0; }
       s.dayTokens = seed;
-      this.dailyQuota?.note(id, 'tokens', seed, t);
+      this.dailyQuota?.note(id, 'tokens', seed, t, null, boundary);
     }
     return s.dayTokens;
   }
@@ -203,14 +268,12 @@ export class CatalogueLimiter {
     if (!Number.isFinite(n) || n <= 0) return;
     const s = this._st(adapterId);
     const t = this.now();
-    this._dayTokens(adapterId, s, t);
+    const entry = this.catalogue.cached?.().get(adapterId);
+    this._dayTokens(adapterId, s, t, entry?.dayBoundary);
     s.dayTokens += n;
     this._monthTokens(adapterId, s, this.now());
     s.monthTokens += n;
-    if (this.dailyQuota) {
-      const entry = this.catalogue.cached?.().get(adapterId);
-      this.dailyQuota.note(adapterId, 'tokens', s.dayTokens, t, entry);
-    }
+    this.dailyQuota?.note(adapterId, 'tokens', s.dayTokens, t, entry);
   }
 
   noteUpstream429(adapterId, retryAfterSec, { onlyWithLimits = false } = {}) {
@@ -220,14 +283,14 @@ export class CatalogueLimiter {
 
   /**
    * The provider refused the account itself (402/403, or a 429 that names quota/billing). Close the
-   * source's group until the retry-after, else until midnight. Returns the until stamp, or 0 when
+   * source's group until the retry-after, else until the source's midnight. Returns the until stamp, or 0 when
    * the source has no group (it is served as today). The log line carries source/status/until only.
    */
   noteAccountRefusal(adapterId, status, retryAfterSec) {
     const entry = this.catalogue.get().get(adapterId);
     if (!entry || !entry.group) return 0;
     const t = this.now();
-    const until = retryAfterUntil(retryAfterSec, t) ?? nextMidnight(t);
+    const until = retryAfterUntil(retryAfterSec, t) ?? nextMidnight(t, entry.dayBoundary);
     const s = this._st(adapterId);
     const wasOpen = s.accountClosedUntil <= t;
     if (until > s.accountClosedUntil) s.accountClosedUntil = until;
