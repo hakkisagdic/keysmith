@@ -198,7 +198,13 @@ test('K2: status=error leaves only error rows, matching keysmith usage --tail --
     process.execPath,
     [CLI, 'usage', '--tail', '2000', '--status', 'error', '--format', 'json'],
     {
-      env: { ...process.env, KEYSMITH_DATA: dir, KEYSMITH_CONFIG: path.join(dir, 'no-such-config.json') },
+      env: {
+        ...process.env,
+        HOME: dir,
+        KEYSMITH_DATA: dir,
+        KEYSMITH_CONFIG: path.join(dir, 'no-such-config.json'),
+        KEYSMITH_RATELIMITS_FILE: path.join(dir, 'ratelimits.json'),
+      },
       encoding: 'utf8',
     },
   );

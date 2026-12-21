@@ -76,7 +76,7 @@ test('config validation: accepts valid virtualModels and rejects invalid classif
   const baseAdapters = {
     'ollama-local': { kind: 'http', baseUrl: 'http://127.0.0.1:11434/v1', apiKey: false, models: ['qwen3.8:8b', 'qwen3.8:14b', 'llama3.3:8b'] },
     'gemini-cli': { kind: 'cli', bin: 'gemini', args: ['-p', '{prompt}'], parser: 'raw', models: ['gemini-2.5-flash', 'gemini-2.5-pro'] },
-    'claude-api': { kind: 'http', wire: 'anthropic', baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'sk-ant-test-dummy00000000', models: ['claude-sonnet-4-6', 'claude-opus-4-6'] },
+    'claude-api': { kind: 'http', wire: 'anthropic', baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'FAKE-EXAMPLE-not-a-real-key', models: ['claude-sonnet-4-6', 'claude-opus-4-6'] },
   };
 
   const validCfg = {
@@ -1014,8 +1014,10 @@ test('observability & explain: records {virtual, label, chosen, fallbacks, reaso
       {
         env: {
           ...withoutKeysmithEnv(process.env),
+          HOME: tmpDir,
           XDG_CONFIG_HOME: path.join(tmpDir, 'config'),
           KEYSMITH_DATA: tmpDir,
+          KEYSMITH_RATELIMITS_FILE: path.join(tmpDir, 'ratelimits.json'),
         },
         encoding: 'utf8',
         timeout: HANG_GUARD_MS,
