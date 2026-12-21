@@ -235,6 +235,7 @@ test('K5: a request that times out, or whose client leaves, takes the process tr
     adapter.creditGuard = null;
     let childSeen;
     let guard;
+    let poll;
     if (how === 'timeout') {
       // The run's clock starts when the fake has started its child, not at spawn: a loaded machine
       // may take seconds to start node, and the timeout must fire on the hanging run, never before it.
@@ -242,12 +243,13 @@ test('K5: a request that times out, or whose client leaves, takes the process tr
       // same way as test/cli-usage.test.js.
       childSeen = new Promise((resolve, reject) => {
         guard = setTimeout(() => {
+          clearInterval(poll);
           reject(new Error(`the fake never started its child (${fake.childPid} was never written) within 20 s`));
         }, 20_000);
         adapter._runTimer = (fire) => {
           // A setInterval handle is stopped by clearTimeout in Node, so the adapter's own cleanup
           // (clearTimeout(timer) when the run ends) ends this poll too, not only the fire below.
-          const poll = setInterval(() => {
+          poll = setInterval(() => {
             const pid = childOf(fake);
             if (!pid) return;
             clearInterval(poll);
@@ -281,6 +283,7 @@ test('K5: a request that times out, or whose client leaves, takes the process tr
       assert.ok(gone(pid), `child ${pid} is gone after the ${how}`);
     } finally {
       clearTimeout(guard);
+      clearInterval(poll);
       const pid = childOf(fake);
       if (pid) {
         try {
