@@ -5,6 +5,7 @@ import { dataPolicyAllows } from './data-policy.js';
 import { HTTP_PROFILES, httpProfileFor } from './profiles.js';
 import { isKeyExpired, requestDecision } from './keys.js';
 import { redactSecrets, registerSecrets } from './redact.js';
+import { isTotalOnly, normalizeReportedUsage, takeReportedUsage } from './reported-usage.js';
 import { hostOf } from './usage.js';
 
 export const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
@@ -266,18 +267,31 @@ export function findGoogleLiveSource(gateway, cfg) {
 /**
  * Track Gemini Live `usageMetadata` per turn (ending at `serverContent.turnComplete`)
  * and sum input/output tokens across turns. Returns `null` when unknown.
+ * A turn that reports only a total (`totalTokenCount`, alone or beside zero placeholders) leaves the
+ * session's split unknown: its tokens, every turn's added up, come out as the canonical total-only
+ * shape (takeReportedUsage, src/reported-usage.js), which the stamp keeps unpriced and the daily
+ * limit counts. Never 0, never output. A turn without counts (malformed, or explicitly unknown) does not
+ * throw the reported turns away: the session's split is unknown, its reported turns' tokens are its total.
  */
 export function createUsageTracker() {
   let currentTurn = null;
   let totalInput = 0;
   let totalOutput = 0;
+  let totalOnly = 0;
   let seenAny = false;
+  let unknown = false;
 
   const commitTurn = () => {
     if (!currentTurn) return;
-    totalInput += currentTurn.input;
-    totalOutput += currentTurn.output;
-    seenAny = true;
+    if (currentTurn.usageReason) unknown = true;
+    else if (isTotalOnly(currentTurn.usage)) {
+      totalOnly += currentTurn.usage.total;
+      seenAny = true;
+    } else {
+      totalInput += currentTurn.usage.input;
+      totalOutput += currentTurn.usage.output;
+      seenAny = true;
+    }
     currentTurn = null;
   };
 
@@ -286,22 +300,27 @@ export function createUsageTracker() {
       if (!obj || typeof obj !== 'object') return;
       const meta = obj.usageMetadata;
       if (meta && typeof meta === 'object') {
-        const rawIn = meta.promptTokenCount;
-        const rawOut = meta.responseTokenCount ?? meta.candidatesTokenCount;
-        const hasIn = Number.isFinite(rawIn) && rawIn >= 0;
-        const hasOut = Number.isFinite(rawOut) && rawOut >= 0;
-        if (hasIn || hasOut) {
-          currentTurn = {
-            input: hasIn ? rawIn : 0,
-            output: hasOut ? rawOut : 0,
-          };
-        }
+        const report = takeReportedUsage({
+          input: meta.promptTokenCount,
+          output_tokens: meta.responseTokenCount,
+          output: meta.candidatesTokenCount,
+          total_tokens: meta.totalTokenCount,
+        });
+        if (report.usage || report.usageReason) currentTurn = report;
       }
       if (obj.serverContent?.turnComplete) commitTurn();
     },
     finalize() {
       commitTurn();
-      return seenAny ? { input: totalInput, output: totalOutput } : null;
+      if (!seenAny) return null;
+      // A turn without counts makes the session's split unknown, but the turns that did report spent
+      // what they said: their tokens are kept, as a total (the daily limit counts them; no price).
+      if (unknown) {
+        const known = totalOnly + totalInput + totalOutput;
+        return known > 0 ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: known } : null;
+      }
+      if (totalOnly > 0) return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: totalOnly + totalInput + totalOutput };
+      return normalizeReportedUsage({ input: totalInput, output: totalOutput }, { canonical: true }).usage;
     },
   };
 }

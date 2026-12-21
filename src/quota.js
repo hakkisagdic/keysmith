@@ -138,17 +138,71 @@ export class DailyQuota {
   }
 }
 
+function reportedTokens(usage, reason) {
+  if (reason || usage?.reason || !Number.isFinite(usage?.input) || !Number.isFinite(usage?.output) || usage.input < 0 || usage.output < 0) {
+    return null;
+  }
+  // A harness that reports only a total (Goose's `complete.total_tokens`) leaves input and output at 0
+  // and stores the total beside them (src/parsers.js): the total is what the run spent, and a total of
+  // 0 reports nothing. Only a stored `total` counts: a total kept as a hidden (non-enumerable) property
+  // is never written to the log, so the live count and the count seeded from the log agree.
+  if (usage.input === 0 && usage.output === 0 && Object.prototype.propertyIsEnumerable.call(usage, 'total')) {
+    return Number.isFinite(usage.total) && usage.total > 0 ? usage.total : null;
+  }
+  return usage.input + usage.output;
+}
+
+/**
+ * The total a total-only report spent, kept beside an unknown (unpriced) split by the server's stamp
+ * (`reportedTotal`, src/server.js): it counts against the daily limit; a total of 0 or none reports nothing.
+ */
+function keptTotal(n) {
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/** The tokens a row's own (terminal) leg reported: its counts, else the total its stamp kept. */
+function ownReported(row, usage) {
+  return reportedTokens(usage, row.usageReason) ?? keptTotal(row.reportedTotal);
+}
+
+function reportedLegTokens(leg) {
+  return reportedTokens(leg?.usage, leg?.usageReason) ?? keptTotal(leg?.reportedTotal) ?? 0;
+}
+
+/**
+ * Whether a fallback row's own (terminal) leg counts: it answered (`ok`, the `answered` mark) or
+ * reported tokens. A terminal leg refused before answering counts nothing; rowTokens and
+ * sourceTokens share this rule, so a row's per-source split adds up to its total.
+ */
+function ownLegCounts(row) {
+  return row.status === 'ok' || row.answered === true || ownReported(row, row.ownUsage) > 0;
+}
+
 /**
  * What one usage row spent, in tokens: `usage.input + usage.output` when the row reports both as
- * numbers; otherwise (usage null, absent or unknown) `max(1, ceil((bytesIn + bytesOut) / 4))`,
- * marked `estimated`. A cache hit costs 0. Bytes over-count tool-heavy JSON, the safe direction.
+ * numbers; the stored `usage.total` of a total-only report (input and output 0, a total beside them),
+ * or the `reportedTotal` the server's stamp keeps beside a total-only report's unknown split;
+ * a fallback row's terminal leg refused before answering counts nothing (as in sourceTokens);
+ * otherwise (usage null, absent or unknown, a total-only report without a total above 0)
+ * `max(1, ceil((bytesIn + bytesOut) / 4))`, marked `estimated`. A cache hit costs 0. Bytes
+ * over-count tool-heavy JSON, the safe direction.
  */
 export function rowTokens(row) {
   if (!row || typeof row !== 'object') return { tokens: 0, estimated: false };
+  if (Object.hasOwn(row, 'ownUsage')) {
+    const own = ownLegCounts(row) ? requestTokens(row, row.ownUsage) : { tokens: 0, estimated: false };
+    return {
+      tokens: own.tokens + (Array.isArray(row.failedLegs) ? row.failedLegs : []).reduce((n, leg) => n + reportedLegTokens(leg), 0),
+      estimated: own.estimated,
+    };
+  }
+  return requestTokens(row, row.usage);
+}
+
+function requestTokens(row, u) {
   if (row.cache === 'hit' || row.cache === 'hit-semantic') return { tokens: 0, estimated: false };
-  const u = row.usage;
-  if (u && typeof u === 'object' && !u.reason && Number.isFinite(u.input) && Number.isFinite(u.output) && u.input >= 0 && u.output >= 0) {
-    const tokens = u.input + u.output;
+  const tokens = ownReported(row, u);
+  if (tokens !== null) {
     // A cut answer's first usage frame can carry a placeholder 0/0 (Anthropic's message_start):
     // the start of an answer is not a report of nothing spent. A whole `ok` row's 0/0 is real,
     // and an error row without the `answered` mark (older rows) keeps its real counts.
@@ -169,20 +223,25 @@ export function rowTokens(row) {
 export function sourceTokens(row) {
   const out = new Map();
   if (!row || typeof row !== 'object' || row.status === 'limited') return out;
+  if (Object.hasOwn(row, 'ownUsage')) {
+    const add = (id, tokens) => {
+      if (id && tokens > 0) out.set(id, (out.get(id) || 0) + tokens);
+    };
+    for (const leg of Array.isArray(row.failedLegs) ? row.failedLegs : []) add(failedLegSource(leg), reportedLegTokens(leg));
+    if (ownLegCounts(row)) add(row.adapter, requestTokens(row, row.ownUsage).tokens);
+    return out;
+  }
   const answered =
     row.status === 'ok' ||
     row.answered === true ||
-    (row.usage && typeof row.usage === 'object' && !row.usage.reason && Number.isFinite(row.usage.input) && Number.isFinite(row.usage.output));
+    ownReported(row, row.usage) !== null;
   if (!answered) return out;
   const total = rowTokens(row).tokens;
   if (!(total > 0)) return out;
   let rest = total;
   for (const f of Array.isArray(row.failedLegs) ? row.failedLegs : []) {
     if (!(rest > 0)) break;
-    const u = f?.usage;
-    if (!u || typeof u !== 'object' || u.reason) continue;
-    if (!Number.isFinite(u.input) || !Number.isFinite(u.output)) continue;
-    const n = Math.max(0, u.input + u.output);
+    const n = reportedLegTokens(f);
     if (!(n > 0)) continue;
     const id = failedLegSource(f);
     if (!id) continue;

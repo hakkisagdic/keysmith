@@ -26,6 +26,7 @@
  */
 
 import { truncate } from './util.js';
+import { isTotalOnly, normalizeReportedUsage, takeReportedUsage } from './reported-usage.js';
 
 const EV = {
   delta: (text) => ({ type: 'delta', text }),
@@ -41,24 +42,23 @@ const EV = {
  * split: an upstream that reports only `total` gets `total`, because the input/output
  * breakdown is exactly what people use to reason about quota.
  */
-function normaliseUsage(u = {}) {
+function normaliseUsage(u, cacheExclusive = false) {
   if (!u || typeof u !== 'object') return null;
-  const pick = (...keys) => {
-    for (const k of keys) if (typeof u[k] === 'number') return u[k];
-    return 0;
+  const pick = (...values) => {
+    const supplied = values.filter((v) => v != null);
+    return supplied.find((v) => !Number.isFinite(v) || v < 0) ?? supplied[0];
   };
-  const cache = u.cache && typeof u.cache === 'object' ? u.cache : {};
-  const usage = {
-    input: pick('inputTokens', 'input_tokens', 'prompt_tokens', 'input', 'tokensIn'),
-    output: pick('outputTokens', 'output_tokens', 'completion_tokens', 'output', 'tokensOut'),
-    cacheRead: pick('cacheReadTokens', 'cache_read_input_tokens', 'cache_read_tokens', 'cached_tokens', 'cached', 'cacheReads', 'cacheRead') || cache.read || 0,
-    cacheWrite: pick('cacheWriteTokens', 'cache_creation_input_tokens', 'cache_write_tokens', 'cacheWrites', 'cacheWrite') || cache.write || 0,
-  };
-  const reasoning = pick('reasoning_output_tokens', 'reasoningTokens', 'reasoning_tokens', 'thoughts');
-  if (reasoning) usage.reasoning = reasoning;
-  const total = pick('total', 'total_tokens');
-  if (total && !usage.input && !usage.output) usage.total = total;
-  return usage.input || usage.output || usage.total ? usage : null;
+  const { usage } = takeReportedUsage({
+    input: pick(u.inputTokens, u.input_tokens, u.prompt_tokens, u.input, u.tokensIn),
+    output: pick(u.outputTokens, u.output_tokens, u.completion_tokens, u.output, u.tokensOut),
+    cacheRead: pick(u.cacheReadTokens, u.cache_read_input_tokens, u.cache_read_tokens, u.cached_tokens, u.cached, u.cacheReads, u.cacheRead, u.cache?.read),
+    cacheWrite: pick(u.cacheWriteTokens, u.cache_creation_input_tokens, u.cache_write_tokens, u.cacheWrites, u.cacheWrite, u.cache?.write),
+    reasoning: pick(u.reasoning_output_tokens, u.reasoningTokens, u.reasoning_tokens, u.thoughts),
+    total_tokens: pick(u.total, u.total_tokens),
+  }, { cacheExclusive });
+  // A total-only report comes back in the canonical total-only shape (takeReportedUsage), never as output.
+  // A total of 0 reports nothing (the row is estimated from its bytes, src/quota.js), so no event.
+  return usage;
 }
 
 /**
@@ -68,10 +68,7 @@ function normaliseUsage(u = {}) {
  * prompt (cached, as a rule) included.
  */
 function cacheExclusive(u) {
-  const usage = normaliseUsage(u);
-  if (!usage || usage.total) return usage;
-  usage.input += usage.cacheRead + usage.cacheWrite;
-  return usage;
+  return normaliseUsage(u, true);
 }
 
 function json(line) {
@@ -480,7 +477,7 @@ export async function* codexJson(lines, { finalOnly = false } = {}) {
       yield* flush();
       const u = d.usage && typeof d.usage === 'object' ? d.usage : null;
       if (u) {
-        const usage = normaliseUsage({ input_tokens: u.input_tokens, output_tokens: u.output_tokens, cache_read_input_tokens: u.cached_input_tokens, reasoning_output_tokens: u.reasoning_output_tokens });
+        const usage = normaliseUsage({ ...u, cache: { read: u.cached_input_tokens } });
         if (usage) yield { type: 'usage', usage, scope: 'run' };
       }
     } else if (d.type === 'turn.failed') {
@@ -573,9 +570,7 @@ export async function* harnessJson(lines) {
       normaliseUsage(d.message?.usage) ||
       normaliseUsage(d.llm_metrics?.accumulated_token_usage) ||
       normaliseUsage(d.meta?.agentMeta?.usage) ||
-      (d.type === 'complete' && typeof d.total_tokens === 'number'
-        ? { input: 0, output: d.total_tokens, cacheRead: 0, cacheWrite: 0 }
-        : null) ||
+      (d.type === 'complete' ? normaliseUsage({ total_tokens: d.total_tokens }) : null) ||
       extractGeminiStatsUsage(d.stats);
     if (u) lastUsage = u;
 
@@ -835,22 +830,39 @@ function extractGeminiStatsUsage(stats) {
   let output = 0;
   let cacheRead = 0;
   let reasoning = 0;
+  let totalOnly = 0;
   for (const m of Object.values(models)) {
     const t = m?.tokens;
     if (!t || typeof t !== 'object') continue;
-    input += Number(t.prompt || t.input || 0);
-    output += Number(t.candidates || t.output || 0);
-    cacheRead += Number(t.cached || 0);
-    reasoning += Number(t.thoughts || 0);
+    // Gemini CLI's `input` is `prompt - cached` (its uiTelemetry); `prompt` is the whole input, the
+    // cache included, as canonical `input` is. Only `prompt` is passed as the input, so no alias order
+    // can pick `input` over it; `input` only where a stats object has no `prompt`, as before FAB-5758.
+    const report = takeReportedUsage({
+      prompt_tokens: t.prompt ?? t.input,
+      completion_tokens: t.candidates, output_tokens: t.output,
+      cacheRead: t.cached, reasoning: t.thoughts, total_tokens: t.total,
+    });
+    if (report.usageReason) return null;
+    if (!report.usage) continue;
+    // A model that reported only its total: the split of the run is unknown, its tokens are not.
+    if (isTotalOnly(report.usage)) {
+      totalOnly += report.usage.total;
+      continue;
+    }
+    input += report.usage.input;
+    output += report.usage.output;
+    cacheRead += report.usage.cacheRead;
+    reasoning += report.usage.reasoning ?? 0;
   }
+  if (totalOnly > 0) return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: totalOnly + input + output };
   if (!input && !output) return null;
-  return {
+  return normalizeReportedUsage({
     input,
     output,
     cacheRead,
     cacheWrite: 0,
     ...(reasoning ? { reasoning } : {}),
-  };
+  }, { canonical: true }).usage;
 }
 
 /** Anything that just prints the answer. */

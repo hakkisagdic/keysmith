@@ -49,6 +49,10 @@ function changedAdapterFields(previous, next) {
   return [...fields].filter((field) => !isDeepStrictEqual(previous?.[field], next[field]));
 }
 
+function isAttemptFailure(err) {
+  return !err.localLimit && (!err.localFailure || !!err.usage);
+}
+
 function reloadBuildError(id, error, fields) {
   // Constructor errors can quote values from the rejected block, including credentials.
   const message = error.message || '';
@@ -1678,6 +1682,7 @@ export class Gateway {
       // An alias or virtual model walks a chain; a directly named source is served alone as today.
       chainRoute: isVirtual || own(this.cfg?.aliases, model),
       requestedModel: model,
+      failed: [],
       // The legs passed by without being asked (`{ target, reason, detail }`: one that cannot
       // carry the request's tools, one the credit guard holds back), for the usage row.
       skips: [],
@@ -1707,7 +1712,7 @@ export class Gateway {
         onVirtual?.(snap);
         if (err && typeof err === 'object') err.virtualRoute = snap;
       }
-      throw err;
+      throw withFailedLegs(err, run.failed);
     } finally {
       for (const fn of localHeld.splice(0)) {
         try { fn(); } catch {}
@@ -1749,7 +1754,7 @@ export class Gateway {
   async *_failover(chain, args, run, carried) {
     let lastError = carried;
     let heldBack = null; // a leg the credit guard passed by: the answer only when no other leg had one
-    const failed = [];
+    const { failed } = run;
     for (const leg of chain) {
       const { adapter, model: upstreamModel } = leg;
       // The account of this leg's group was refused during this walk (or an earlier one): an
@@ -1769,6 +1774,7 @@ export class Gateway {
       // call the client may already be running) is not restarted on the next leg either.
       const state = { emitted: false };
       let releaseSpend = () => {};
+      let attempted = null;
       try {
         // The leg's model and effort: an effort-suffixed id read off, a level checked against the
         // CLI's catalogue (src/effort.js) — a 400 there is this leg refusing, like any other.
@@ -1784,6 +1790,7 @@ export class Gateway {
         const spendEst = this.estimateTokens(adapter, planned.model, args.structured ? { ...args, messages: legMessages } : args, null);
         releaseSpend = this.reserveSpend(adapter, planned.model, run.scope, spendEst);
         run.holdSpend(releaseSpend);
+        attempted = { ...leg, model: planned.model };
         const events = adapter.complete({
           model: planned.model,
           messages: legMessages,
@@ -1802,39 +1809,29 @@ export class Gateway {
         const legEvents = args.structured
           ? withStructuredOutput(withEffort(events, planned), args.structured, adapter.id)
           : withEffort(events, planned);
-        yield* this._leg({ ...leg, model: planned.model }, legEvents, run, state, { canResume, sessions: true, failed });
+        yield* this._leg(attempted, legEvents, run, state, { canResume, sessions: true, failed });
         return;
       } catch (e) {
         releaseSpend();
         if (e?.scopeDenied) {
           this.breakers.release(adapter.id);
-          if (chain.length === 1) throw failed?.length ? withFailedLegs(e, failed) : e;
+          if (chain.length === 1) throw e;
           lastError = lastError || e;
           continue;
         }
         if (e?.clientError) {
           this.breakers.release(adapter.id);
           e.leg = e.leg || legMetaOf(adapter, upstreamModel);
-          throw failed?.length ? withFailedLegs(e, failed) : e;
+          throw e;
         }
-        const err = this._legFailed(leg, e, state, args.signal, chain.length > 1 ? 'trying next candidate' : 'giving up');
-        const failure = failureOf(err);
-        if (args.structured || err.usage || failure) {
-          const entry = {
-            target: leg.target || `${adapter.id}/${upstreamModel}`,
-            status: err.status,
-            ...(failure ? { failure } : {}),
-            ...(err.usage ? { usage: err.usage } : {}),
-          };
-          Object.defineProperty(entry, 'error', { value: err, enumerable: false });
-          failed.push(entry);
-        }
+        const err = this._legFailed(attempted || leg, e, state, args.signal, chain.length > 1 ? 'trying next candidate' : 'giving up');
+        if (attempted && isAttemptFailure(err)) failed.push(failedLeg(attempted, err));
         if (run.virtualState) {
           recordVirtualFallback(run.virtualState, leg, err);
           run.onVirtual?.(snapshotVirtual(run.virtualState));
           // A closed account group falls through like a local limit: the walk continues to other
           // groups instead of ending on the provider's 403.
-          if (!isFallthroughError(err) && !(run.chainRoute && err.accountClosedGroup)) throw failed?.length ? withFailedLegs(err, failed) : err;
+          if (!isFallthroughError(err) && !(run.chainRoute && err.accountClosedGroup)) throw err;
         }
         if (chain.length === 1) {
           const finalErr = run.chainRoute && err.accountClosedGroup
@@ -1844,10 +1841,9 @@ export class Gateway {
             throw withLocalOnlyCause(
               localOnlyNoLegError(run.requestedModel, finalErr?.message || 'local leg failed', { cause: finalErr }),
               finalErr,
-              failed,
             );
           }
-          throw failed?.length ? withFailedLegs(finalErr, failed) : finalErr;
+          throw finalErr;
         }
         lastError = run.chainRoute && err.accountClosedGroup ? routeError(lastError, accountClosedError(adapter.id)) : routeError(lastError, err);
       }
@@ -1863,10 +1859,9 @@ export class Gateway {
       throw withLocalOnlyCause(
         localOnlyNoLegError(run.requestedModel, finalErr?.message || 'all local legs failed', { cause: finalErr }),
         finalErr,
-        failed,
       );
     }
-    throw failed?.length ? withFailedLegs(finalErr, failed) : finalErr;
+    throw finalErr;
   }
 
   /**
@@ -2095,7 +2090,7 @@ export class Gateway {
     let effort = null;
     let committed = false;
     const pendingUsage = [];
-    let pendingFailed = failed?.length ? failed.map((f) => ({ ...f })) : null;
+    let pendingFailed = failed?.length ? failed.map(copyFailedLeg) : null;
     if (run.virtualState) {
       run.virtualState.chosen = target || `${adapter.id}/${upstreamModel}`;
       run.virtualState.chosenAdapter = adapter.id;
@@ -2108,13 +2103,15 @@ export class Gateway {
     }
     yield { type: 'leg', leg: legMetaOf(adapter, upstreamModel) };
     let seenUsage = null;
+    let seenUsageReason = null;
     let seenUpstreamId = null;
     const finishLatency = this.#startLegLatency({ adapter, model: upstreamModel }, run.signal);
     try {
       for await (const evt of events) {
         // Streaming faces can stop iterating at the terminal event without draining the generator.
         if (evt.type === 'done' || evt.type === 'error') finishLatency();
-        if (evt.type === 'usage' && evt.usage) seenUsage = addUsage(seenUsage, evt.usage);
+        if (evt.type === 'usage' && evt.usage) seenUsage = mergeUsage(seenUsage, evt.usage);
+        if (evt.type === 'usage_unknown') seenUsageReason ||= evt.reason;
         if (evt.type === 'upstream' && evt.upstreamId) seenUpstreamId = evt.upstreamId;
         if (evt.type === 'effort') {
           effort = evt;
@@ -2182,7 +2179,9 @@ export class Gateway {
             return;
           }
           const errObj = new LlmError(message, { status: evt.status || 502, provider: adapter.id });
-          if (seenUsage) errObj.usage = seenUsage;
+          const failureUsage = mergeUsage(seenUsage, evt.usage);
+          if (failureUsage) errObj.usage = failureUsage;
+          if (evt.usageReason) errObj.usageReason = evt.usageReason;
           if (seenUpstreamId) errObj.upstreamId = seenUpstreamId;
           errObj.leg = legMetaOf(adapter, upstreamModel);
           throw errObj;
@@ -2210,6 +2209,7 @@ export class Gateway {
       finishLatency(e);
       if (e && typeof e === 'object') {
         if (seenUsage && !e.usage) e.usage = seenUsage;
+        if (seenUsageReason && !e.usageReason) e.usageReason = seenUsageReason;
         if (seenUpstreamId && !e.upstreamId) e.upstreamId = seenUpstreamId;
         if (!e.leg) e.leg = legMetaOf(adapter, upstreamModel);
       }
@@ -2289,18 +2289,14 @@ export class Gateway {
    *
    * `state.mode` names the engine running now, for a stream's headers: each leg sets its own as it
    * starts, and the plain completion after the walk none, so its stream opens without one. `state.failed`
-   * lists the tool-engine legs that failed before the answer — target, engine, status, and what
+   * lists the tool and relay legs that failed before the answer — target, engine, status, and what
    * each spent (`usage`, `retries`) — for the row of the leg that answers; an error that ends the
    * route carries the same (`failedLegs`, with their spend added to its `usage` and `retries`).
    */
   async *_toolRoute(requested, chain, args, run, tools) {
-    const failed = [];
+    const { failed } = run;
     if (tools.state) tools.state.failed = failed;
-    try {
-      yield* this._toolWalk(requested, chain, args, run, tools, failed);
-    } catch (e) {
-      throw withFailedLegs(e, failed);
-    }
+    yield* this._toolWalk(requested, chain, args, run, tools, failed);
   }
 
   async *_toolWalk(requested, chain, args, run, tools, failed) {
@@ -2331,9 +2327,11 @@ export class Gateway {
             continue;
           }
           let releaseSpend = () => {};
+          let attempted = false;
           try {
             releaseSpend = this.reserveSpend(leg.adapter, leg.model, run.scope, this.estimateTokens(leg.adapter, leg.model, args, tools));
             run.holdSpend(releaseSpend);
+            attempted = true;
             if (await this.#timedRelay(leg, relay, args.signal)) {
               this.breakers.recordSuccess(leg.adapter.id);
               yield { type: 'relayed', target: leg.target };
@@ -2343,12 +2341,13 @@ export class Gateway {
             this.breakers.release(leg.adapter.id);
           } catch (e) {
             releaseSpend();
-            const err = e instanceof LlmError ? e : new LlmError(`${leg.adapter.id}: ${e.message}`, { status: /abort|timeout/i.test(e.message ?? '') ? 504 : 502, provider: leg.adapter.id });
+            const err = e instanceof LlmError ? e : Object.assign(new LlmError(`${leg.adapter.id}: ${e.message}`, { status: /abort|timeout/i.test(e.message ?? '') ? 504 : 502, provider: leg.adapter.id }), engineMarks(e));
             err.leg = e?.leg || legMetaOf(leg.adapter, leg.model);
             if (e?.upstreamId && !err.upstreamId) err.upstreamId = e.upstreamId;
             this._breakerNote(leg.adapter, err, args.signal);
             this._noteAccountRefusal(leg.adapter, err);
             if (args.signal?.aborted) throw err;
+            if (attempted && isAttemptFailure(err)) failed.push(failedLeg(leg, err));
             lastError = run.chainRoute && err.accountClosedGroup ? routeError(lastError, accountClosedError(leg.adapter.id)) : routeError(lastError, err);
             refused.push({ target: leg.target, status: err.status });
             this.log(`passthrough via ${leg.adapter.id} failed: ${truncate(e.message, 300)}`);
@@ -2364,6 +2363,7 @@ export class Gateway {
         const canResume = !!run.known && run.known.upstreamSession && run.known.adapter.deref() === leg.adapter && !!leg.adapter.resumable;
         const st = { emitted: false };
         let releaseSpend = () => {};
+        let attempted = null;
         try {
           const planned = await effortPlan(leg, args.effort);
           if (run.scope && planned.model !== leg.model) {
@@ -2373,6 +2373,7 @@ export class Gateway {
           const legEffort = planned.effort || (leg.adapter.wire === 'uhp' || leg.adapter.wire === 'traycer' ? args.effort : null);
           releaseSpend = this.reserveSpend(leg.adapter, planned.model, run.scope, this.estimateTokens(leg.adapter, planned.model, args, tools));
           run.holdSpend(releaseSpend);
+          attempted = { ...leg, model: planned.model };
           const events = leg.adapter.complete({
             model: planned.model,
             messages: args.messages,
@@ -2388,7 +2389,7 @@ export class Gateway {
             ...(args.harnessId ? { harnessId: args.harnessId } : {}),
             ...(args.trace ? { trace: args.trace } : {}),
           });
-          yield* this._leg({ ...leg, model: planned.model }, withEffort(events, planned), run, st, { canResume, sessions: true, failed });
+          yield* this._leg(attempted, withEffort(events, planned), run, st, { canResume, sessions: true, failed });
           return;
         } catch (e) {
           releaseSpend();
@@ -2404,18 +2405,8 @@ export class Gateway {
             e.leg = e.leg || legMetaOf(leg.adapter, leg.model);
             throw e;
           }
-          const err = this._legFailed(leg, e, st, args.signal, i + 1 < chain.length ? 'trying next candidate' : 'giving up');
-          const failure = failureOf(err);
-          if (err.usage || failure) {
-            const entry = {
-              target: leg.target || `${leg.adapter.id}/${leg.model}`,
-              status: err.status,
-              ...(failure ? { failure } : {}),
-              ...(err.usage ? { usage: err.usage } : {}),
-            };
-            Object.defineProperty(entry, 'error', { value: err, enumerable: false });
-            failed.push(entry);
-          }
+          const err = this._legFailed(attempted || leg, e, st, args.signal, i + 1 < chain.length ? 'trying next candidate' : 'giving up');
+          if (attempted && isAttemptFailure(err)) failed.push(failedLeg(attempted, err));
           lastError = run.chainRoute && err.accountClosedGroup ? routeError(lastError, accountClosedError(leg.adapter.id)) : routeError(lastError, err);
           refused.push({ target: leg.target, status: err.status });
         }
@@ -2438,6 +2429,7 @@ export class Gateway {
       const more = chain.slice(i + 1).some((l) => toolPath(l.adapter, spec, face) !== 'skip') ? 'trying the next leg that takes tools' : 'no other leg takes tools';
       if (path === 'passthrough') {
         let releaseSpend = () => {};
+        let attempted = false;
         try {
           releaseSpend = this.reserveSpend(leg.adapter, leg.model, run.scope, this.estimateTokens(leg.adapter, leg.model, args, tools));
           run.holdSpend(releaseSpend);
@@ -2449,6 +2441,7 @@ export class Gateway {
             run.virtualState.latency = Math.max(0, Date.now() - run.virtualState.t0);
             run.onVirtual?.(snapshotVirtual(run.virtualState));
           }
+          attempted = true;
           if (await this.#timedRelay(leg, relay, args.signal)) {
             this.breakers.recordSuccess(leg.adapter.id);
             if (run.virtualState) {
@@ -2464,12 +2457,13 @@ export class Gateway {
           this.breakers.release(leg.adapter.id);
         } catch (e) {
           releaseSpend();
-          const err = e instanceof LlmError ? e : new LlmError(`${leg.adapter.id}: ${e.message}`, { status: /abort|timeout/i.test(e.message ?? '') ? 504 : 502, provider: leg.adapter.id });
+          const err = e instanceof LlmError ? e : Object.assign(new LlmError(`${leg.adapter.id}: ${e.message}`, { status: /abort|timeout/i.test(e.message ?? '') ? 504 : 502, provider: leg.adapter.id }), engineMarks(e));
           err.leg = e?.leg || legMetaOf(leg.adapter, leg.model);
           if (e?.upstreamId && !err.upstreamId) err.upstreamId = e.upstreamId;
           this._breakerNote(leg.adapter, err, args.signal);
           this._noteAccountRefusal(leg.adapter, err);
           if (args.signal?.aborted) throw err;
+          if (attempted && isAttemptFailure(err)) failed.push(failedLeg(leg, err));
           if (run.virtualState) {
             recordVirtualFallback(run.virtualState, leg, err);
             run.onVirtual?.(snapshotVirtual(run.virtualState));
@@ -2482,6 +2476,7 @@ export class Gateway {
       }
       const st = { emitted: false };
       let releaseSpend = () => {};
+      let attempted = null;
       try {
         const planned = await effortPlan(leg, args.effort);
         if (run.scope && planned.model !== leg.model) {
@@ -2496,6 +2491,7 @@ export class Gateway {
         // A bridge session is the model's at an effort, whichever way the request spelled it: an
         // effort-suffixed id and the base id with the same effort are one conversation.
         const engineLeg = { ...leg, model: planned.model, effort: legEffort, target: planned.model !== leg.model ? `${leg.adapter.id}/${planned.model}` : leg.target };
+        attempted = engineLeg;
         const events = toolEvents(engineLeg, {
           spec,
           messages: tools.messages,
@@ -2511,7 +2507,7 @@ export class Gateway {
           harnessId: args.harnessId,
           trace: args.trace,
         });
-        yield* this._leg(engineLeg, withEffort(events, planned), run, st, { sessions: false });
+        yield* this._leg(engineLeg, withEffort(events, planned), run, st, { sessions: false, failed });
         return;
       } catch (e) {
         releaseSpend();
@@ -2522,7 +2518,7 @@ export class Gateway {
           refused.push({ target: leg.target, status: e.status });
           continue;
         }
-        const err = this._legFailed(leg, e, st, args.signal, more);
+        const err = this._legFailed(attempted || leg, e, st, args.signal, more);
         // A failure that ends the route: a 409 from the bridge (another request is answering this
         // very tool result: no other leg makes a second answer to it), and the bridge's tripwire
         // (a CLI that reached for a tool of its own is a security event: the request is not moved
@@ -2532,7 +2528,7 @@ export class Gateway {
           recordVirtualFallback(run.virtualState, leg, err);
           run.onVirtual?.(snapshotVirtual(run.virtualState));
         }
-        if (err.toolMode) failed.push(failedLeg(leg, err));
+        if (attempted && isAttemptFailure(err)) failed.push(failedLeg(attempted, err));
         lastError = run.chainRoute && err.accountClosedGroup ? routeError(lastError, accountClosedError(leg.adapter.id)) : routeError(lastError, err);
         refused.push({ target: leg.target, status: err.status });
       }
@@ -2655,9 +2651,11 @@ export class Gateway {
     if (err?.message && (cliFailure || !(text || toolCalls.length))) {
       const e = new LlmError(err.message, { status: cliFailure ? err.status || 502 : 502, provider: leg?.adapter || null });
       if (usage) e.usage = usage;
+      if (usageReason) e.usageReason = usageReason;
       if (leg) e.leg = leg;
       if (upstreamId) e.upstreamId = upstreamId;
       if (virtual) e.virtualRoute = virtual;
+      if (failedLegs?.length) throw withFailedLegs(e, failedLegs);
       throw e;
     }
     return { text, reasoning, usage, usageReason, effort, session: sessionId, retries, cutAt, toolCalls, finishReason, toolMode, fallback, bridge, relayed, leg, upstreamId, ...(structured ? { structured } : {}), ...(failedLegs?.length ? { failedLegs } : {}), ...(virtual ? { virtual } : {}), ...(skippedLegs.length ? { skippedLegs } : {}) };
@@ -2728,6 +2726,7 @@ async function* withEffort(events, planned) {
  */
 async function* withStructuredOutput(events, spec, adapterId) {
   let seenUsage = null;
+  let seenUsageReason = null;
   let seenUpstreamId = null;
   let text = '';
   let oversized = false;
@@ -2736,10 +2735,13 @@ async function* withStructuredOutput(events, spec, adapterId) {
   try {
     for await (const evt of events) {
       if (evt.type === 'usage' && evt.usage) seenUsage = mergeUsage(seenUsage, evt.usage);
+      if (evt.type === 'usage_unknown') seenUsageReason ||= evt.reason;
       if (evt.type === 'upstream' && evt.upstreamId) seenUpstreamId = evt.upstreamId;
       if (evt.type === 'error') {
         const err = new LlmError(redactSecrets(evt.message), { status: evt.status || 502, provider: adapterId });
-        if (seenUsage) err.usage = seenUsage;
+        const failureUsage = mergeUsage(seenUsage, evt.usage);
+        if (failureUsage) err.usage = failureUsage;
+        if (evt.usageReason) err.usageReason = evt.usageReason;
         if (seenUpstreamId) err.upstreamId = seenUpstreamId;
         throw err;
       }
@@ -2764,6 +2766,7 @@ async function* withStructuredOutput(events, spec, adapterId) {
   } catch (e) {
     if (e && typeof e === 'object') {
       if (seenUsage && !e.usage) e.usage = seenUsage;
+      if (seenUsageReason && !e.usageReason) e.usageReason = seenUsageReason;
       if (seenUpstreamId && !e.upstreamId) e.upstreamId = seenUpstreamId;
     }
     throw e;
@@ -2782,6 +2785,7 @@ async function* withStructuredOutput(events, spec, adapterId) {
     err.invalidOutput = true;
     err.fallbackReason = 'invalid_output';
     if (seenUsage) err.usage = seenUsage;
+    if (seenUsageReason) err.usageReason = seenUsageReason;
     if (seenUpstreamId) err.upstreamId = seenUpstreamId;
     throw err;
   }
@@ -2829,8 +2833,8 @@ function mergeUsage(a, b) {
   }
   // Upstreams sometimes report per-request-usage and cumulative totals; keep the max.
   const out = {
-    input: Math.max(a.input || 0, b.input || 0),
-    output: Math.max(a.output || 0, b.output || 0),
+    input: a.input == null && b.input == null ? null : Math.max(a.input || 0, b.input || 0),
+    output: a.output == null && b.output == null ? null : Math.max(a.output || 0, b.output || 0),
     cacheRead: Math.max(a.cacheRead || 0, b.cacheRead || 0),
     cacheWrite: Math.max(a.cacheWrite || 0, b.cacheWrite || 0),
     ...(a.cacheWrite1h || b.cacheWrite1h ? { cacheWrite1h: Math.max(a.cacheWrite1h || 0, b.cacheWrite1h || 0) } : {}),
@@ -2850,7 +2854,7 @@ function mergeUsage(a, b) {
  */
 function engineMarks(e) {
   const out = {};
-  for (const k of ['toolMode', 'fallback', 'usage', 'retries', 'fallbackReason', 'noFallback', 'routeEnd']) if (e && typeof e === 'object' && e[k] != null) out[k] = e[k];
+  for (const k of ['toolMode', 'fallback', 'usage', 'usageReason', 'retries', 'fallbackReason', 'noFallback', 'routeEnd', 'localFailure', 'localLimit']) if (e && typeof e === 'object' && e[k] != null) out[k] = e[k];
   return out;
 }
 
@@ -2869,23 +2873,30 @@ export function failureOf(e) {
 }
 
 /**
- * A tool-engine leg that failed before the route's answer, as a usage row names it: its target,
- * the engine, the status, and what it spent. Names and numbers only — never a message, which can
- * quote the model's reply. The error itself rides along unenumerated (never written).
+ * Keep the source metadata from the adapter instance that made the call; a reload can replace
+ * it before the request finishes. The error itself is not enumerable and never goes in the log.
  */
 function failedLeg(leg, err) {
   const failure = failureOf(err);
   const entry = {
-    target: leg.target,
-    toolMode: err.toolMode,
+    target: leg.target || `${leg.adapter.id}/${leg.model}`,
+    ...(err.toolMode ? { toolMode: err.toolMode } : {}),
     status: err.status,
     ...(failure ? { failure } : {}),
     ...(err.fallback ? { fallback: err.fallback } : {}),
     ...(err.retries ? { retries: err.retries } : {}),
     ...(err.usage ? { usage: err.usage } : {}),
+    ...(err.usageReason ? { usageReason: err.usageReason } : {}),
   };
-  Object.defineProperty(entry, 'error', { value: err, enumerable: false });
+  Object.defineProperties(entry, {
+    leg: { value: err.leg || legMetaOf(leg.adapter, leg.model) },
+    error: { value: err },
+  });
   return entry;
+}
+
+function copyFailedLeg(entry) {
+  return Object.defineProperty({ ...entry }, 'leg', { value: entry.leg });
 }
 
 /**
@@ -2894,14 +2905,24 @@ function failedLeg(leg, err) {
  * Each run was spent, and a 502 row with no usage would say it was not.
  */
 function withFailedLegs(e, failed) {
-  if (!e || typeof e !== 'object') return e;
-  const others = failed.filter((f) => f.error !== e);
-  if (!others.length) return e;
-  e._ownUsage = e.usage ?? null;
-  e.failedLegs = others.map((f) => ({ ...f }));
-  const usage = others.reduce((u, f) => addUsage(u, f.usage), e.usage ?? null);
-  if (usage) e.usage = usage;
-  const retries = others.reduce((n, f) => n + (f.retries || 0), e.retries || 0);
+  if (!e || typeof e !== 'object' || Object.hasOwn(e, '_ownUsage')) return e;
+  let ownError = e.code === 'local_only_no_leg' && e.cause ? e.cause : e;
+  const terminal = failed.at(-1);
+  // Backoff precedence and a synthetic account-closed refusal can mask the last attempt on the wire.
+  const useTerminal = terminal?.error && terminal.error !== ownError
+    && (ownError.accountClosed || failed.some((f) => f.error === ownError));
+  if (useTerminal) {
+    ownError = terminal.error;
+    e.leg = terminal.leg;
+    e.upstreamId = ownError.upstreamId;
+    e.usageReason = ownError.usageReason;
+  }
+  const others = failed.filter((f) => f.error !== ownError);
+  if (!others.length && !useTerminal) return e;
+  e._ownUsage = ownError.usage ?? null;
+  if (others.length) e.failedLegs = others.map(copyFailedLeg);
+  e.usage = others.reduce((u, f) => addUsage(u, f.usage), e._ownUsage) ?? undefined;
+  const retries = others.reduce((n, f) => n + (f.retries || 0), ownError.retries || 0);
   if (retries) e.retries = retries;
   return e;
 }
@@ -3024,15 +3045,14 @@ export function localOnlyNoLegError(alias, detail = '', { cause = null } = {}) {
   return err;
 }
 
-function withLocalOnlyCause(localErr, cause, failed = null) {
+function withLocalOnlyCause(localErr, cause) {
   if (cause && typeof cause === 'object') {
     if (cause.usage && !localErr.usage) localErr.usage = cause.usage;
     if (cause.leg && !localErr.leg) localErr.leg = cause.leg;
     if (cause.upstreamId && !localErr.upstreamId) localErr.upstreamId = cause.upstreamId;
     if (Array.isArray(cause.failedLegs) && !localErr.failedLegs) localErr.failedLegs = cause.failedLegs;
   }
-  const others = failed?.length ? failed.filter((f) => f.error !== cause) : null;
-  return others?.length ? withFailedLegs(localErr, others) : localErr;
+  return localErr;
 }
 
 /** Format the human-readable output of `keysmith route explain <virtualModel|alias> "<prompt>"`. */

@@ -107,7 +107,8 @@ test('harness-json parser: parses Cline, Goose, Kimi, Pi/OMP, OpenHands, OpenSqu
   assert.equal(textOf(gooseEvts), 'Goose answer');
   assert.deepEqual(gooseEvts.filter((e) => e.type === 'reasoning').map((e) => e.text), ['goose thought']);
   assert.deepEqual(gooseEvts.filter((e) => e.type === 'tool').map((e) => e.name), ['shell']);
-  assert.deepEqual(gooseEvts.find((e) => e.type === 'usage').usage, { input: 0, output: 512, cacheRead: 0, cacheWrite: 0 });
+  // Goose reports only a total: it is kept as the total, not counted as output (FAB-5758).
+  assert.deepEqual(gooseEvts.find((e) => e.type === 'usage').usage, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 512 });
 
   // Kimi (`--output-format stream-json`)
   const kimiEvts = await runParser([
