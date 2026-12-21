@@ -207,11 +207,10 @@ test('K5: `keysmith disable` beside a running gateway does not say it restarts, 
   assert.match(refused.body.error.message, /adapter "b" is disabled/);
   assert.equal((await chat('auto/text')).body.choices[0].message.content, 'a:m1', 'the virtual model goes on by a');
 
-  // Taking it back is not read live: that still says so.
   const on = await s.run('enable', 'b');
-  assert.match(on.stdout, /takes effect when it restarts/);
+  assert.match(on.stdout, /picks up b\.disabled automatically on the next request/);
   const unset = await s.run('set', 'b', 'disabled', '--unset');
-  assert.match(unset.stdout, /takes effect when it restarts/);
+  assert.match(unset.stdout, /picks up b\.disabled automatically on the next request/);
 });
 
 test('K6: an unknown adapter in a tier still stops the load', async (t) => {

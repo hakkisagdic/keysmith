@@ -18,6 +18,7 @@ import { createServer } from '../src/server.js';
 import { UsageLog, nextMonthStartUtc, utcMonth } from '../src/usage.js';
 import { fingerprint, redactKey } from '../src/redact.js';
 import { describeUsdPerMonth, parseKeys, targetDecision, usdPerMonthOf } from '../src/keys.js';
+import { opencodeRetries } from './opencode-retry.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const mint = () => 'ks_' + crypto.randomBytes(24).toString('base64url');
@@ -341,7 +342,30 @@ test('usdPerMonthOf and parseKeys validate >0..100000 with <=2 decimals and fail
 
 /* ----------------------------------------------------- K1: monthly budget enforcement & isolation */
 
-test('K1: usdPerMonth 0.10 refuses next request at 0.10 with 429, retry-after, message, limited row, isolation, and month rollover', async (t) => {
+test('long monthly budget refusals put the amount only in the limit header', async (t) => {
+  const clock = { t: Date.parse('2026-12-10T12:00:00Z') };
+  const keys = [5000, 429, 500].map((usdPerMonth) => ({ key: mint(), usdPerMonth, allow: ['up'] }));
+  const rows = keys.map(({ key, usdPerMonth }) => ({
+    ts: new Date(clock.t - 1000).toISOString(), key: `fp:${fingerprint(key)}`, adapter: 'up',
+    status: 'ok', cost: { usd: usdPerMonth, basis: 'metered' },
+  }));
+  const sb = sandbox([], { rows });
+  t.after(sb.cleanup);
+  const gw = await startGateway(t, { keys, dir: sb.data, upBaseUrl: 'http://127.0.0.1:1/v1', clock });
+  for (const { key, usdPerMonth } of keys) {
+    await t.test(String(usdPerMonth), async () => {
+      const r = await gw.call(key, '/v1/chat/completions', say());
+      assert.equal(r.status, 402, r.text);
+      assert.equal(r.json().error.type, 'quota_exceeded_error');
+      assert.equal(r.headers.get('retry-after'), null);
+      assert.equal(r.headers.get('x-keysmith-limit'), `${usdPerMonth.toFixed(2)} USD/month`);
+      assert.ok(!r.text.includes(String(usdPerMonth)));
+      assert.equal(opencodeRetries(r.status, r.text), false);
+    });
+  }
+});
+
+test('K1: usdPerMonth 0.10 refuses the next request at 0.10, records a limited row, and resets next month', async (t) => {
   // 1000 input + 1000 output tokens at $25/M = $0.025 + $0.025 = $0.05 per request.
   const up = await createPricedUpstream(t, { promptTokens: 1000, completionTokens: 1000 });
   const upUnpriced = await createPricedUpstream(t, { promptTokens: 1000, completionTokens: 1000 });
@@ -354,7 +378,6 @@ test('K1: usdPerMonth 0.10 refuses next request at 0.10 with 429, retry-after, m
   // 2026-12-10T12:00:00Z -> resets 2027-01-01T00:00:00Z
   const clock = { t: Date.parse('2026-12-10T12:00:00Z') };
   const expectedReset = nextMonthStartUtc(utcMonth(clock.t));
-  const expectedRetryAfter = Math.max(1, Math.ceil((Date.parse(expectedReset) - clock.t) / 1000));
 
   const keys = [
     { key: K1, label: 'proj-alpha', allow: ['up', 'free'], usdPerMonth: 0.10, perDay: 10, perMinute: 10 },
@@ -386,18 +409,19 @@ test('K1: usdPerMonth 0.10 refuses next request at 0.10 with 429, retry-after, m
   // Request 3 hits the $0.10 monthly cap.
   const hitsBeforeRefusal = up.hits;
   const r3 = await gw.call(K1, '/v1/chat/completions', say('req3', { max_tokens: 10 }));
-  assert.equal(r3.status, 429, r3.text);
-  assert.equal(r3.headers.get('retry-after'), String(expectedRetryAfter));
-  assert.equal(r3.json().error.type, 'rate_limit_error');
-  assert.equal(r3.json().error.message, `keysmith: this key's monthly budget of $0.10 is spent (resets ${expectedReset})`);
-  assertNoKey(r3.text, K1, '429 body');
+  assert.equal(r3.status, 402, r3.text);
+  assert.equal(r3.headers.get('retry-after'), null);
+  assert.equal(r3.headers.get('x-keysmith-limit'), '0.10 USD/month');
+  assert.equal(r3.json().error.type, 'quota_exceeded_error');
+  assert.equal(r3.json().error.message, `keysmith: this key's monthly budget is spent (resets ${expectedReset})`);
+  assertNoKey(r3.text, K1, '402 body');
   assert.ok(!r3.text.includes(fp1));
   assert.ok(!r3.text.includes('proj-alpha'));
   assert.equal(up.hits, hitsBeforeRefusal, 'refused request never reaches upstream');
 
-  // Request 4 within the same minute is also refused 429, and writes no second limited row.
+  // Request 4 within the same minute is also refused 402, and writes no second limited row.
   const r4 = await gw.call(K1, '/v1/chat/completions', say('req4', { max_tokens: 10 }));
-  assert.equal(r4.status, 429);
+  assert.equal(r4.status, 402);
 
   // Another key on the same adapter is unaffected.
   const k2Res = await gw.call(K2, '/v1/chat/completions', say('k2', { max_tokens: 10 }));
@@ -471,8 +495,9 @@ test('K1b: refusal order checks parallel before usdPerMonth, and usdPerMonth bef
 
   // 1) usdPerMonth fires before perMinute (perMinute: 0 would say "per-minute limit of 0").
   const rA = await gw.call(K_BUDGET_AND_RPM, '/v1/chat/completions', say('hi', { max_tokens: 10 }));
-  assert.equal(rA.status, 429);
-  assert.equal(rA.json().error.message, `keysmith: this key's monthly budget of $0.10 is spent (resets ${resetAt})`);
+  assert.equal(rA.status, 402);
+  assert.equal(rA.headers.get('x-keysmith-limit'), '0.10 USD/month');
+  assert.equal(rA.json().error.message, `keysmith: this key's monthly budget is spent (resets ${resetAt})`);
 
   // 2) parallel fires before usdPerMonth: hold request 1 at upstream; request 2 sees parallel=1 first.
   const release = up.pause();
@@ -487,10 +512,10 @@ test('K1b: refusal order checks parallel before usdPerMonth, and usdPerMonth bef
 
 /* ----------------------------------------------------- K2: concurrent holds & release on every path */
 
-test('K2: concurrent requests exceeding remaining budget allow one and 429 the other, and holds release on stream abort, upstream error, and cache hit', async (t) => {
+test('K2: concurrent requests exceeding the remaining budget admit only one, and holds release on stream abort, upstream error, and cache hit', async (t) => {
   // Pricing: input $3/M, output $15/M.
   // Prompt of 40,000 chars -> 10,000 input tokens ($0.03) + max_tokens 2000 ($0.03) => estimate = $0.06.
-  // Cap is $0.10, so 1st holds $0.06, 2nd concurrent ($0.06 + $0.06 = $0.12 > $0.10) gets 429!
+  // The $0.10 cap permits one $0.06 reservation, not two.
   const up = await createPricedUpstream(t, { promptTokens: 100, completionTokens: 100 });
   const sb = sandbox([]);
   t.after(sb.cleanup);
@@ -519,10 +544,11 @@ test('K2: concurrent requests exceeding remaining budget allow one and 429 the o
   await waitBounded(Promise.race([up.waitForHits(1), p1]), 5000, 'concurrent req1 at upstream');
   const p2 = gw.call(K_CONC, '/v1/chat/completions', say(bigPrompt, { max_tokens: 2000 }));
   const r2 = await waitBounded(p2, 5000, 'concurrent req2 refusal');
-  assert.equal(r2.status, 429, r2.text);
-  assert.equal(r2.json().error.type, 'rate_limit_error');
-  assert.ok(Number(r2.headers.get('retry-after')) > 0);
-  assert.match(r2.json().error.message, /this key's monthly budget of \$0\.10 is spent \(resets /);
+  assert.equal(r2.status, 402, r2.text);
+  assert.equal(r2.json().error.type, 'quota_exceeded_error');
+  assert.equal(r2.headers.get('retry-after'), null);
+  assert.equal(r2.headers.get('x-keysmith-limit'), '0.10 USD/month');
+  assert.match(r2.json().error.message, /this key's monthly budget is spent \(resets /);
   assert.equal(up.hits, 1, 'concurrent req2 rejected before reaching upstream');
   release1();
   const r1 = await p1;
@@ -609,14 +635,14 @@ test('K3: spend seeded from existing usage.jsonl counts toward usdPerMonth after
 
   // K_FULL is already at $0.10 -> refused immediately without hitting upstream.
   const fullRes = await gw.call(K_FULL, '/v1/chat/completions', say('hi', { max_tokens: 10 }));
-  assert.equal(fullRes.status, 429);
+  assert.equal(fullRes.status, 402);
   assert.equal(up.hits, 0);
 
-  // K_NEAR is at $0.08 -> first $0.03 request succeeds ($0.11 total), second is refused 429.
+  // K_NEAR is at $0.08 -> first $0.03 request succeeds ($0.11 total), second is refused 402.
   const near1 = await gw.call(K_NEAR, '/v1/chat/completions', say('hi', { max_tokens: 10 }));
   assert.equal(near1.status, 200, near1.text);
   const near2 = await gw.call(K_NEAR, '/v1/chat/completions', say('hi', { max_tokens: 10 }));
-  assert.equal(near2.status, 429);
+  assert.equal(near2.status, 402);
 });
 
 /* ----------------------------------------------------- K4: CLI flags, views, and live reload */
@@ -711,6 +737,7 @@ test('K4: key add|scope --usd-per-month and --no-usd-per-month, key list/usage, 
     upBaseUrl: up.baseUrl,
     pricing: upCfg.pricing,
     cfgPath: sb.config,
+    extraCfg: { limits: { fastRefusalSeconds: 0 } },
   });
 
   // Before setting cap, entry.key passes ($0.04 spent, no cap).
@@ -722,8 +749,9 @@ test('K4: key add|scope --usd-per-month and --no-usd-per-month, key list/usage, 
   assert.equal(sc.status, 0, sc.stderr);
 
   const afterCap = await gw.call(entry.key, '/v1/chat/completions', say('after', { max_tokens: 10 }));
-  assert.equal(afterCap.status, 429, afterCap.text);
-  assert.match(afterCap.json().error.message, /this key's monthly budget of \$0\.09 is spent/);
+  assert.equal(afterCap.status, 402, afterCap.text);
+  assert.equal(afterCap.headers.get('x-keysmith-limit'), '0.09 USD/month');
+  assert.match(afterCap.json().error.message, /this key's monthly budget is spent/);
 
   for (const k of [MAIN, entry.key]) assertNoKey(sb.outputs.join('\n') + gw.log.join('\n'), k, 'CLI and server logs');
 });

@@ -274,7 +274,7 @@ test('keysmith_source_add writes Keychain exec reference, 0600 backup/files, val
   assert.equal(JSON.stringify(replies[2]).includes('tok_fakeGroqResolvedKey123456'), false);
 
   // 3. Add cloudflare with custom alias (`as`), custom `keyAccount`, 32-hex `accountId`, and explicit `models`.
-  const cfAccount = '0123456789abcdef0123456789abcdef';
+  const cfAccount = crypto.randomBytes(16).toString('hex');
   await callTool(
     server,
     'keysmith_source_add',
@@ -403,7 +403,7 @@ test('keysmith_source_enable and keysmith_source_disable toggle disabled with 06
   assert.equal(listBackups(sb.configFile).length, 1);
 
   // Re-enable source.
-  await callTool(server, 'keysmith_source_enable', { source: 'groq', confirm: true }, 3);
+  await callTool(server, 'keysmith_source_enable', { source: 'groq', confirm: true, confirmSource: 'groq' }, 3);
   const enOut = replies[2].result.structuredContent;
   assert.equal(enOut.ok, true);
   assert.equal(enOut.changed, true);
@@ -664,7 +664,7 @@ test('redaction: write tools never leak fake secrets, key ref interiors, account
   const execInner = `/usr/bin/security find-generic-password -s ${kcSvc} -a ${kcAcct} -w`;
   const jsonFile = path.join(sb.root, 'creds-706.json');
   const jsonField = 'provider.secretToken706';
-  const cfAccountId = 'aabbccddeeff00112233445566778899';
+  const cfAccountId = crypto.randomBytes(16).toString('hex');
   const wsContent = 'WS_WRITE_SLICE_SECRET_707_NEVER_LEAK';
 
   writeConfig(sb.configFile, {
@@ -738,7 +738,7 @@ test('redaction: write tools never leak fake secrets, key ref interiors, account
       1,
     );
     await callTool(server, 'keysmith_source_disable', { source: 'kc_src', confirm: true }, 2);
-    await callTool(server, 'keysmith_source_enable', { source: 'kc_src', confirm: true }, 3);
+    await callTool(server, 'keysmith_source_enable', { source: 'kc_src', confirm: true, confirmSource: 'kc_src' }, 3);
     await callTool(server, 'keysmith_source_enable', { source: 'cli_src', confirm: true }, 4);
     await callTool(server, 'keysmith_source_set_models', { source: 'kc_src', models: ['m1', 'm2'], confirm: true }, 5);
     await callTool(server, 'keysmith_model_approve', { source: 'kc_src', model: 'm3', confirm: true }, 6);

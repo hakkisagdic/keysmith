@@ -648,7 +648,7 @@ test('a model that refuses twice is an error after exactly one retry', async () 
   assert.match(err.message, /RunCommand/);
   assert.equal(events.filter((e) => e.type === 'usage').length, 1);
   assert.equal(events.find((e) => e.type === 'usage').usage.input, 1200, 'the refused first run is still counted');
-  assert.equal(events.at(-1).type, 'done');
+  assert.equal(events.at(-1), err, 'the refusal ends the stream without a successful finish');
   // Through the gateway, the named refusal is what the client gets — never an empty 200.
   const gw = new Gateway({ adapters: {} });
   gw.adapters.set('agy', agyLike(dir, bin));

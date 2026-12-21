@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { HttpAdapter, checkHttpAdapterPolicy } from './http-adapter.js';
 import { CliAdapter, adapterPaused, which } from './cli-adapter.js';
 import { HTTP_PROFILES, httpProfileFor, isLoopbackUrl } from './profiles.js';
 import { LlmError, routeError, truncate } from './util.js';
-import { aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, isLocalOnlyAlias, resolveSecret } from './config.js';
+import { aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, dataPolicyError, isLocalOnlyAlias, resolveSecret } from './config.js';
+import { dataPolicyAllows, dataPolicyRefusal } from './data-policy.js';
 import { headerSecrets, redactSecrets, registerSecrets } from './redact.js';
 import { ThoughtSignatures, limitsFrom } from './thought-signatures.js';
-import { adapterReach, aliasDecision, globCanStartWith, requestDecision, scopeText, virtualDecision } from './keys.js';
+import { RESERVED_MCP_REASON, adapterReach, aliasDecision, globCanStartWith, isReservedMcpName, requestDecision, scopeText, virtualDecision } from './keys.js';
 import { describeUnsupported, relaysVerbatim, toolEvents, toolPath, toolSkipReason } from './tools/router.js';
 import { addUsage } from './tools/emulate.js';
 import { McpBridge } from './bridge/index.js';
@@ -14,10 +16,13 @@ import { CatalogueLimiter, accountClosedError, catalogueSettings, loadCatalogue,
 import { CreditGuard, creditGuardError } from './credit-guard.js';
 import { QuotaHint, sourceVerdict } from './quota-view.js';
 import { CircuitBreakerRegistry, countsAsFailure, resolveBreakerConfig, retryAfterMs } from './circuit-breaker.js';
+import { LegLatency } from './leg-latency.js';
+import { checkPromptCache } from './prompt-cache.js';
 import { MAX_STRUCTURED_CHARS, enforceStructuredOutput, prependStructuredInstruction } from './structured-output.js';
 import { DRIVERS } from './bridge/drivers.js';
 import { resolveEffort, suffixedIds } from './effort.js';
-import { credentialAccount, execAccountMigrationWarnings, fmtUsd, hostOf, isExecCredentialAdapter, matchPrice } from './usage.js';
+import { credentialAccount, execAccountMigrationWarnings, hostOf, isExecCredentialAdapter, matchPrice } from './usage.js';
+import { spendCapMessage, spendRefusal } from './spend-guard.js';
 import {
   buildVirtualCandidateList,
   checkVirtualModel,
@@ -36,6 +41,23 @@ import {
 import { kindOf, own } from './util.js';
 
 export { kindOf, own };
+
+const configObject = (value) => value != null && typeof value === 'object' && !Array.isArray(value);
+
+function changedAdapterFields(previous, next) {
+  const fields = new Set([...Object.keys(previous || {}), ...Object.keys(next)]);
+  return [...fields].filter((field) => !isDeepStrictEqual(previous?.[field], next[field]));
+}
+
+function reloadBuildError(id, error, fields) {
+  // Constructor errors can quote values from the rejected block, including credentials.
+  const message = error.message || '';
+  if (message === RESERVED_MCP_REASON) return message;
+  if (/^(apiKey reference:|no credentials\b|header )/.test(message)) return 'could not resolve adapter credentials';
+  const prefix = `adapter "${id}": `;
+  const field = message.startsWith(prefix) && message.slice(prefix.length).match(/^[\w]+/)?.[0];
+  return field && fields.includes(field) ? `invalid ${field}` : 'invalid adapter configuration';
+}
 
 export {
   LlmError,
@@ -135,6 +157,8 @@ export class DecisionAdapter {
  * slash-free by construction.
  */
 export class Gateway {
+  #legLatency = new LegLatency();
+
   constructor(cfg, { log = () => {}, usage = null, deferAdapterChecks = false, loadProbe = null, now = null, adapters = null, creditGuard = null, quotaHint = null } = {}) {
     this.cfg = cfg;
     this.usage = usage;
@@ -155,16 +179,7 @@ export class Gateway {
     this.breakers = new CircuitBreakerRegistry({ config: resolveBreakerConfig(cfg?.circuitBreaker, cfg?.adapters), now: this.now, log: this.log });
     if (this.usage && !this.usage.log) this.usage.log = this.log;
     // Catalogue limits (src/catalogue.js): only built when `catalogue` names a file; null otherwise, and every hook is skipped.
-    const catPath = catalogueSettings(cfg).path;
-    this.catalogue = catPath
-      ? new CatalogueLimiter({
-          catalogue: loadCatalogue(catPath, { log: this.log }),
-          now: this.now,
-          seedMonthTokens: (id) => this.usage?.monthTokensByAdapter?.()?.[id] ?? 0,
-          seedDayTokens: (id) => this.usage?.dayTokensByAdapter?.()?.[id] ?? 0,
-          log: this.log,
-        })
-      : null;
+    this.catalogue = this._buildCatalogue(catalogueSettings(cfg).path);
     this._virtualCache = new Map();
     const rawAdaptersMap = new Map();
     const origSet = rawAdaptersMap.set.bind(rawAdaptersMap);
@@ -173,8 +188,9 @@ export class Gateway {
       return origSet(k, v);
     };
     this.adapters = rawAdaptersMap;
-    this.loadErrors = {}; // adapter id -> why it never constructed; doctor and /status must say so
-    this.sessions = new Map(); // x-keysmith-session id -> {adapter, upstream session}
+    this.loadErrors = Object.create(null); // adapter id -> why it never constructed; doctor and /status must say so
+    this._failedReloadBlocks = new Map();
+    this.sessions = new Map(); // x-keysmith-session id -> {adapter instance, upstream session}
     this.inFlight = 0;
     // Upstream URL -> the one thought-signature store every adapter on it shares, so a
     // failover leg to a second key on the same endpoint can put back what the first leg saw.
@@ -192,30 +208,13 @@ export class Gateway {
     }
     for (const [id, raw] of Object.entries(cfg.adapters || {})) {
       try {
+        if (isReservedMcpName(id)) throw new Error(RESERVED_MCP_REASON);
         if (raw && typeof raw.complete === 'function') {
           if (!raw.id) raw.id = id;
           this.adapters.set(id, raw);
           continue;
         }
-        const prepared = prepareAdapter(id, raw);
-        // From here on every log line, usage row and error message takes this key out, the
-        // way it takes out the gateway's own (redact.js). A credential that lives in
-        // headers or mediaHeaders is registered the same way; the headers sent upstream
-        // stay exactly what the adapter was given.
-        registerSecrets([prepared._apiKey]);
-        registerSecrets(headerSecrets(prepared.headers));
-        registerSecrets(headerSecrets(prepared.mediaHeaders));
-        const kind = kindOf(prepared);
-        if (kind === 'http' && prepared.thoughtSignatures) prepared._signatureStore = this._signatureStore(prepared);
-        // Whether a media URL a request sends is fetched (public addresses only) or refused: the gateway's call, not an adapter's.
-        prepared._fetchMedia = cfg.fetchMedia !== false;
-        const adapter =
-          kind === 'cli'
-            ? new CliAdapter(id, prepared)
-            : kind === 'decision'
-              ? new DecisionAdapter(id, prepared)
-              : new HttpAdapter(id, prepared);
-        if (adapter instanceof HttpAdapter) adapter.limiter = this.catalogue;
+        const adapter = this._buildAdapter(id, raw);
         this.adapters.set(id, adapter);
         if (adapter.unsafeTools && !adapter.disabled) this.log(`adapter "${id}" can run commands and edit files (unsafeTools) and is enabled: it answers requests that name it, never an alias`);
         if (adapter.kind === 'cli' && !adapter.disabled && !deferAdapterChecks) {
@@ -240,11 +239,163 @@ export class Gateway {
     // The bridge exists when a CLI with toolMode mcp or auto has a driver for it (a `bridge.args`,
     // and the driver it names: agy, opencode, codex, qoder). Nothing listens until the first
     // request that takes it, or `serve`'s start().
-    const bridged = [...this.adapters.values()].some((a) => a.kind === 'cli' && (a.toolMode === 'mcp' || a.toolMode === 'auto') && DRIVERS.some((d) => d.supports(a)));
-    if (bridged) this.toolEngines.mcp = new McpBridge({ limits: cfg.limits?.bridge, log: this.log, adapters: () => [...this.adapters.values()] });
+    this._ensureBridge();
     this._warnedExecMigration = false;
     const hasExecAdapter = Object.values(cfg.adapters || {}).some((raw) => isExecCredentialAdapter(raw));
     this._warnExecMigrationOnce({ checkDisk: hasExecAdapter });
+  }
+
+  legLatencySnapshot() {
+    return this.#legLatency.snapshot();
+  }
+
+  _buildCatalogue(path) {
+    return path ? new CatalogueLimiter({
+      catalogue: loadCatalogue(path, { log: this.log }),
+      now: this.now,
+      seedMonthTokens: (id) => this.usage?.monthTokensByAdapter?.()?.[id] ?? 0,
+      seedDayTokens: (id) => this.usage?.dayTokensByAdapter?.()?.[id] ?? 0,
+      log: this.log,
+    }) : null;
+  }
+
+  _buildAdapter(id, raw, { reloading = false } = {}) {
+    if (isReservedMcpName(id)) throw new Error(RESERVED_MCP_REASON);
+    if (!configObject(raw)) throw new Error('adapter config must be an object');
+    const prepared = prepareAdapter(id, raw);
+    registerSecrets([prepared._apiKey]);
+    registerSecrets(headerSecrets(prepared.headers));
+    registerSecrets(headerSecrets(prepared.mediaHeaders));
+    prepared._fetchMedia = this.cfg.fetchMedia !== false;
+    const kind = kindOf(prepared);
+    if (kind === 'cli') return new CliAdapter(id, prepared);
+    if (kind === 'decision') return new DecisionAdapter(id, prepared);
+    if (reloading) {
+      const baseUrl = prepared.baseUrl;
+      if (typeof baseUrl !== 'string' || !URL.canParse(baseUrl) || !['http:', 'https:'].includes(new URL(baseUrl).protocol)) {
+        throw new Error(`adapter "${id}": baseUrl must be an HTTP(S) URL`);
+      }
+    }
+    if (prepared.thoughtSignatures) prepared._signatureStore = this._signatureStore(prepared);
+    const adapter = new HttpAdapter(id, prepared, { warnPromptCache: !reloading });
+    adapter.limiter = this.catalogue;
+    return adapter;
+  }
+
+  _ensureBridge() {
+    if (this.toolEngines.mcp) return;
+    const bridged = [...this.adapters.values()].some((a) => a.kind === 'cli' && (a.toolMode === 'mcp' || a.toolMode === 'auto') && DRIVERS.some((d) => d.supports(a)));
+    if (bridged) this.toolEngines.mcp = new McpBridge({ limits: this.cfg.limits?.bridge, log: this.log, adapters: () => [...this.adapters.values()] });
+  }
+
+  /** Replace routing entries, not the instances already held by active requests. */
+  reloadRouting(disk, log = this.log) {
+    if (!configObject(disk)) return false;
+    const adaptersChanged = this._reloadAdapters(disk, log);
+    const aliases = disk.aliases ?? {};
+    const aliasPolicy = disk.aliasPolicy ?? {};
+    if (!configObject(aliases) || !configObject(aliasPolicy)) {
+      log('aliases reload refused: aliases and aliasPolicy must be objects');
+      return adaptersChanged;
+    }
+    if (isDeepStrictEqual(this.cfg.aliases ?? {}, aliases) && isDeepStrictEqual(this.cfg.aliasPolicy ?? {}, aliasPolicy)) {
+      return adaptersChanged;
+    }
+    this.cfg.aliases = aliases;
+    this.cfg.aliasPolicy = aliasPolicy;
+    return true;
+  }
+
+  _reloadAdapters(disk, log) {
+    const next = Object.hasOwn(disk, 'adapters') ? disk.adapters : {};
+    if (!configObject(next)) {
+      log('adapters reload refused: adapters must be an object');
+      return false;
+    }
+    const previous = this.cfg.adapters ?? {};
+    const effective = new Map(Object.entries(previous));
+    let changed = false;
+    for (const id of effective.keys()) {
+      if (own(next, id) || typeof previous[id]?.complete === 'function') continue;
+      effective.delete(id);
+      this.adapters.delete(id);
+      delete this.loadErrors[id];
+      log(`adapter ${JSON.stringify(id)} removed`);
+      changed = true;
+    }
+    for (const id of this._failedReloadBlocks.keys()) {
+      if (!own(next, id)) {
+        this._failedReloadBlocks.delete(id);
+        delete this.loadErrors[id];
+      }
+    }
+
+    const updates = [];
+    for (const [id, raw] of Object.entries(next)) {
+      const prior = own(previous, id) ? previous[id] : undefined;
+      if (typeof prior?.complete === 'function') continue;
+      if (this.adapters.has(id) && isDeepStrictEqual(prior, raw)) {
+        this._failedReloadBlocks.delete(id);
+        continue;
+      }
+      const fields = configObject(raw) ? changedAdapterFields(prior, raw) : [];
+      const name = JSON.stringify(id);
+      const live = this.adapters.get(id);
+      const cacheOnly = configObject(prior) && live instanceof HttpAdapter && fields.length === 1 && fields[0] === 'promptCache';
+      let adapter;
+      let error;
+      try {
+        if (!configObject(raw)) error = 'adapter config must be an object';
+        else if (cacheOnly) {
+          live.promptCache = checkPromptCache(id, raw.promptCache);
+          adapter = live;
+        } else if (resolveBreakerConfig(null, { [id]: raw }).error) error = 'invalid circuitBreaker';
+        else adapter = this._buildAdapter(id, raw, { reloading: true });
+      } catch (e) {
+        error = reloadBuildError(id, e, [...fields, ...Object.keys(raw)]);
+      }
+      if (!adapter) {
+        if (!live) this.loadErrors[id] = error;
+        if (!this._failedReloadBlocks.has(id) || !isDeepStrictEqual(this._failedReloadBlocks.get(id), raw)) {
+          log(`adapter ${name} reload refused${live ? ', keeping the previous instance' : ''}: ${error}`);
+        }
+        this._failedReloadBlocks.set(id, raw);
+        continue;
+      }
+      this._failedReloadBlocks.delete(id);
+      delete this.loadErrors[id];
+      effective.set(id, raw);
+      updates.push({ id, adapter, fields, cacheOnly, added: !own(previous, id) });
+    }
+
+    for (const { id, adapter, fields, added, cacheOnly } of updates) {
+      if (!cacheOnly) this.adapters.set(id, adapter);
+      const unsafe = !cacheOnly && adapter.unsafeTools && !adapter.disabled ? '; unsafeTools enabled (direct requests only)' : '';
+      const cache = adapter.promptCache && adapter.wire !== 'anthropic' ? '; promptCache requires the anthropic wire' : '';
+      const change = cacheOnly ? 'updated' : added ? 'added' : 'rebuilt';
+      log(`adapter ${JSON.stringify(id)} ${change}${fields.length ? `: ${fields.map((field) => JSON.stringify(field)).join(', ')}` : ''}${unsafe}${cache}`);
+    }
+    const catalogueChanged = this._attachFirstCatalogue(disk);
+    if (!changed && !updates.length) return catalogueChanged;
+    this.cfg.adapters = Object.fromEntries(effective);
+    this.breakers.config = resolveBreakerConfig(this.cfg.circuitBreaker, this.cfg.adapters);
+    this._virtualCache.clear();
+    this._ensureBridge();
+    return true;
+  }
+
+  _attachFirstCatalogue(disk) {
+    // Existing readers already follow file edits and must keep their rate counters.
+    if (this.catalogue) return false;
+    const catalogue = this._buildCatalogue(catalogueSettings(disk).path);
+    if (!catalogue) return false;
+    const sources = catalogue.catalogue.get();
+    const httpAdapters = [...this.adapters.values()].filter((adapter) => adapter instanceof HttpAdapter);
+    if (!httpAdapters.some((adapter) => sources.has(adapter.id))) return false;
+    this.catalogue = catalogue;
+    this.cfg.catalogue = disk.catalogue;
+    for (const adapter of httpAdapters) adapter.limiter = catalogue;
+    return true;
   }
 
   _warnExecMigrationOnce({ checkDisk = false } = {}) {
@@ -260,6 +411,7 @@ export class Gateway {
     await this.toolEngines.mcp?.close?.();
     // A classifier call still reading its reply writes its usage row first (bounded by its timeout).
     await this.settleClassifierCalls();
+    await this.catalogue?.dailyQuota?.flush();
   }
 
   /**
@@ -302,22 +454,47 @@ export class Gateway {
   }
 
   /**
-   * Throw a 429 rate_limit_error when `adapter` (or its credential account) has reached its
-   * recorded metered spend cap for the current UTC calendar month (`limits.spend`).
+   * Throw when `adapter` (or its credential account) has a `limits.spend` cap and either it has
+   * reached that cap (429 rate_limit_error) or the model it would send has no price, so its row
+   * could never count toward the cap (400 invalid_request_error).
    */
-  checkSpend(adapter, upstreamModel = '', scope = null) {
-    const err = this._spendCapError(adapter, upstreamModel, scope);
+  checkSpend(adapter, upstreamModel = '', scope = null, { sent = false } = {}) {
+    const err = this._spendError(adapter, upstreamModel, scope, sent);
     if (err) throw err;
+  }
+
+  _spendError(adapter, upstreamModel = '', scope = null, sent = false) {
+    if (!adapter) return null;
+    if (this.cfg?.limits?.spend && this.usage) this._warnExecMigrationOnce({ checkDisk: false });
+    const sentModel = sent ? upstreamModel : (typeof adapter.upstreamModel === 'function' ? adapter.upstreamModel(upstreamModel) : upstreamModel);
+    const refusal = spendRefusal(this.cfg, this.usage, adapter, sentModel, { lookupModel: upstreamModel, scope });
+    if (!refusal) return null;
+    const err = new LlmError(refusal.message, {
+      status: refusal.status,
+      type: refusal.type,
+      provider: refusal.provider,
+      ...(refusal.retriable === false ? { retriable: false } : {}),
+    });
+    if (refusal.retryAfter != null) err.retryAfter = refusal.retryAfter;
+    if (refusal.kind === 'cap') {
+      this._noteSpendCap(refusal.capped);
+      err.spendCap = refusal.capped;
+    } else {
+      err.spendUnpriced = refusal.unpriced;
+    }
+    err.leg = legMetaOf(adapter, upstreamModel);
+    return err;
   }
 
   reserveSpend(adapter, upstreamModel = '', scope = null, { inputTokens = 1, outputTokens = 256 } = {}) {
     this.checkSpend(adapter, upstreamModel, scope);
     const spendCfg = this.cfg?.limits?.spend;
     if (!spendCfg || !this.usage || !adapter || typeof this.usage.reserveSpend !== 'function') return () => {};
+    const sent = typeof adapter.upstreamModel === 'function' ? adapter.upstreamModel(upstreamModel) : upstreamModel;
     return this.usage.reserveSpend(spendCfg, adapter, {
       adaptersCfg: this.cfg?.adapters,
       model: upstreamModel,
-      upstreamModel: typeof adapter.upstreamModel === 'function' ? adapter.upstreamModel(upstreamModel) : upstreamModel,
+      upstreamModel: sent,
       inputTokens,
       outputTokens,
     });
@@ -364,34 +541,6 @@ export class Gateway {
     return { inputTokens, outputTokens };
   }
 
-  _spendCapError(adapter, upstreamModel = '', scope = null) {
-    const spendCfg = this.cfg?.limits?.spend;
-    if (!spendCfg || !this.usage || !adapter) return null;
-    const capped = this.usage.checkSpendCap(spendCfg, adapter, { adaptersCfg: this.cfg?.adapters });
-    this._warnExecMigrationOnce({ checkDisk: false });
-    if (!capped) return null;
-    const msg = spendCapMessage(capped, scope);
-    this._noteSpendCap(capped);
-    const err = new LlmError(msg, {
-      status: 429,
-      type: 'rate_limit_error',
-      provider: adapter.id,
-    });
-    if (capped.window) {
-      // A windowed cap never resets: closed, spent or invalid, only a config change lifts it.
-      err.retryAfter = capped.retryAfter || 3600;
-    } else if (capped.error) {
-      err.retryAfter = capped.retryAfter || 5;
-    } else {
-      const nowMs = this.usage?._nowDate ? this.usage._nowDate().getTime() : Date.now();
-      const resetMs = Date.parse(capped.resetAt);
-      err.retryAfter = Number.isFinite(resetMs) ? Math.max(1, Math.ceil((resetMs - nowMs) / 1000)) : 3600;
-    }
-    err.spendCap = capped;
-    err.leg = legMetaOf(adapter, upstreamModel);
-    return err;
-  }
-
   /**
    * One error line in the gateway's log when a spend cap starts refusing — with the spend, whoever
    * asked — and again when what it says changes (another month, the window closed, another cap),
@@ -403,7 +552,7 @@ export class Gateway {
     if (!this._spendCapSaid) this._spendCapSaid = new Map();
     if (this._spendCapSaid.get(who) === state) return;
     this._spendCapSaid.set(who, state);
-    this.log(`! spend cap hit — ${spendCapMessage(capped, null)}; its requests get 429 rate_limit_error and a route passes it by (limits.spend.${capped.target})`);
+    this.log(`! spend cap hit — ${spendCapMessage(capped, null)}; a route passes it by (limits.spend.${capped.target})`);
   }
 
   isVirtualModel(requested) {
@@ -625,6 +774,33 @@ export class Gateway {
     return out;
   }
 
+  filterDataPolicy(legs, dataPolicies) {
+    if (!legs.length || !dataPolicies?.length) return legs;
+    const eligible = legs.filter(({ adapter }) => dataPolicyAllows(this.cfg, adapter.id, dataPolicies));
+    if (!eligible.length) throw dataPolicyRefusal();
+    return eligible;
+  }
+
+  _policyVirtualChoice(vspec, gate, messages, promptText, hasTools) {
+    if (gate.congested) {
+      return {
+        label: vspec.tierLegs.congested ? 'congested' : 'medium',
+        reason: `congested (${gate.detail})`,
+      };
+    }
+    const rule = matchVirtualRule(vspec, { promptText, hasTools, hasMedia: messagesCarryMedia(messages) });
+    return { label: rule?.label || 'medium', reason: rule ? `rule:${rule.rule}` : 'data_policy (defaulted to medium)' };
+  }
+
+  /** Resolve a route without calling its virtual classifier. */
+  resolveLocalRoute(requested, { scope, dataPolicies = null, messages, hasTools }) {
+    if (!this.isVirtualModel(requested)) return this.resolve(requested, { scope, dataPolicies });
+    const vspec = this.getVirtualSpec(requested);
+    const gate = evaluateLoadGate(vspec.loadGate, this.loadProbe);
+    const { label } = this._policyVirtualChoice(vspec, gate, messages, extractClassifierPrompt(messages), hasTools);
+    return this.resolve(requested, { scope, dataPolicies, label: gate.congested ? 'medium' : label, congested: gate.congested });
+  }
+
   /** Why adapter `id` did not load, or undefined — an own entry only, so `constructor` is no adapter. */
   loadError(id) {
     return own(this.loadErrors, id) ? this.loadErrors[id] : undefined;
@@ -808,12 +984,12 @@ export class Gateway {
    *
    * @returns {Promise<{models: Array<object>, errors: Array<string>}>}
    */
-  async listModels({ refresh = false, scope = null } = {}) {
+  async listModels({ refresh = false, scope = null, dataPolicies = null } = {}) {
     const models = [];
     const errors = [];
     for (const [id, msg] of Object.entries(this.loadErrors)) if (this.adapterVisible(id, scope)) errors.push(`${id}: configured but did not load — ${msg}`);
     await Promise.all(
-      this.publicAdapters.filter((a) => a.kind !== 'decision' && this.adapterVisible(a.id, scope)).map(async (a) => {
+      this.publicAdapters.filter((a) => a.kind !== 'decision' && this.adapterVisible(a.id, scope) && dataPolicyAllows(this.cfg, a.id, dataPolicies)).map(async (a) => {
         if (refresh) a._modelCache = null;
         if (a.kind === 'cli' && a._isOpencode && !a._versionProbed) {
           a._versionProbed = true;
@@ -930,7 +1106,7 @@ export class Gateway {
    * adapter; inside an alias such a leg is skipped — never run — and the alias is a 403 only
    * when no leg is left. The legs skipped that way ride on the result as `skipped`.
    */
-  resolve(requested, { exclude = null, scope = null, label = null, congested = null } = {}) {
+  resolve(requested, { exclude = null, scope = null, label = null, congested = null, dataPolicies = null } = {}) {
     if (!requested) throw new LlmError('missing "model"', { status: 400 });
     if (typeof requested !== 'string') throw new LlmError('"model" must be a string', { status: 400 });
     if (this.isVirtualModel(requested)) {
@@ -945,7 +1121,7 @@ export class Gateway {
         adapters: this.adapters,
         cfgAdapters: this.cfg?.adapters,
       });
-      const out = [];
+      let out = [];
       const skipped = [];
       const disabledLegs = [];
       let excluded = 0;
@@ -1003,6 +1179,7 @@ export class Gateway {
         }
         throw firstError || new LlmError(`every candidate of "${requested}" has already refused this request`, { status: 502 });
       }
+      out = this.filterDataPolicy(out, dataPolicies);
       out.skipped = skipped;
       out.skippedLegs = disabledLegs;
       out.virtual = true;
@@ -1022,7 +1199,7 @@ export class Gateway {
       if (isLocalOnly) throw localOnlyNoLegError(requested, 'alias has no legs');
       throw new LlmError(`alias "${requested}" has no legs`, { status: 503 });
     }
-    const out = [];
+    let out = [];
     const skipped = [];
     const localOnlySkipped = [];
     let excluded = 0;
@@ -1117,6 +1294,7 @@ export class Gateway {
     }
     // Declared order wins in an alias: you wrote the chain, you know which leg should
     // be tried first. `priority` only orders the flat model listing.
+    out = this.filterDataPolicy(out, dataPolicies);
     out.skipped = skipped;
     if (isLocalOnly) {
       out.localOnly = true;
@@ -1128,7 +1306,7 @@ export class Gateway {
   /**
    * Perform the virtual model routing decision for a single request (`loadGate` -> `classifier` -> tier candidates).
    */
-  async routeVirtual(requested, { messages = [], prompt = '', session = null, exclude = null, scope = null, signal = null, hasTools = false } = {}) {
+  async routeVirtual(requested, { messages = [], prompt = '', session = null, exclude = null, scope = null, signal = null, hasTools = false, dataPolicies = null } = {}) {
     if (!this.isVirtualModel(requested)) {
       throw new LlmError(`unknown virtual model "${requested}"`, { status: 404 });
     }
@@ -1144,7 +1322,10 @@ export class Gateway {
     let baseReason = 'classified';
     let clf = null;
 
-    if (gate.congested) {
+    if (dataPolicies?.length) {
+      // A classifier call could spend money and send the prompt before an empty chain is known.
+      ({ label, reason: baseReason } = this._policyVirtualChoice(vspec, gate, messages, promptText, hasTools));
+    } else if (gate.congested) {
       label = vspec.tierLegs.congested ? 'congested' : 'medium';
       baseReason = `congested (${gate.detail})`;
     } else {
@@ -1196,6 +1377,7 @@ export class Gateway {
     const chain = this.resolve(requested, {
       exclude,
       scope,
+      dataPolicies,
       label: gate.congested ? 'medium' : label,
       congested: gate.congested,
     });
@@ -1415,6 +1597,7 @@ export class Gateway {
     includeReasoning = false,
     exclude = null,
     scope = null,
+    dataPolicies = null,
     caller = null,
     tools = null,
     effort = null,
@@ -1424,7 +1607,7 @@ export class Gateway {
     structured = null,
     onVirtual = null,
     onSkip = null,
-  }) {
+  }, { collecting = false } = {}) {
     const t0 = Date.now();
     const callerKey = caller || tools?.caller || (scope ? (scope._fp || JSON.stringify(scopeText(scope))) : '');
     const publicId = session || newSessionId();
@@ -1442,6 +1625,7 @@ export class Gateway {
         session: session ? sessionKey : null,
         exclude,
         scope,
+        dataPolicies,
         signal,
         hasTools: !!tools && tools.spec !== null,
       });
@@ -1472,7 +1656,7 @@ export class Gateway {
       onVirtual?.(snapshotVirtual(virtualState));
       yield { type: 'virtual', virtual: snapshotVirtual(virtualState) };
     } else {
-      chain = this.resolve(model, { exclude, scope });
+      chain = this.resolve(model, { exclude, scope, dataPolicies });
       ({ chain, skips: quotaSkips } = await this._quotaPass(model, chain, false));
     }
 
@@ -1484,6 +1668,7 @@ export class Gateway {
       known,
       reportedSession: false,
       includeReasoning,
+      streamsReasoning: includeReasoning && !collecting,
       signal,
       scope,
       holdSpend: hold,
@@ -1579,7 +1764,7 @@ export class Gateway {
         heldBack ||= held;
         continue;
       }
-      const canResume = !!run.known && run.known.upstreamSession && adapterOf(run.known.target) === adapter.id && !!adapter.resumable;
+      const canResume = !!run.known && run.known.upstreamSession && run.known.adapter.deref() === adapter && !!adapter.resumable;
       // Outside the try: a leg that throws after part of its answer went out (text, or a tool
       // call the client may already be running) is not restarted on the next leg either.
       const state = { emitted: false };
@@ -1633,8 +1818,8 @@ export class Gateway {
           throw failed?.length ? withFailedLegs(e, failed) : e;
         }
         const err = this._legFailed(leg, e, state, args.signal, chain.length > 1 ? 'trying next candidate' : 'giving up');
-        if (args.structured || err.usage) {
-          const failure = failureOf(err);
+        const failure = failureOf(err);
+        if (args.structured || err.usage || failure) {
           const entry = {
             target: leg.target || `${adapter.id}/${upstreamModel}`,
             status: err.status,
@@ -1867,7 +2052,7 @@ export class Gateway {
     if (!this.breakers?.active || !adapter) return;
     if (state) state.breakerNoted = true;
     const status = typeof err?.upstreamStatus === 'number' ? err.upstreamStatus : typeof err?.status === 'number' ? err.status : null;
-    const local = err?.spendCap || err?.scopeDenied || err?.clientError || err?.toolsNotCarried || err?.localFailure || err?.invalidOutput;
+    const local = err?.spendCap || err?.spendUnpriced || err?.scopeDenied || err?.clientError || err?.toolsNotCarried || err?.localFailure || err?.invalidOutput;
     if (signal?.aborted || local || !countsAsFailure(status)) {
       this.breakers.release(adapter.id);
       return;
@@ -1875,9 +2060,33 @@ export class Gateway {
     this.breakers.recordFailure(adapter.id, { status, retryAfterMs: retryAfterMs(err?.retryAfter, this.now()) });
   }
 
+  #startLegLatency({ adapter, model }, signal) {
+    const started = this.now();
+    let finished = false;
+    return (err) => {
+      if (finished) return;
+      finished = true;
+      if (!signal?.aborted && !err?.localFailure && !err?.clientError && !err?.scopeDenied) {
+        this.#legLatency.record(`${adapter.id}/${model}`, this.now() - started);
+      }
+    };
+  }
+
+  async #timedRelay(leg, relay, signal) {
+    const finishLatency = this.#startLegLatency(leg, signal);
+    try {
+      const relayed = await relay(leg);
+      if (relayed) finishLatency();
+      return relayed;
+    } catch (err) {
+      finishLatency(err);
+      throw err;
+    }
+  }
+
   /**
-   * One leg's events on their way to a face. Throws when the leg fails before any text or call of
-   * its answer went out (`state.emitted` says whether one did). `sessions`: a tool leg resumes no
+   * One leg's events on their way to a face. `state.emitted` means this leg has committed the
+   * response and cannot fail over on a later error. `sessions`: a tool leg resumes no
    * CLI session and maps none.
    */
   async *_leg({ adapter, model: upstreamModel, target, tier }, events, run, state, { canResume = false, sessions = true, failed = null } = {}) {
@@ -1900,8 +2109,11 @@ export class Gateway {
     yield { type: 'leg', leg: legMetaOf(adapter, upstreamModel) };
     let seenUsage = null;
     let seenUpstreamId = null;
+    const finishLatency = this.#startLegLatency({ adapter, model: upstreamModel }, run.signal);
     try {
       for await (const evt of events) {
+        // Streaming faces can stop iterating at the terminal event without draining the generator.
+        if (evt.type === 'done' || evt.type === 'error') finishLatency();
         if (evt.type === 'usage' && evt.usage) seenUsage = addUsage(seenUsage, evt.usage);
         if (evt.type === 'upstream' && evt.upstreamId) seenUpstreamId = evt.upstreamId;
         if (evt.type === 'effort') {
@@ -1952,14 +2164,16 @@ export class Gateway {
           yield evt;
           continue;
         }
-        // A tool call handed to the client is an answer as much as text is: from here on this
-        // leg is the one answering, and a failure is reported, never retried on the next leg.
-        if (evt.type === 'delta' || evt.type === 'tool_call') state.emitted = true;
+        if (
+          evt.type === 'delta' || evt.type === 'tool_call' ||
+          (evt.type === 'reasoning' && run.streamsReasoning)
+        ) {
+          state.emitted = true;
+        }
         if (evt.type === 'error') {
           // Every streamed face writes this message to its client (an error chunk, an `error`
           // event, response.failed), so it is redacted here: an adapter that let a provider's
-          // quoted key through is not the last line of defence. collect() keeps what came
-          // before it — a non-streamed answer is the text or calls, as it always was.
+          // quoted key through is not the last line of defence.
           const message = redactSecrets(evt.message);
           if (state.emitted) {
             // The upstream started answering and then failed: it counts against the adapter.
@@ -1976,7 +2190,7 @@ export class Gateway {
         if (evt.type === 'session') {
           if (!sessions) continue;
           if (evt.id) {
-            this._remember(run.sessionKey || run.publicId, { target: `${adapter.id}/${upstreamModel}`, upstreamSession: evt.id });
+            this._remember(run.sessionKey || run.publicId, { adapter: new WeakRef(adapter), upstreamSession: evt.id });
             if (!run.reportedSession) {
               run.reportedSession = true;
               yield { type: 'session', id: run.publicId, resumed: canResume };
@@ -1986,12 +2200,14 @@ export class Gateway {
         }
         yield evt;
       }
+      finishLatency();
       // The upstream answered to the end.
       if (!state.breakerNoted) {
         state.breakerNoted = true;
         this.breakers.recordSuccess(adapter.id);
       }
     } catch (e) {
+      finishLatency(e);
       if (e && typeof e === 'object') {
         if (seenUsage && !e.usage) e.usage = seenUsage;
         if (seenUpstreamId && !e.upstreamId) e.upstreamId = seenUpstreamId;
@@ -2118,7 +2334,7 @@ export class Gateway {
           try {
             releaseSpend = this.reserveSpend(leg.adapter, leg.model, run.scope, this.estimateTokens(leg.adapter, leg.model, args, tools));
             run.holdSpend(releaseSpend);
-            if (await relay(leg)) {
+            if (await this.#timedRelay(leg, relay, args.signal)) {
               this.breakers.recordSuccess(leg.adapter.id);
               yield { type: 'relayed', target: leg.target };
               return;
@@ -2145,7 +2361,7 @@ export class Gateway {
           continue;
         }
         if (state) state.mode = null;
-        const canResume = !!run.known && run.known.upstreamSession && adapterOf(run.known.target) === leg.adapter.id && !!leg.adapter.resumable;
+        const canResume = !!run.known && run.known.upstreamSession && run.known.adapter.deref() === leg.adapter && !!leg.adapter.resumable;
         const st = { emitted: false };
         let releaseSpend = () => {};
         try {
@@ -2172,7 +2388,7 @@ export class Gateway {
             ...(args.harnessId ? { harnessId: args.harnessId } : {}),
             ...(args.trace ? { trace: args.trace } : {}),
           });
-          yield* this._leg({ ...leg, model: planned.model }, withEffort(events, planned), run, st, { canResume, sessions: true });
+          yield* this._leg({ ...leg, model: planned.model }, withEffort(events, planned), run, st, { canResume, sessions: true, failed });
           return;
         } catch (e) {
           releaseSpend();
@@ -2189,13 +2405,13 @@ export class Gateway {
             throw e;
           }
           const err = this._legFailed(leg, e, st, args.signal, i + 1 < chain.length ? 'trying next candidate' : 'giving up');
-          if (err.usage) {
-            const failure = failureOf(err);
+          const failure = failureOf(err);
+          if (err.usage || failure) {
             const entry = {
               target: leg.target || `${leg.adapter.id}/${leg.model}`,
               status: err.status,
               ...(failure ? { failure } : {}),
-              usage: err.usage,
+              ...(err.usage ? { usage: err.usage } : {}),
             };
             Object.defineProperty(entry, 'error', { value: err, enumerable: false });
             failed.push(entry);
@@ -2233,7 +2449,7 @@ export class Gateway {
             run.virtualState.latency = Math.max(0, Date.now() - run.virtualState.t0);
             run.onVirtual?.(snapshotVirtual(run.virtualState));
           }
-          if (await relay(leg)) {
+          if (await this.#timedRelay(leg, relay, args.signal)) {
             this.breakers.recordSuccess(leg.adapter.id);
             if (run.virtualState) {
               run.virtualState.latency = Math.max(0, Date.now() - run.virtualState.t0);
@@ -2415,7 +2631,7 @@ export class Gateway {
       skippedLegs.push(x);
       opts.onSkip?.(x);
     };
-    for await (const evt of this.complete({ ...opts, onSkip })) {
+    for await (const evt of this.complete({ ...opts, onSkip }, { collecting: true })) {
       if (evt.type === 'relayed') relayed = true;
       else if (evt.type === 'leg') leg = evt.leg;
       else if (evt.type === 'virtual') virtual = evt.virtual;
@@ -2432,11 +2648,12 @@ export class Gateway {
       else if (evt.type === 'usage_unknown') usageReason ||= evt.reason || null;
       else if (evt.type === 'effort') effort = evt;
       else if (evt.type === 'session') sessionId = sessionId || evt.id;
-      else if (evt.type === 'error') err = evt.message;
+      else if (evt.type === 'error') err = evt;
       else if (evt.type === 'done') finishReason ??= evt.finishReason || null;
     }
-    if (err && !text && !toolCalls.length) {
-      const e = new LlmError(err, { status: 502, provider: leg?.adapter || null });
+    const cliFailure = leg?.kind === 'cli';
+    if (err?.message && (cliFailure || !(text || toolCalls.length))) {
+      const e = new LlmError(err.message, { status: cliFailure ? err.status || 502 : 502, provider: leg?.adapter || null });
       if (usage) e.usage = usage;
       if (leg) e.leg = leg;
       if (upstreamId) e.upstreamId = upstreamId;
@@ -2645,7 +2862,7 @@ export function isTimeoutError(e) {
   return !!e && typeof e === 'object' && (e.code === 'ETIMEDOUT' || e.name === 'TimeoutError');
 }
 
-/** Why a tool engine failed, as a usage row says it: the bridge's reason code (`foreign_tool`, `ready_timeout`, …), or null. */
+/** Why a leg failed, as a usage row says it, or null when no reason was marked. */
 export function failureOf(e) {
   const r = e && typeof e === 'object' ? e.fallbackReason : null;
   return typeof r === 'string' && r ? r.slice(0, 40) : null;
@@ -2853,7 +3070,9 @@ export function formatRouteExplain(explanation) {
  * this shell cannot see may well be visible to the gateway, and that is `doctor`'s question.
  */
 export function checkAdapter(id, raw) {
-  const cfg = { ...raw, _rawKeyRef: raw?.apiKey ?? raw?.key ?? null, _apiKey: null };
+  const cfg = adapterConfig(id, raw);
+  cfg._rawKeyRef = cfg.apiKey ?? cfg.key ?? null;
+  cfg._apiKey = null;
   delete cfg.key;
   const kind = kindOf(cfg);
   if (kind === 'http' && raw?.baseUrl) checkHttpAdapterPolicy(id, { ...raw, _rawKeyRef: cfg._rawKeyRef });
@@ -2897,13 +3116,19 @@ function newSessionId() {
   return 'kss_' + randomUUID().replace(/-/g, '').slice(0, 20);
 }
 
+function adapterConfig(id, raw) {
+  const error = dataPolicyError(raw?.dataPolicy);
+  if (error) throw new Error(`adapter "${id}": ${error}`);
+  return { ...raw };
+}
+
 /**
  * Turn a config entry into adapter constructor args:
  *  - resolves the `apiKey` secret reference onto `_apiKey` (never logged)
  *  - accepts `key: "..."` as a shorter alias for `apiKey`
  */
 export function prepareAdapter(id, raw) {
-  const cfg = { ...raw };
+  const cfg = adapterConfig(id, raw);
   const ref = cfg.apiKey ?? cfg.key ?? null;
   cfg._rawKeyRef = ref;
   if (kindOf(cfg) === 'http' && cfg.baseUrl) {
@@ -2970,31 +3195,4 @@ function countPromptChars(val) {
     return n;
   }
   return 0;
-}
-
-/** The 429's message of a spend cap that refuses: a scoped key (`scope`) is not told the spend. */
-function spendCapMessage(capped, scope) {
-  if (capped.window) return windowCapMessage(capped, scope);
-  if (capped.error) return `spend cap for ${capped.kind} "${capped.target}" (${fmtUsd(capped.cap)} monthly cap in ${capped.month}, resets ${capped.resetAt}): refusing request because the usage log is unreadable (${capped.error})`;
-  return scope
-    ? `spend cap reached for ${capped.kind} "${capped.target}" (${fmtUsd(capped.cap)} monthly cap in ${capped.month}, resets ${capped.resetAt})`
-    : `spend cap reached for ${capped.kind} "${capped.target}": spent ${fmtUsd(capped.spent)} of ${fmtUsd(capped.cap)} monthly cap in ${capped.month} (resets ${capped.resetAt})`;
-}
-
-/** The 429's message of a windowed spend cap (limits.spend `{ usd, since, until }`) that refuses. */
-function windowCapMessage(capped, scope) {
-  const who = `${capped.kind} "${capped.target}"`;
-  const w = capped.window || {};
-  if (w.invalid) return `spend cap for ${who} has an invalid window (limits.spend: ${w.invalid}): refusing every request until it is fixed`;
-  const span = `${fmtUsd(capped.cap)} in total from ${w.since} until ${w.until}`;
-  switch (capped.windowStatus) {
-    case 'unreadable':
-      return `spend cap for ${who} (${span}): refusing request because the usage log is unreadable (${capped.error})`;
-    case 'not open':
-      return `spend cap for ${who} (${span}) has not opened yet: refusing requests before ${w.since}`;
-    case 'closed':
-      return `spend cap for ${who} (${span}) closed on ${w.until}: refusing requests after its window`;
-    default:
-      return scope ? `spend cap reached for ${who} (${span})` : `spend cap reached for ${who}: spent ${fmtUsd(capped.spent)} of ${span}`;
-  }
 }
