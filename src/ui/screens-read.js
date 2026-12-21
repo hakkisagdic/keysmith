@@ -70,10 +70,12 @@ export function sourcesJson({ gateway, cfg }) {
     if (!raw || typeof raw !== 'object') continue;
     const adapter = gateway?.adapters?.get?.(id) || null;
     const kind = adapter?.kind || raw.kind || (raw.baseUrl ? 'http' : 'cli');
-    const enabled = !(raw.disabled || adapter?.disabled);
+    const closed = Boolean(adapter && gateway.closedError?.(adapter));
+    const enabled = !(raw.disabled || adapter?.disabled || closed);
     const br = breakers.get(id);
     let health;
     if (Object.hasOwn(loadErrors, id)) health = { state: 'load-error', detail: String(loadErrors[id]) };
+    else if (closed) health = { state: 'closed', detail: null };
     else if (!enabled) health = { state: 'disabled', detail: null };
     else if (br && br.state !== 'closed') health = { state: `breaker-${br.state}`, detail: null };
     else health = { state: 'ok', detail: null };

@@ -19,7 +19,8 @@ import { performance } from 'node:perf_hooks';
 import { catalogueSettings, discoveredPath, readDiscovered } from './catalogue.js';
 import { which } from './cli-adapter.js';
 import { DEFAULTS, jsonErrorWithoutText, loadConfig, resolveSecret } from './config.js';
-import { checkAdapter, kindOf } from './gateway.js';
+import { ClosedSources } from './closed-sources.js';
+import { canSpend, checkAdapter, kindOf } from './gateway.js';
 import { parseKeys } from './keys.js';
 import { DEFAULT_HEALTH_TIMEOUT_MS, probeHttpHealth } from './http-adapter.js';
 import { computePendingFreeChanges } from './mcp-reload.js';
@@ -440,6 +441,7 @@ async function handleSources(args, ctx) {
     const doc = cfgRes.doc || {};
     const adapters = isPlainObject(doc.adapters) ? doc.adapters : {};
     const includeDisabled = args?.includeDisabled !== false;
+    const { closed } = new ClosedSources({ cfg: { _path: ctx.configFile } }).read();
 
     const sources = [];
     for (const [id, raw] of Object.entries(adapters)) {
@@ -454,6 +456,7 @@ async function handleSources(args, ctx) {
         wire: isHttp ? String(raw.wire || 'openai') : null,
         baseUrl: isHttp ? sanitizeBaseUrl(raw.baseUrl, raw) : null,
         disabled,
+        ...(closed.has(id) ? { closed: true } : {}),
         explicitOnly: Boolean(raw.explicitOnly || raw.unsafeTools),
         modelsOnly: isHttp && raw.modelsOnly === true,
         freeOnly: isHttp && raw.freeOnly === true,
@@ -677,6 +680,14 @@ async function handleTest(args, ctx) {
           httpStatus: null,
           latencyMs: latency(),
         },
+        extraLiterals,
+      );
+    }
+
+    // The shutoff file (src/closed-sources.js): a closed source is not asked for its model list either.
+    if (new ClosedSources({ cfg: { _path: ctx.configFile } }).why(source, () => canSpend(doc, adapter))) {
+      return scrubOutput(
+        { ok: false, source, kind: adapter.kind, closed: true, status: 'closed', httpStatus: null, latencyMs: latency() },
         extraLiterals,
       );
     }

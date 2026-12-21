@@ -56,6 +56,10 @@ function noDecisionSourceError(gateway) {
   if (disabled) {
     return new LlmError(`decision source "${disabled.id}" is disabled`, { status: 503, provider: disabled.id });
   }
+  for (const a of gateway?.adapters?.values?.() || []) {
+    const closed = a?.kind === 'decision' ? gateway.closedError(a) : null;
+    if (closed) return closed;
+  }
   return new LlmError('no decision source configured (add an ollaya adapter with kind "decision")', {
     status: 503,
     type: 'invalid_request_error',

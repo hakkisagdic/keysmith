@@ -15,6 +15,7 @@ const MAX_SETUP_BYTES = 1024 * 1024;
 const MAX_USAGE_JSON_BYTES = 2 * 1024 * 1024;
 const CLOSE_GRACE_MS = 200;
 const REJECT_DESTROY_MS = 250;
+const CLOSED_CHECK_MS = 1_000;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const RESERVED_CLOSE_CODES = new Set([1005, 1006, 1015]);
 
@@ -236,7 +237,7 @@ export function findGoogleLiveSource(gateway, cfg) {
   const entries = gateway?.adapters?.entries?.();
   if (!entries) return null;
   for (const [id, adapter] of entries) {
-    if (!adapter || adapter.disabled === true || adapter.kind !== 'http') continue;
+    if (!adapter || adapter.disabled === true || adapter.kind !== 'http' || gateway.closedError?.(adapter)) continue;
     const raw = cfg?.adapters && Object.hasOwn(cfg.adapters, id) ? cfg.adapters[id] : null;
     const inferred = httpProfileFor(id, { ...raw, baseUrl: adapter.baseUrl });
     const isGoogle =
@@ -544,6 +545,7 @@ export function attachWsRelay(server, deps) {
       log,
       recordSession,
       activeSessions,
+      isClosed: () => Boolean(gateway.closedError?.(found.adapter)),
     });
   });
 
@@ -556,7 +558,7 @@ export function attachWsRelay(server, deps) {
   };
 }
 
-function runSession({ clientSocket, clientHead, found, model, now, log, recordSession, activeSessions }) {
+function runSession({ clientSocket, clientHead, found, model, now, log, recordSession, activeSessions, isClosed }) {
   const t0 = now();
   const usageTracker = createUsageTracker();
   const timers = new Set();
@@ -598,6 +600,7 @@ function runSession({ clientSocket, clientHead, found, model, now, log, recordSe
   const finalize = (status) => {
     if (finalized) return;
     finalized = true;
+    clearInterval(closedCheck);
     phase = 'closed';
     activeSessions.delete(forceClose);
     const ms = Math.max(0, Math.round(now() - t0));
@@ -638,6 +641,9 @@ function runSession({ clientSocket, clientHead, found, model, now, log, recordSe
     finalize('ok');
   };
   activeSessions.add(forceClose);
+  // A live session spends for as long as it is open: closing its source ends it.
+  const closedCheck = setInterval(() => isClosed() && forceClose(), CLOSED_CHECK_MS);
+  closedCheck.unref();
 
   const clientParser = new WsFrameParser();
   const heldRawFrames = [];

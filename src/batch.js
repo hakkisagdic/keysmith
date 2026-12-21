@@ -25,6 +25,7 @@ import { HttpAdapter } from './http-adapter.js';
 import { prepareAdapter } from './gateway.js';
 import { isKeyExpired, parseKeys, requestDecision } from './keys.js';
 import { matchPrice, batchFactorOf, cacheWrite1hRate, roundUsd, fmtUsd, UsageLog, credentialAccount, utcMonth, parseSpendCaps } from './usage.js';
+import { ClosedSources } from './closed-sources.js';
 import { headerSecrets, redactSecrets, registerSecrets } from './redact.js';
 import { spendRefusal, spendCapMessage, windowCapMessage } from './spend-guard.js';
 
@@ -479,6 +480,9 @@ export async function submit(cfg, { name, file, adapterId, capUsd, keyRef = null
   if (!Number.isFinite(capUsd) || capUsd <= 0) throw new BatchError('--cap-usd is required and must be above 0');
   const adapter = inline?.adapter ?? batchAdapter(cfg, adapterId);
   if (cfg.adapters?.[adapterId]?.disabled) throw new BatchError(`adapter "${adapterId}" is disabled`);
+  // A batch is always money, so a shutoff file that cannot be read refuses it too.
+  const closed = new ClosedSources({ cfg }).why(adapterId, () => true);
+  if (closed) throw new BatchError(`adapter "${adapterId}" ${closed}`, 403);
   if (!adapter._apiKey) throw new BatchError(`adapter "${adapterId}" has no credentials`);
   let requests = inline
     ? validateRequests(inline.requests.map((row, i) => ({ row, at: `request ${i + 1}` })), 'batch')

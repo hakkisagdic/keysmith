@@ -3,7 +3,7 @@ import fs, { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fingerprint, knownSecrets, redactKey, redactSecrets, registerSecrets, streamRedactor } from './redact.js';
-import { configPath, dataDir, workspaceDir } from './paths.js';
+import { closedSourcesPath, configPath, dataDir, workspaceDir } from './paths.js';
 import { kindOf, own, rel, truncate } from './util.js';
 
 const PKG = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -25,6 +25,12 @@ function helpText() {
   keysmith upgrade [<adapter>…]      what its built-in profile has and it lacks (a dry run); --apply writes it,
                                      --take <field,…> replaces a field you changed with the profile's
   keysmith enable|disable <adapter>  serve it, or stop: set <adapter> disabled false|true
+  keysmith close <source|alias> [--reason text] [--force]
+                                     refuse a source, an alias or a virtual model at once, whatever the config says (even a
+                                     broken one): written to the shutoff file, no restart. --force replaces a shutoff file
+                                     that is broken: the entries in it are lost (a dated copy is kept when it can be read)
+  keysmith open <name> [--force]     take it out of the shutoff file (it does not undo a disable in the config)
+  keysmith closed                    what the shutoff file closes, and why; exit 1 when the file is broken
   keysmith vision <adapter> on|off   let an adapter see images: set <adapter> vision true|false
   keysmith tools <adapter> <mode>    how a CLI takes tool requests, off|emulate|mcp|auto: set <adapter> toolMode <mode>
   keysmith alias [<name> <leg>…]     list aliases, or set one; --prepend/--append/--drop <leg>, --local-only, --allow-explicit-only, --delete
@@ -164,6 +170,12 @@ export async function main(argv) {
         return await cmdEnable(flags, false);
       case 'disable':
         return await cmdEnable(flags, true);
+      case 'close':
+        return await cmdClose(flags, true);
+      case 'open':
+        return await cmdClose(flags, false);
+      case 'closed':
+        return await cmdClosed(flags);
       case 'vision':
         return await cmdVision(flags);
       case 'tools':
@@ -973,13 +985,14 @@ async function cmdAdapters() {
   const cfg = configExists() ? loadConfig() : { adapters: {} };
   const attached = Object.entries(cfg.adapters || {});
   const which = attached.some(([, a]) => kindOf(a) === 'cli') ? (await import('./cli-adapter.js')).which : null;
+  const { closed } = new (await import('./closed-sources.js')).ClosedSources({ file: closedSourcesPath() }).read();
   const lines = [];
   lines.push('attached:');
   if (!attached.length) lines.push('  (none — keysmith add <profile>)');
   for (const [id, a] of attached) {
     const k = kindOf(a);
     const state = k === 'cli' ? (which(a.bin || id) ? 'binary ok' : `MISSING ${a.bin || id}`) : k === 'decision' ? `${a.baseUrl || ''}` : `key ${maskRef(a.apiKey)}`;
-    const marks = `${a.disabled ? ' · disabled' : ''}${a.unsafeTools ? ' · unsafeTools' : a.explicitOnly ? ' · explicit-only' : ''}${a.toolMode && a.toolMode !== 'off' ? ` · toolMode ${a.toolMode}` : ''}${a.maxTools != null ? ` · maxTools ${a.maxTools}` : ''}`;
+    const marks = `${a.disabled ? ' · disabled' : ''}${closed.has(id) ? ' · closed' : ''}${a.unsafeTools ? ' · unsafeTools' : a.explicitOnly ? ' · explicit-only' : ''}${a.toolMode && a.toolMode !== 'off' ? ` · toolMode ${a.toolMode}` : ''}${a.maxTools != null ? ` · maxTools ${a.maxTools}` : ''}`;
     lines.push(`  ${id.padEnd(14)} ${String(a.kind).padEnd(8)} ${a.wire || a.parser || ''}  ${state}${marks}`);
     if (a.kind === 'http' && a.promptCache && a.promptCache.mode && a.promptCache.mode !== 'off' && (a.wire || 'openai') !== 'anthropic') {
       lines.push(`  ! ${id}: promptCache is on but its wire is ${a.wire || 'openai'}; only the anthropic wire carries cache_control, so nothing is cached`);
@@ -1431,6 +1444,7 @@ async function cmdStatus() {
   const lines = [];
   lines.push(`process : ${rec && alive(rec.pid) ? `running (pid ${rec.pid}, port ${rec.port})` : 'not running'}`);
   lines.push(`config  : ${rel(configPath())}${cfg ? '' : ' (missing — keysmith init)'}`);
+  for (const l of (await closedLines()).lines) lines.push(`closed  : ${l}`);
   if (cfg) {
     const [
       { UsageLog },
@@ -1848,6 +1862,12 @@ async function cmdDoctor(flags) {
   if (breakerCfg.error) rows.push(['config', 'config error', `circuitBreaker: ${breakerCfg.error}`]);
   else if (breakerCfg.enabled || Object.values(breakerCfg.adapters).some((a) => a.enabled)) rows.push(['config', 'circuit breaker', `on: ${breakerCfg.failureThreshold} failures open an adapter for ${Math.round(breakerCfg.cooldownMs / 1000)} s (keysmith status shows the open ones)`]);
 
+  const shutoff = gateway.closedSources.read();
+  if (shutoff.problem) rows.push(['shutoff file', 'unreadable', `${shutoff.problem}: every source that can spend money is refused until it is repaired`]);
+  for (const name of shutoff.closed.keys()) {
+    if (!closableNames(cfg).has(name)) rows.push([name, 'closed warning', 'in the shutoff file, but no source, alias or virtual model has this name']);
+  }
+
   const rawTimeout = flags.timeout != null ? Number(flags.timeout) : process.env.KEYSMITH_TEST_TIMEOUT_MS ? Number(process.env.KEYSMITH_TEST_TIMEOUT_MS) : DEFAULT_HEALTH_TIMEOUT_MS;
   const doctorTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_HEALTH_TIMEOUT_MS;
   const adapterRowGroups = await Promise.all(
@@ -1868,6 +1888,11 @@ async function cmdDoctor(flags) {
       }
       if (adapter.disabled) {
         adapterRows.push([id, 'disabled', adapter.unsafeTools ? `can run commands and edit files (unsafeTools) — keysmith set ${id} disabled false --allow-unsafe-tools serves it` : 'disabled in the config']);
+        return adapterRows;
+      }
+      const closed = gateway.closedError(adapter);
+      if (closed) {
+        adapterRows.push([id, 'closed', shutoff.closed.has(id) ? `by the shutoff file — keysmith open ${id} takes it back` : 'it can spend money, and the shutoff file cannot be read']);
         return adapterRows;
       }
       const tag = adapter.unsafeTools ? ' · UNSAFE TOOLS: can run commands, never an alias' : adapter.explicitOnly ? ' · explicit-only' : '';
@@ -1941,7 +1966,7 @@ async function cmdDoctor(flags) {
   for (const [id, state, detail] of rows) {
     // '!' rather than '✗': the route still answers, because the next leg in the chain picks it
     // up. What is broken is the ordering you asked for, and the money you think you are saving.
-    out(`  ${state === 'ok' ? '✓' : state.endsWith(' warning') ? '!' : state === 'disabled' || state === 'dataPolicy' ? '·' : '✗'} ${id.padEnd(w)}  ${state.padEnd(16)} ${detail}`);
+    out(`  ${state === 'ok' ? '✓' : state.endsWith(' warning') ? '!' : state === 'disabled' || state === 'closed' || state === 'dataPolicy' ? '·' : '✗'} ${id.padEnd(w)}  ${state.padEnd(16)} ${detail}`);
   }
 
   for (const line of await legLatencyLines(cfg, readPid())) out(`  ${line}`);
@@ -2132,6 +2157,54 @@ async function cmdConfig(flags) {
       await noteRestart(key);
     }
   }
+}
+
+/**
+ * `keysmith close|open <name>`: one entry of the shutoff file (src/closed-sources.js). The config is
+ * read only to say that a name is in it: closing has to work while the config is broken.
+ */
+async function cmdClose(flags, close) {
+  const [name] = flags._;
+  if (!name || flags._.length !== 1 || flags.reason === true || (flags.force !== undefined && flags.force !== true)) {
+    fail(close ? 'usage: keysmith close <source|alias> [--reason text] [--force]' : 'usage: keysmith open <name> [--force]');
+  }
+  const { closeSource, openSource } = await import('./closed-sources.js');
+  const file = closedSourcesPath();
+  const force = flags.force === true;
+  const res = close ? closeSource(file, name, { reason: flags.reason, force }) : openSource(file, name, { force });
+  if (res.replaced) warn(`! ${rel(file)} was broken and has been replaced: the entries it held are lost${res.backup ? ` (a copy: ${rel(res.backup)})` : ' (it could not be copied)'} — close again whatever else has to stay closed`);
+  if (!close) {
+    if (!res.result && !res.replaced) fail(`"${name}" is not in ${rel(file)} — keysmith closed lists what is`);
+    return out(`${name} is not closed any more (${rel(file)})`);
+  }
+  out(`${name} is closed (${rel(file)}): refused from the next request on — keysmith open ${name} takes it back`);
+  let cfg = null;
+  try {
+    const { loadConfig } = await import('./config.js');
+    cfg = loadConfig({ mint: false });
+  } catch {
+    return warn('! the config could not be read, so the name was not checked against it');
+  }
+  if (!closableNames(cfg).has(name)) warn(`! no source, alias or virtual model named "${name}" is in the config: this entry refuses nothing until there is one`);
+}
+
+/** Every name the shutoff file can close: a source's id, an alias's or a virtual model's name. */
+function closableNames(cfg) {
+  return new Set([cfg?.adapters, cfg?.aliases, cfg?.virtualModels].flatMap((o) => Object.keys(o || {})));
+}
+
+/** The shutoff file as `status` and `closed` print it: `{ problem, lines }`. */
+async function closedLines() {
+  const { ClosedSources } = await import('./closed-sources.js');
+  const { problem, closed } = new ClosedSources({ file: closedSourcesPath() }).read();
+  if (problem) return { problem, lines: [`✗ ${rel(closedSourcesPath())} is broken: ${problem}. Every source that can spend money is refused until it is repaired`] };
+  return { problem, lines: [...closed].map(([name, e]) => `${name}${typeof e.at === 'string' ? `  since ${truncate(e.at, 40)}` : ''}${e.reason ? `  ${truncate(e.reason, 160)}` : ''}`) };
+}
+
+async function cmdClosed() {
+  const { problem, lines } = await closedLines();
+  if (problem) fail(lines[0].slice(2));
+  out(lines.length ? lines.join('\n') : '(nothing is closed)');
 }
 
 async function cmdPrice(flags) {

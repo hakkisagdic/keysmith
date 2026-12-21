@@ -13,6 +13,7 @@ import { describeUnsupported, relaysVerbatim, toolEvents, toolPath, toolSkipReas
 import { addUsage } from './tools/emulate.js';
 import { McpBridge } from './bridge/index.js';
 import { CatalogueLimiter, accountClosedError, catalogueSettings, loadCatalogue, noteSourceTokens } from './catalogue.js';
+import { ClosedSources, closedSourceError } from './closed-sources.js';
 import { CreditGuard, creditGuardError } from './credit-guard.js';
 import { QuotaHint, sourceVerdict } from './quota-view.js';
 import { CircuitBreakerRegistry, countsAsFailure, resolveBreakerConfig, retryAfterMs } from './circuit-breaker.js';
@@ -159,7 +160,7 @@ export class DecisionAdapter {
 export class Gateway {
   #legLatency = new LegLatency();
 
-  constructor(cfg, { log = () => {}, usage = null, deferAdapterChecks = false, loadProbe = null, now = null, adapters = null, creditGuard = null, quotaHint = null } = {}) {
+  constructor(cfg, { log = () => {}, usage = null, deferAdapterChecks = false, loadProbe = null, now = null, adapters = null, creditGuard = null, quotaHint = null, closedSources = null } = {}) {
     this.cfg = cfg;
     this.usage = usage;
     this.loadProbe = typeof loadProbe === 'function' ? loadProbe : defaultLoadProbe;
@@ -167,6 +168,9 @@ export class Gateway {
     // Redacted here as well as by the CLI's writer: an embedding's own log function is
     // handed provider errors, and those can quote a key.
     this.log = (m) => log(redactSecrets(m));
+    // The shutoff file (src/closed-sources.js): refuses a source or a route whatever the config says.
+    this.closedSources = closedSources || new ClosedSources({ cfg, log: this.log });
+    this.closedSources.read(); // a broken one is said at start, not at the first request
     // Kiro's plan credits (src/credit-guard.js): a leg of an adapter that runs kiro-cli is passed
     // by while its plan is at or over its threshold. In memory unless the caller keeps the
     // readings in a file (the CLI does: dataDir()/credit-guard.json).
@@ -459,8 +463,33 @@ export class Gateway {
    * could never count toward the cap (400 invalid_request_error).
    */
   checkSpend(adapter, upstreamModel = '', scope = null, { sent = false } = {}) {
+    // Every request that reaches a provider reserves or checks its spend right before it is sent, so
+    // a source closed since its route was resolved is stopped here too.
+    const closed = this.closedError(adapter);
+    if (closed) throw closed;
     const err = this._spendError(adapter, upstreamModel, scope, sent);
     if (err) throw err;
+  }
+
+  /** The 403 the shutoff file (src/closed-sources.js) refuses `adapter` with now, or null. */
+  closedError(adapter) {
+    if (!adapter) return null;
+    const why = this.closedSources.why(adapter.id, () => canSpend(this.cfg, adapter));
+    return why ? closedSourceError('adapter', adapter.id, why) : null;
+  }
+
+  /** The same for an alias or a virtual model listed by its own name; its legs are judged one by one. */
+  closedRouteError(name) {
+    const why = this.closedSources.why(name);
+    return why ? closedSourceError(this.isVirtualModel(name) ? 'virtual model' : 'alias', name, why) : null;
+  }
+
+  /** What the shutoff file closes now: `{ problem, adapters, routes }`, or null when it closes nothing. */
+  closedNow() {
+    const { problem } = this.closedSources.read();
+    const adapters = [...this.adapters.values()].filter((a) => this.closedError(a)).map((a) => a.id);
+    const routes = [...new Set([...Object.keys(this.cfg?.aliases || {}), ...Object.keys(this.cfg?.virtualModels || {})])].filter((n) => this.closedSources.why(n));
+    return problem || adapters.length || routes.length ? { problem, adapters, routes } : null;
   }
 
   _spendError(adapter, upstreamModel = '', scope = null, sent = false) {
@@ -689,6 +718,7 @@ export class Gateway {
       const allowExplicit = aliasAllowsExplicitOnly(this.cfg, alias);
       const localOnly = isLocalOnlyAlias(this.cfg, alias);
       const problems = [];
+      if (this.closedRouteError(alias)) problems.push('is closed by the shutoff file');
       if (!Array.isArray(targets) || targets.length === 0) {
         problems.push('has no targets, so requesting it can only fail');
       } else {
@@ -713,6 +743,11 @@ export class Gateway {
           }
           if (adapter.disabled) {
             problems.push(`${leg}: adapter "${adapterId}" is disabled`);
+            continue;
+          }
+          const closed = this.closedError(adapter);
+          if (closed) {
+            problems.push(`${leg}: ${closed.message}`);
             continue;
           }
           if (adapter.kind === 'decision') {
@@ -818,11 +853,11 @@ export class Gateway {
   }
 
   get publicAdapters() {
-    return [...this.adapters.values()].filter((a) => !a.disabled);
+    return [...this.adapters.values()].filter((a) => !a.disabled && !this.closedError(a));
   }
 
   get decisionAdapters() {
-    return [...this.adapters.values()].filter((a) => !a.disabled && a.kind === 'decision');
+    return this.publicAdapters.filter((a) => a.kind === 'decision');
   }
 
   /**
@@ -943,6 +978,7 @@ export class Gateway {
       const vspec = this.getVirtualSpec(name);
       if (!vspec) continue;
       const problems = [];
+      if (this.closedRouteError(name)) problems.push('is closed by the shutoff file');
       const checkLeg = (label, leg) => {
         const adapter = this.adapters.get(leg.adapterId);
         if (!adapter) {
@@ -954,6 +990,11 @@ export class Gateway {
         }
         if (adapter.disabled) {
           problems.push(`${label} (${leg.target}): adapter "${leg.adapterId}" is disabled`);
+          return;
+        }
+        const closed = this.closedError(adapter);
+        if (closed) {
+          problems.push(`${label} (${leg.target}): ${closed.message}`);
           return;
         }
         if (adapter.kind === 'decision') {
@@ -1114,6 +1155,8 @@ export class Gateway {
         const d = virtualDecision(scope, requested);
         if (!d.ok) throw scopeError(d.reason, null);
       }
+      const closedRoute = this.closedRouteError(requested);
+      if (closedRoute) throw closedRoute;
       const vspec = this.getVirtualSpec(requested);
       const candidates = buildVirtualCandidateList(vspec, {
         label: label || 'simple',
@@ -1137,6 +1180,7 @@ export class Gateway {
           }
         }
         const adapter = this.adapters.get(adapterId);
+        const closed = this.closedError(adapter);
         let err = null;
         if (!adapter) {
           const why = this.loadError(adapterId);
@@ -1149,6 +1193,8 @@ export class Gateway {
           );
         } else if (adapter.disabled) {
           err = new LlmError(`adapter "${adapterId}" is disabled`, { status: 503, provider: adapterId });
+        } else if (closed) {
+          err = closed;
         } else if (adapter.kind === 'decision') {
           err = new LlmError(`virtual model "${requested}": ${decisionChatReason(adapterId)}`, { status: 400, type: 'invalid_request_error', provider: null });
         } else if (adapter.explicitOnly) {
@@ -1160,6 +1206,7 @@ export class Gateway {
             this.log(`virtual model "${requested}" skipped a dead leg: ${err.message}`);
             // The same reason text an alias gives in `route explain`; the usage row names it.
             if (adapter?.disabled) disabledLegs.push({ target, reason: `adapter "${adapterId}" is disabled` });
+            else if (closed) disabledLegs.push({ target, reason: closed.message });
             continue;
           }
           throw err;
@@ -1193,6 +1240,8 @@ export class Gateway {
       const d = aliasDecision(scope, requested);
       if (!d.ok) throw scopeError(d.reason, null);
     }
+    const closedRoute = isAlias ? this.closedRouteError(requested) : null;
+    if (closedRoute) throw closedRoute;
     const isLocalOnly = isAlias && isLocalOnlyAlias(this.cfg, requested);
     const chain = isAlias ? aliasLegs(this.cfg, requested) : [requested];
     if (isAlias && !chain.length) {
@@ -1235,6 +1284,7 @@ export class Gateway {
         }
       }
       const adapter = this.adapters.get(adapterId);
+      const closed = this.closedError(adapter);
       let err = null;
       if (!adapter) {
         if (!isAlias && slash < 0) {
@@ -1252,6 +1302,8 @@ export class Gateway {
         err = new LlmError(why ? `adapter "${adapterId}" is configured but did not load: ${why}` : `no adapter named "${adapterId}" — try one of: ${live.join(', ')}`, { status: why ? 503 : 404, provider: why ? adapterId : null });
       } else if (adapter.disabled) {
         err = new LlmError(`adapter "${adapterId}" is disabled`, { status: 503, provider: adapterId });
+      } else if (closed) {
+        err = closed;
       } else if (adapter.kind === 'decision') {
         err = isAlias
           ? new LlmError(`alias "${requested}": ${decisionChatReason(adapterId)}`, { status: 400, type: 'invalid_request_error', provider: null })
@@ -1314,6 +1366,9 @@ export class Gateway {
       const d = virtualDecision(scope, requested);
       if (!d.ok) throw scopeError(d.reason, null);
     }
+    // Before the classifier is asked: a closed route spends nothing at all.
+    const closedRoute = this.closedRouteError(requested);
+    if (closedRoute) throw closedRoute;
     const vspec = this.getVirtualSpec(requested);
     const gate = evaluateLoadGate(vspec.loadGate, this.loadProbe);
     const promptText = extractClassifierPrompt(messages, prompt);
@@ -1334,8 +1389,8 @@ export class Gateway {
       // A classifier under the Kiro credit guard is asked only while its plan is under the
       // threshold, like any leg: held back, the request is labelled medium unasked. A paused
       // classifier is not asked at all, for the same reason a paused leg is passed by.
-      let unavailable = null;
-      if (clfAdapter && adapterPaused(clfAdapter)) {
+      let unavailable = clfAdapter ? this.closedError(clfAdapter)?.message || null : null;
+      if (!unavailable && clfAdapter && adapterPaused(clfAdapter)) {
         unavailable = `classifier adapter "${clfAdapter.id}" is paused by its own pauseFile until its sign-in is renewed`;
       }
       if (!unavailable && clfAdapter?.creditGuard && this.creditGuard) {
@@ -1464,6 +1519,8 @@ export class Gateway {
         const d = aliasDecision(scope, requested);
         if (!d.ok) throw scopeError(d.reason, null);
       }
+      const closedRoute = this.closedRouteError(requested);
+      if (closedRoute) throw closedRoute;
       const localOnly = isLocalOnlyAlias(this.cfg, requested);
       const allowExplicit = aliasAllowsExplicitOnly(this.cfg, requested);
       const targets = aliasLegs(this.cfg, requested);
@@ -1501,6 +1558,11 @@ export class Gateway {
         }
         if (adapter.disabled) {
           skippedLegs.push({ target: entry, reason: `adapter "${adapterId}" is disabled` });
+          continue;
+        }
+        const closed = this.closedError(adapter);
+        if (closed) {
+          skippedLegs.push({ target: entry, reason: closed.message });
           continue;
         }
         if (adapter.kind === 'decision') {
@@ -1956,6 +2018,19 @@ export class Gateway {
     this.log(`${target} passed by (${reason}): ${truncate(detail || reason, 240)}`);
   }
 
+  /** A leg whose source was closed while this request walked its route: passed by, like one held back. */
+  _closedLeg(leg, run) {
+    const err = this.closedError(leg?.adapter);
+    if (!err) return null;
+    err.leg = legMetaOf(leg.adapter, leg.model);
+    this._skipLeg(run, leg, 'closed', err.message);
+    if (run.virtualState) {
+      recordVirtualFallback(run.virtualState, leg, err);
+      run.onVirtual?.(snapshotVirtual(run.virtualState));
+    }
+    return err;
+  }
+
   /**
    * A leg's own pause file, and then the credit guard's word on it: null when it may be asked,
    * else the 403 (paused) or 429 (held back) a request that names it alone gets — the leg is
@@ -1963,6 +2038,8 @@ export class Gateway {
    */
   async _heldBack(leg, run) {
     const adapter = leg?.adapter;
+    const closed = this._closedLeg(leg, run);
+    if (closed) return closed;
     if (adapterPaused(adapter)) {
       const err = pausedError(adapter);
       err.leg = legMetaOf(adapter, leg.model);
@@ -2334,7 +2411,7 @@ export class Gateway {
       if (spec?.historyOnly) {
         tried.add(i);
         if (leg.adapter.kind === 'http' && relaysVerbatim(leg.adapter, face) && relay) {
-          const open = this._breakerOpen(leg, run, chain);
+          const open = this._closedLeg(leg, run) || this._breakerOpen(leg, run, chain);
           if (open) {
             heldBack ||= open;
             continue;
@@ -2948,6 +3025,28 @@ function hasNonZeroPriceRate(rate) {
     if (Number.isFinite(n) && n > 0) return true;
   }
   return false;
+}
+
+/**
+ * Whether a request to `adapter` can cost money, for a shutoff file that cannot be read
+ * (src/closed-sources.js). Decided from what the adapter is and where it sends, never from what the
+ * config says it costs (`costBasis`, a price of 0, `freeOnly`):
+ *  - a CLI: no — it runs here, on its own sign-in;
+ *  - an HTTP source or a decision runtime: yes, unless it is a keyless server on this machine — a
+ *    loopback `baseUrl`, no credential of any kind, and no protocol or profile known to forward
+ *    (checkLocalOnlyLeg, the test a `--local-only` alias leg passes);
+ *  - anything else: yes.
+ * A field can only add to the risk (a price, `relays: true`), never take it away.
+ */
+export function canSpend(cfg, adapter) {
+  if (adapter?.kind === 'cli') return false;
+  if (adapter?.kind === 'decision') {
+    const raw = own(cfg?.adapters, adapter.id) ? cfg.adapters[adapter.id] : null;
+    const credential = adapter._apiKey || raw?.apiKey || raw?.key || raw?.apiKeyEnv || headerSecrets(adapter.headers).length;
+    return !isLoopbackUrl(adapter.baseUrl) || !!credential;
+  }
+  if (adapter?.kind !== 'http' || adapter.wire === 'uhp' || adapter.wire === 'traycer') return true;
+  return !checkLocalOnlyLeg(cfg, adapter.id, { adapters: new Map([[adapter.id, adapter]]) }).ok;
 }
 
 /**
