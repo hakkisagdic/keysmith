@@ -106,6 +106,13 @@ function closedAccountRefusal(e) {
 // Keep the original 429 for alias failover; change only the answer sent to the client.
 export function finalRefusal(e, { fastRefusalSeconds = FAST_REFUSAL_SECONDS, now = Date.now(), scope = null, includeDailyWait = true } = {}) {
   if (!(e instanceof LlmError)) return e;
+  // A local-only route whose last leg was refused for a short while (its cooldown, its minute) says
+  // how long; a long refusal's cause comes back without a wait, so this answer names none either.
+  if (e.code === 'local_only_no_leg' && e.retryAfter == null) {
+    const cause = finalRefusal(e.cause, { fastRefusalSeconds, now, scope, includeDailyWait });
+    if (cause?.retryAfter && !cause.noRetryAfter) e.retryAfter = cause.retryAfter;
+    return e;
+  }
   if (e.status === LONG_REFUSAL_STATUS && (e.accountClosed || e.accountRefusal)) return closedAccountRefusal(e);
   if (e.status !== 429) return e;
   const spend = e.spendCap;

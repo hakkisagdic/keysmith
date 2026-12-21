@@ -181,7 +181,7 @@ When an alias must never fall through to a paid or remote upstream, pass `--loca
 keysmith alias local-triage ollama/<yerel-model> local-router/<yerel-model> --local-only
 ```
 
-Every leg must be an HTTP adapter whose `baseUrl` is loopback (`127.0.0.1`, `localhost`, or `::1`), with no API key configured and zero cost in the price table (CLI adapters are rejected). Note that `--local-only` checks only the **first hop** (the leg's own `baseUrl`, credentials, and pricing): a router or proxy listening on loopback can still forward requests to a remote paid provider, so known forwarding profiles (`harnessrouter`) are rejected, and treating a custom-named local router (such as `local-router`) as truly local is the user's responsibility. Adding a non-local or forwarding leg exits with code `3` and names the leg and reason; at request time, if no local leg answers, keysmith returns `503` with `local_only_no_leg` instead of falling through elsewhere. Every request on a `--local-only` alias is recorded with tag `local-only` and cost `0` (`keysmith usage --tail 20 --tag local-only`), and `keysmith route explain local-triage "<prompt>"` shows `localOnly` and any skipped legs without calling an upstream.
+Every leg must be an HTTP adapter whose `baseUrl` is loopback (`127.0.0.1`, `localhost`, or `::1`), with no API key configured and zero cost in the price table (CLI adapters are rejected). Note that `--local-only` checks only the **first hop** (the leg's own `baseUrl`, credentials, and pricing): a router or proxy listening on loopback can still forward requests to a remote paid provider, so known forwarding profiles (`harnessrouter`) are rejected, and treating a custom-named local router (such as `local-router`) as truly local is the user's responsibility. Adding a non-local or forwarding leg exits with code `3` and names the leg and reason; at request time, if no local leg answers, keysmith returns `503` with `local_only_no_leg` instead of falling through elsewhere (with `retry-after` when the last leg was refused for a short wait, such as a cooldown). Every request on a `--local-only` alias is recorded with tag `local-only` and cost `0` (`keysmith usage --tail 20 --tag local-only`), and `keysmith route explain local-triage "<prompt>"` shows `localOnly` and any skipped legs without calling an upstream.
 
 A running gateway checks `config.json` on every request (`mtime`, `size`, `inode`) and picks up
 changes to `auth.keys` (added keys, revocations, scopes, `perDay`/`tokensPerDay`/`perMinute`/`parallel`/`usdPerMonth` caps,
@@ -1706,7 +1706,8 @@ when every leg of an alias is refused. After
 an upstream `429` the translated path cools the adapter down for that response's `retry-after`,
 or 60 s without one; a relayed or embeddings `429` does so only when the source has limits, and a
 source without limits passes it through and is asked again. Requests inside a cooldown get a
-local `429`. Counters live in memory (the month's tokens
+local `429` with `retry-after` (the seconds left, rounded up) on every face, also when a tool
+engine runs the request on an HTTP source. Counters live in memory (the month's tokens
 are seeded from the usage file at start). A usage row gets `source` and `tier` when the
 catalogue knows the model; without a catalogue the rows are unchanged.
 
