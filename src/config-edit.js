@@ -14,6 +14,7 @@ const T = {
   bool: { type: 'bool' },
   str: { type: 'string' },
   nstr: { type: 'string', nullable: true },
+  loopbackHttp: { type: 'string', loopbackHttp: true },
   int: (min = 1, max = Number.MAX_SAFE_INTEGER) => ({ type: 'int', min, max }),
   oneOf: (values) => ({ type: 'enum', values }),
 };
@@ -41,10 +42,11 @@ export const SCHEMA = {
   'batch.enabled': T.bool,
   'structuredOutput.mode': T.oneOf(['off', 'heal']),
   'routing.respectQuota': T.bool,
-  'keyflip.url': T.str,
+  'keyflip.url': T.loopbackHttp,
 };
 const DISCOVERY_LEAF = /^discovery\.([A-Za-z0-9_-]+)\.(inputPricePath|outputPricePath|pricingUrl)$/;
 const HTTPS_STR = { type: 'string', https: true };
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const SECRETISH = /(^|\.)(keys?|apiKey|token|secret|password)$/i;
 
 export function schemaFor(key) {
@@ -55,7 +57,12 @@ export function schemaFor(key) {
 }
 
 export function knownKeys() {
-  return [...Object.keys(SCHEMA), 'discovery.<adapter>.inputPricePath', 'discovery.<adapter>.outputPricePath'];
+  return [
+    ...Object.keys(SCHEMA),
+    'discovery.<adapter>.inputPricePath',
+    'discovery.<adapter>.outputPricePath',
+    'discovery.<adapter>.pricingUrl',
+  ];
 }
 
 export function unknownKeyError(key) {
@@ -87,6 +94,28 @@ export function parseValue(key, schema, raw) {
     let u;
     try { u = new URL(s); } catch { throw new Error(`${key} takes an https address, and "${s.slice(0, 60)}" is not a URL`); }
     if (u.protocol !== 'https:') throw new Error(`${key} must be https (a price table is read from it), not ${u.protocol.replace(':', '')}`);
+  }
+  if (schema.loopbackHttp) {
+    if (/[\s\x00-\x1f\x7f]/.test(s)) {
+      throw new Error(`${key} is not a URL (whitespace and control characters are not allowed; use http://127.0.0.1:<port>)`);
+    }
+    let u;
+    try { u = new URL(s); } catch {
+      throw new Error(`${key} is not a URL (it takes a loopback http address such as http://127.0.0.1:<port>)`);
+    }
+    const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    const authority = /^http:\/\/[^/\\]/i.test(s) ? s.slice(7).split(/[/?#]/, 1)[0] : null;
+    if (
+      u.protocol !== 'http:' ||
+      authority === null ||
+      authority.includes('@') ||
+      authority.includes('\\') ||
+      u.username ||
+      u.password ||
+      !LOOPBACK_HOSTS.has(host)
+    ) {
+      throw new Error(`${key} must be a loopback http address (127.0.0.1, localhost, or ::1) without credentials`);
+    }
   }
   return s;
 }

@@ -1,5 +1,5 @@
 /** Tester checks for 20261117-acilis-eksikleri (K1-K6, K11), written from the acceptance list. */
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -7,10 +7,21 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { armExitWatchdog } from './exit-watchdog.js';
 import { httpsServer, selfSigned } from './tls-helper.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
+after(() => { armExitWatchdog({ label: 'batch-free-list.test.js' }); });
+
+function stopChild(child, ms = 5000) {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const force = setTimeout(() => child.kill('SIGKILL'), ms);
+    child.once('exit', () => { clearTimeout(force); resolve(); });
+    child.kill('SIGTERM');
+  });
+}
 
 function stubSecurity(home) {
   const f = path.join(home, 'sec.sh');
@@ -19,19 +30,34 @@ function stubSecurity(home) {
 }
 function env0(t, cfgObj) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-tst-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  // One hook: node:test skips the hooks registered after one that throws. With the gateway stopped in a later hook, a
+  // failed removal left it alive and this file never ended. Stopped first, it also cannot write into `home` any more.
+  const stops = [];
+  t.after(async () => {
+    for (const stop of stops) await stop();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
   const config = path.join(home, 'config.json');
   fs.writeFileSync(config, JSON.stringify(cfgObj ?? { port: 8787, auth: { enabled: false, keys: [] }, adapters: {}, aliases: {} }), { mode: 0o600 });
   const env = { ...process.env, HOME: home, KEYSMITH_CONFIG: config, KEYSMITH_DATA: path.join(home, 'data'), KEYSMITH_SECURITY_BIN: stubSecurity(home), KS_KNOWN: 'svc-groq svc-mistral' };
   const run = (...a) => spawnSync(process.execPath, [CLI, ...a], { env, encoding: 'utf8' });
   const arun = (...a) => new Promise((res) => { const p = spawn(process.execPath, [CLI, ...a], { env }); let o = '', e = ''; p.stdout.on('data', (d) => { o += d; }); p.stderr.on('data', (d) => { e += d; }); p.on('close', (status) => res({ status, stdout: o, stderr: e })); });
-  return { home, config, env, run, arun, cfg: () => JSON.parse(fs.readFileSync(config, 'utf8')) };
+  return { home, config, env, run, arun, stops, cfg: () => JSON.parse(fs.readFileSync(config, 'utf8')) };
 }
 async function serve(t, handler) {
   const srv = http.createServer(handler);
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-  t.after(() => srv.close());
+  t.after(() => { srv.close(); srv.closeAllConnections(); });
   return srv.address().port;
+}
+// A port nothing listens on: asked from the system, then given back. A port made by arithmetic from another one can
+// belong to a server of a test that runs at the same time.
+async function freePort() {
+  const srv = http.createServer();
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const { port } = srv.address();
+  await new Promise((r) => srv.close(r));
+  return port;
 }
 const json = (res, body, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
 
@@ -159,21 +185,26 @@ test('K5: mistral note says 429 / no free rate / left out, in enable and in sour
   assert.ok(ls.stdout.split('\n').some((l) => l.startsWith('tokenrouter')));
 });
 
-test('K6: real SIGHUP on a separate-port gateway toggles promptCache, nothing else, invalid keeps old', async (t) => {
+test('K6: real SIGHUP toggles promptCache, switches a changed upstream, and keeps the last good block on error', async (t) => {
   const bodies = [];
-  const up = await serve(t, (q, r) => { let b = ''; q.on('data', (d) => { b += d; }); q.on('end', () => { bodies.push(b); json(r, { id: 'm', type: 'message', role: 'assistant', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 5, output_tokens: 1 } }); }); });
-  const free = await serve(t, () => {}); // reserve a port number
-  const gwPort = free + 1000 > 65000 ? free - 1000 : free + 1000;
+  const hits = [];
+  const upstream = (name) => serve(t, (q, r) => { let b = ''; q.on('data', (d) => { b += d; }); q.on('end', () => { hits.push(name); bodies.push(b); json(r, { id: 'm', type: 'message', role: 'assistant', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 5, output_tokens: 1 } }); }); });
+  const up = await upstream('original');
+  const next = await upstream('replacement');
+  const gwPort = await freePort();
   const mk = (pc, extra = {}) => ({ host: '127.0.0.1', port: gwPort, auth: { enabled: false, keys: [] }, aliases: {}, adapters: { ca: { kind: 'http', wire: 'anthropic', baseUrl: `http://127.0.0.1:${up}/v1`, apiKey: 'literal-test', models: ['claude-sonnet-5-5'], ...(pc === undefined ? {} : { promptCache: pc }), ...extra } } });
-  const { home, config, env } = env0(t, mk());
+  const { home, config, env, stops } = env0(t, mk());
   const logf = path.join(home, 'gw.log');
   const child = spawn(process.execPath, [CLI, 'serve'], { env: { ...env, KEYSMITH_VERBOSE: '1' }, stdio: ['ignore', fs.openSync(logf, 'w'), fs.openSync(logf, 'a')] });
-  t.after(() => { try { child.kill('SIGTERM'); } catch {} });
+  stops.push(() => stopChild(child));
   const base = `http://127.0.0.1:${gwPort}`;
-  for (let i = 0; i < 50; i++) { try { if ((await fetch(`${base}/v1/models`)).ok) break; } catch {} await new Promise((r) => setTimeout(r, 200)); }
+  // Every request has a limit: a server that never answers makes this test red, it does not hold the file open.
+  let started = false;
+  for (const end = Date.now() + 20000; !started && child.exitCode === null && Date.now() < end;) { try { started = (await fetch(`${base}/v1/models`, { signal: AbortSignal.timeout(2000) })).ok; } catch {} if (!started) await new Promise((r) => setTimeout(r, 200)); }
+  assert.ok(started && child.exitCode === null, `the gateway did not start: ${fs.readFileSync(logf, 'utf8').slice(-500)}`);
   const ask = async () => {
     bodies.length = 0;
-    const res = await fetch(`${base}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'x', 'anthropic-version': '2023-06-01' }, body: JSON.stringify({ model: 'ca/claude-sonnet-5-5', max_tokens: 8, system: 'S'.repeat(8000), messages: [{ role: 'user', content: 'hi' }] }) });
+    const res = await fetch(`${base}/v1/messages`, { signal: AbortSignal.timeout(15000), method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'x', 'anthropic-version': '2023-06-01' }, body: JSON.stringify({ model: 'ca/claude-sonnet-5-5', max_tokens: 8, system: 'S'.repeat(8000), messages: [{ role: 'user', content: 'hi' }] }) });
     assert.equal(res.status, 200, await res.text());
     return bodies[0].includes('cache_control');
   };
@@ -182,12 +213,16 @@ test('K6: real SIGHUP on a separate-port gateway toggles promptCache, nothing el
   assert.equal(await ask(), false);
   await reload(mk({ mode: 'on', ttl: '5m' }));
   assert.equal(await ask(), true, 'on after SIGHUP');
-  await reload(mk({ mode: 'on', ttl: '5m' }, { baseUrl: 'http://127.0.0.1:1/changed' }));
-  assert.equal(await ask(), true, 'baseUrl change not applied (upstream still reached)');
+  assert.equal(hits.at(-1), 'original');
+  await reload(mk({ mode: 'on', ttl: '5m' }, { baseUrl: `http://127.0.0.1:${next}/v1` }));
+  assert.equal(await ask(), true, 'promptCache remains enabled on the replacement');
+  assert.equal(hits.at(-1), 'replacement', 'baseUrl changes take effect on reload');
   await reload(mk({ mode: 'bogus' }));
   assert.equal(await ask(), true, 'invalid keeps old');
-  await reload(mk());
+  assert.equal(hits.at(-1), 'replacement', 'the rejected block leaves the working upstream in place');
+  await reload(mk(undefined, { baseUrl: `http://127.0.0.1:${next}/v1` }));
   assert.equal(await ask(), false, 'off after SIGHUP');
+  assert.equal(hits.at(-1), 'replacement');
 });
 
 test('K11: the public tree carries no private path, address or key', () => {

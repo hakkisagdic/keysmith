@@ -185,19 +185,15 @@ Every leg must be an HTTP adapter whose `baseUrl` is loopback (`127.0.0.1`, `loc
 
 A running gateway checks `config.json` on every request (`mtime`, `size`, `inode`) and picks up
 changes to `auth.keys` (added keys, revocations, scopes, `perDay`/`tokensPerDay`/`perMinute`/`parallel`/`usdPerMonth` caps,
-`expires`, and `disabled`), `promptCache` on running HTTP adapters, `creditGuardThreshold` on
-running Kiro adapters, `structuredOutput`, `limits.spend`, and disabling an adapter (`disabled: true`;
-re-enabling still needs a restart) automatically on the next request (`SIGHUP` forces
-a reload immediately, and `key add|scope|revoke` also send `SIGHUP`). No restart is needed for
-those. Everything else — adding or removing adapters, other adapter fields, `aliases`, `pricing`,
-other top-level settings, and code updates — is read when the gateway starts: `add`, `remove`,
-`set` (other fields), `alias`, `price set` and `config set` (other keys) print the restart command
-(`launchctl kickstart -k gui/$UID/dev.keysmith.gateway` under launchd, `keysmith stop && keysmith
-start` otherwise) while a gateway runs, and `keysmith status` notes when the config or code is
-newer than the gateway. Until that restart, a new alias is a 404 and an adapter turned back on stays
-disabled.
+`expires`, and `disabled`), `structuredOutput`, `limits.spend`, `aliases`, `aliasPolicy`, and
+adapter changes (including adding or removing an adapter, and enabling or disabling an adapter). They reload
+automatically on the next request, or immediately on `SIGHUP`. Only changed adapter blocks
+are rebuilt. A change to `promptCache` alone keeps the existing HTTP adapter and its transport.
+Requests already using an old instance finish on it. If a block fails to build,
+the gateway logs the refusal and keeps the previous instance, if one exists.
+Prices, other startup settings, and code updates still need a restart.
 
-Which is also why a typo in a chain is invisible at request time: a leg naming an adapter
+Failover can hide a typo in a chain: a leg naming an adapter
 you do not have gets skipped, and a leg naming a model the adapter never heard of gets
 rejected upstream and failover'd — both look like a slightly slow provider, while quietly
 answering from a route you did not choose and did not price. So keysmith reads every alias
@@ -222,6 +218,8 @@ of fields, an `args` with an auto-approve flag, an http adapter without `baseUrl
 before it replaces a working entry (`--force` saves it anyway, and says the adapter will not
 load); credentials are not resolved for that check, so a key only launchd can see is fine.
 What an entry has, and the rest of these commands: [Changing an attached adapter](#changing-an-attached-adapter).
+
+For `agy` text and EMULATE runs, a sign-in prompt fails the leg without writing a `pauseFile`, and a silent start is stopped after `firstEventTimeoutMs` (45 seconds by default, `0` to disable).
 
 ## Virtual models: automatic complexity & congestion routing
 
@@ -1173,8 +1171,8 @@ keysmith key list                               # … 30 requests/minute · para
 - **Order of refusals:** `disabled` (**403** `permission_error`), then `expires` (**401**
   `authentication_error`, `"key expired"`), then `parallel` (**429** `rate_limit_error` with
   `Retry-After: 1` and `"too many concurrent requests for this key (parallel=N)"` on metered POST
-  routes), then `usdPerMonth` (**429** `rate_limit_error` with `retry-after` in seconds until the
-  UTC calendar month turns and `"this key's monthly budget of $N is spent (resets YYYY-MM-01T00:00:00Z)"`),
+  routes), then `usdPerMonth` (**402** `quota_exceeded_error` without `retry-after` when the UTC
+  month resets more than `limits.fastRefusalSeconds` away, **429** with it for shorter waits),
   then `perMinute` (**429** `rate_limit_error` with `retry-after` in whole seconds from
   1 to 60), then `tokensPerDay` and `perDay` (**402** `quota_exceeded_error` with no `retry-after` while local midnight is more than `limits.fastRefusalSeconds` away, **429** with it in the last minutes). A refused request counts
   toward no daily or per-minute limit, and messages name only the key's own limit, never the key or other keys' totals.
@@ -1186,7 +1184,8 @@ keysmith key list                               # … 30 requests/minute · para
   (released on completion, stream abort, upstream error, or cache hit) so concurrent requests cannot
   overshoot the remaining budget together. `keysmith key list`, `keysmith key usage`, `keysmith usage`
   (including `keysmith usage --by label` and `?by=label`), and `/status` show month-to-date spend
-  alongside the budget (scoped keys see only their own budget).
+  alongside the budget (scoped keys see only their own budget). The refusal names the reset
+  time. The budget amount is in `x-keysmith-limit` (for example, `25.00 USD/month`), not the body.
 - **Per-key concurrency (`parallel`):** counts active metered POST requests per key and always
   decrements in `finally` (including stream aborts, upstream errors, cache hits, and client
   disconnects). Live key reloads apply the new `parallel` cap on the next request without
@@ -1239,7 +1238,7 @@ keysmith key add ada --allow agy,alias:argon --out ~/.config/ada/keysmith.key
 
 ## Batch jobs: work that can wait, at half the price
 
-Off unless the config says `"batch": { "enabled": true }`; a gateway that is already running is not touched by any of this (it is a CLI command, nothing is served).
+Off by default. The CLI and gateway batch routes are available only when `batch.enabled` is `true`. Restart the gateway to apply a change to this flag.
 
 ```
 keysmith batch submit jobs.jsonl --adapter anthropic --name eval-1 --cap-usd 5 [--key fp:<8 hex>|<label>] [--cache]
@@ -1252,7 +1251,9 @@ keysmith batch cancel eval-1
 - Only an adapter on the `anthropic` wire takes a batch; any other is refused with a message. Gemini batches are not built.
 - Before anything is sent, keysmith estimates the most the batch can cost (every input token at the batch rate, every request answering with its full `max_tokens`, characters / 3.5 as tokens, rounded up) and refuses when it is above `--cap-usd`. A model with no entry in `pricing` is refused too: a cap cannot be checked without a price.
 - `--key` applies that key's allow/deny list, expiry, disabled switch and daily cap (`perDay`) to the batch, as a live request would. Without `--key` the owner of the config submits, unscoped.
-- A job name sends once: the job file under the data dir (`batch/<name>.json`) is created before the request goes out, so a second `submit` of the name sends nothing.
+- A job name sends once: the job file under the data dir (`batch/<name>.json`) is created before the request goes out, so a second `submit` of the name sends nothing. When `limits.spend` or a key's `perDay`/`usdPerMonth` applies, concurrent submits take `batch/.submit.lock` one at a time, so two of them cannot both see the same empty set of earlier estimates; the lock is held only across the check and the write, never the network, and a lock left by a dead process is taken over (a live one is waited for up to 30 s).
+- If the send has no clear answer (network error, timeout, 5xx, unreadable 2xx), the job is saved as `unanswered`, not `failed`, and its estimate stays held for 24 hours, the longest a batch runs, and then until the month in which they ended is over (under a windowed cap: until that window ends): a second submit is refused while it could still have been taken, and `status`, `results` and `cancel` say the job has no upstream id yet. A 4xx does not count: the job is saved as `failed` and the next submit may go.
+- A job that was taken holds its estimate under every cap that covers it until `batch results` has written its rows, whatever its date: fetch the results of finished and canceled jobs, or the cap stays partly filled. A job whose results are no longer kept upstream holds it until its file is removed from `batch/`.
 - Cost: every result is billed at the entry's `batchFactor` (0.5 unless set) of the live price (a 1-hour cache write at the entry's `cacheWrite1h`, 2x the base input rate without one); `usage.jsonl` gets one row per request with `batch: true`, and `batch results` prints the real total beside the estimate. Requests that errored, expired or were canceled are not billed and get a zero row. Whether promotional credit pays for batches is not in Anthropic's documentation: the first small job shows it on the Console.
 - `--cache` puts one 1-hour `cache_control` mark on the system prompt when it is long enough to be cached (512 tokens for the 5.x models, up to 4,096 for others) and nothing carries a mark yet. Cache hits inside a batch are best-effort.
 - Anthropic keeps batch data for 29 days and zero data retention does not apply: send nothing secret or personal.
@@ -1265,6 +1266,55 @@ keysmith batch status eval-ref-1          # repeat until ended (most batches tak
 keysmith batch results eval-ref-1
 keysmith usage --by tag                   # batch/eval-ref-1 carries the real cost
 ```
+
+### Batch HTTP API
+
+Use a gateway API key with `"permissions": ["batch"]` in its `auth.keys` entry. `admin: true`
+and an adapter named in `allow` do not grant batch access. The adapter and model must also pass
+the key's normal `allow` and `deny` rules. Send the key as a bearer token or `x-api-key`.
+A key needs `usdPerMonth` to submit a job.
+
+`POST /v1/batches` takes inline requests, not an uploaded file or file ID:
+
+```json
+{
+  "adapter": "my-anthropic-adapter",
+  "endpoint": "/v1/messages",
+  "completion_window": "24h",
+  "capUsd": 0.25,
+  "requests": [
+    {
+      "custom_id": "row-1",
+      "method": "POST",
+      "url": "/v1/messages",
+      "body": {
+        "model": "my-priced-model",
+        "max_tokens": 100,
+        "messages": [{ "role": "user", "content": "Summarize the example." }]
+      }
+    }
+  ]
+}
+```
+
+- Name a configured, enabled Anthropic-wire adapter and a priced upstream model. Requests are
+  text-only Messages requests without tools. Each `custom_id` must be unique within the job and
+  contain 1–64 letters, digits, `_`, or `-`. The JSON request body has a 1 MiB limit and accepts
+  1–1,000 rows. The completion window defaults to `24h`.
+- Submission returns a `batch` object with a gateway-generated `id`. Use `GET /v1/batches/{id}`
+  for status, `POST /v1/batches/{id}/cancel` to cancel, and `GET /v1/batches/{id}/results` to
+  retrieve finished results (provider Messages Batch JSONL, up to 32 MiB). Only the submitting
+  key can operate the job. The gateway saves job metadata for status and accounting, not request
+  or result payload files. Use HTTP for HTTP jobs and the CLI for CLI jobs. There is no `/v1/files`
+  flow and unmodified OpenAI SDK file-based submission is not supported.
+- A missing or invalid positive `capUsd` returns `400`. A key without permission or a submitter
+  without a configured monthly budget gets `403`. Other batch-enabled keys see `404` for a job
+  they do not own. If the estimate would exceed the key's remaining budget, the gateway returns
+  `429` without submitting to the provider.
+- Live requests and HTTP batches on the same gateway process use the same key budget. Pending
+  batch estimates and in-flight live estimates hold room in that budget. Fetch results for
+  finished or cancelled jobs to replace the pending estimate with metered usage. An unconfirmed
+  submission can still hold its estimate; check the job ID in the error before retrying.
 
 ## Circuit breaker per adapter
 
@@ -1497,10 +1547,17 @@ kilo-gateway` removes it. The source is an adapter id from the config; an unknow
 negative amount or one that is not a number exits 2 and leaves the file as it was. A change makes
 a dated `config.json.bak-…` backup (0600) first, writes the file atomically and sends SIGHUP to
 the running gateway, which also picks the file up on the next request. A window on an existing cap
-is kept: `set` changes only its amount. A source whose cap is written in two places of `limits.spend`
-(for example `adapters.openai` and a flat `openai`) makes `set` and `clear` exit 2: reduce it to one by hand first. Lowering a cap to or under the month's spend prints a
-warning, because that source then stops at once (HTTP `429` `rate_limit_error` with `retry-after`,
-no model call). Each change appends one line `{ ts, kind: "spend.set" | "spend.clear", adapter,
+is kept unless `--since` or `--until` changes that endpoint. A new window needs both UTC days.
+When a source has two entries in `limits.spend` (for example `adapters.openai` and a flat
+`openai`), `set` changes the entry with the least room now and reports what the other still
+allows. It uses recorded spend for each entry's own period. An exhausted, closed, or future
+window has zero room. Use `--entry adapters|top` when the entries tie or the room cannot be
+determined. With a running gateway, the reported room does not include its in-flight
+reservations. Writing
+`limits.spend.adapters.<id>` warns that machine-admin's `keysmith_promo_tavan.py` rewrites it.
+`clear` still refuses such a source: reduce it to one by hand first. Lowering a cap to or under the month's spend prints a
+warning, because that source then refuses requests without calling the model. Each change
+appends one line `{ ts, kind: "spend.set" | "spend.clear", adapter,
 cost_usd }` (the new cap; `null` for `clear`) to `admin.jsonl` in the data directory, apart from
 `usage.jsonl` so it adds no request to the counts.
 
@@ -1509,8 +1566,8 @@ whose spend would fall on paid credit after it: `{ "usd": 25, "since": "2026-11-
 "2026-12-09" }` counts the metered spend of every row from `since` 00:00Z up to `until` 00:00Z
 (`until` is the first day it no longer covers), across the month turn, with what requests in
 flight hold. It refuses once that total reaches the cap, and outside its window: before `since`
-it has not opened (`retry-after` until it does), from `until` on it has closed — it never resets,
-so its `retry-after` is an hour and a config change is what lifts it. A window that is not two
+it has not opened, and from `until` on it has closed. An exhausted or closed window does not
+reset, so the gateway does not send `retry-after`. A window that is not two
 UTC days with `until` after `since` refuses every request instead of capping nothing. `keysmith
 usage` and the status page show the window beside the spend (`total 2026-11-12 … 2026-12-09,
 until excluded`).
@@ -1520,16 +1577,34 @@ UTC month's file on first use and again when the UTC month turns, and incremente
 new row is written, with `adaptersSeen` bounded to 200 characters per name (cut with
 `…[truncated]`, as in the aggregates) and at most 1,000 distinct adapter names
 (`MAX_ADAPTERS_SEEN`) — so checking a cap reads no file on the request path. Once the recorded spend
-has reached or passed the cap, keysmith refuses the request with HTTP `429` (`rate_limit_error`)
-and a `retry-after` header in seconds until the UTC month turns, naming the cap, the current
-spend (for an unscoped key; a scoped key sees the cap and reset time without totals across keys),
-and when the month resets (`YYYY-MM-01T00:00:00Z`), in each face's error shape
-(`/v1/chat/completions`, `/v1/messages`, `/v1/responses`), and records the refusal as a line of
-its own; the gateway's log gets one `! spend cap hit — …` line with the spend when a cap starts
+has reached or passed the cap, the gateway refuses the request. For waits longer than
+`limits.fastRefusalSeconds`, or for a window that will not reset, it returns HTTP `402`
+(`quota_exceeded_error`) without `retry-after`. An unscoped key gets the cap in `x-keysmith-limit`
+(`USD/month` or `USD/window`), not the body. A short wait still returns `429` with `retry-after`.
+The gateway records the refusal; its log gets one `! spend cap hit — …` line with the spend when a cap starts
 refusing, and another when what it says changes (another month, its window closed, another cap),
 not one per refused request. A request already in flight when the cap is crossed finishes. An unreadable month file is
 logged and surfaced on the status page, `keysmith doctor` and `keysmith status`, and makes its
 caps fail closed; `keysmith usage` and the status page show each cap beside its current spend.
+
+A capped metered HTTP source refuses a model the price table cannot name before anything goes
+upstream. Such a row would be written as `unpriced` ($0) and never move toward its cap, so the
+request is answered with HTTP `400` (`invalid_request_error`, `retriable: false`, no
+`retry-after`) as `<model>: its price is not known, and <source> has a spend cap, so it is closed
+for this model; add a price (pricing) to open it`, and the refusal is recorded. Subscription
+sources, CLI adapters and adapters that report each answer's cost (`reportsCost`) are exempt,
+because a cap can count what they spend; a dated name the table matches by a glob (say
+`claude-haiku-4-5-20251001`) is priced and passes.
+
+A decision source (`kind: "decision"`) and a metered `traycer` source are refused whole when
+`limits.spend` names them, because their answers do not land in a row a cap can count: HTTP
+`400` (`invalid_request_error`, `retriable: false`) as `<source> has a spend cap that cannot
+count what it answers, so it is closed`. A subscription-backed source is exempt — a decision
+source paid by subscription, and Traycer's default `costBasis: "subscription"` (`usd: 0`), whose
+answer is an answer rather than an unpriced metered row. `keysmith batch submit` checks the same
+cap before it writes a job file: the job's estimate counts with earlier jobs not yet in the
+usage log (jobs that are `unanswered` still hold theirs), and a `--key` with `usdPerMonth` is
+checked too.
 
 **The Kiro credit guard.** Kiro reports no token counts, so a spend cap never sees what a kiro
 leg spends. Every adapter that runs `kiro-cli` (`kiro`, `kiro-emu`, whatever its id) is guarded
@@ -1618,7 +1693,9 @@ moves on to its next leg. What the client gets: a wait up to `limits.fastRefusal
 **402** (`quota_exceeded_error`) with no `retry-after`, which no client retries, and the text
 `<adapter>: local limit reached (requests per day | tokens per day | tokens per month); resets at 00:00 local`
 (a date before the time when the reset is more than a day away), and the cap's number in
-`x-keysmith-limit` (`5000 requests/day`, `429000 tokens/day`, `9000000 tokens/month`), never in the body. The same applies
+`x-keysmith-limit` (`5000 requests/day`, `429000 tokens/day`, `9000000 tokens/month`), never in the body.
+A source ID that matches a client retry pattern is replaced with `this source`; `keysmith doctor`
+warns about these IDs. The same applies
 when every leg of an alias is refused. After
 an upstream `429` the translated path cools the adapter down for that response's `retry-after`,
 or 60 s without one; a relayed or embeddings `429` does so only when the source has limits, and a
@@ -1626,6 +1703,18 @@ source without limits passes it through and is asked again. Requests inside a co
 local `429`. Counters live in memory (the month's tokens
 are seeded from the usage file at start). A usage row gets `source` and `tier` when the
 catalogue knows the model; without a catalogue the rows are unchanged.
+
+For `requestsPerDay` and `tokensPerDay`, the gateway log warns once per source and limit at
+80% and once at the cap each local day. A charge that crosses both thresholds logs only the
+cap warning. The line names the source, used amount, limit and reset time, never a key or
+fingerprint. Warnings do not change which requests are refused. The usage log's source quota
+sidecar remembers today's warnings across restarts.
+
+`keysmith usage` shows the local day's quota counters in **source daily caps**, with used
+amounts, limits and percentages. `keysmith usage --format json` reports them in `sourceDaily`.
+The counters are published in the background. As in the limiter, a restart resets source
+request counts and re-seeds token counts from the usage log. Historical totals and CSV do
+not include these quota records.
 
 ### Recording external usage
 
@@ -1678,28 +1767,11 @@ the tunnel is public even when the gateway binds loopback. With auth off there i
 none of the per-key limits (`perMinute`, `parallel`, `usdPerMonth`, `perDay`, `tokensPerDay`, `expires`) applies, and a CLI
 adapter is a process spawner: an unauthenticated public gateway is a denial-of-wallet machine.
 
-On macOS, `keysmith install-service` writes two LaunchAgents
-(`~/Library/LaunchAgents/dev.keysmith.{gateway,tunnel}.plist`) so the gateway — and
-the named tunnel, when configured — come back at login without a terminal. It embeds
-absolute binary paths and a PATH that can find your CLIs, written so they outlive the shell
-that ran it and follow the upgrades you make: an fnm multishell path (which dies with that
-shell) and a path in your default fnm version go through `<fnm>/aliases/default/…`, another
-fnm version through its own directory, a Homebrew keg (`…/Cellar/node/26.12.0/…`, gone after
-`brew upgrade`) through `…/opt/<formula>/…`. Re-running it replaces the loaded agents: it
-waits until launchd has let go of the old one before loading the new, and retries a load
-launchd refuses ("Bootstrap failed: 5") for up to 30 s, then says which agent is down and the
-`launchctl bootstrap …` that loads it. It stops the foreground `keysmith start` / `tunnel run`
-processes it is replacing — never launchd's own gateway, which writes the same pidfile — and
-lets launchd's throttled retry rebind the port.
-`keysmith install-service --dry-run` prints the agents it would write and touches nothing.
-`keysmith uninstall-service` reverses it. Quick tunnels are not persisted: a random hostname
-that changes every start earns nothing from a service.
+`keysmith install-service` installs user-level background persistence on macOS (launchd) and Linux (systemd), so the gateway — and the named tunnel, when configured — start automatically without a terminal. On both platforms it embeds absolute binary paths and a `PATH` that can find your CLIs, written so they outlive the shell that ran it and follow the upgrades you make: an fnm multishell path (which dies with that shell) and a path in your default fnm version go through `<fnm>/aliases/default/…`, another fnm version through its own directory, and a Homebrew keg (`…/Cellar/node/26.12.0/…`, gone after `brew upgrade`) through `…/opt/<formula>/…`. It stops any foreground `keysmith start` / `tunnel run` processes it is replacing — never the service manager's own gateway, which writes the same pidfile. `keysmith install-service --dry-run` prints the service definitions it would write and touches nothing. `keysmith uninstall-service` reverses it. Quick tunnels are not persisted: a random hostname that changes every start earns nothing from a service.
 
-The gateway agent is `ProcessType: Interactive`. Without it launchd runs the gateway, and
-every CLI the gateway spawns, at utility priority with throttled I/O; on a busy machine
-that tripled the wait for an agent's first token (9–30 s against 4–5 s, same code). An
-agent installed by an older keysmith keeps its old plist — run `keysmith install-service`
-again to rewrite it.
+On macOS, `keysmith install-service` writes LaunchAgents (`~/Library/LaunchAgents/dev.keysmith.{gateway,tunnel}.plist`). Re-running it replaces the loaded agents: it waits until launchd has let go of the old one before loading the new, and retries a load launchd refuses ("Bootstrap failed: 5") for up to 30 s, then says which agent is down and the `launchctl bootstrap …` that loads it, letting launchd's throttled retry rebind the port. The gateway agent is `ProcessType: Interactive`; without it launchd runs the gateway, and every CLI the gateway spawns, at utility priority with throttled I/O (on a busy machine that tripled the wait for an agent's first token: 9–30 s against 4–5 s, same code). An agent installed by an older keysmith keeps its old plist — run `keysmith install-service` again to rewrite it.
+
+On Linux, `keysmith install-service` writes systemd user units (`$XDG_CONFIG_HOME/systemd/user/keysmith-{gateway,tunnel}.service`, defaulting to `~/.config/systemd/user/`), runs `systemctl --user daemon-reload`, and enables and starts each unit with `systemctl --user enable --now`. Output is sent to the systemd user journal (`journalctl --user -u keysmith-gateway.service -f`). By default, systemd user services stop when your last login session closes and start at login; run `loginctl enable-linger $USER` once if you want the units to start at boot before login and keep running after logout.
 
 ## Changing an attached adapter
 
@@ -1828,7 +1900,8 @@ When the gateway is not running, `keysmith ui` exits with code `3` and suggests 
 ## MCP server
 
 keysmith ships a local **stdio JSON-RPC 2.0** MCP server for inspecting and managing
-configured sources on **this Mac only** (no HTTP listener, no remote access):
+configured sources on **this Mac only** (no HTTP listener unless you turn on
+[MCP over HTTP](#mcp-over-http-remote-clients) below):
 
 ```bash
 keysmith mcp --register            # register "keysmith" in installed local MCP clients (--dry-run previews)
@@ -1869,11 +1942,61 @@ for adding the server by hand.
   file/json/dotenv paths included), `auth.keys[].key`, Cloudflare account id,
   `workspaceFiles` content, or request/response bodies — all responses and errors pass
   through `redact.js` and `src/mcp.js` scrubbing.
-- **Non-goals:** no web UI, no remote access, no key generation, no provider signup, no
+- **Non-goals:** no web UI, no remote access by default, no key generation, no provider signup, no
   new admin HTTP API, and no `aliases`, `virtualModels`, `tunnel`, or `auth.keys`
   management.
 
 Full tool schemas, registration targets, and redaction details: [docs/mcp.md](docs/mcp.md).
+
+### MCP over HTTP (remote clients)
+
+`keysmith serve` can also serve the same tools over MCP **Streamable HTTP** at `POST /mcp`
+(stateless, JSON responses; `GET` and `DELETE` answer 405). It is **off by default**: with
+the switch off `/mcp` is a 404.
+
+Turn it on with either of these (the environment variable wins when set, `0` forces off):
+
+```bash
+KEYSMITH_MCP_HTTP=1 keysmith serve           # e.g. as a container environment variable
+# or in config.json:  { "mcp": { "http": true } }
+```
+
+Auth is the same client keys as the API (`Authorization: Bearer <key>` or `x-api-key`), with
+`auth.keys` configured. `?api_key=` is never accepted on `/mcp`.
+
+| Key | Result |
+| --- | --- |
+| no key, wrong key, disabled or expired key | 401 |
+| valid key whose scope does not name `mcp` (a bare key never reaches it) | 403 |
+| key with `--allow mcp` | read tools only (`tools/list` shows just those); `keysmith_test` is excluded because it calls the provider and spends quota |
+| key with `--allow mcp --admin` | all read tools plus write and reload tools (still need `confirm: true`) |
+
+```bash
+keysmith key add remote-reader --allow mcp
+keysmith key add remote-admin  --allow mcp --admin
+```
+
+`keysmith_reload` and `keysmith_status` use launchd, so on Linux (a container) they return an error.
+
+`mcp` is a reserved scope name; do not name an adapter `mcp`. A key that should also call
+models lists them as usual: `--allow mcp,<adapter>`. Responses go through the same
+redaction as stdio, so key values and secret references are never returned. Optionally set
+`mcp.allowedOrigins` (a list) to refuse browser requests from other origins. Serve it only
+behind HTTPS (a tunnel or reverse proxy); keys travel in a header.
+
+Example client entry (Claude Code style `mcpServers`; the URL is a placeholder):
+
+```json
+{
+  "mcpServers": {
+    "keysmith": {
+      "type": "http",
+      "url": "https://keysmith.example.invalid/mcp",
+      "headers": { "Authorization": "Bearer <your client key>" }
+    }
+  }
+}
+```
 
 ## Development
 

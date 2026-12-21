@@ -15,8 +15,8 @@ import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
 import { CLI_PROFILES } from '../src/profiles.js';
 import { jsonModelList } from '../src/cli-adapter.js';
-import { requestEffort, effortSuffix } from '../src/effort.js';
-import { joinArgs } from '../src/util.js';
+import { takesEffort, catalogueEntry, suffixedIds, requestEffort, effortSuffix, resolveEffort } from '../src/effort.js';
+import { LlmError, joinArgs } from '../src/util.js';
 
 const KEY = 'ks_test_effort_0000000000000000000';
 const SCOPED = 'ks_test_effort_scoped_000000000000';
@@ -98,6 +98,139 @@ process.stdin.on('end', () => {
     assert.deepEqual((await declared.effortCatalogue())[0].efforts, ['low', 'high']);
   } finally {
     fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('takesEffort: rejects non-arrays and plain templates, accepts flat and nested {effort} groups', () => {
+  assert.equal(takesEffort(null), false);
+  assert.equal(takesEffort(undefined), false);
+  assert.equal(takesEffort('{effort}'), false);
+  assert.equal(takesEffort({ a: '{effort}' }), false);
+  assert.equal(takesEffort([]), false);
+  assert.equal(takesEffort(['exec', '{prompt}']), false);
+  assert.equal(takesEffort([['--model', '{model}'], 42]), false);
+  assert.equal(takesEffort(['--effort', '{effort}']), true);
+  assert.equal(takesEffort(['exec', ['-c', 'model_reasoning_effort="{effort}"'], '--', '{prompt}']), true);
+  assert.equal(takesEffort([['outer', ['--effort', '{effort}']]]), true);
+});
+
+test('catalogueEntry: handles invalid inputs, matches by id first, falls back to resolved, returns null on miss', () => {
+  assert.equal(catalogueEntry(null, 'sonnet'), null);
+  assert.equal(catalogueEntry('not-an-array', 'sonnet'), null);
+  const byId = { id: 'sonnet', resolved: 'claude-sonnet-5-5' };
+  const byResolved = { id: 'sonnet-alias', resolved: 'sonnet' };
+  const list = [byResolved, byId];
+  assert.equal(catalogueEntry(list, ''), null);
+  assert.equal(catalogueEntry(list, null), null);
+  assert.equal(catalogueEntry(list, undefined), null);
+  assert.equal(catalogueEntry(list, 'sonnet'), byId);
+  assert.equal(catalogueEntry([byResolved], 'sonnet'), byResolved);
+  assert.equal(catalogueEntry(list, 'claude-sonnet-5-5'), byId);
+  assert.equal(catalogueEntry(list, 'unknown-model'), null);
+});
+
+test('suffixedIds: emits level-suffixed ids, skips already-listed id/resolved entries, returns [] without efforts', () => {
+  const list = [
+    { id: 'gpt-x', efforts: ['low', 'high', 'xhigh'] },
+    { id: 'gpt-x-low' },
+    { id: 'alias', resolved: 'gpt-x-xhigh' },
+  ];
+  assert.deepEqual(suffixedIds(list, list[0]), [{ id: 'gpt-x-high', level: 'high' }]);
+  assert.deepEqual(suffixedIds([], { id: 'gpt-x', efforts: ['low', 'high'] }), [
+    { id: 'gpt-x-low', level: 'low' },
+    { id: 'gpt-x-high', level: 'high' },
+  ]);
+  assert.deepEqual(suffixedIds(list, { id: 'gpt-plain' }), []);
+  assert.deepEqual(suffixedIds(list, { id: 'gpt-plain', efforts: [] }), []);
+  assert.deepEqual(suffixedIds(list, null), []);
+  assert.deepEqual(suffixedIds(list, undefined), []);
+});
+
+test('requestEffort: edge and validation branches across non-objects, invalid level names, array output_config, and non-object reasoning', () => {
+  for (const body of [null, undefined, 'high', 42, false]) {
+    assert.equal(requestEffort(body, 'openai'), null);
+    assert.equal(requestEffort(body, 'anthropic'), null);
+  }
+  const maxLen = 'a'.repeat(32);
+  const tooLong = 'a'.repeat(33);
+  assert.equal(requestEffort({ reasoning_effort: maxLen }, 'openai'), maxLen);
+  for (const bad of ['', 'high!', tooLong]) {
+    assert.throws(
+      () => requestEffort({ reasoning_effort: bad }, 'openai'),
+      (e) => e instanceof LlmError && e.status === 400 && e.type === 'invalid_request_error',
+    );
+    assert.throws(
+      () => requestEffort({ reasoning: { effort: bad } }, 'openai'),
+      (e) => e instanceof LlmError && e.status === 400 && e.type === 'invalid_request_error',
+    );
+    assert.throws(
+      () => requestEffort({ output_config: { effort: bad } }, 'anthropic'),
+      (e) => e instanceof LlmError && e.status === 400 && e.type === 'invalid_request_error',
+    );
+  }
+  assert.throws(
+    () => requestEffort({ output_config: ['high'] }, 'anthropic'),
+    (e) => e instanceof LlmError && e.status === 400 && e.type === 'invalid_request_error' && /output_config must be an object/.test(e.message),
+  );
+  for (const badReasoning of ['low', ['low'], 123, null]) {
+    assert.equal(requestEffort({ reasoning: badReasoning }, 'openai'), null);
+  }
+});
+
+test('resolveEffort: catalogue failure rejects with 503 when effort is named and falls back cleanly when effort is absent', async () => {
+  let calls = 0;
+  const failing = {
+    id: 'cx',
+    takesEffort: true,
+    effortCatalogue: async () => {
+      calls += 1;
+      throw new Error('cli timed out');
+    },
+  };
+  await assert.rejects(
+    () => resolveEffort(failing, 'gpt-x', 'high'),
+    (e) => e instanceof LlmError && e.status === 503 && e.provider === 'cx' && e.message.includes('cx') && e.message.includes('high') && e.message.includes('cli timed out'),
+  );
+  assert.equal(calls, 1);
+
+  for (const absent of [null, undefined]) {
+    const res = await resolveEffort(failing, 'gpt-x-low', absent);
+    assert.deepEqual(res, { model: 'gpt-x-low', effort: null });
+  }
+  assert.equal(calls, 3);
+});
+
+test('resolveEffort: !adapter.takesEffort passes through with no ignored property when effort is absent, and uses default ignored message when effortGap is unset', async () => {
+  const plain = {
+    id: 'pl',
+    takesEffort: false,
+    effortCatalogue: async () => {
+      throw new Error('must not be called');
+    },
+  };
+  for (const absent of [null, undefined]) {
+    const res = await resolveEffort(plain, 'm', absent);
+    assert.deepEqual(res, { model: 'm', effort: null });
+    assert.equal(Object.hasOwn(res, 'ignored'), false);
+  }
+  assert.deepEqual(await resolveEffort(plain, 'm', 'high'), {
+    model: 'm',
+    effort: null,
+    ignored: "pl's argv takes no effort",
+  });
+});
+
+test('resolveEffort: empty or missing model with explicit effort rejects 400 naming the adapter default model', async () => {
+  const stubAdapter = {
+    id: 'cx',
+    takesEffort: true,
+    effortCatalogue: async () => [{ id: 'gpt-x', efforts: ['low', 'high'] }],
+  };
+  for (const missingModel of ['', null, undefined]) {
+    await assert.rejects(
+      () => resolveEffort(stubAdapter, missingModel, 'high'),
+      (e) => e instanceof LlmError && e.status === 400 && e.type === 'invalid_request_error' && e.provider === 'cx' && e.message.includes("(the adapter's default model)"),
+    );
   }
 });
 

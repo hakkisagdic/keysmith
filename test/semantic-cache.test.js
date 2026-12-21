@@ -635,7 +635,7 @@ test('check 7: usage CLI & HTTP record cache "hit", numeric similarity, cost 0; 
   const [summary] = spendGw.usage.spendSummary({ up: MISS_USD }, { adapters: { up: {} } });
   assert.equal(summary.spent, MISS_USD);
   assert.equal(summary.exceeded, true);
-  assert.equal((await spendGw.call(spendKey, chat('New prompt after spend cap', { temperature: 0 }))).status, 429);
+  assert.equal((await spendGw.call(spendKey, chat('New prompt after spend cap', { temperature: 0 }))).status, 402);
   assert.equal(spendGw.hits.up, 1);
 });
 

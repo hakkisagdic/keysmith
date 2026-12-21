@@ -1,4 +1,5 @@
 import { LlmError } from './util.js';
+import { dataPolicyAllows, dataPolicyRefusal, readDataPolicy } from './data-policy.js';
 import { legMetaOf, scopeError } from './gateway.js';
 import { adapterReach, targetDecision } from './keys.js';
 
@@ -70,7 +71,7 @@ function denyInvisibleScope(scope, sources, model) {
 /**
  * Select the single enabled decision adapter that owns `model`, respecting `scope`.
  */
-function selectDecisionSource(gateway, model, scope) {
+function selectDecisionSource(gateway, model, scope, dataPolicies) {
   const allSources = gateway.decisionAdapters;
   if (!allSources.length) throw noDecisionSourceError(gateway);
 
@@ -81,23 +82,29 @@ function selectDecisionSource(gateway, model, scope) {
   } else if (owning.length > 1) {
     const visibleOwning = owning.filter((a) => gateway.adapterVisible(a.id, scope));
     if (scope && !visibleOwning.length) denyInvisibleScope(scope, owning, model);
-    throw new LlmError(
-      `model "${model}" is ambiguous across decision sources: ${visibleOwning.map((a) => a.id).join(', ')}`,
-      { status: 400, type: 'invalid_request_error' },
-    );
+    const eligible = eligibleDecisionSources(gateway, visibleOwning, dataPolicies);
+    if (dataPolicies.length && eligible.length === 1) {
+      chosen = eligible[0];
+    } else {
+      throw new LlmError(
+        `model "${model}" is ambiguous across decision sources: ${eligible.map((a) => a.id).join(', ')}`,
+        { status: 400, type: 'invalid_request_error' },
+      );
+    }
   } else {
     const visible = allSources.filter((a) => gateway.adapterVisible(a.id, scope));
     if (scope && !visible.length) denyInvisibleScope(scope, allSources, model);
-    if (visible.length === 1 && visible[0].declaredModels.length === 0) {
-      chosen = visible[0];
-    } else if (visible.length === 1) {
+    const eligible = eligibleDecisionSources(gateway, visible, dataPolicies);
+    if (eligible.length === 1 && eligible[0].declaredModels.length === 0) {
+      chosen = eligible[0];
+    } else if (eligible.length === 1) {
       throw new LlmError(
-        `model "${model || '(none)'}" is not in decision source "${visible[0].id}" declared models`,
+        `model "${model || '(none)'}" is not in decision source "${eligible[0].id}" declared models`,
         { status: 400, type: 'invalid_request_error' },
       );
     } else {
       throw new LlmError(
-        `ambiguous decision source for model "${model || '(none)'}": multiple decision sources enabled (${visible.map((a) => a.id).join(', ')}); declare distinct models lists`,
+        `ambiguous decision source for model "${model || '(none)'}": multiple decision sources enabled (${eligible.map((a) => a.id).join(', ')}); declare distinct models lists`,
         { status: 400, type: 'invalid_request_error' },
       );
     }
@@ -107,15 +114,23 @@ function selectDecisionSource(gateway, model, scope) {
     const d = targetDecision(scope, chosen.id, [model || '']);
     if (!d.ok) throw scopeError(d.reason, chosen.id);
   }
+  if (!dataPolicyAllows(gateway.cfg, chosen.id, dataPolicies)) throw dataPolicyRefusal();
   return chosen;
+}
+
+function eligibleDecisionSources(gateway, sources, dataPolicies) {
+  if (!dataPolicies.length) return sources;
+  const eligible = sources.filter((source) => dataPolicyAllows(gateway.cfg, source.id, dataPolicies));
+  if (!eligible.length) throw dataPolicyRefusal();
+  return eligible;
 }
 
 /**
  * Translation-free pass-through for ollaya's `/v1/systemone` and `/v1/decisions` endpoints.
- * Reads JSON once to extract `model` and `questions.length`, forwards exact request bytes,
+ * Reads JSON once to extract `model` and `questions.length`, removes any gateway policy field,
  * returns exact response status/content-type/bytes, and logs only measures.
  */
-export async function handleDecision(req, res, gateway, { usage = null, scope = null, route = '/v1/decisions' } = {}) {
+export async function handleDecision(req, res, gateway, { usage = null, scope = null, keyPolicy = null, route = '/v1/decisions' } = {}) {
   if (!DECISION_ROUTES.has(route)) {
     throw new LlmError(`unsupported decision route "${route}"`, { status: 404, type: 'invalid_request_error' });
   }
@@ -143,7 +158,9 @@ export async function handleDecision(req, res, gateway, { usage = null, scope = 
   const meta = { model: rawModel || null, stream: false, t0, done: false, via: route };
   res._keysmith = meta;
 
-  const chosen = selectDecisionSource(gateway, rawModel, scope);
+  const { body, dataPolicies } = readDataPolicy(parsed, keyPolicy);
+  const chosen = selectDecisionSource(gateway, rawModel, scope, dataPolicies);
+  if (typeof gateway.checkSpend === 'function') gateway.checkSpend(chosen, rawModel, scope);
   const leg = legMetaOf(chosen, rawModel || '');
   meta.leg = leg;
 
@@ -158,7 +175,7 @@ export async function handleDecision(req, res, gateway, { usage = null, scope = 
   let r;
   let respBuf;
   try {
-    r = await fetch(targetUrl, { method: 'POST', headers, body: rawBuf, signal });
+    r = await fetch(targetUrl, { method: 'POST', headers, body: body === parsed ? rawBuf : JSON.stringify(body), signal });
     respBuf = Buffer.from(await r.arrayBuffer());
   } catch (e) {
     meta.done = true;
@@ -221,7 +238,7 @@ function filterDecisionModelsBody(respBuf, scope, adapterId) {
 /**
  * Scoped pass-through for `GET /v1/keysmith/decision/models` -> `<baseUrl>/v1/models`.
  */
-export async function handleDecisionModels(req, res, gateway, { scope = null, url = null } = {}) {
+export async function handleDecisionModels(req, res, gateway, { scope = null, keyPolicy = null, url = null } = {}) {
   const allSources = gateway.decisionAdapters;
   if (!allSources.length) throw noDecisionSourceError(gateway);
 
@@ -253,6 +270,7 @@ export async function handleDecisionModels(req, res, gateway, { scope = null, ur
     }
   }
 
+  if (keyPolicy && !dataPolicyAllows(gateway.cfg, target.id, [keyPolicy])) throw dataPolicyRefusal();
   const { signal, cleanup } = requestSignal(req, res, target.timeoutMs);
   let r;
   let respBuf;

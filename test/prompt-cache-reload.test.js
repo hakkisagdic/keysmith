@@ -1,4 +1,4 @@
-/** A reload (SIGHUP) updates promptCache on the running http adapters, and nothing else about them. */
+/** A cache-only change keeps the HTTP adapter; any other changed field rebuilds it. */
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -11,6 +11,7 @@ import { UsageLog } from '../src/usage.js';
 
 let dir, upstream, server, gateway, baseGw, cfgFile, cfg;
 const bodies = [];
+const urls = [];
 const write = (pc, extra = {}) => {
   const doc = { auth: { enabled: false }, adapters: { ca: { ...cfg.adapters.ca, ...(pc === undefined ? {} : { promptCache: pc }), ...extra } } };
   fs.writeFileSync(cfgFile, JSON.stringify(doc));
@@ -26,6 +27,7 @@ before(async () => {
     q.on('data', (d) => { b += d; });
     q.on('end', () => {
       bodies.push(b);
+      urls.push(q.url);
       r.writeHead(200, { 'content-type': 'application/json' });
       r.end(JSON.stringify({ id: 'm', type: 'message', role: 'assistant', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 5, output_tokens: 1 } }));
     });
@@ -34,8 +36,9 @@ before(async () => {
   cfgFile = path.join(dir, 'config.json');
   cfg = { auth: { enabled: false }, _path: cfgFile, adapters: { ca: { kind: 'http', baseUrl: `http://127.0.0.1:${upstream.address().port}/v1`, wire: 'anthropic', apiKey: 'literal-test-value', models: ['claude-sonnet-5-5'] } } };
   fs.writeFileSync(cfgFile, JSON.stringify(cfg));
-  gateway = new Gateway(cfg, { log: () => {} });
-  server = createServer(gateway, cfg, { usage: new UsageLog(path.join(dir, 'u.jsonl')), log: () => {} });
+  const live = structuredClone(cfg);
+  gateway = new Gateway(live, { log: () => {} });
+  server = createServer(gateway, live, { usage: new UsageLog(path.join(dir, 'u.jsonl')), log: () => {} });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   baseGw = `http://127.0.0.1:${server.address().port}`;
 });
@@ -56,20 +59,18 @@ async function ask() {
   return bodies.at(-1).includes('cache_control');
 }
 
-test('K6: SIGHUP turns promptCache on and off for the next request; other adapter fields stay', async () => {
+test('K6: reload turns promptCache on and off for the next request and applies other changed fields', async () => {
   assert.equal(await ask(), false);
   const adapter = gateway.adapters.get('ca');
-  const before = { baseUrl: adapter.baseUrl, models: adapter.models, wire: adapter.wire, obj: adapter };
   write({ mode: 'on', ttl: '5m' });
   server.reloadKeys();
   assert.equal(await ask(), true);
-  assert.equal(gateway.adapters.get('ca'), before.obj, 'the adapter object is the same');
-  write(undefined, { baseUrl: 'http://127.0.0.1:1/other', models: ['x'] });
+  assert.equal(gateway.adapters.get('ca'), adapter, 'a cache-only change keeps the same instance');
+  write(undefined, { baseUrl: `http://127.0.0.1:${upstream.address().port}/other` });
   server.reloadKeys();
   assert.equal(await ask(), false, 'promptCache removed from the file: off');
-  assert.equal(adapter.baseUrl, before.baseUrl);
-  assert.deepEqual(adapter.models, before.models);
-  assert.equal(adapter.wire, before.wire);
+  assert.notEqual(gateway.adapters.get('ca'), adapter, 'a transport change gets a new instance');
+  assert.equal(urls.at(-1), '/other/messages');
 });
 
 test('K6: an invalid promptCache keeps the old value', async () => {

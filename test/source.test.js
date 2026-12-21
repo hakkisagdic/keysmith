@@ -12,8 +12,8 @@ import { loadCatalogue, CatalogueLimiter } from '../src/catalogue.js';
 import { getProfile, SOURCE_FACTS } from '../src/profiles.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
-const SECRET = 'sk-source-secret-0123456789abcdef';
-const ACCOUNT = '0123456789abcdef0123456789abcdef';
+const SECRET = 'FAKE-source-test';
+const ACCOUNT = crypto.randomBytes(16).toString('hex');
 const sha = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
 
 /** A `security` stand-in: knows the services listed in $KS_KNOWN, prints nothing, never a value. */
@@ -42,7 +42,7 @@ test('K4: enable tokenrouter writes a keyless exec reference, freeOnly, discover
   const { run, cfg, config, catFile, dir } = setup(t);
   const r = run('source', 'enable', 'tokenrouter', '--key-ref', 'svc-tr');
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /restart the gateway/);
+  assert.match(r.stdout, /reloads this source on the next request/);
   const c = cfg();
   const a = c.adapters.tokenrouter;
   assert.match(a.apiKey, /^\{exec:\/usr\/bin\/security find-generic-password -s svc-tr -a keysmith -w\}$/);

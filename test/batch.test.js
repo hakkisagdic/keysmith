@@ -199,3 +199,49 @@ test('--cache marks a long system prompt once and the estimate counts the 1-hour
   await sb.run('batch', 'submit', sb.input, '--adapter', 'claude', '--name', 'jd', '--cap-usd', '5', '--cache');
   assert.equal(s.log[0].body.requests[0].params.system, 'short');
 });
+
+test('K8 (round 6): status, results and cancel of a sent job work when its source is disabled or at a $0 cap; a new submit is refused', async (t) => {
+  const s = await stub(t); const sb = sandbox(t, s.port);
+  const load = () => JSON.parse(fs.readFileSync(sb.env.KEYSMITH_CONFIG, 'utf8'));
+  const save = (next) => fs.writeFileSync(sb.env.KEYSMITH_CONFIG, JSON.stringify(next), { mode: 0o600 });
+  const pollCancelResults = async (name) => {
+    const cancel = await sb.run('batch', 'cancel', name);
+    assert.equal(cancel.status, 0, cancel.all);
+    assert.match(cancel.all, new RegExp(`${name}  canceled`));
+    const status = await sb.run('batch', 'status', name);
+    assert.equal(status.status, 0, status.all);
+    assert.match(status.all, new RegExp(`${name}  canceled`));
+    const results = await sb.run('batch', 'results', name);
+    assert.equal(results.status, 0, results.all);
+    assert.match(results.all, /results written/);
+  };
+
+  const first = await sb.run('batch', 'submit', sb.input, '--adapter', 'claude', '--name', 'j8a', '--cap-usd', '5');
+  assert.equal(first.status, 0, first.all);
+  assert.equal(s.posts(), 1);
+
+  const disabled = load();
+  disabled.adapters.claude.disabled = true;
+  save(disabled);
+  await pollCancelResults('j8a');
+  const blocked = await sb.run('batch', 'submit', sb.input, '--adapter', 'claude', '--name', 'j8a2', '--cap-usd', '5');
+  assert.notEqual(blocked.status, 0, blocked.all);
+  assert.match(blocked.all, /adapter "claude" is disabled/);
+  assert.equal(s.posts(), 1, 'a disabled source sends nothing');
+
+  const open = load();
+  open.adapters.claude.disabled = false;
+  save(open);
+  const second = await sb.run('batch', 'submit', sb.input, '--adapter', 'claude', '--name', 'j8b', '--cap-usd', '5');
+  assert.equal(second.status, 0, second.all);
+  assert.equal(s.posts(), 2);
+
+  const capped = load();
+  capped.limits = { spend: { claude: 0 } };
+  save(capped);
+  await pollCancelResults('j8b');
+  const refused = await sb.run('batch', 'submit', sb.input, '--adapter', 'claude', '--name', 'j8c', '--cap-usd', '5');
+  assert.notEqual(refused.status, 0, refused.all);
+  assert.match(refused.all, /batch refused for adapter "claude"/);
+  assert.equal(s.posts(), 2, 'a $0 cap sends nothing');
+});

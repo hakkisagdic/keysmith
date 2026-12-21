@@ -684,7 +684,7 @@ test('toolMode mcp: a 503 without a bridge or with a full one, a 400 for a call 
   assert.equal(runs().length, before);
 });
 
-test('a stream whose face already wrote a frame cannot be handed to an HTTP leg: the route ends in the error frame, and the upstream is never asked', async () => {
+test('an emulated tool stream reports its CLI failure after visible reasoning without trying HTTP fallback', async () => {
   // A CLI that thinks out loud (its reasoning goes out as it comes, the client asked for it),
   // then fails without a reply.
   const before = hits.length;
@@ -694,7 +694,7 @@ test('a stream whose face already wrote a frame cannot be handed to an HTTP leg:
   const data = frames(r.text);
   assert.equal(data.find((d) => d !== '[DONE]').choices[0].delta.role, 'assistant');
   assert.ok(data.some((d) => d?.choices?.[0]?.delta?.reasoning_content === 'thinking about it'), r.text);
-  assert.match(r.text, /"error":\{"message":"keysmith: google: the stream was already open with another leg's frames in it/);
+  assert.match(data.find((d) => d?.error)?.error.message, /thinker exited 1/);
   assert.ok(!r.text.includes('google answer'));
 });
 
