@@ -530,3 +530,39 @@ test('FAB-4812: dailySummary rows name a key by its label only, never by fingerp
   assert.doesNotMatch(fixture, /fp:/);
   assert.doesNotMatch(fixture, /f00dfeedcafe/);
 });
+
+test('FAB-4812: keySpendSummary names a key as the daily rows do, by label or by its place in the key list, never by fingerprint', () => {
+  const [A, B, C] = Array.from({ length: 3 }, () => `ks_FAKE-${crypto.randomUUID()}`);
+  const dir = sandbox().dataDir;
+  const file = path.join(dir, 'usage.jsonl');
+  const ts = new Date(NOW).toISOString();
+  fs.writeFileSync(file, `${JSON.stringify({ ts, key: `fp:${fingerprint(C)}`, adapter: 'up', status: 'ok', cost: { usd: 0.25, basis: 'metered' } })}\n`);
+  const usage = new UsageLog(file, { now: () => NOW });
+  // B has no budget: C is still the third key, in the spend rows and in the daily ones.
+  const keys = [{ key: A, label: 'ada', usdPerMonth: 5, perDay: 5 }, { key: B, perDay: 5 }, { key: C, usdPerMonth: 0.25, perDay: 5 }];
+  const noFp = (x) => {
+    const text = typeof x === 'string' ? x : JSON.stringify(x);
+    assert.doesNotMatch(text, /fp:|"fp"/);
+    for (const k of [A, B, C]) assert.equal(text.includes(fingerprint(k)), false, text);
+  };
+
+  const spend = usage.keySpendSummary(keys);
+  noFp(spend);
+  assert.deepEqual(spend.map((s) => [s.kind, s.target, s.label, s.spent, s.exceeded]), [['key', 'ada', 'ada', 0, false], ['key', '(unlabelled #3)', undefined, 0.25, true]]);
+  const [own] = usage.keySpendSummary(keys, { who: { scope: true, fp: fingerprint(C) } });
+  assert.deepEqual([own.target, own.spent], ['(unlabelled #3)', 0.25], 'a scoped caller still gets its own row');
+
+  const daily = usage.dailySummary(keys);
+  noFp(daily);
+  const table = formatUsageTable({ rows: [], totals: {} }, { spend, daily });
+  noFp(table);
+  assert.match(table, /\n {2}key ada +\$0\.00 \/ \$5\.00 {2}ok\n {2}key \(unlabelled #3\) +\$0\.25 \/ \$0\.25 {2}CAPPED\n/);
+  assert.match(table, /\n {2}ada .*\n {2}\(unlabelled #2\) .*\n {2}\(unlabelled #3\) /);
+
+  // The same names when the log cannot be read.
+  const unread = new UsageLog(path.join(dir, 'other.jsonl'), { now: () => NOW });
+  unread._ensureSpendMonth = () => ({ readError: 'EACCES' });
+  const failed = unread.keySpendSummary(keys);
+  noFp(failed);
+  assert.deepEqual(failed.map((s) => [s.target, s.spent, s.exceeded]), [['ada', null, true], ['(unlabelled #3)', null, true]]);
+});

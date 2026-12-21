@@ -2915,11 +2915,14 @@ export class UsageLog {
     };
   }
 
-  /** Status of every configured per-key `usdPerMonth` budget for the current UTC month. */
+  /**
+   * Status of every configured per-key `usdPerMonth` budget for the current UTC month. A row names its key as
+   * the daily rows do, by `target` (keyName) and `label`: no fingerprint, neither as `fp` nor in the target.
+   */
   keySpendSummary(keys = [], { who = null, month = null } = {}) {
     if (!Array.isArray(keys) || !keys.length) return [];
     const listed = [];
-    for (const item of keys) {
+    for (const [i, item] of keys.entries()) {
       if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
       if (item.scope?.invalid) continue;
       if (typeof item.usdPerMonth !== 'number' || !Number.isFinite(item.usdPerMonth) || item.usdPerMonth <= 0) continue;
@@ -2929,6 +2932,7 @@ export class UsageLog {
       listed.push({
         fp,
         label: typeof item.label === 'string' && item.label ? item.label : null,
+        position: i + 1,
         cap: item.usdPerMonth,
       });
     }
@@ -2937,12 +2941,11 @@ export class UsageLog {
     const resetAt = nextMonthStartUtc(m);
     const state = this._ensureSpendMonth(m);
     return listed.map((k) => {
-      const target = k.label ? `fp:${k.fp} (${k.label})` : `fp:${k.fp}`;
+      const target = keyName(k);
       if (state.readError) {
         return {
           kind: 'key',
           target,
-          fp: k.fp,
           ...(k.label ? { label: k.label } : {}),
           spent: null,
           cap: k.cap,
@@ -2959,7 +2962,6 @@ export class UsageLog {
       return {
         kind: 'key',
         target,
-        fp: k.fp,
         ...(k.label ? { label: k.label } : {}),
         spent,
         cap: k.cap,
@@ -3066,15 +3068,15 @@ export class UsageLog {
    * `auth.keys` entries) for the current local calendar day, counted consistently across
    * `/status`, `/v1/keysmith/usage`, and `keysmith usage`.
    *
-   * A row names a key by its label only (`label` is present when the config entry has one); it
-   * carries neither `fp` nor `key`. The fingerprint stays internal: the quota and daily-state
-   * lookups above still use it.
+   * A row names a key by its `label`, or, when the config entry has none, by its `position` in the
+   * list (1 for the first); it carries neither `fp` nor `key`. The fingerprint stays internal: the
+   * quota and daily-state lookups below still use it.
    */
   dailySummary(keys = [], { who = null, quota = null, now = null } = {}) {
     if (!Array.isArray(keys) || !keys.length) return [];
     const nowMs = now != null ? (now instanceof Date ? now.getTime() : Number(now)) : this._nowDate().getTime();
     const listed = [];
-    for (const item of keys) {
+    for (const [i, item] of keys.entries()) {
       if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
       if (item.scope?.invalid) continue;
       const hasPerDay = Number.isSafeInteger(item.perDay) && item.perDay >= 0;
@@ -3090,6 +3092,7 @@ export class UsageLog {
       listed.push({
         fp,
         label: typeof item.label === 'string' && item.label ? item.label : null,
+        position: i + 1,
         perDay: hasPerDay ? item.perDay : null,
         tokensPerDay: hasTokens ? item.tokensPerDay : null,
         perMinute: hasPerMinute ? item.perMinute : null,
@@ -3116,7 +3119,7 @@ export class UsageLog {
       // The worse of the two caps: the usage report says `near` from 80 % and `out` at the cap.
       const capNow = requestState === 'out' || tokenState === 'out' ? 'out' : requestState === 'near' || tokenState === 'near' ? 'near' : 'ok';
       return {
-        ...(c.label ? { label: c.label } : {}),
+        ...(c.label ? { label: c.label } : { position: c.position }),
         requests,
         cap: hasCap ? c.perDay : null,
         perDay: hasCap ? c.perDay : null,
@@ -4137,6 +4140,11 @@ export function formatUsageCsv(report) {
   return lines.join('\n');
 }
 
+/** How a report names a configured key: its label, else its place in the key list. Never its fingerprint. */
+function keyName({ label, position }) {
+  return label || `(unlabelled #${position})`;
+}
+
 export function formatUsageTable(report, { spend = [], daily = [], sourceDaily = [], limits = null } = {}) {
   const dims = report.by || ['model'];
   const t = report.totals || report;
@@ -4199,7 +4207,7 @@ export function formatUsageTable(report, { spend = [], daily = [], sourceDaily =
   if (daily && daily.length) {
     lines.push('');
     lines.push(`daily caps (${daily[0].day}, resets at local midnight):`);
-    const names = daily.map((d, i) => d.label || `(unlabelled #${i + 1})`);
+    const names = daily.map((d, i) => keyName({ label: d.label, position: d.position ?? i + 1 }));
     const w = Math.max(8, ...names.map((s) => s.length));
     for (let i = 0; i < daily.length; i++) {
       const d = daily[i];

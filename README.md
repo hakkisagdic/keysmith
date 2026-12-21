@@ -1196,8 +1196,10 @@ keysmith key list                               # … 30 requests/minute · para
   UTC day is not assumed).
 - **Status page and usage:** a disabled or expired key is refused on `/status` and cookie login as
   well (403 when disabled, 401 when expired). An unscoped key viewing `/status` — and
-  `keysmith usage` — sees `disabled` or `expired` next to the key's fingerprint, including keys
-  that carry `perMinute`, `expires` or `disabled` without `perDay`.
+  `keysmith usage` — sees `disabled` or `expired` next to the key, including keys that carry
+  `perMinute`, `expires` or `disabled` without `perDay`. `keysmith usage` and the `daily` and `spend`
+  rows of `/v1/keysmith/usage` name a key by its label, or by its place in `auth.keys`
+  (`(unlabelled #2)`) when it has none, never by its fingerprint.
 - **Disk safety and fail-closed parsing:** like `perDay`, `perMinute`, `parallel` and `usdPerMonth`
   count the metered routes (listing models/routes and `/status` are not counted), and only the first refusal
   per key per minute writes a `"status": "limited"` row to `usage.jsonl` and a log line. A

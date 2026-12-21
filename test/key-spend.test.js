@@ -436,8 +436,10 @@ test('K1: usdPerMonth 0.10 refuses the next request at 0.10, records a limited r
   // Unscoped K2 sees K1's budget in /v1/keysmith/usage and /status.
   const usageOwner = (await gw.call(K2, '/v1/keysmith/usage')).json();
   assert.equal(usageOwner.daily.find((d) => d.label === 'proj-alpha').requests, 3, 'refusals did not consume perDay');
-  const k1SpendOwner = usageOwner.spend.find((s) => s.kind === 'key' && s.fp === fp1);
+  const k1SpendOwner = usageOwner.spend.find((s) => s.kind === 'key' && s.label === 'proj-alpha');
   assert.ok(k1SpendOwner);
+  assert.equal(k1SpendOwner.target, 'proj-alpha');
+  assert.doesNotMatch(JSON.stringify([usageOwner.spend, usageOwner.daily]), new RegExp(`fp:|"fp"|${fp1}`), 'no fingerprint in the caps of the report');
   assert.equal(k1SpendOwner.spent, 0.1);
   assert.equal(k1SpendOwner.cap, 0.1);
   assert.equal(k1SpendOwner.exceeded, true);
@@ -451,7 +453,8 @@ test('K1: usdPerMonth 0.10 refuses the next request at 0.10, records a limited r
   // Advance 1 ms still in same month — /v1/keysmith/usage is GET (not meteredPost) so K1 can still read its own stats.
   const usageScoped = (await gw.call(K1, '/v1/keysmith/usage')).json();
   assert.equal(usageScoped.spend.length, 1);
-  assert.equal(usageScoped.spend[0].fp, fp1);
+  assert.equal(usageScoped.spend[0].label, 'proj-alpha');
+  assert.equal('fp' in usageScoped.spend[0], false);
   const statusScoped = (await gw.call(K1, '/status')).text;
   assert.match(statusScoped, /\$0\.10 \/ \$0\.10/);
   assert.ok(!statusScoped.includes('proj-beta'));
