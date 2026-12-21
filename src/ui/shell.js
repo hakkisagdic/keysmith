@@ -1,9 +1,10 @@
 // The management panel's shell (/ui): login, a static HTML page with a little inline JS, and the
-// read-only JSON endpoints under /ui/api/. Every request passes the boundary in ./auth.js first.
+// JSON endpoints under /ui/api/. Every request passes the boundary in ./auth.js first.
 import crypto from 'node:crypto';
 import { boundaryStatus, originOk, cookieValue, csrfOk, uiSessions, sessionCookie, UI_COOKIE } from './auth.js';
-import { statusJson, sourcesJson } from './screens-read.js';
+import { statusJson } from './screens-read.js';
 import { keysJson, createKeyWriter, KEY_BODY_LIMIT, KEYS_CSS, KEYS_JS } from './screens-keys.js';
+import { sourceSettings, createSourceWriter, SOURCES_JS } from './screens-sources.js';
 import { usageJson, logJson, logCsvResponse, createSpendWriter, USAGE_CSS, USAGE_JS } from './screens-usage.js';
 
 const CSS = `
@@ -29,6 +30,7 @@ function up(s){var m=Math.floor(s/60);if(m<60)return m+' dk';var h=Math.floor(m/
 function card(l,v,c){var d=el('div','card');d.appendChild(el('small','',l));d.appendChild(el('b',c||'',v));return d}
 function table(h,rows){var w=el('div','tw'),t=el('table'),th=el('thead'),tr=el('tr');h.forEach(function(x){tr.appendChild(el('th','',x))});th.appendChild(tr);t.appendChild(th);var b=el('tbody');rows.forEach(function(r){var q=el('tr');r.forEach(function(c){var d=el('td',c&&c.cls||'');if(c&&c.node)d.appendChild(c.node);else d.textContent=c&&c.t!==undefined?c.t:n(c);q.appendChild(d)});b.appendChild(q)});t.appendChild(b);w.appendChild(t);return w}
 ${KEYS_JS}
+${SOURCES_JS}
 ${USAGE_JS}
 function status(d){main.replaceChildren();var g=el('div','grid');
 g.appendChild(card('Çalışma süresi',up(d.uptimeS)));g.appendChild(card('İstek (24 sa)',d.requests24h));g.appendChild(card('Hata (24 sa)',d.failures24h,d.failures24h?'bad':'ok'));
@@ -40,13 +42,8 @@ main.appendChild(d.breakers.length?table(['kaynak','durum','ardışık hata','ye
 main.appendChild(el('h2','','Yükleme hataları'));
 var errs=d.loadErrors.map(function(e){return[{t:e.adapter,cls:'bad'},{t:e.why,cls:'wrap'}]}).concat(d.usageErrors.map(function(e){return[{t:'kullanım günlüğü',cls:'bad'},{t:e,cls:'wrap'}]}));
 main.appendChild(errs.length?table(['nerede','neden'],errs):el('p','ok','Yok.'));}
-function sources(d){main.replaceChildren();main.appendChild(el('h2','','Kaynaklar'));
-main.appendChild(table(['kaynak','tür','durum','sağlık','modeller','costBasis'],d.sources.map(function(s){
-var name=el('span','',s.id);if(s.paid){name.appendChild(document.createTextNode(' '));name.appendChild(el('span','badge paid','ÜCRETLİ'))}
-var h=s.health.state+(s.health.path?' ('+s.health.path+')':'');
-return[{node:name},s.kind,{t:s.enabled?'açık':'kapalı',cls:s.enabled?'ok':'mut'},{t:h,cls:s.health.state==='ok'?'ok':(s.health.state==='disabled'?'mut':'bad')},{t:s.models.join(', ')||'—',cls:'wrap'},s.costBasis]})));}
 function apiPath(v){return v==='usage'?usageApiPath():v==='log'?logApiPath():'/ui/api/'+v}
-function load(){get(apiPath(view)).then(function(d){({status:status,sources:sources,keys:keysView,usage:usageView,log:logView})[view](d)}).catch(function(){})}
+function load(){var current=view;return get(apiPath(current)).then(function(d){if(view===current)({status:status,sources:sourcesView,keys:keysView,usage:usageView,log:logView})[current](d)}).catch(function(){})}
 document.querySelectorAll('nav button[data-v]').forEach(function(b){b.addEventListener('click',function(){view=b.getAttribute('data-v');document.querySelectorAll('nav button[data-v]').forEach(function(x){x.setAttribute('aria-current',String(x===b))});load()})});
 document.getElementById('logout').addEventListener('click',function(){fetch('/ui/api/logout',{method:'POST',credentials:'same-origin',headers:{'x-csrf-token':csrf}}).then(function(){location.reload()})});
 get('/ui/api/session').then(function(s){csrf=s.csrf;document.getElementById('who').textContent=s.label||('fp:'+s.fp);load();setInterval(function(){if(view==='status')load()},10000)});
@@ -93,6 +90,7 @@ export function createUiHandler(ctx) {
   const sessionOf = (req) => sessions.get(cookieValue(req, UI_COOKIE), ctx.keys(), (exp) => ctx.isExpired(exp, ctx.now()));
 
   const keyWriter = createKeyWriter(ctx);
+  const sourceWriter = createSourceWriter(ctx);
   const spendWriter = createSpendWriter(ctx);
 
   async function readBody(req, limit = 4096) {
@@ -140,7 +138,7 @@ export function createUiHandler(ctx) {
         sessions.drop(session.token);
         return sendJson(res, 200, { ok: true }, { 'set-cookie': sessionCookie('', 0) });
       }
-      const writer = keyWriter.handles(route) ? keyWriter : spendWriter.handles(route) ? spendWriter : null;
+      const writer = [keyWriter, sourceWriter, spendWriter].find((writer) => writer.handles(route));
       if (writer) {
         if (!/^application\/json(\s*;|$)/i.test(req.headers['content-type'] || '')) return sendJson(res, 415, { error: 'content-type must be application/json' });
         const raw = await readBody(req, KEY_BODY_LIMIT);
@@ -153,20 +151,23 @@ export function createUiHandler(ctx) {
           body = JSON.parse(raw);
         } catch {}
         if (!body || typeof body !== 'object' || Array.isArray(body)) return sendJson(res, 400, { error: 'JSON object expected' });
-        const r = writer.run(route, body, fresh);
+        const r = await writer.run(route, body, fresh, () => sessionOf(req));
         return sendJson(res, r.status, r.payload);
       }
       return sendJson(res, 404, { error: 'not found' });
     }
     if (req.method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' });
-    if (spendWriter.handles(route)) return sendJson(res, 405, { error: 'method not allowed' }, { allow: 'POST' });
+    if (sourceWriter.handles(route) || spendWriter.handles(route)) return sendJson(res, 405, { error: 'method not allowed' }, { allow: 'POST' });
 
     if (route === '/ui') return send(res, 200, HTML_HEADERS, shellPage());
     if (route === '/ui/api/session') return sendJson(res, 200, { csrf: session.csrf, fp: session.entry.fp, label: session.entry.label });
     if (route === '/ui/api/status') {
       return sendJson(res, 200, statusJson({ gateway: ctx.gateway, cfg: ctx.cfg, usage: ctx.usage, startedAt: ctx.startedAt, responseCache: ctx.responseCache, now: ctx.now() }));
     }
-    if (route === '/ui/api/sources') return sendJson(res, 200, sourcesJson({ gateway: ctx.gateway, cfg: ctx.cfg }));
+    if (route === '/ui/api/sources') {
+      const r = sourceSettings(ctx);
+      return sendJson(res, r.status, r.payload);
+    }
     if (route === '/ui/api/keys') {
       return sendJson(res, 200, keysJson({
         cfg: ctx.cfg, keys: ctx.keys(), isExpired: ctx.isExpired, now: ctx.now, quotaToday: ctx.quotaToday, selfFp: session.entry.fp, canWrite: !!ctx.configFile?.(),

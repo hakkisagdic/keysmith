@@ -1,5 +1,5 @@
 /**
- * Live config reload for `limits.spend` and `adapters.<id>.disabled: true` on the next request,
+ * Live config reload for `limits.spend` and `adapters.<id>.disabled` on the next request,
  * without restarting the gateway.
  */
 import { after, before, test } from 'node:test';
@@ -31,7 +31,7 @@ async function chat(model) {
     body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }] }),
   });
   const body = await res.json();
-  return { status: res.status, body };
+  return { status: res.status, body, headers: res.headers };
 }
 
 before(async () => {
@@ -69,6 +69,7 @@ before(async () => {
         adapters: { a: 10 },
       },
     },
+    pricing: { 'a/m1': { input: 1, output: 1 } },
   };
   fs.writeFileSync(cfgFile, JSON.stringify(cfg));
 
@@ -118,7 +119,8 @@ test('lowered cap refuses the next request without a restart, and raised cap let
   const beforeDrop = logs.length;
   writeConfig(docWith({ spend: { adapters: { a: 5 } } }));
   const dropped = await chat('a/m1');
-  assert.equal(dropped.status, 429);
+  assert.equal(dropped.status, 402);
+  assert.equal(dropped.headers.get('x-keysmith-limit'), '5.00 USD/month');
   assert.match(dropped.body.error.message, /spend cap reached for adapter "a"/);
   const dropLogs = logs.slice(beforeDrop);
   assert.ok(
@@ -139,13 +141,13 @@ test('lowered cap refuses the next request without a restart, and raised cap let
 
 test('unparseable window or invalid cap keeps the previous cap and logs the reason', async () => {
   writeConfig(docWith({ spend: { adapters: { a: 5 } } }));
-  assert.equal((await chat('a/m1')).status, 429);
+  assert.equal((await chat('a/m1')).status, 402);
 
   const beforeBadWindow = logs.length;
   writeConfig(docWith({ spend: { adapters: { a: { usd: 100, since: 'not-a-date', until: '2026-12-10' } } } }));
   const afterBadWindow = await chat('a/m1');
-  assert.equal(afterBadWindow.status, 429);
-  assert.match(afterBadWindow.body.error.message, /\$5\.00/, 'previous $5 cap stays in force');
+  assert.equal(afterBadWindow.status, 402);
+  assert.equal(afterBadWindow.headers.get('x-keysmith-limit'), '5.00 USD/month', 'previous $5 cap stays in force');
   const winLogs = logs.slice(beforeBadWindow);
   assert.ok(
     winLogs.some((l) => /limits\.spend reload refused/.test(l) && /since|YYYY-MM-DD/.test(l)),
@@ -155,8 +157,8 @@ test('unparseable window or invalid cap keeps the previous cap and logs the reas
   const beforeBadCap = logs.length;
   writeConfig(docWith({ spend: { adapters: { a: { usd: -1 } } } }));
   const afterBadCap = await chat('a/m1');
-  assert.equal(afterBadCap.status, 429);
-  assert.match(afterBadCap.body.error.message, /\$5\.00/, 'previous $5 cap stays in force');
+  assert.equal(afterBadCap.status, 402);
+  assert.equal(afterBadCap.headers.get('x-keysmith-limit'), '5.00 USD/month', 'previous $5 cap stays in force');
   const badCapLogs = logs.slice(beforeBadCap);
   assert.ok(
     badCapLogs.some((l) => /limits\.spend reload refused/.test(l)),
@@ -166,8 +168,8 @@ test('unparseable window or invalid cap keeps the previous cap and logs the reas
   const beforeBadShape = logs.length;
   writeConfig(docWith({ spend: 'bad' }));
   const afterBadShape = await chat('a/m1');
-  assert.equal(afterBadShape.status, 429);
-  assert.match(afterBadShape.body.error.message, /\$5\.00/, 'previous $5 cap stays in force');
+  assert.equal(afterBadShape.status, 402);
+  assert.equal(afterBadShape.headers.get('x-keysmith-limit'), '5.00 USD/month', 'previous $5 cap stays in force');
   const badShapeLogs = logs.slice(beforeBadShape);
   assert.ok(
     badShapeLogs.some((l) => /limits\.spend reload refused/.test(l) && /object/.test(l)),
@@ -175,7 +177,7 @@ test('unparseable window or invalid cap keeps the previous cap and logs the reas
   );
 });
 
-test('disabled: true stops the adapter on the next request; disabled: false does not re-enable', async () => {
+test('disabled: true stops the adapter on the next request; disabled: false re-enables it', async () => {
   // Confirm b (disabled at start) is refused, and a with cap 20 is open.
   const bStart = await chat('b/m1');
   assert.equal(bStart.status, 503);
@@ -192,20 +194,15 @@ test('disabled: true stops the adapter on the next request; disabled: false does
   assert.match(aStopped.body.error.message, /adapter "a" is disabled/);
   const disableLogs = logs.slice(beforeDisable);
   assert.equal(
-    disableLogs.filter((l) => /adapter "a" disabled via config reload/.test(l)).length,
+    disableLogs.filter((l) => l === 'adapter "a" rebuilt: "disabled"').length,
     1,
     `expected one disable log line for a, got: ${JSON.stringify(disableLogs)}`,
   );
 
-  // Setting disabled: false on disk for b (disabled at start) and a (disabled via reload) does not serve either.
+  // Re-enable both b (disabled at start) and a (disabled via reload).
   writeConfig(docWith({ spend: { adapters: { a: 20 } }, aDisabled: false, bDisabled: false }));
-  const bStillOff = await chat('b/m1');
-  assert.equal(bStillOff.status, 503);
-  assert.match(bStillOff.body.error.message, /adapter "b" is disabled/);
-
-  const aStillOff = await chat('a/m1');
-  assert.equal(aStillOff.status, 503);
-  assert.match(aStillOff.body.error.message, /adapter "a" is disabled/);
+  assert.equal((await chat('b/m1')).status, 200);
+  assert.equal((await chat('a/m1')).status, 200);
 });
 
 test('status notice and README list limits.spend and disabling an adapter as live-reloaded', async () => {

@@ -8,7 +8,7 @@ import path from 'node:path';
 import { expand } from './config.js';
 import { LlmError } from './util.js';
 import { utcMonth, nextMonthStartUtc } from './usage.js';
-import { dayOf, nextMidnight, sourceTokens } from './quota.js';
+import { dayOf, nextMidnight, sourceTokens, SourceDailyQuota } from './quota.js';
 
 const DEFAULT_COOLDOWN_SEC = 60;
 const DEFAULT_PRICE_PATHS = { inputPricePath: 'pricing.prompt', outputPricePath: 'pricing.completion' };
@@ -69,6 +69,7 @@ export function loadCatalogue(file, { log = (m) => console.warn(m) } = {}) {
   let cached = new Map();
   let warnedFor = null;
   return {
+    cached: () => cached,
     get() {
       if (!file) return cached;
       let st;
@@ -114,6 +115,12 @@ export class CatalogueLimiter {
     this.state = new Map();
   }
 
+  reportDailyQuota(usage, log) {
+    this.catalogue.get();
+    this.dailyQuota = new SourceDailyQuota({ usage, log, now: this.now });
+    return this.dailyQuota;
+  }
+
   _st(id) {
     let s = this.state.get(id);
     if (!s) {
@@ -145,7 +152,7 @@ export class CatalogueLimiter {
     const { requestsPerMinute: rpm, requestsPerDay: rpd, tokensPerDay: tpd, tokensPerMonth: tpm } = entry.limits;
     s.minute = s.minute.filter((x) => x > t - 60000);
     if (rpm && s.minute.length >= rpm) {
-      return { ok: false, retryAfter: Math.max(1, Math.ceil((s.minute[0] + 60000 - t) / 1000)), why: `${rpm} requests per minute` };
+      return { ok: false, retryAfter: Math.max(1, Math.ceil((s.minute[0] + 60000 - t) / 1000)), why: `${rpm} requests per minute`, perMinute: true };
     }
     const day = dayOf(t);
     if (s.day !== day) { s.day = day; s.dayCount = 0; }
@@ -164,6 +171,7 @@ export class CatalogueLimiter {
     }
     s.minute.push(t);
     s.dayCount += 1;
+    this.dailyQuota?.note(adapterId, 'requests', s.dayCount, t, entry);
     return { ok: true };
   }
 
@@ -186,6 +194,7 @@ export class CatalogueLimiter {
       let seed = 0;
       try { seed = Number(this.seedDayTokens(id)) || 0; } catch { seed = 0; }
       s.dayTokens = seed;
+      this.dailyQuota?.note(id, 'tokens', seed, t);
     }
     return s.dayTokens;
   }
@@ -193,10 +202,15 @@ export class CatalogueLimiter {
   noteTokens(adapterId, n) {
     if (!Number.isFinite(n) || n <= 0) return;
     const s = this._st(adapterId);
-    this._dayTokens(adapterId, s, this.now());
+    const t = this.now();
+    this._dayTokens(adapterId, s, t);
     s.dayTokens += n;
     this._monthTokens(adapterId, s, this.now());
     s.monthTokens += n;
+    if (this.dailyQuota) {
+      const entry = this.catalogue.cached?.().get(adapterId);
+      this.dailyQuota.note(adapterId, 'tokens', s.dayTokens, t, entry);
+    }
   }
 
   noteUpstream429(adapterId, retryAfterSec, { onlyWithLimits = false } = {}) {
@@ -257,7 +271,7 @@ export function catalogueLimitError(adapterId, d) {
   if (d.limit) err.limitHeader = d.limit;
   // Kept a 429 here so an alias falls through to its next leg (isFallthroughError). Only the
   // answer the client finally gets turns a long wait into a refusal it does not retry (server.js).
-  err.localLimit = { adapterId, why: d.why };
+  err.localLimit = { adapterId, why: d.why, perMinute: d.perMinute };
   return err;
 }
 

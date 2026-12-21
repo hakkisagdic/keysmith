@@ -112,7 +112,10 @@ test('keysmith install-service --dry-run prints the agents and writes nothing', 
   fs.mkdirSync(path.dirname(config), { recursive: true, mode: 0o700 });
   fs.writeFileSync(config, JSON.stringify({ host: '127.0.0.1', port: 8799, auth: { enabled: true, keys: [KEY] }, adapters: {}, aliases: {} }), { mode: 0o600 });
   const env = { ...process.env, HOME: home, KEYSMITH_CONFIG: config, KEYSMITH_DATA: path.join(home, 'data') };
-  const r = spawnSync(process.execPath, [CLI, 'install-service', '--dry-run'], { env, encoding: 'utf8', timeout: 20_000 });
+  const darwinArgs = process.platform === 'darwin'
+    ? []
+    : ['--import', 'data:text/javascript,Object.defineProperty(process,"platform",{value:"darwin"});'];
+  const r = spawnSync(process.execPath, [...darwinArgs, CLI, 'install-service', '--dry-run'], { env, encoding: 'utf8', timeout: 20_000 });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /dev\.keysmith\.gateway\.plist:\n<\?xml/);
   assert.match(r.stdout, /<string>serve<\/string>\n\s*<string>--port<\/string>\n\s*<string>8799<\/string>/);

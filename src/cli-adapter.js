@@ -69,6 +69,7 @@ export class CliAdapter {
     // forced `stopAtToolCall: 'always'` unless `stopAtToolCall: false` is set explicitly.
     const isOpencode = path.basename(String(this.bin)) === 'opencode' || this.parser === 'opencode-ndjson';
     this._isOpencode = isOpencode;
+    this._isAgy = path.basename(String(this.bin)) === 'agy' || this.parser === 'agy-stream-json';
     this._ownsOpencodeWorkspace = isOpencode && this._ownsCwd && !this.unsafeTools && !!this.workspaceFiles;
     this.stopAtToolCall = cfg.stopAtToolCall === 'always' || (this._ownsOpencodeWorkspace && cfg.stopAtToolCall !== false) ? 'always' : !!cfg.stopAtToolCall;
     // What `{noSession}` renders as when the run is not resumed. CLIs disagree on the spelling:
@@ -133,7 +134,9 @@ export class CliAdapter {
     // The clock that ends a streamed run at timeoutMs (setTimeout). A test swaps it to end the run at a
     // point it chooses, so a timeout case does not hang on how fast a loaded machine starts a stub.
     this._runTimer = setTimeout;
-    const defaultFirstEventMs = this._isOpencode ? CLI_PROFILES.opencode?.firstEventTimeoutMs ?? 45_000 : null;
+    const defaultFirstEventMs = this._isOpencode
+      ? CLI_PROFILES.opencode.firstEventTimeoutMs
+      : this._isAgy ? CLI_PROFILES.agy.firstEventTimeoutMs : null;
     this.firstEventTimeoutMs = cfg.firstEventTimeoutMs === 0 || cfg.firstEventTimeoutMs === null ? null : (cfg.firstEventTimeoutMs ?? defaultFirstEventMs);
     this._firstEventTimeoutScopedToFreeTier = this._isOpencode && (cfg.firstEventTimeoutMs === undefined || cfg.firstEventTimeoutMs === defaultFirstEventMs);
     this.priority = cfg.priority ?? 200;
@@ -512,12 +515,12 @@ export class CliAdapter {
         // session, usage and error must not reach the client if a second run replaces it.
         // The first text delta proves there is an answer, so the held events go out in order.
         const held = [];
-        // Before any text has been emitted, hold the parser's `done` until after the post-loop
-        // checks (retry, blocked tool call, non-zero exit code). Otherwise a streamed face that
-        // stops reading on `done` closes the generator before the exit-code error can run.
+        // A face may stop reading at `done`, but the CLI can still fail after printing a result.
         let pendingDone = null;
+        let sawParserError = false;
         let carriedSent = false;
         let cut = null; // the tool call the answer was ended at
+        let endedAtToolCall = false;
         let blocked = null; // a tool call before any text, stopped (`stopAtToolCall: 'always'`)
         let blockedError = null;
         let blockedErrorType = null;
@@ -545,8 +548,8 @@ export class CliAdapter {
               if (isUnexpected) {
                 run.stop(`stopped at a call to ${cut}: unexpected tool outcome ${blockedErrorType}`);
               } else {
-                run.stop(`answer complete, stopped at a call to ${cut}`);
-                yield { type: 'cut', reason: 'tool_call', tool: cut };
+                endedAtToolCall = run.stop(`answer complete, stopped at a call to ${cut}`);
+                if (endedAtToolCall) yield { type: 'cut', reason: 'tool_call', tool: cut };
               }
             } else if (this.stopAtToolCall === 'always' && !emitted && !cut) {
               // A CLI that kept its tools: a call is stopped wherever it comes. The harness
@@ -568,7 +571,8 @@ export class CliAdapter {
           // stopped the run (codex's held `Reconnecting... 1/5`, said at the stream's end) is
           // that timeout: a 504 that names it, with the CLI's last error after it — never a 502
           // that reads as if the CLI had failed on its own.
-          const timedOut = evt.type === 'error' && !emitted ? run.timedOut?.() : null;
+          const timedOut = evt.type === 'error' ? run.timedOut?.() : null;
+          sawParserError ||= evt.type === 'error';
           if (timedOut) {
             evt = { ...evt, status: 504, message: `${this.id} was stopped by keysmith (${timedOut}); the last error it reported: ${truncate(evt.message || 'none', 300)}` };
           }
@@ -581,8 +585,8 @@ export class CliAdapter {
             carriedSent = true;
           }
           const isText = evt.type === 'delta' && !!evt.text;
-          if (evt.type === 'done' && !emitted) {
-            pendingDone = evt;
+          if (evt.type === 'done') {
+            pendingDone ??= evt;
             continue;
           }
           if (retryable && !emitted && !isText) {
@@ -590,12 +594,19 @@ export class CliAdapter {
             continue;
           }
           if (isText && !emitted) {
+            // Raw already buffers stdout to EOF. Check the exit before treating it as an answer.
+            const signIn = this._isAgy && this.parser === 'raw' ? (await run.done).abortError : run.signInError();
+            if (signIn?.code === 'cli_sign_in_required') {
+              await run.done;
+              throw signIn;
+            }
             emitted = true;
             yield* held.splice(0);
           }
           yield evt;
         }
         const outcome = await run.done;
+        if (outcome.abortError?.code === 'cli_sign_in_required') throw outcome.abortError;
         const denial = held.find((e) => e.type === 'error' && e.code === 'tool_denied');
         if (retryable && !emitted && denial && !signal?.aborted && deadline - Date.now() > MIN_RETRY_BUDGET_MS) {
           carried = maxUsage(held.filter((e) => e.type === 'usage').map((e) => e.usage));
@@ -623,7 +634,8 @@ export class CliAdapter {
           if (blockedError) err.toolError = blockedError;
           throw err;
         }
-        if (outcome.code !== 0 && !emitted) {
+        if (outcome.code !== 0 && !(endedAtToolCall && outcome.killed)) {
+          if (outcome.abortError instanceof LlmError) throw outcome.abortError;
           if (outcome.abortError) {
             throw new LlmError(outcome.abortError.message, {
               status: outcome.abortError.status,
@@ -631,12 +643,14 @@ export class CliAdapter {
               retriable: outcome.abortError.retriable,
             });
           }
-          throw new LlmError(
-            `${this.id} exited ${outcome.code}${outcome.killed ? ' (killed)' : ''}: ${truncate(outcome.stderr || outcome.error || 'no output', 300)}`,
-            { status: outcome.killed ? 504 : 502, provider: this.id, retriable: !!outcome.killed },
-          );
+          if (!sawParserError) {
+            throw new LlmError(
+              `${this.id} exited ${outcome.code}${outcome.killed ? ' (killed)' : ''}: ${truncate(outcome.stderr || outcome.error || 'no output', 300)}`,
+              { status: outcome.killed ? 504 : 502, provider: this.id, retriable: !!outcome.killed },
+            );
+          }
         }
-        if (pendingDone) yield pendingDone;
+        if (pendingDone && !sawParserError) yield pendingDone;
         return;
       }
     } finally {
@@ -864,13 +878,48 @@ export class CliAdapter {
     let stderr = '';
     let killed = null;
     let abortError = null;
-    const stop = (why, err = null) => {
-      if (killed) return;
+    const stop = (why, err = null, options) => {
+      if (killed) return false;
       killed = why;
       if (err) abortError = err;
-      terminate(child, why);
+      stopGroup(child, options);
+      return true;
+    };
+    let startupBytes = AGY_STARTUP_BYTES;
+    let sawSignInPrompt = false;
+    const signInError = () => Object.assign(new LlmError(`${this.id}: sign-in required`, {
+      status: 401,
+      type: 'authentication_error',
+      provider: this.id,
+      code: 'cli_sign_in_required',
+    }), { fallbackReason: 'sign-in required' });
+    const watchAgy = (stream) => {
+      if (!this._isAgy) return;
+      const scan = agyPromptScanner();
+      let tailInStartup = true;
+      const stopForSignIn = () => stop('sign-in required', signInError(), { killGraceMs: 250 });
+      stream.on('data', (chunk) => {
+        if (killed) return;
+        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const n = Math.min(startupBytes, bytes.length);
+        startupBytes -= n;
+        // The byte boundary is not a line ending. Keep the same scanner for both pieces.
+        tailInStartup = n === bytes.length;
+        if (n && scan(bytes.subarray(0, n).toString('latin1'))) {
+          stopForSignIn();
+        } else if (!tailInStartup && !sawSignInPrompt) {
+          sawSignInPrompt = scan(bytes.subarray(n).toString('latin1'));
+        }
+      });
+      stream.on('end', () => {
+        if (killed || (!tailInStartup && sawSignInPrompt) || !scan('\n')) return;
+        if (tailInStartup) stopForSignIn();
+        else sawSignInPrompt = true;
+      });
     };
     child.stderr.setEncoding('utf8');
+    watchAgy(child.stderr);
+    watchAgy(child.stdout);
     child.stderr.on('data', (c) => {
       stderr += c;
       if (stderr.length > 64_000) stderr = keepTail(stderr, 32_000);
@@ -894,7 +943,8 @@ export class CliAdapter {
       firstEventMs && firstEventMs < timeoutMs
         ? setTimeout(() => {
             if (!sawFirstEvent) {
-              const why = `no first event after ${firstEventMs}ms (opencode produced no output — possible silent 429 / Retry-After sleep)`;
+              const detail = this._isOpencode ? ' (opencode produced no output — possible silent 429 / Retry-After sleep)' : '';
+              const why = `no first event after ${firstEventMs}ms${detail}`;
               if (!killed) timedOut = why;
               stop(why);
             }
@@ -910,7 +960,7 @@ export class CliAdapter {
       if (!killed) timedOut = `timeout after ${timeoutMs}ms`;
       stop(`timeout after ${timeoutMs}ms`);
     }, timeoutMs);
-    const onAbort = () => stop('client disconnected');
+    const onAbort = () => stop('client disconnected', new LlmError(`adapter "${this.id}": client disconnected`, { status: 499, provider: this.id }));
     signal?.addEventListener('abort', onAbort, { once: true });
 
     const done = new Promise((resolve) => {
@@ -925,11 +975,36 @@ export class CliAdapter {
         if (firstEventTimer) clearTimeout(firstEventTimer);
         signal?.removeEventListener('abort', onAbort);
         cleanupCwd?.();
+        if (!killed && code > 0 && sawSignInPrompt) abortError = signInError();
         resolve({ code: killed ? -1 : code, stderr: killed ? `${stderr}\n(${killed})`.trim() : stderr, killed: !!killed, abortError });
       });
     });
-    return { stdout: child.stdout, done, stop, cwd: runCwd, timedOut: () => timedOut };
+    return {
+      stdout: child.stdout,
+      done,
+      stop,
+      cwd: runCwd,
+      timedOut: () => timedOut,
+      signInError: () => abortError?.code === 'cli_sign_in_required' ? abortError : null,
+    };
   }
+}
+
+// An agy sign-in prompt is a CLI diagnostic, not a word in a JSON model response.
+const AGY_SIGN_IN_PROMPT = /^[ \t]*(?:(?:agy|error):[ \t]*)?(?:(?:please|you (?:must|need to))[ \t]+)?(?:sign[ -]?in|log[ -]?in|authenticate|authentication)(?=[ \t]*(?::|[.!]?$)|[ \t]+(?:required|to|with|first|before)\b)/i;
+const AGY_STARTUP_BYTES = 4096;
+
+function agyPromptScanner() {
+  let line = '';
+  return (text) => {
+    const parts = text.split(/[\r\n]/);
+    for (let i = 0; i < parts.length; i++) {
+      if (i) line = '';
+      line += parts[i].slice(0, AGY_STARTUP_BYTES + 1 - line.length);
+      if (i < parts.length - 1 && line.length <= AGY_STARTUP_BYTES && AGY_SIGN_IN_PROMPT.test(line)) return true;
+    }
+    return false;
+  };
 }
 
 /**

@@ -216,6 +216,67 @@ export function capState(used, cap) {
   return 'ok';
 }
 
+/** Observes source counters without altering what the catalogue limiter admits. */
+export class SourceDailyQuota {
+  constructor({ usage, log, now }) {
+    this.usage = usage;
+    this.log = log;
+    this.day = dayOf(now());
+    this.sources = usage?.sourceQuotaSnapshot?.(this.day) ?? new Map();
+    this.lines = [];
+    // Only warnings survive a restart. The limiter resets request counts and seeds tokens lazily.
+    for (const row of this.sources.values()) {
+      delete row.requests;
+      delete row.tokens;
+    }
+    if (this.sources.size) this._publish();
+  }
+
+  note(id, kind, used, t, entry = null) {
+    const day = dayOf(t);
+    if (this.day !== day) {
+      this.day = day;
+      this.sources.clear();
+    }
+    const row = this.sources.get(id) ?? {};
+    if (row[kind] === used) return;
+    row[kind] = used;
+    this.sources.set(id, row);
+    const cap = entry?.limits[`${kind}PerDay`];
+    const state = cap ? capState(used, cap) : 'ok';
+    const bit = state === 'near' ? 1 : state === 'out' ? 2 : 0;
+    const warnings = `${kind}Warnings`;
+    if (bit && !(row[warnings] & bit)) {
+      row[warnings] = (row[warnings] || 0) | bit;
+      const threshold = state === 'near' ? '80% of ' : '';
+      const reset = new Date(nextMidnight(t)).toISOString();
+      this.lines.push(`source ${JSON.stringify(entry.source)} is at ${threshold}its daily cap: ${used} of ${cap} ${kind} used (resets ${reset})`);
+    }
+    this._publish();
+  }
+
+  _publish() {
+    if (!this.usage?.writeSourceQuotaSnapshot && !this.lines.length) return;
+    this.dirty = true;
+    // Coalesce counter updates. Persist the warning marker before emitting its line.
+    this.pending ??= new Promise((resolve) => setImmediate(resolve)).then(async () => {
+      while (this.dirty) {
+        this.dirty = false;
+        const lines = this.lines.splice(0);
+        try { await this.usage?.writeSourceQuotaSnapshot?.(this.day, this.sources); } catch {}
+        for (const line of lines) {
+          try { this.log(line); } catch {}
+        }
+      }
+      this.pending = null;
+    });
+  }
+
+  flush() {
+    return this.pending;
+  }
+}
+
 /** The local calendar day of `t` (ms), `2026-10-20`. */
 export function dayOf(t) {
   const d = new Date(t);

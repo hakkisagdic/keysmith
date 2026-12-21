@@ -20,12 +20,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { catalogueSettings } from './catalogue.js';
 import { backupFile, getPath, readRaw, setPath, writeJsonAtomic } from './config-edit.js';
-import { checkAdapter, kindOf } from './gateway.js';
+import { checkAdapter, checkLocalOnlyLeg, kindOf } from './gateway.js';
 import { registerTool, writeConfigWithBackup } from './mcp.js';
 import { SOURCE_FACTS } from './profiles.js';
 import { redactSecrets, registerSecrets } from './redact.js';
 import { sourceEnable, sourceNames } from './source.js';
 import { isPlainObject } from './tools/model.js';
+import { RESERVED_MCP_REASON, isReservedMcpName } from './keys.js';
 
 const ADAPTER_ID_RE = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const SAFE_KEYCHAIN_NAME_RE = /^[A-Za-z0-9._:@/][A-Za-z0-9._:@/-]*$/;
@@ -177,7 +178,7 @@ function backupBasename(fullPath) {
   return typeof fullPath === 'string' && fullPath.trim() ? path.basename(fullPath.trim()) : null;
 }
 
-function extractDeclaredModelIds(rawModels) {
+export function extractDeclaredModelIds(rawModels) {
   if (Array.isArray(rawModels)) {
     return rawModels
       .map((m) => (typeof m === 'string' ? m : isPlainObject(m) ? m.id : null))
@@ -195,6 +196,7 @@ function validateSourceName(rawSource) {
   if (!ADAPTER_ID_RE.test(source) || FORBIDDEN_IDS.has(source)) {
     return { ok: false, error: `invalid source name "${source}"` };
   }
+  if (isReservedMcpName(source)) return { ok: false, error: `invalid source name "${source}": ${RESERVED_MCP_REASON}` };
   return { ok: true, source };
 }
 
@@ -401,6 +403,7 @@ async function handleSourceAdd(args, ctx) {
       if (!ADAPTER_ID_RE.test(targetId) || FORBIDDEN_IDS.has(targetId)) {
         return toolError(`invalid adapter id "${targetId}"`, {}, extraLiterals, ctx);
       }
+      if (isReservedMcpName(targetId)) return toolError(`invalid adapter id "${targetId}": ${RESERVED_MCP_REASON}`, {}, extraLiterals, ctx);
 
       const rawKeyRef = typeof args?.keyRef === 'string' ? args.keyRef.trim() : '';
       if (!rawKeyRef) {
@@ -552,7 +555,35 @@ async function handleSourceAdd(args, ctx) {
   );
 }
 
-async function toggleSourceDisabled(args, ctx, targetDisabled) {
+export function sourceFacts(source, entry) {
+  for (const name of [source, entry.profile]) {
+    if (typeof name === 'string' && Object.hasOwn(SOURCE_FACTS, name)) return SOURCE_FACTS[name];
+  }
+  return null;
+}
+
+export function sourceCostBasis(source, entry, doc) {
+  if (entry.paid === true || entry.reportsCost === true || sourceFacts(source, entry)?.paid) return 'metered';
+  if (['free', 'subscription', 'metered', 'paid'].includes(entry.costBasis)) return entry.costBasis;
+  if (kindOf(entry) === 'cli' || entry.wire === 'traycer') return 'subscription';
+  if (kindOf(entry) !== 'http') return null;
+  if (entry.freeOnly === true || checkLocalOnlyLeg(doc, source).ok) return 'free';
+  return 'metered';
+}
+
+export class SourceWriteError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+
+function sourceMutationError(e, source, extraLiterals, ctx) {
+  const code = e instanceof SourceWriteError ? e.code : 'write_failed';
+  return toolError(e?.message || String(e), { source, code }, extraLiterals, ctx);
+}
+
+export async function toggleSourceDisabled(args, ctx, targetDisabled) {
   return await withWriteLock(async () =>
     withScopedEnv(ctx, async () => {
       const extraLiterals = collectExtraLiterals(ctx?.configFile);
@@ -567,38 +598,37 @@ async function toggleSourceDisabled(args, ctx, targetDisabled) {
       try {
         doc = readRaw(ctx.configFile);
       } catch (e) {
-        return toolError(e?.message || String(e), { source }, extraLiterals, ctx);
+        return sourceMutationError(e, source, extraLiterals, ctx);
       }
       const existing = requireExistingAdapter(doc, source, extraLiterals, ctx);
       if (!existing.ok) return existing.error;
-
-      if (!targetDisabled && existing.entry.unsafeTools === true) {
-        return toolError(
-          `source "${source}" is marked unsafeTools and cannot be enabled via MCP`,
-          { source },
-          extraLiterals,
-          ctx,
-        );
-      }
 
       const previousDisabled = Boolean(existing.entry.disabled);
       let writeRes;
       try {
         writeRes = await runWriteConfigWithBackup(ctx, (draft) => {
+          ctx.authorizeSourceWrite?.(draft);
           const cur = getPath(draft, `adapters.${source}`);
           if (!isPlainObject(cur)) throw new Error(`unknown source "${source}"`);
           if (targetDisabled) {
             if (cur.disabled === true) return { disabled: true };
             setPath(draft, `adapters.${source}.disabled`, true);
           } else {
+            if (cur.unsafeTools === true) {
+              throw new SourceWriteError('unsafe_source', `source "${source}" is marked unsafeTools and cannot be enabled via MCP`);
+            }
             if (!cur.disabled) return { disabled: false };
+            const basis = sourceCostBasis(source, cur, draft);
+            if ((basis === 'metered' || basis === 'paid') && args.confirmSource !== source) {
+              throw new SourceWriteError('confirm_source', 'type the exact source name to enable a paid source');
+            }
             setPath(draft, `adapters.${source}.disabled`, false);
           }
           checkAdapter(source, draft.adapters[source]);
           return { disabled: Boolean(draft.adapters[source].disabled) };
         });
       } catch (e) {
-        return toolError(e?.message || String(e), { source }, extraLiterals, ctx);
+        return sourceMutationError(e, source, extraLiterals, ctx);
       }
 
       return scrubOutput(
@@ -643,7 +673,7 @@ function buildModelsField(existingModels, nextIds) {
   return [...nextIds];
 }
 
-async function handleSourceSetModels(args, ctx) {
+export async function handleSourceSetModels(args, ctx) {
   return await withWriteLock(async () =>
     withScopedEnv(ctx, async () => {
       const extraLiterals = collectExtraLiterals(ctx?.configFile);
@@ -689,15 +719,17 @@ async function handleSourceSetModels(args, ctx) {
       let writeRes;
       try {
         writeRes = await runWriteConfigWithBackup(ctx, (draft) => {
+          ctx.authorizeSourceWrite?.(draft);
           const cur = getPath(draft, `adapters.${source}`);
           if (!isPlainObject(cur)) throw new Error(`unknown source "${source}"`);
+          if (kindOf(cur) === 'cli') throw new SourceWriteError('invalid_source', CLI_APPROVED_ERROR);
           const nextModelsField = buildModelsField(cur.models, nextIds);
           setPath(draft, `adapters.${source}.models`, nextModelsField);
           setPath(draft, `adapters.${source}.modelsOnly`, true);
           checkAdapter(source, draft.adapters[source]);
         });
       } catch (e) {
-        return toolError(e?.message || String(e), { source }, extraLiterals, ctx);
+        return sourceMutationError(e, source, extraLiterals, ctx);
       }
 
       return scrubOutput(
@@ -969,13 +1001,17 @@ const WRITE_TOOLS = [
   },
   {
     name: 'keysmith_source_enable',
-    description: 'Enable a configured source (sets disabled: false) with backup-first atomic write.',
+    description: 'Enable a configured source with backup-first atomic write; paid sources require the exact name as confirmation.',
     inputSchema: {
       type: 'object',
       properties: {
         source: {
           type: 'string',
           description: 'Configured source (adapter) id.',
+        },
+        confirmSource: {
+          type: 'string',
+          description: 'Exact source id typed by the user to confirm enabling a paid source.',
         },
       },
       required: ['source'],

@@ -694,7 +694,7 @@ test('a cache hit reserves no spend via holdSpend and adds nothing to limits.spe
   assert.equal(summary.exceeded, true);
 
   const secondDistinct = await gw.call(key, chat('new-prompt', { temperature: 0 }));
-  assert.equal(secondDistinct.status, 429, secondDistinct.text);
+  assert.equal(secondDistinct.status, 402, secondDistinct.text);
   assert.equal(secondDistinct.cache, null);
   assert.equal(gw.hits.up, 1);
 });

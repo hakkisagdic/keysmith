@@ -22,6 +22,7 @@ Three kinds:
 | `kind` | inferred | `cli`, `http`, or `decision` |
 | `priority` | cli 200, http 100 | orders the flat `/v1/models` listing only. **It does not order an alias chain** — declared order wins there, because you wrote the chain. |
 | `disabled` | `false` | keeps the entry, takes it out of service |
+| `dataPolicy` | unknown | optional data-policy label, e.g. `{"trainsOnData":false,"retentionDays":0,"region":"eu"}`. If set, it must contain exactly these three fields: a boolean, a finite number (days), and a region string. `keysmith doctor` shows the label, or `unknown` if omitted. Keysmith trusts the operator's label; it does not verify provider practices. |
 | `timeoutMs` | cli 300000, http 120000 | SIGTERM, then SIGKILL five seconds later; for HTTP it is `AbortSignal.timeout` |
 | `models` | — | explicit catalogue: `["gpt-4.1","gpt-4o"]`, or `{"gpt-4o": {"contextWindow": 128000}}`. Also what an alias leg is checked against at startup — declare the subset you can actually run and a typo in a chain becomes a warning instead of a silent re-route. |
 | `defaultModel` | — | used when the request has no model part (`"cmd"` alone) |
@@ -43,11 +44,32 @@ removes it), so a live config is never opened by hand. The changed entry is buil
 gateway builds it before it is saved: a value that would keep the adapter from loading is
 refused with the gateway's own error (`--force` saves it anyway). Credentials are not resolved
 for that check. Adapter and alias names are looked up as the config's own entries, so
-`constructor` or `toString` is no adapter. A running gateway picks up `auth.keys` (including
-scopes and caps), `promptCache`, `creditGuardThreshold`, and `structuredOutput` automatically on
-the next request (or immediately on `SIGHUP`), without a restart; adapter add/remove, other
-adapter fields, aliases, prices, and code still need a restart, and `add`, `remove`, `set` (other
-fields), and `alias` print the restart command while one runs.
+`constructor` or `toString` is no adapter. A running gateway reloads changed adapter blocks
+and aliases (including alias policy) on the next request, or immediately on `SIGHUP`.
+Unchanged adapters and HTTP adapters with only a `promptCache` edit keep their instances.
+Requests already running finish on their original
+instances. A rejected block leaves the last working instance in service. Prices and code
+still need a restart.
+
+### Require a data policy
+
+Set `requireDataPolicy` on an object in `auth.keys` or in a chat, Messages, Responses,
+embeddings, token-counting, or decision request body. For example:
+`"requireDataPolicy": {"trainsOnData": false, "retentionDays": 7, "region": "eu"}`.
+Supply at least one field. Training and region are exact matches; retention is a
+nonnegative maximum in days. Both the key and request requirements must hold.
+
+Keysmith filters candidate sources without reordering the remaining legs. If no
+candidate meets the policy, Keysmith returns HTTP 403 with code `policy_unsatisfied`
+before making a provider call. Policy-bearing virtual requests use local rules or
+the default tier without contacting the classifier. Keysmith does not forward
+`requireDataPolicy` to providers.
+
+Sources without a label do not match by default. Only the operator can allow them
+by setting `routing.allowUnknownDataPolicy` to `true`. This does not override
+conflicting requirements or a known mismatch. Requests without a policy keep
+their normal routing. Batch submissions from policy-bearing keys are refused.
+For Live WebSocket requests, set the policy on the key, not in the setup frame.
 
 ### Alias legs are checked against these fields, not against traffic
 
@@ -652,7 +674,7 @@ Take the rest of the entry (argv, parser, workspace agent file, `toolMode: "off"
 `keysmith set kiro-api cwd ...`. `<SERVICE>` is the name of the Keychain item that holds the
 key; it is a name, not the key. The adapter joins no alias, no auto tier and no route: only a
 request that names `kiro-api/<model>` reaches it, and only once `disabled` is taken off
-(`keysmith set kiro-api disabled false`, then restart the gateway).
+(`keysmith set kiro-api disabled false`).
 
 The API key path adds no HTTP, no tools and no streaming: it is the text-only `kiro` adapter
 under another login. The credit guard keeps one reading per login (the binary and the `env` as
@@ -1086,6 +1108,17 @@ Every virtual model entry is validated at config load time:
 keysmith route explain auto/text "Explain the difference between TCP and UDP"
 keysmith route explain auto/text "Design a lock-free ring buffer" --json
 ```
+
+### Rolling leg latency
+
+`keysmith status`, `keysmith doctor` and the operator status page show p50 and p95 in
+milliseconds for each `adapter/model` used for a completion. The figures use up to 100
+completed attempts per leg, including upstream failures. Skipped legs, cache hits and
+classifier calls do not add samples. Legs with no samples have no figures.
+
+The gateway keeps the 256 most recently sampled legs in memory. A restart clears the window;
+the usage log does not refill it. These figures do not change which leg runs first.
+With authentication enabled, the live report requires an unscoped key.
 
 ## Prompt caching (`promptCache`)
 

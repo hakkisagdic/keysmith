@@ -932,6 +932,17 @@ export function parseSpendWindow(since, until) {
   return { since: since.trim(), until: until.trim(), sinceMs, untilMs };
 }
 
+/** The kind ('adapter' or 'account') in which cap `c` holds for this source, or null when it does not. */
+function capKindFor(c, adapterId, account) {
+  if (c.kind === 'adapter') return adapterId && c.target === adapterId ? 'adapter' : null;
+  if (c.kind === 'account') return account && c.target === account ? 'account' : null;
+  if (c.kind === 'any') {
+    if (adapterId && c.target === adapterId) return 'adapter';
+    if (account && c.target === account) return 'account';
+  }
+  return null;
+}
+
 /**
  * Normalize `limits.spend` from config into `[{ kind: 'adapter'|'account'|'any', target, cap,
  * window? }]`. Accepts flat `{ anthropic: 20, ANTHROPIC_API_KEY: 50 }`, prefixed `adapter:id` /
@@ -1394,6 +1405,7 @@ export class UsageLog {
     this.log = typeof log === 'function' ? log : null;
     this._currentMonth = null;
     this._spendState = null;
+    this._reservedByKey = new Map();
     this._pastSpend = new Map(); // month -> spend state of a month before the current one (windowed caps)
     this._dailyState = null;
     this._readErrors = new Map(); // file -> public message (no directory path or username)
@@ -1570,7 +1582,6 @@ export class UsageLog {
       byDay: new Map(), // YYYY-MM-DD -> emptySpendBuckets(): what a windowed cap sums
       reservedByAdapter: new Map(),
       reservedByAccount: new Map(),
-      reservedByKey: new Map(),
       adaptersSeen: new Set(),
       accountsSeen: new Set(),
       readError: null,
@@ -1847,22 +1858,77 @@ export class UsageLog {
    * 'invalid' (its window is not one), 'unreadable', 'not open' (before since), 'closed' (from
    * until on), 'spent' (the window's spend, in flight included, at or over the cap) or 'open'.
    */
-  _windowCapStatus(c, kind, { key = null } = {}) {
+  _windowCapStatus(c, kind, { key = null, extra = 0 } = {}) {
     const w = c.window;
     if (w.invalid) return { status: 'invalid', spent: null, effective: null, error: w.invalid, retryAfter: 60 };
     const nowMs = this._nowDate().getTime();
     const r = this._windowSpend(c, kind, { key });
     if (r.error) return { status: 'unreadable', spent: null, effective: null, error: r.error, retryAfter: r.retryAfter };
-    const effective = roundUsd(r.spent + r.reserved);
+    const add = Math.max(0, Number(extra) || 0);
+    const effective = roundUsd(r.spent + r.reserved + add);
     const base = { spent: r.spent, own: r.own, effective, reserved: r.reserved };
     if (nowMs < w.sinceMs) return { ...base, status: 'not open', retryAfter: Math.max(1, Math.ceil((w.sinceMs - nowMs) / 1000)) };
     if (nowMs >= w.untilMs) return { ...base, status: 'closed', retryAfter: 3600 };
-    if (Math.round(effective * 1e9) >= Math.round(c.cap * 1e9)) return { ...base, status: 'spent', retryAfter: 3600 };
+    const settled = roundUsd(r.spent + r.reserved);
+    const over = add > 0
+      ? Math.round(effective * 1e9) > Math.round(c.cap * 1e9)
+      : Math.round(settled * 1e9) >= Math.round(c.cap * 1e9);
+    if (over) return { ...base, status: 'spent', retryAfter: 3600 };
     return { ...base, status: 'open' };
   }
 
   _dailySidecarFile() {
     return path.join(path.dirname(this.file), `.${path.basename(this.file)}.daily`);
+  }
+
+  _sourceQuotaSidecarFile() {
+    return path.join(path.dirname(this.file), `.${path.basename(this.file)}.source-quota`);
+  }
+
+  sourceQuotaSnapshot(day) {
+    try {
+      const snapshot = JSON.parse(fs.readFileSync(this._sourceQuotaSidecarFile(), 'utf8'));
+      if (snapshot.day === day && Array.isArray(snapshot.sources)) {
+        return new Map(snapshot.sources.filter((row) => Array.isArray(row) && typeof row[0] === 'string' && row[1] && typeof row[1] === 'object'));
+      }
+    } catch {}
+    return new Map();
+  }
+
+  /** Store operational counters separately so they never become billable or historical usage rows. */
+  async writeSourceQuotaSnapshot(day, sources) {
+    const file = this._sourceQuotaSidecarFile();
+    const tmp = `${file}.${crypto.randomUUID()}.tmp`;
+    const snapshot = redactSecrets(JSON.stringify({ day, sources: [...sources] })) + '\n';
+    await fs.promises.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+    try {
+      await fs.promises.writeFile(tmp, snapshot, { mode: FILE_MODE, flag: 'wx' });
+      await fs.promises.rename(tmp, file);
+    } catch (err) {
+      await fs.promises.unlink(tmp).catch(() => {});
+      throw err;
+    }
+  }
+
+  sourceDailySummary(catalogue) {
+    const now = this._nowDate().getTime();
+    const day = dayOf(now);
+    const snapshot = this.sourceQuotaSnapshot(day);
+    const resetsAt = new Date(nextMidnight(now)).toISOString();
+    const meter = (used, limit) => limit > 0 ? { used, limit, percent: used * 100 / limit } : null;
+    let tokenSeed;
+    const rows = [];
+    for (const [adapter, { source, limits }] of catalogue) {
+      const { requestsPerDay, tokensPerDay } = limits;
+      if (!requestsPerDay && !tokensPerDay) continue;
+      const counts = snapshot.get(adapter);
+      const requests = meter(counts?.requests ?? 0, requestsPerDay);
+      // Before its first use, the limiter would seed the token counter from today's usage rows.
+      if (tokensPerDay && counts?.tokens == null) tokenSeed ??= this.dayTokensByAdapter();
+      const tokens = meter(counts?.tokens ?? (Object.hasOwn(tokenSeed ?? {}, adapter) ? tokenSeed[adapter] : 0), tokensPerDay);
+      rows.push({ source, adapter, day, resetsAt, ...(requests ? { requests } : {}), ...(tokens ? { tokens } : {}) });
+    }
+    return rows;
   }
 
   _readDailySidecar(day = null) {
@@ -2242,7 +2308,24 @@ export class UsageLog {
     return out;
   }
 
-  record(entry) {
+  /** Read settled row IDs without assuming that retries append in timestamp order. */
+  batchUsageIds(tag, month) {
+    const ids = new Set();
+    const needle = JSON.stringify(tag);
+    for (const file of new Set([this.monthFile(month), this.file])) {
+      const read = forEachLine(file, (line) => {
+        if (!line.includes(needle)) return;
+        try {
+          const row = JSON.parse(line);
+          if (row?.batch === true && row.tag === tag) ids.add(row.id);
+        } catch {}
+      });
+      if (!read.ok && !read.missing) return null;
+    }
+    return ids;
+  }
+
+  record(entry, { requireWrite = false } = {}) {
     try {
       const ts = typeof entry?.ts === 'string' && entry.ts ? entry.ts : this._nowDate().toISOString();
       const month = utcMonth(ts);
@@ -2299,7 +2382,10 @@ export class UsageLog {
         st = null;
       }
 
-      if (writeError) warnUsageLogNotWritten(writeError);
+      if (writeError) {
+        if (requireWrite) return false;
+        warnUsageLogNotWritten(writeError);
+      }
 
       const rowMs = Date.parse(ts);
       if (st) this._noteFileTimestamp(targetFile, rowMs, st);
@@ -2322,8 +2408,10 @@ export class UsageLog {
           this._tailFile = { file: this.file, ino: st.ino, offset: st.size };
         }
       }
+      if (requireWrite) return true;
     } catch {
       // Usage logging must never break a completion.
+      if (requireWrite) return false;
     }
   }
 
@@ -2586,7 +2674,7 @@ export class UsageLog {
    * Check whether `adapter` (`{ id, account }`) has reached any configured monthly spend cap
    * in `spendCfg`. Reads the in-memory month spend; fails closed when the month's log is unreadable.
    */
-  checkSpendCap(spendCfg, adapter, { adaptersCfg = null, month = null } = {}) {
+  checkSpendCap(spendCfg, adapter, { adaptersCfg = null, month = null, extraUsd = 0, extraUsdFor = null } = {}) {
     if (!spendCfg || !adapter) return null;
     const caps = parseSpendCaps(spendCfg, adaptersCfg);
     if (!caps.length) return null;
@@ -2595,32 +2683,25 @@ export class UsageLog {
     const adapterId = adapter.id || adapter.adapter || null;
     const account = adapter.account || null;
     const state = this._ensureSpendMonth(m);
+    const extraFor = (kind, target, window) => {
+      if (typeof extraUsdFor === 'function') return Math.max(0, Number(extraUsdFor(kind, target, window)) || 0);
+      if (extraUsdFor && (extraUsdFor.kind !== kind || extraUsdFor.target !== target)) return 0;
+      return Math.max(0, Number(extraUsd) || 0);
+    };
 
     for (const c of caps) {
-      let matches = false;
-      let kind = c.kind;
-      if (c.kind === 'adapter' && adapterId && c.target === adapterId) {
-        matches = true;
-      } else if (c.kind === 'account' && account && c.target === account) {
-        matches = true;
-      } else if (c.kind === 'any') {
-        if (adapterId && c.target === adapterId) {
-          matches = true;
-          kind = 'adapter';
-        } else if (account && c.target === account) {
-          matches = true;
-          kind = 'account';
-        }
-      }
-      if (!matches) continue;
+      const kind = capKindFor(c, adapterId, account);
+      if (!kind) continue;
+      const extra = extraFor(kind, c.target, c.window || null);
       if (c.window) {
-        const w = this._windowCapStatus(c, kind);
+        const w = this._windowCapStatus(c, kind, { extra });
         if (w.status === 'open') continue;
         return {
           kind,
           target: c.target,
           cap: c.cap,
           spent: w.effective,
+          ...(extra > 0 ? { extra } : {}),
           window: windowOf(c),
           windowStatus: w.status,
           ...(w.error ? { error: w.error } : {}),
@@ -2654,11 +2735,48 @@ export class UsageLog {
             ? state.reservedByAccount.get(c.target) || 0
             : roundUsd((state.reservedByAdapter.get(c.target) || 0) + (state.reservedByAccount.get(c.target) || 0));
       const effective = roundUsd(spent + reserved);
-      if (Math.round(effective * 1e9) >= Math.round(c.cap * 1e9)) {
-        return { kind, target: c.target, cap: c.cap, spent: effective, month: m, resetAt };
+      // A job that fits exactly is not over: only an excess refuses. Without `extra` the
+      // request is refused as soon as the log's spend reaches the cap.
+      const overNow = Math.round(effective * 1e9) >= Math.round(c.cap * 1e9);
+      const overWithExtra = extra > 0 && Math.round(roundUsd(effective + extra) * 1e9) > Math.round(c.cap * 1e9);
+      if (overNow || overWithExtra) {
+        const total = roundUsd(effective + extra);
+        return { kind, target: c.target, cap: c.cap, spent: total, ...(extra > 0 ? { extra } : {}), month: m, resetAt };
       }
     }
     return null;
+  }
+
+  /**
+   * The cap that cannot count this request: `adapter` has an entry in `limits.spend` (monthly,
+   * windowed, by adapter or by account), it is paid by the token, its provider does not report
+   * each answer's cost, and the model that leaves the gateway has no price in the table. Such a
+   * request is written as `unpriced` ($0), so it would never move the spend toward the cap.
+   * Returns `{ kind, target }` of the first cap that holds, or null when the request may go on.
+   */
+  unpricedOnCap(spendCfg, adapter, { adaptersCfg = null, model = null, upstreamModel = null } = {}) {
+    if (!spendCfg || !adapter) return null;
+    const decision = adapter.kind === 'decision' && adapter.costBasis !== 'subscription';
+    // A traycer HTTP source answers on its subscription by default: that is an answer, not a
+    // priced row. Only a metered traycer source has a cap that cannot count it.
+    const traycer = adapter.kind === 'http' && adapter.wire === 'traycer' && adapter.costBasis !== 'subscription';
+    const whole = decision || traycer;
+    if (!whole && (adapter.kind !== 'http' || adapter.costBasis === 'subscription' || adapter.reportsCost === true)) return null;
+    const adapterId = adapter.id || adapter.adapter || null;
+    const account = adapter.account || null;
+    let held = null;
+    for (const c of parseSpendCaps(spendCfg, adaptersCfg)) {
+      const kind = capKindFor(c, adapterId, account);
+      if (kind) {
+        held = { kind, target: c.target };
+        break;
+      }
+    }
+    if (!held) return null;
+    if (whole) return { ...held, whole: decision ? 'decision' : 'traycer' };
+    // The name that goes upstream decides, never the one the client asked for.
+    const sent = String(upstreamModel || model || '');
+    return matchPrice(this.pricing, adapterId, sent, { upstreamModel: sent, anyAdapter: false }) ? null : held;
   }
 
   /**
@@ -2721,7 +2839,7 @@ export class UsageLog {
    * Check whether key `fp` has reached its monthly `usdPerMonth` budget (including in-flight holds).
    * Returns null when allowed, or a refusal descriptor when spent or unreadable.
    */
-  checkKeySpendCap(fp, cap, { extraUsd = 0, month = null } = {}) {
+  checkKeySpendCap(fp, cap, { extraUsd = 0, pendingUsd = 0, month = null, strict = false } = {}) {
     if (!fp || cap == null) return null;
     const key = String(fp).startsWith('fp:') ? String(fp) : `fp:${fp}`;
     const nowMs = this._nowDate().getTime();
@@ -2742,12 +2860,16 @@ export class UsageLog {
       };
     }
     const spent = state.byKey.get(key) || 0;
-    const reserved = state.reservedByKey.get(key) || 0;
+    const reserved = roundUsd((this._reservedByKey.get(key) || 0) + pendingUsd);
     const effective = roundUsd(spent + reserved);
     const extra = Number(extraUsd) > 0 ? Number(extraUsd) : 0;
     const overNow = Math.round(effective * 1e9) >= Math.round(cap * 1e9);
-    const overWithConcurrent = reserved > 0 && extra > 0 && Math.round(roundUsd(effective + extra) * 1e9) > Math.round(cap * 1e9);
-    if (overNow || overWithConcurrent) {
+    // Requests only count the estimate when it shares the room with another hold (a lone request
+    // is answered: its own reservation is not a second one). Batch jobs ask for the strict
+    // reading: a job that would not fit next to what is already spent is refused.
+    const overWithExtra = extra > 0 && Math.round(roundUsd(effective + extra) * 1e9) > Math.round(cap * 1e9);
+    const overWithConcurrent = reserved > 0 && overWithExtra;
+    if (overNow || (strict ? overWithExtra : overWithConcurrent)) {
       const retryAfter = Math.max(1, Math.ceil((Date.parse(resetAt) - nowMs) / 1000));
       return { key, fp: key.slice(3), cap, spent, reserved, effective, month: m, resetAt, retryAfter };
     }
@@ -2756,23 +2878,22 @@ export class UsageLog {
 
   /**
    * Reserve estimated in-flight metered spend for key `fp` while a request executes.
+   * The charge is recorded at completion, so the hold survives a UTC month rollover.
    * Returns an idempotent `release()` function to call in `finally`.
    */
-  reserveKeySpend(fp, estUsd, { month = null } = {}) {
+  reserveKeySpend(fp, estUsd) {
     if (!fp || !(estUsd > 0)) return () => {};
     const key = String(fp).startsWith('fp:') ? String(fp) : `fp:${fp}`;
-    const m = month || utcMonth(this._nowDate());
-    const state = this._ensureSpendMonth(m);
-    if (state.readError) return () => {};
     const est = roundUsd(estUsd);
-    state.reservedByKey.set(key, roundUsd((state.reservedByKey.get(key) || 0) + est));
+    const holds = this._reservedByKey;
+    holds.set(key, roundUsd((holds.get(key) || 0) + est));
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      const next = roundUsd((state.reservedByKey.get(key) || 0) - est);
-      if (next > 0) state.reservedByKey.set(key, next);
-      else state.reservedByKey.delete(key);
+      const next = roundUsd((holds.get(key) || 0) - est);
+      if (next > 0) holds.set(key, next);
+      else holds.delete(key);
     };
   }
 
@@ -2787,7 +2908,7 @@ export class UsageLog {
     }
     return {
       spent: state.byKey.get(key) || 0,
-      reserved: state.reservedByKey.get(key) || 0,
+      reserved: this._reservedByKey.get(key) || 0,
       month: m,
       resetAt,
       error: null,
@@ -2832,7 +2953,7 @@ export class UsageLog {
         };
       }
       const key = `fp:${k.fp}`;
-      const spent = roundUsd((state.byKey.get(key) || 0) + (state.reservedByKey.get(key) || 0));
+      const spent = roundUsd((state.byKey.get(key) || 0) + (this._reservedByKey.get(key) || 0));
       const remaining = roundUsd(Math.max(0, k.cap - spent));
       const exceeded = Math.round(spent * 1e9) >= Math.round(k.cap * 1e9);
       return {
@@ -4014,7 +4135,7 @@ export function formatUsageCsv(report) {
   return lines.join('\n');
 }
 
-export function formatUsageTable(report, { spend = [], daily = [], limits = null } = {}) {
+export function formatUsageTable(report, { spend = [], daily = [], sourceDaily = [], limits = null } = {}) {
   const dims = report.by || ['model'];
   const t = report.totals || report;
   const lines = [];
@@ -4091,6 +4212,16 @@ export function formatUsageTable(report, { spend = [], daily = [], limits = null
         d.expires ? (d.expired ? `(${d.expires})` : `expires ${d.expires}`) : '',
       ].filter(Boolean).join(' · ');
       lines.push(`  ${labelOf(d).padEnd(w)}  ${[reqText, tokText].filter(Boolean).join(' · ')}  ${status}${extra ? ` · ${extra}` : ''}`);
+    }
+  }
+  if (sourceDaily.length) {
+    lines.push('', `source daily caps (${sourceDaily[0].day}, resets at local midnight):`);
+    for (const { source, adapter, requests, tokens } of sourceDaily) {
+      const name = source === adapter ? source : `${source} (${adapter})`;
+      const parts = [];
+      if (requests) parts.push(`${requests.used} / ${requests.limit} requests (${requests.percent.toFixed(1)}%)`);
+      if (tokens) parts.push(`${tokens.used} / ${tokens.limit} tokens (${tokens.percent.toFixed(1)}%)`);
+      lines.push(`  ${name}  ${parts.join(' · ')}`);
     }
   }
   const limitLines = formatRateLimitLines(limits);
