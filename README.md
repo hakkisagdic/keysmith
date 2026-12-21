@@ -1661,17 +1661,30 @@ an unreadable or invalid one is logged once and ignored.
       "id": "tokenrouter",
       "reach": { "keysmith": "tokenrouter" },
       "limits": { "requestsPerMinute": 20, "requestsPerDay": 200, "tokensPerMonth": 5000000 },
+      "limitsSource": { "url": "https://docs.example.com/limits", "read": "2026-12-22" },
+      "dayBoundary": "utc",
       "models": [{ "id": "some-model", "tier": "free" }]
     }
   ]
 }
 ```
 
-Only `reach.keysmith` (the adapter id), `group`, `limits` and `models[].tier` are read; unknown
-fields are ignored. A `group` names sources that share one account: when one answers so no key
+Only `reach.keysmith` (the adapter id), `group`, `limits`, `limitsSource`, `dayBoundary` and
+`models[].tier` are read; unknown fields are ignored.
+
+`limitsSource` says where the limits come from: `{ "url", "read" }`, the provider's document and
+the day it was read, or `{ "estimate": true, "by", "read" }`, a guess, who made it and when. Either
+takes an optional `note`, such as how the day boundary was measured. `keysmith doctor` lists it per
+source and marks the sources with limits that have none. keysmith never changes a limit itself, and
+you should not raise one on an estimate: only the provider's document, named in `limitsSource`, is
+a reason to. `dayBoundary` is the midnight at which the source's daily limits start again: `"local"`
+(this machine's zone, the default) or `"utc"` for a provider that counts UTC days. Both fields are
+optional; a wrong shape is logged and that field alone is ignored, so the limits still hold.
+
+A `group` names sources that share one account: when one answers so no key
 can use it (`402`, `403`, or a `429` whose text says quota, billing, balance or credit), the whole
 group is passed by for the rest of that alias or `auto/*` walk, the refusing source included,
-until its `retry-after` (seconds or an HTTP date) or the next local midnight. A request that
+until its `retry-after` (seconds or an HTTP date) or the next midnight of its `dayBoundary`. A request that
 names the adapter itself is served as before while its source is open and keeps the provider's
 answer; once that refusal closed the source, a later request naming it is refused locally
 (`402` `quota_exceeded_error`, no `retry-after`) before anything is sent, while another source
@@ -1687,12 +1700,12 @@ requests streamed or not. `count_tokens` and model listings are free. Over a lim
 is sent upstream, and a token limit counts each answer's usage row once (its usage, or the same
 `(bytes in + bytes out) / 4` estimate the row gets when it has none), so tool answers and
 answers cut short spend it too. The adapter's refusal is a `429` with a
-`retry-after` of the time until the minute, local day or month window opens again, so an alias
+`retry-after` of the time until the minute, day (the source's `dayBoundary`) or month window opens again, so an alias
 moves on to its next leg. What the client gets: a wait up to `limits.fastRefusalSeconds`
 (default 300 s, a per-minute limit) stays that `429`; a longer one (a day or month limit) is a
 **402** (`quota_exceeded_error`) with no `retry-after`, which no client retries, and the text
 `<adapter>: local limit reached (requests per day | tokens per day | tokens per month); resets at 00:00 local`
-(a date before the time when the reset is more than a day away), and the cap's number in
+(the reset in local time, so `03:00 local` for a UTC day at UTC+3; a date before the time when the reset is more than a day away), and the cap's number in
 `x-keysmith-limit` (`5000 requests/day`, `429000 tokens/day`, `9000000 tokens/month`), never in the body.
 A source ID that matches a client retry pattern is replaced with `this source`; `keysmith doctor`
 warns about these IDs. The same applies
@@ -1705,15 +1718,15 @@ are seeded from the usage file at start). A usage row gets `source` and `tier` w
 catalogue knows the model; without a catalogue the rows are unchanged.
 
 For `requestsPerDay` and `tokensPerDay`, the gateway log warns once per source and limit at
-80% and once at the cap each local day. A charge that crosses both thresholds logs only the
+80% and once at the cap each day of the source. A charge that crosses both thresholds logs only the
 cap warning. The line names the source, used amount, limit and reset time, never a key or
 fingerprint. Warnings do not change which requests are refused. The usage log's source quota
 sidecar remembers today's warnings across restarts.
 
-`keysmith usage` shows the local day's quota counters in **source daily caps**, with used
-amounts, limits and percentages. `keysmith usage --format json` reports them in `sourceDaily`.
+`keysmith usage` shows the day's quota counters in **source daily caps**, with used
+amounts, limits and percentages; a source on UTC days carries its own day and reset time. `keysmith usage --format json` reports them in `sourceDaily`.
 The counters are published in the background. As in the limiter, a restart resets source
-request counts and re-seeds token counts from the usage log. Historical totals and CSV do
+request counts and re-seeds token counts from the usage log's rows since the source's midnight. Historical totals and CSV do
 not include these quota records.
 
 ### Recording external usage
