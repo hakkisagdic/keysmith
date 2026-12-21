@@ -166,8 +166,10 @@ export function creditGuardLines(rows) {
   const lines = [];
   for (const r of rows) {
     const who = r.adapters.map((a) => `${a.id}${a.off ? ' (guard off)' : a.threshold != null ? ` (held back at ${pct(a.threshold)})` : ''}`).join(', ');
+    // Hung readings that widened the guard's interval: usually a sign-in that waits for its owner.
+    const hung = r.stalls ? ` · ${r.stalls} readings in a row hung, so its sign-in may be waiting for you; the gateway reads it again at ${r.nextReadingAt}` : '';
     if (!r.reading) {
-      lines.push({ mark: '!', text: `${who}: no reading of the Kiro plan yet${r.error ? ` — the last one failed: ${r.error}` : ''}; not held back` });
+      lines.push({ mark: '!', text: `${who}: no reading of the Kiro plan yet${r.error ? ` — the last one failed: ${r.error}` : ''}; not held back${hung}` });
       continue;
     }
     const held = r.adapters.filter((a) => a.state === 'held back').map((a) => a.id);
@@ -177,7 +179,7 @@ export function creditGuardLines(rows) {
     const stale = r.stale ? ` · the newest reading failed, so this one is gone by until one succeeds: ${r.error}` : '';
     lines.push({
       mark: held.length ? '✗' : previous || r.stale ? '!' : '✓',
-      text: `${who}: ${describeReading(r.reading)} · ${state} · read ${ago(r.ageMs)}${r.reading.resetsOn ? ` · plan resets ${r.reading.resetsOn}` : ''}${stale}`,
+      text: `${who}: ${describeReading(r.reading)} · ${state} · read ${ago(r.ageMs)}${r.reading.resetsOn ? ` · plan resets ${r.reading.resetsOn}` : ''}${stale}${hung}`,
     });
   }
   return lines;

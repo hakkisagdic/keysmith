@@ -31,6 +31,7 @@ import {
   runKiroUsage,
   stripAnsi,
 } from '../src/credit-guard.js';
+import { creditGuardLines, creditGuardRows } from '../src/failover-report.js';
 import { HttpAdapter } from '../src/http-adapter.js';
 import { waitFor } from './wait-for.js';
 
@@ -423,6 +424,73 @@ test('CreditGuard: a reading that never comes back is given up on at runDeadline
   await guard.refresh(kiro);
   assert.equal(runs.length, 2);
   assert.equal((await guard.check(kiro)).ok, false);
+});
+
+test('CreditGuard: hung readings in a row widen the interval to 1 h, then 6 h; one that comes back closes it (FAB-5026)', async () => {
+  const hung = Object.assign(new Error('Kiro /usage stall timeout after 30 s'), { hung: true });
+  const MIN = 60_000;
+  const { guard, runs, logs, advance } = rig({ outputs: [hung, hung, hung, hung, hung, usageOf(1000), hung, new Error('exited 1: not logged in'), hung, usageOf(1000)] });
+  const kiro = kiroLike('kiro');
+  // Reads once `min` minutes have passed since the last attempt, and not a minute before.
+  const readsAfter = async (min) => {
+    const n = runs.length;
+    advance((min - 1) * MIN);
+    assert.equal(guard.refresh(kiro), null, `not before ${min} min (after ${n} runs)`);
+    advance(MIN);
+    await guard.refresh(kiro);
+    assert.equal(runs.length, n + 1, `at ${min} min (after ${n} runs)`);
+  };
+  await guard.refresh(kiro);
+  await readsAfter(10);
+  assert.equal(guard.snapshot()[0].stalls, undefined, 'two may be a loaded machine');
+  await readsAfter(10);
+  const [s] = guard.snapshot();
+  assert.deepEqual([s.stalls, Date.parse(s.nextReadingAt) - Date.parse(s.lastAttemptAt)], [3, 60 * MIN]);
+  assert.match(logs.at(-1), /the next reading is in 60 min: 3 in a row hung/);
+  const [line] = creditGuardLines(creditGuardRows([s], { adapters: new Map([['kiro', kiro]]) }));
+  assert.match(line.text, /3 readings in a row hung, so its sign-in may be waiting for you/);
+  await readsAfter(60);
+  await readsAfter(360);
+  await readsAfter(360); // the sixth: it succeeds
+  assert.equal(guard.snapshot()[0].reading.used, 1000);
+  await readsAfter(10); // hangs
+  await readsAfter(10); // comes back with an error: not a hang, so the row of hangs ends
+  await readsAfter(10); // hangs
+  await readsAfter(10);
+  assert.equal(guard.snapshot()[0].stalls, undefined);
+});
+
+test('CreditGuard: the wider interval holds across a restart and another process; doctor may still read, and a pause ends it (FAB-5026)', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-cg-hung-'));
+  try {
+    const statePath = path.join(dir, 'credit-guard.json');
+    const pauseFile = path.join(dir, 'pause');
+    let t = Date.parse('2026-11-12T10:00:00Z');
+    const runs = [];
+    let out = () => { throw Object.assign(new Error('stall timeout'), { hung: true }); };
+    const make = (who) => new CreditGuard({ now: () => t, statePath, firstWaitMs: 5, run: async () => (runs.push(who), out()) });
+    const kiro = kiroLike('kiro', 0.9, { pauseFile });
+    const other = make('other'); // open all along: it learns of the hangs from the file
+    const gateway = make('gateway');
+    for (let i = 0; i < 3; i++, t += CREDIT_GUARD_TTL_MS) await gateway.refresh(kiro);
+    assert.equal(make('restarted').refresh(kiro), null, 'a restart does not start another one that hangs');
+    assert.equal(other.refresh(kiro), null);
+    assert.equal(readCreditState(statePath, { now: t })[0].stalls, 3);
+    await make('doctor').refresh(kiro, { asked: true });
+    assert.deepEqual(runs, ['gateway', 'gateway', 'gateway', 'doctor']);
+
+    // The owner pauses the source, signs in, and lifts the pause: back to the TTL.
+    fs.writeFileSync(pauseFile, '');
+    t += CREDIT_GUARD_TTL_MS;
+    assert.equal(gateway.refresh(kiro), null, 'paused');
+    fs.rmSync(pauseFile);
+    out = () => usageOf(1000);
+    await gateway.refresh(kiro);
+    assert.equal(runs.length, 5);
+    assert.equal(other.snapshot()[0].reading.used, 1000);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('CreditGuard: keepFresh reads each guarded login in the background every TTL, with no request, and stops', async () => {
@@ -881,6 +949,7 @@ test('runKiroUsage fails at ~stallMs with scrubbed first stderr line on login pr
         ),
       (e) => {
         assert.match(e.message, /stall timeout after 60 ms \(no first stdout;/);
+        assert.equal(e.hung, true, 'the guard counts it as a hung reading');
         assert.ok(e.message.includes('Please open https://example.com/login Bearer [REDACTED]'), `unexpected: ${e.message}`);
         assert.ok(!e.message.includes(bearerSecret), 'Bearer token in prompt must be scrubbed');
         assert.ok(!e.message.includes('second ignored line'), 'only first stderr line is kept');

@@ -1636,7 +1636,11 @@ fresh in the background, so no request — a failover leg least of all — waits
 only the very first reading of a login nothing is known of is waited for (at most 10 s). A
 reading that stays silent for 30 s, or does not exit in 45 s, is stopped with the whole process
 tree it started (SIGTERM, then SIGKILL) and counts as failed; a request's run is stopped the same
-way when it times out or its client leaves. An adapter that runs kiro-cli with its own
+way when it times out or its client leaves. After three hung readings in a row (a sign-in that
+waits for you looks like this) the next ones are one hour, then six hours apart instead of ten
+minutes, so a broken sign-in does not start a kiro-cli that hangs every ten minutes; `status`
+and `doctor` say so. A reading that comes back, or a `pauseFile` that appears, ends the wait;
+`keysmith doctor` reads at the ten-minute rate all along, so run it once you have signed in. An adapter that runs kiro-cli with its own
 `KIRO_API_KEY` needs its own `HOME`: `/usage` still reports the plan of the login in the
 Keychain unless `HOME` points to that account. The meter only climbs until the plan resets, so
 a reading at or over the threshold keeps the adapter held back when the readings after it fail

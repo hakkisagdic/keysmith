@@ -1922,7 +1922,7 @@ async function cmdDoctor(flags) {
   // again before the next is decided), so doctor and the gateway never both read the plan inside
   // them. A reading that hangs is given up on (the guard's deadline), never doctor with it.
   const guarded = [...gateway.adapters.values()].filter((a) => a.creditGuard && !a.disabled);
-  for (const a of guarded) await gateway.creditGuard.refresh(a);
+  for (const a of guarded) await gateway.creditGuard.refresh(a, { asked: true });
   for (const err of new UsageLog(undefined, { pricing: cfg?.pricing }).checkReadable()) {
     rows.push(['usage log', 'unreadable', truncate(err, 70)]);
   }
