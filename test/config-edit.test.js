@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { backupFile } from '../src/config-edit.js';
+import { backupFile, knownKeys, unknownKeyError } from '../src/config-edit.js';
 import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
@@ -167,4 +167,103 @@ test('backupFile: a backup whose write fails throws and leaves no part of a back
   assert.throws(() => backupFile(file, 'test'), { code: 'ENOSPC' });
   assert.equal(write.mock.callCount(), 1);
   assert.deepEqual(fs.readdirSync(dir), ['config.json']);
+});
+
+test('keyflip.url: accepts loopback http URLs and rejects invalid values without modifying config or creating backups', (t) => {
+  const { config, run, baks } = setup(t);
+  const before = sha(config);
+
+  const dryBad = run('config', 'set', 'keyflip.url', 'https://127.0.0.1:47821', '--dry-run');
+  assert.notEqual(dryBad.status, 0);
+  assert.match(dryBad.stderr, /loopback|not a URL|non-empty string/);
+  assert.equal(sha(config), before);
+  assert.equal(baks().length, 0);
+
+  const invalid = [
+    'not-a-url',
+    '',
+    '   ',
+    'https://127.0.0.1:47821',
+    'https://remote.example:47821',
+    'http://example.com:47821',
+    'http://127.0.0.2:47821',
+    'http://user:EXAMPLE@127.0.0.1:47821',
+    'http://FAKE@127.0.0.1:47821',
+    'http://:EXAMPLE@127.0.0.1:47821',
+    'http://@127.0.0.1:47821',
+    'http://127.0.0.1:47821\n',
+    'ht\ntp://127.0.0.1:47821',
+    'http:127.0.0.1:47821',
+    'http:///127.0.0.1:47821',
+    'http://127.0.0.1:47821\\x',
+  ];
+  for (const bad of invalid) {
+    const r = run('config', 'set', 'keyflip.url', bad);
+    assert.notEqual(r.status, 0, `expected rejection for ${JSON.stringify(bad)}`);
+    assert.match(r.stderr, /loopback|not a URL|non-empty string/, JSON.stringify(bad));
+    assert.ok(!r.stderr.includes('EXAMPLE'), 'stderr must not echo credential');
+    assert.ok(!r.stderr.includes('FAKE'), 'stderr must not echo credential');
+    assert.equal(sha(config), before, `config changed for ${JSON.stringify(bad)}`);
+    assert.equal(baks().length, 0, `backup created for ${JSON.stringify(bad)}`);
+  }
+
+  const r1 = run('config', 'set', 'keyflip.url', 'http://127.0.0.1:47821');
+  assert.equal(r1.status, 0, r1.stderr);
+  assert.equal(run('config', 'get', 'keyflip.url').stdout.trim(), 'http://127.0.0.1:47821');
+  assert.equal(JSON.parse(fs.readFileSync(config, 'utf8')).keyflip.url, 'http://127.0.0.1:47821');
+  assert.equal(baks().length, 1);
+
+  const r1Again = run('config', 'set', 'keyflip.url', 'http://127.0.0.1:47821');
+  assert.equal(r1Again.status, 0, r1Again.stderr);
+  assert.ok(r1Again.stdout.includes('unchanged'));
+  assert.equal(baks().length, 1);
+
+  const r2 = run('config', 'set', 'keyflip.url', 'http://localhost:47821');
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(config, 'utf8')).keyflip.url, 'http://localhost:47821');
+  assert.equal(baks().length, 2);
+
+  const r3 = run('config', 'set', 'keyflip.url', 'http://[::1]:47821');
+  assert.equal(r3.status, 0, r3.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(config, 'utf8')).keyflip.url, 'http://[::1]:47821');
+  assert.equal(baks().length, 3);
+
+  const shaAfterValid = sha(config);
+  const badOverwrite = run('config', 'set', 'keyflip.url', 'https://example.com:47821');
+  assert.notEqual(badOverwrite.status, 0);
+  assert.equal(sha(config), shaAfterValid);
+  assert.equal(baks().length, 3);
+
+  const rUnset = run('config', 'unset', 'keyflip.url');
+  assert.equal(rUnset.status, 0, rUnset.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(config, 'utf8')).keyflip?.url, undefined);
+});
+
+test('keyflip.url: pre-existing invalid value in config is still refused on re-set, and can be fixed or unset', (t) => {
+  const { config, run, baks } = setup(t, { keyflip: { url: 'https://remote.example:47821' } });
+  const before = sha(config);
+
+  const resetBad = run('config', 'set', 'keyflip.url', 'https://remote.example:47821');
+  assert.notEqual(resetBad.status, 0);
+  assert.match(resetBad.stderr, /loopback|not a URL/);
+  assert.equal(sha(config), before);
+  assert.equal(baks().length, 0);
+
+  const fix = run('config', 'set', 'keyflip.url', 'http://127.0.0.1:47821');
+  assert.equal(fix.status, 0, fix.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(config, 'utf8')).keyflip.url, 'http://127.0.0.1:47821');
+
+  const unset = run('config', 'unset', 'keyflip.url');
+  assert.equal(unset.status, 0, unset.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(config, 'utf8')).keyflip?.url, undefined);
+});
+
+test('knownKeys and unknownKeyError list discovery.<adapter>.pricingUrl', (t) => {
+  assert.ok(knownKeys().includes('discovery.<adapter>.pricingUrl'));
+  assert.ok(unknownKeyError('foo.bar').includes('discovery.<adapter>.pricingUrl'));
+
+  const { run } = setup(t);
+  const bad = run('config', 'set', 'foo.bar', '1');
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, /discovery\.<adapter>\.pricingUrl/);
 });
