@@ -111,19 +111,20 @@ test('reload: a changed creditGuardThreshold reaches the running adapter; a bad 
     server.reloadKeys(true);
   };
   try {
-    const adapter = gateway.adapters.get('kiro');
-    assert.equal((await guard.check(adapter)).ok, false, 'held back at the default 0.9');
+    const adapter = () => gateway.adapters.get('kiro');
+    assert.equal((await guard.check(adapter())).ok, false, 'held back at the default 0.9');
     write('off');
-    assert.equal(adapter.creditGuard.off, true);
-    assert.equal((await guard.check(adapter)).ok, true);
+    assert.equal(adapter().creditGuard.off, true);
+    assert.equal((await guard.check(adapter())).ok, true);
     write(0.5);
-    assert.equal(adapter.creditGuard.threshold, 0.5);
+    assert.equal(adapter().creditGuard.threshold, 0.5);
+    const lastGood = adapter();
     const before = logs.length;
     write('abc');
-    assert.equal(adapter.creditGuard.threshold, 0.5, 'the old guard is kept');
-    assert.equal(logs.slice(before).filter((l) => /creditGuardThreshold reload refused/.test(l)).length, 1);
+    assert.equal(adapter(), lastGood, 'the old guard is kept');
+    assert.equal(logs.slice(before).filter((l) => /adapter "kiro" reload refused.*creditGuardThreshold/.test(l)).length, 1);
     write(3);
-    assert.equal((await guard.check(adapter)).ok, true);
+    assert.equal((await guard.check(adapter())).ok, true);
   } finally {
     await new Promise((r) => { server.closeAllConnections?.(); server.close(r); });
     fs.rmSync(dir, { recursive: true, force: true });

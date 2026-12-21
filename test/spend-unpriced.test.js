@@ -236,7 +236,7 @@ test('K2: a windowed cap and an account cap each refuse an unpriced model', asyn
   assert.equal(upAccount.hits.get('paid') || 0, 0);
 });
 
-test('K3: a priced model passes until the cap, then is refused as today', async () => {
+test('K3: a priced model passes until the spend cap, then receives a quota refusal', async () => {
   const up = await fakeUpstream();
   const r = await rig(
     { adapters: { paid: httpAdapter(up.port, 'paid') }, limits: { spend: { paid: 0.03 } } },
@@ -245,9 +245,9 @@ test('K3: a priced model passes until the cap, then is refused as today', async 
   assert.equal((await chat(r.base, 'paid/priced-model')).status, 200);
   assert.equal((await chat(r.base, 'paid/priced-model')).status, 200);
   const capped = await chat(r.base, 'paid/priced-model');
-  assert.equal(capped.status, 429);
-  assert.equal((await capped.json()).error.type, 'rate_limit_error');
-  assert.ok(capped.headers.get('retry-after'));
+  assert.equal(capped.status, 402);
+  assert.equal((await capped.json()).error.type, 'quota_exceeded_error');
+  assert.equal(capped.headers.get('retry-after'), null);
   assert.equal(up.hits.get('paid'), 2);
 });
 
@@ -657,6 +657,7 @@ const NETWORK_CALL_SPECS = [
   { file: 'src/cli-adapter.js', call: 'fetch(', anchor: 'await fetch(url', free: 'org probe' },
   { file: 'src/cli.js', call: 'fetch(', anchor: '/healthz', count: 2, free: 'health probe' },
   { file: 'src/cli.js', call: 'fetch(', anchor: '/v1/keysmith/breakers', free: 'breaker read' },
+  { file: 'src/cli.js', call: 'fetch(', anchor: 'http://127.0.0.1:${rec.port}/v1/keysmith/leg-latency', free: 'loopback latency report read' },
   { file: 'src/cli.js', call: 'fetch(', anchor: 'await fetch(url', free: 'models read' },
   { file: 'src/cli.js', call: 'fetch(', anchor: 'priceUrl', free: 'price list read' },
   { file: 'src/decision-route.js', call: 'fetch(', anchor: 'await fetch(targetUrl', model: true, by: 'K9' },
@@ -984,7 +985,7 @@ test('K16: a lost connection, a 5xx, or a 2xx without a batch id holds the estim
   }
 });
 
-test('K17: a lone request whose estimate alone exceeds the budget is answered; two at once still give one 429', async () => {
+test('K17: a lone request whose estimate exceeds the budget is answered; two at once still give one quota refusal', async () => {
   let hits = 0;
   let holdNext = false;
   let release = null;
@@ -1029,16 +1030,16 @@ test('K17: a lone request whose estimate alone exceeds the budget is answered; t
   const aloneRes = await alone;
   assert.equal(aloneRes.status, 200, await aloneRes.text());
 
-  // Two at once: the first holds its estimate; the second sees it and is refused 429.
+  // Two at once: the first holds its estimate; the second sees it and is refused.
   holdNext = true;
   const first = authed();
   const reachedTwo = await Promise.race([arrived().then(() => true), sleep(5000).then(() => false)]);
   assert.ok(reachedTwo, 'the first of two requests was answered before it reached upstream');
   const before = hits;
   const second = await authed();
-  assert.equal(second.status, 429, await second.text());
   const after = hits;
   release();
+  assert.equal(second.status, 402, await second.text());
   assert.equal(after, before, 'the refused request never reached upstream');
   assert.equal((await first).status, 200);
   assert.equal(hits, before);
@@ -1476,7 +1477,7 @@ test('K12 (round 6): a spend cap and a price decide every HTTP face the same way
     { name: 'systemone', adapter: 'paydec', route: '/v1/systemone', body: (m) => ({ model: m, questions: [] }) },
   ];
   const cases = [
-    { name: 'cap 0 with a priced model', limits: { spend: { paid: 0, paidmsg: 0, paydec: 0 } }, model: 'priced', status: { paid: 429, paidmsg: 429, paydec: 400 } },
+    { name: 'cap 0 with a priced model', limits: { spend: { paid: 0, paidmsg: 0, paydec: 0 } }, model: 'priced', status: { paid: 402, paidmsg: 402, paydec: 400 } },
     { name: 'room with an unpriced model', limits: { spend: { paid: 5, paidmsg: 5, paydec: 5 } }, model: 'unpriced', status: { paid: 400, paidmsg: 400, paydec: 400 } },
     { name: 'no cap', limits: null, model: 'unpriced', status: { paid: 200, paidmsg: 200, paydec: 200 } },
   ];

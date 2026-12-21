@@ -23,6 +23,7 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { flattenMessages } from './util.js';
+import { RESERVED_MCP_REASON, isReservedMcpName } from './keys.js';
 
 export const TIER_ORDER = Object.freeze(['simple', 'medium', 'complex']);
 export const ALL_TIERS = Object.freeze(['simple', 'medium', 'complex', 'congested']);
@@ -508,6 +509,7 @@ export function validateVirtualModels(cfg, { adapters = null, loadErrors = null,
     if (FORBIDDEN_NAMES.has(k)) {
       throw new Error(`invalid virtual model name "${k}"`);
     }
+    if (isReservedMcpName(k)) throw new Error(`invalid virtual model name "${k}": ${RESERVED_MCP_REASON}`);
   }
   const out = new Map();
   for (const [name, raw] of Object.entries(rawMap)) {
@@ -1038,6 +1040,7 @@ export function buildVirtualCandidateList(vspec, { label = 'medium', congested =
 export function isFallthroughError(err) {
   if (!err) return false;
   if (err.code === 'foreign_tool') return false;
+  if (err.code === 'cli_sign_in_required') return true;
   // A capped source that cannot price this model: this leg is closed, the next one may answer.
   if (err.spendUnpriced) return true;
   const status = Number(err.status || err.statusCode || 0);

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
+import { dataPolicyAllows } from './data-policy.js';
 import { HTTP_PROFILES, httpProfileFor } from './profiles.js';
 import { isKeyExpired, requestDecision } from './keys.js';
 import { redactSecrets, registerSecrets } from './redact.js';
@@ -305,14 +306,15 @@ export function createUsageTracker() {
   };
 }
 
-function rejectUpgrade(socket, status, message, extraHeaders = {}) {
+function rejectUpgrade(socket, status, message, extraHeaders = {}, type = null) {
   if (socket.destroyed) return;
   const reason = http.STATUS_CODES[status] || 'Error';
   const body = redactSecrets(String(message || reason));
-  const bodyBuf = Buffer.from(body, 'utf8');
+  const payloadBody = type ? JSON.stringify({ error: { message: body, type } }) : body;
+  const bodyBuf = Buffer.from(payloadBody, 'utf8');
   const lines = [
     `HTTP/1.1 ${status} ${reason}`,
-    'Content-Type: text/plain; charset=utf-8',
+    `Content-Type: ${type ? 'application/json' : 'text/plain'}; charset=utf-8`,
     `Content-Length: ${bodyBuf.length}`,
     'Connection: close',
   ];
@@ -373,11 +375,21 @@ export function attachWsRelay(server, deps) {
     identify,
     isDirectLoopback,
     meter,
+    finalizeRefusal,
     makeStamped,
     record,
   } = deps;
 
   const activeSessions = new Set();
+
+  function rejectRefusal(socket, thrown, scope) {
+    const err = finalizeRefusal(thrown, scope, false);
+    const headers = {};
+    if (err.limitHeader) headers['x-keysmith-limit'] = String(err.limitHeader);
+    if (err.retryAfter != null && !err.noRetryAfter) headers['Retry-After'] = String(err.retryAfter);
+    const type = err.type === 'quota_exceeded_error' ? err.type : null;
+    return rejectUpgrade(socket, err.status || 429, err.message, headers, type);
+  }
 
   server.on('upgrade', (req, socket, head) => {
     socket.on('error', () => {});
@@ -480,13 +492,15 @@ export function attachWsRelay(server, deps) {
       recordSession('refused', { ms: 0, bytesIn: 0, bytesOut: 0, tokens: null });
       return rejectUpgrade(socket, 403, scopeDec.reason || 'forbidden by key scope');
     }
+    if (who.requireDataPolicy && !dataPolicyAllows(cfg, found.id, [who.requireDataPolicy])) {
+      return rejectUpgrade(socket, 403, 'policy_unsatisfied: no eligible source satisfies requireDataPolicy');
+    }
 
     try {
       gateway.checkSpend(found.adapter, model, who.scope, { sent: true });
     } catch (err) {
       recordSession('refused', { ms: 0, bytesIn: 0, bytesOut: 0, tokens: null });
-      const extra = err.retryAfter != null ? { 'Retry-After': String(err.retryAfter) } : {};
-      return rejectUpgrade(socket, err.status || 429, err.message, extra);
+      return rejectRefusal(socket, err, who.scope);
     }
 
     const upgradeHdr = String(req.headers.upgrade || '').toLowerCase();
@@ -498,8 +512,7 @@ export function attachWsRelay(server, deps) {
     try {
       meter(who, pathname, stamped, req);
     } catch (err) {
-      const extra = err.retryAfter != null ? { 'Retry-After': String(err.retryAfter) } : {};
-      return rejectUpgrade(socket, err.status || 429, err.message, extra);
+      return rejectRefusal(socket, err, who.scope);
     }
 
     // Terminate client WebSocket handshake; never negotiate extensions.
@@ -723,6 +736,9 @@ function runSession({ clientSocket, clientHead, found, model, now, log, recordSe
       parsed = JSON.parse(Buffer.concat(setupChunks).toString('utf8'));
     } catch {
       return closeSetupInvalid(1008, 'first message must be JSON with setup.model', 'refused');
+    }
+    if (parsed && (Object.hasOwn(parsed, 'requireDataPolicy') || (parsed.setup && Object.hasOwn(parsed.setup, 'requireDataPolicy')))) {
+      return closeSetupInvalid(1008, 'use a key with requireDataPolicy for Live WebSocket requests', 'refused');
     }
     const rawSetupModel = parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.setup?.model === 'string'
       ? parsed.setup.model.trim()

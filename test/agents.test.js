@@ -59,6 +59,32 @@ function tmp(prefix) {
   return dir;
 }
 
+/**
+ * Keep opencode's effective-permission preflight out of the real config home: point
+ * XDG_CONFIG_HOME and XDG_DATA_HOME at fresh empty folders under the test's own tmp directory,
+ * drop an inherited OPENCODE_CONFIG/OPENCODE_CONFIG_DIR (a hosting agent's own project config),
+ * and restore the caller's values afterwards. The adapter tests below build CliAdapter without
+ * `env`, so the preflight reads process.env; outside a sandbox that means ~/.config/opencode and
+ * ~/.local/share/opencode, and in a sandbox that denies the home folder the read fails with
+ * EPERM. Mirrors the testHome env the preflight tests pass explicitly.
+ */
+function isolateOpencodeConfig(dir) {
+  const keys = ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR'];
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  process.env.XDG_CONFIG_HOME = path.join(dir, 'xdg-config');
+  process.env.XDG_DATA_HOME = path.join(dir, 'xdg-data');
+  delete process.env.OPENCODE_CONFIG;
+  delete process.env.OPENCODE_CONFIG_DIR;
+  fs.mkdirSync(process.env.XDG_CONFIG_HOME, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(process.env.XDG_DATA_HOME, { recursive: true, mode: 0o700 });
+  return () => {
+    for (const k of keys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  };
+}
+
 async function* from(lines) {
   for (const l of lines) yield typeof l === 'string' ? l : JSON.stringify(l);
 }
@@ -665,8 +691,9 @@ line({ type: 'step_finish', sessionID: 'ses_1', part: { type: 'step-finish', tok
   return { bin, record: () => JSON.parse(fs.readFileSync(record, 'utf8')) };
 }
 
-test('opencode adapter: the tool-less agent and opencode.json are in its workspace, it runs in an empty per-request scratch directory, and no --auto reaches it', async () => {
+test('opencode adapter: the tool-less agent and opencode.json are in its workspace, it runs in an empty per-request scratch directory, and no --auto reaches it', async (t) => {
   const dir = tmp('opencode');
+  t.after(isolateOpencodeConfig(dir));
   const { bin, record } = opencodeStub(dir);
   const ws = path.join(dir, 'workspaces', 'opencode');
   const a = new CliAdapter('oc', { ...OPENCODE, bin, cwd: ws });
@@ -695,7 +722,12 @@ test('opencode adapter: the tool-less agent and opencode.json are in its workspa
   assert.equal(r.opencodeConfig, path.join(ws, 'opencode.json'));
   assert.equal(r.opencodeConfigDir, path.join(ws, '.opencode'));
   assert.equal(r.opencodeDisableProjectConfig, '1', 'disables project config walk-up from inside the scratch directory');
-  assert.deepEqual(r.opencodeConfigContent, r.config, 'passes opencode.json via OPENCODE_CONFIG_CONTENT so it overrides global and project config');
+  // With XDG_DATA_HOME set, the child config also carries the per-run data glob keysmith denies.
+  const xdgToolOutputGlob = path.join(process.env.XDG_DATA_HOME, 'opencode', 'tool-output', '*');
+  const expectedContent = structuredClone(r.config);
+  expectedContent.permission.external_directory[xdgToolOutputGlob] = 'deny';
+  expectedContent.agent['keysmith-text'].permission.external_directory[xdgToolOutputGlob] = 'deny';
+  assert.deepEqual(r.opencodeConfigContent, expectedContent, 'passes opencode.json via OPENCODE_CONFIG_CONTENT so it overrides global and project config');
   assert.equal(r.opencodePermission, null, 'inherited OPENCODE_PERMISSION is stripped from the child environment');
   assert.deepEqual(
     r.opencodeEnvKeys,
@@ -726,8 +758,9 @@ test('opencode adapter: the tool-less agent and opencode.json are in its workspa
   assert.equal('tools' in (r.config || {}), false);
 });
 
-test('opencode adapter: any tool call before text stops the run immediately (stopAtToolCall: always), verifies DeniedError vs RejectedError, and a tool call after text ends the answer; the free tier\'s refusal returns 502', async () => {
+test('opencode adapter: any tool call before text stops the run immediately (stopAtToolCall: always), verifies DeniedError vs RejectedError, and a tool call after text ends the answer; the free tier\'s refusal returns 502', async (t) => {
   const dir = tmp('opencode-tool');
+  t.after(isolateOpencodeConfig(dir));
   const { bin } = opencodeStub(dir);
   const a = new CliAdapter('oc', { ...OPENCODE, bin, cwd: path.join(dir, 'ws') });
   const savedPerm = process.env.OPENCODE_PERMISSION;
@@ -792,8 +825,9 @@ test('opencode adapter: any tool call before text stops the run immediately (sto
   );
 });
 
-test('opencode adapter: fails fast on stderr free-tier refusal (status 502) and on the no-first-event timeout instead of hanging', async () => {
+test('opencode adapter: fails fast on stderr free-tier refusal (status 502) and on the no-first-event timeout instead of hanging', async (t) => {
   const dir = tmp('opencode-failfast');
+  t.after(isolateOpencodeConfig(dir));
   const { bin } = opencodeStub(dir);
   // The stderr fast path is told apart by its outcome (502, the refusal's text), not by a race with
   // the first-event timer: that timer and the run's clock only guard against a hang here. At 8 s a
@@ -829,8 +863,9 @@ test('opencode adapter: fails fast on stderr free-tier refusal (status 502) and 
   assert.equal(aDisabled.firstEventTimeoutMs, null);
 });
 
-test('opencode scope: scratch directory and forced stopAtToolCall "always" apply only to keysmith-owned opencode workspaces; user adapters with their own cwd or unsafeTools keep their behaviour', async () => {
+test('opencode scope: scratch directory and forced stopAtToolCall "always" apply only to keysmith-owned opencode workspaces; user adapters with their own cwd or unsafeTools keep their behaviour', async (t) => {
   const dir = tmp('opencode-scope');
+  t.after(isolateOpencodeConfig(dir));
   const { bin, record } = opencodeStub(dir);
 
   // 1. User adapter without `cwd` (_ownsCwd === false): runs in process.cwd(), stopAtToolCall stays false.
@@ -882,8 +917,9 @@ test('opencode scope: scratch directory and forced stopAtToolCall "always" apply
   assert.equal(rUnsafe.cwd, fs.realpathSync(unsafeWs), 'unsafeTools adapter runs in its own cwd, not a scratch dir');
 });
 
-test('opencode session resume: uses a stable per-session scratch directory derived from the session id so --session resumes from the same directory', async () => {
+test('opencode session resume: uses a stable per-session scratch directory derived from the session id so --session resumes from the same directory', async (t) => {
   const dir = tmp('opencode-session-resume');
+  t.after(isolateOpencodeConfig(dir));
   const { bin, record } = opencodeStub(dir);
   const ws = path.join(dir, 'ws');
   const gw = new Gateway({
@@ -920,9 +956,10 @@ test('opencode session resume: uses a stable per-session scratch directory deriv
   assert.equal(path.dirname(r3.cwd), scratchRoot);
 });
 
-test('opencode scratch security and concurrency: refuses pre-existing symlink, non-0700 or wrong-owner scratch dirs, and keeps per-session scratch dir alive across concurrent requests', async () => {
+test('opencode scratch security and concurrency: refuses pre-existing symlink, non-0700 or wrong-owner scratch dirs, and keeps per-session scratch dir alive across concurrent requests', async (t) => {
   const { ensureScratchRoot, ensurePrivateScratchDir } = await import('../src/cli-adapter.js');
   const dir = tmp('opencode-scratch-sec');
+  t.after(isolateOpencodeConfig(dir));
   const { bin } = opencodeStub(dir);
 
   // 1. Refuse a pre-existing symlink at <cwd>/../.scratch.
@@ -1473,19 +1510,18 @@ test('keysmith set: on a tool-capable adapter, what it runs and how it is stoppe
   assert.ok(!read().adapters.old.unsafeTools);
 });
 
-test('a change saved while a gateway runs says it needs a restart, and keysmith status says the config is newer', () => {
+test('adapter and alias changes say they reload live, and keysmith status says the config is newer', () => {
   const { run, dataDir } = sandbox();
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const pid = path.join(dataDir, 'keysmith.pid');
   // This test process stands in for the running gateway: alive, started a minute ago.
   fs.writeFileSync(pid, JSON.stringify({ pid: process.pid, port: 9, at: new Date(Date.now() - 60_000).toISOString() }), { mode: 0o600 });
-  const restart = /still serves the config it started with — .* takes effect when it restarts: (?:pid \d+ \(port 9\): keysmith stop && keysmith start|launchd.*kickstart)/;
+  const live = /picks up .* automatically on the next request \(no restart needed/;
   for (const args of [['add', 'agy'], ['alias', 'argon', 'agy/gemini-4-argon-high'], ['set', 'agy', 'disabled', 'false'], ['alias', 'argon', '--delete'], ['remove', 'agy']]) {
     const r = run(...args);
     assert.equal(r.status, 0, r.all);
-    assert.match(r.all, restart, args.join(' '));
+    assert.match(r.all, live, args.join(' '));
   }
-  // Turning a source off is the one adapter change the running gateway reads by itself (FAB-5026).
   assert.equal(run('add', 'agy').status, 0);
   const off = run('set', 'agy', 'disabled', 'true');
   assert.match(off.all, /picks up agy\.disabled automatically on the next request/);
@@ -1496,11 +1532,11 @@ test('a change saved while a gateway runs says it needs a restart, and keysmith 
   assert.match(keyAdd.all, /picks up the new key automatically on the next request \(no restart needed/);
   assert.doesNotMatch(keyAdd.all, /takes effect when it restarts/);
   const st = run('status');
-  assert.match(st.all, /changes : .*config\.json changed .*after this gateway started.*still serves the old config/);
+  assert.match(st.all, /changes : .*config\.json changed .*after this gateway started.*aliases and adapter changes .*reload automatically/);
   fs.rmSync(pid);
   const quiet = run('add', 'agy');
   assert.equal(quiet.status, 0);
-  assert.doesNotMatch(quiet.all, /still serves the config/, 'no gateway running, nothing to restart');
+  assert.doesNotMatch(quiet.all, live, 'no gateway running, nothing to reload');
 });
 
 test('opencode adapter and keysmith doctor warn when the installed opencode version differs from verifiedVersion (1.19.5), including in probe and startup', async () => {

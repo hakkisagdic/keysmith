@@ -11,10 +11,12 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { Gateway } from '../src/gateway.js';
-import { createServer } from '../src/server.js';
+import { createServer, finalRefusal } from '../src/server.js';
+import { accountClosedError } from '../src/catalogue.js';
 import { UsageLog } from '../src/usage.js';
 import { HTTP_PROFILES } from '../src/profiles.js';
 import { rowTokens } from '../src/quota.js';
+import { opencodeRetries } from './opencode-retry.js';
 
 const UPSTREAM_KEY = 'sk-ant-api03-' + crypto.randomBytes(24).toString('base64url');
 const GATEWAY_KEY = 'ks_FAKE_relay_limits_gateway';
@@ -1284,5 +1286,70 @@ test('T3: a passing 429/503 survives the closing of a group behind it', async ()
         await s.close();
       }
     }
+  }
+});
+
+/** A closed account answered by source `id`: its first refusal, the closed source, then its group; plain, streamed, with tools. */
+async function accountRefusals(id, other) {
+  const s = await boot({
+    adapters: { [id]: adapter('tokenrouter', 'a'), [other]: adapter('tokenrouter', 'b') },
+    catalogue: writeCatalogue([{ adapter: id, group: 'g1' }, { adapter: other, group: 'g1' }]),
+    aliases: { pair: [`${id}/m1`, `${other}/m1`] },
+  });
+  const answers = [];
+  try {
+    replies = { a: accountRefused(402), b: accountRefused(402) };
+    for (const [where, model] of [['first refusal', `${id}/m1`], ['closed source', `${id}/m1`], ['group', 'pair']]) {
+      for (const stream of [false, true]) {
+        for (const tools of [false, true]) {
+          if (where === 'first refusal') s.gateway.catalogue.state.clear();
+          const r = await s.post('/v1/chat/completions', chatBody(model, { stream, tools }));
+          answers.push({ where, label: `${id} ${where} stream=${stream} tools=${tools}`, row: s.rows().at(-1), ...r });
+        }
+      }
+    }
+    assert.equal(s.hitsFor('a'), 4, 'only the first refusals reached the provider');
+    return answers;
+  } finally {
+    await s.close();
+  }
+}
+
+test('a closed account is a 402 that no client retries, whatever the source is called', async () => {
+  for (const [id, other] of [['rate-limit', 'x429'], ['x429', 'rate-limit']]) {
+    for (const r of await accountRefusals(id, other)) {
+      assert.equal(r.status, 402, `${r.label}: ${r.text}`);
+      assert.equal(r.headers.get('retry-after'), null, r.label);
+      assert.equal(opencodeRetries(r.status, r.text), false, `${r.label}: ${r.text}`);
+      assert.match(JSON.parse(r.text).error.message, /^keysmith: this source\b/, r.label);
+      assert.match(r.row.error, /^(rate-limit|x429)\b/, `${r.label}: the usage log keeps the source's name`);
+    }
+  }
+});
+
+test('a closed account of an ordinary source is answered with its name, as before', async () => {
+  const messages = {
+    'first refusal': 'plain 402: account closed',
+    'closed source': "plain: the provider refused this source's account; this source is closed",
+    group: "other: the provider refused this source's account; no other source of its group answers",
+  };
+  for (const r of await accountRefusals('plain', 'other')) {
+    assert.equal(r.status, 402, r.label);
+    const { error } = JSON.parse(r.text);
+    assert.equal(error.message, `keysmith: ${messages[r.where]}`, r.label);
+    assert.equal(error.provider, r.where === 'group' ? 'other' : 'plain', r.label);
+  }
+});
+
+test('finalRefusal hides only the name of a closed account, and keeps its marks', () => {
+  for (const own of [true, false]) {
+    const plain = accountClosedError('plain', { own });
+    assert.equal(finalRefusal(plain), plain, 'an ordinary name: the same error');
+    const err = Object.assign(accountClosedError('rate-limit', { own }), { accountClosedGroup: true, noRetryAfter: true });
+    const out = finalRefusal(err);
+    assert.equal(out.message, err.message.replace('rate-limit', 'this source'));
+    assert.deepEqual([out.status, out.type, out.provider, out.accountClosed, out.accountClosedGroup, out.noRetryAfter], [402, 'quota_exceeded_error', null, true, true, true]);
+    assert.match(err.message, /^rate-limit: /, 'the error itself keeps its name');
+    assert.equal(err.provider, 'rate-limit');
   }
 });

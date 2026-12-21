@@ -8,7 +8,7 @@ import { quotaSectionHtml } from './quota-view.js';
  * A one-screen status page at `/`. Not a product — a place to see, in a browser,
  * which adapters loaded and what the last requests cost, without opening a terminal.
  */
-export function statusPage({ cfg, models, usage, usageFilter = null, spend = null, usageErrors = [], startedAt, loadErrors = {}, aliasIssues = {}, viewer = null, keys = null, keyIssues = [], failover = null, responseCache = null, quota = null }) {
+export function statusPage({ cfg, models, usage, usageFilter = null, spend = null, usageErrors = [], startedAt, loadErrors = {}, aliasIssues = {}, viewer = null, keys = null, keyIssues = [], failover = null, legLatency = null, responseCache = null, quota = null }) {
   const adapters = Object.entries(cfg.adapters || {});
   const failed = Object.entries(loadErrors);
   const aliasList = Object.entries(aliasIssues);
@@ -75,6 +75,7 @@ ${models.map((m) => `<tr><td${m.keysmith?.kind === 'alias' && aliasIssues[m.id] 
 </tbody></table>
 ${keys ? `<h2>Keys</h2><table><thead><tr><th>key</th><th>label</th><th>scope</th><th class="n">today / cap</th><th class="n">req 24h (UTC hour)</th><th class="n">denied</th></tr></thead><tbody>${keyRows}</tbody></table>${keyIssues.length ? `<p class="bad">${keyIssues.map(esc).join('<br>')}</p>` : ''}<p class="muted">A key is named by its fingerprint. <code>keysmith key scope fp:&lt;hex&gt; --deny &lt;adapter&gt;</code> narrows one, <code>--per-day N</code> caps its requests per local day; <code>keysmith key who-can &lt;adapter&gt;</code> lists the keys that reach an adapter.</p>` : ''}
 ${failover ? failoverSection(failover) : ''}
+${legLatency ? legLatencySection(legLatency) : ''}
 ${quota ? quotaSectionHtml(quota, esc) : ''}
 ${spendRows ? `<h2>Spend caps${spendCaps.find((s) => s.month) ? ` (${esc(spendCaps.find((s) => s.month).month)})` : ''}</h2><table><thead><tr><th>target</th><th>kind</th><th class="n">spent / cap</th><th>status</th><th>resets</th></tr></thead><tbody>${spendRows}</tbody></table>` : ''}
 ${rows ? `<h2>Last 24h by model (rounded to the UTC hour)</h2><table><thead><tr><th>model</th><th class="n">req</th><th class="n">err</th><th class="n">in</th><th class="n">out</th><th class="n">p50 / p95</th><th class="n">avg</th></tr></thead><tbody>${rows}</tbody></table>` : ''}
@@ -135,6 +136,14 @@ const HEAD = `<!doctype html>
 function failoverSection({ guards = [], skips = [] }) {
   const row = (l) => `<tr><td class="${l.mark === '✗' ? 'bad' : l.mark === '✓' ? 'ok' : 'muted'}">${esc(l.mark)}</td><td>${esc(l.text)}</td></tr>`;
   return `${guards.length ? `<h2>Kiro credit guard</h2><table><tbody>${guards.map(row).join('')}</tbody></table>` : ''}<h2>Legs passed by (24h)</h2><table><tbody>${skips.map(row).join('')}</tbody></table><p class="muted">A leg that cannot carry a request's tools, or that the credit guard holds back, is passed by and named in the usage row (<code>skippedLegs</code>). <code>keysmith doctor</code> lists which legs of each alias carry tools.</p>`;
+}
+
+function legLatencySection({ windowSize, legs }) {
+  const rows = legs.map(({ target, count, p50Ms, p95Ms }) =>
+    `<tr><td>${esc(target)}</td><td class="n">${count}</td><td class="n">${p50Ms} ms</td><td class="n">${p95Ms} ms</td></tr>`).join('');
+  return `<h2>Rolling leg latency</h2>${rows
+    ? `<p class="muted">Last ${windowSize} completed attempts per leg, since startup.</p><table><thead><tr><th>leg</th><th class="n">samples</th><th class="n">p50</th><th class="n">p95</th></tr></thead><tbody>${rows}</tbody></table>`
+    : '<p class="muted">No leg samples since startup.</p>'}`;
 }
 
 /**
