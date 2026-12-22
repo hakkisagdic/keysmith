@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { Gateway, formatRouteExplain } from '../src/gateway.js';
-import { ORDER_MIN_SAMPLES, ORDER_REMEASURE_AFTER } from '../src/leg-latency.js';
+import { LegLatency, ORDER_MIN_SAMPLES, ORDER_REMEASURE_AFTER } from '../src/leg-latency.js';
 import { createServer } from '../src/server.js';
 import { LlmError } from '../src/util.js';
 
@@ -192,6 +192,21 @@ test('a failing fast leg falls through, and its failures are not speed', async (
   await dead.measure('slow');
   for (let i = 0; i < 10; i++) await assert.rejects(dead.gateway.collect({ model: 'dead/m', messages }));
   assert.deepEqual((await dead.ask()).asked, ['slow']);
+});
+
+test('a leg that keeps failing stays behind the measured one for its minute, though its answers are forgotten', async () => {
+  const g = rig({ primary: { ms: 20 }, backup: { ms: 900 } });
+  await g.measure('primary', 'backup');
+  g.legs.primary.fail = 503;
+  for (let i = 0; i < 3; i++) await assert.rejects(g.gateway.collect({ model: 'primary/m', messages }));
+  assert.deepEqual(await order(g), ['backup', 'primary']);
+  g.tick(60_000);
+  assert.deepEqual(await order(g), ['primary', 'backup'], 'then it is tried again');
+
+  const legs = new LegLatency();
+  legs.record('never/m', 5, { ok: false, at: 1000 });
+  assert.equal(legs.orderMs('never/m', 1000), Infinity, 'a leg that never answered is held back too');
+  assert.equal(legs.orderMs('never/m', 61_000), null);
 });
 
 test('a request the upstream calls malformed does not move the leg', async () => {

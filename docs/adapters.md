@@ -1137,8 +1137,8 @@ An alias or a virtual model then asks its faster legs first, within what the dec
   first; the breaker, the credit guard and failover work on the reordered chain as before.
 - A leg is measured once it has 5 answers. Measured legs are sorted by the p50 of their last 100
   answers among the places they hold; a leg with fewer keeps its declared place. Failed attempts are
-  not speed: after one the leg goes behind the other measured legs for a minute, after three in a
-  row it counts as unmeasured.
+  not speed: after each one the leg goes behind the other measured legs for a minute, and after three
+  in a row its answers are forgotten, so past that minute it counts as unmeasured.
 - A leg kept behind its declared place for 100 requests is measured anew: it returns to that place
   until it has 5 fresh answers.
 - A CLI conversation (`x-keysmith-session`) stays on the leg that holds it, ahead of the legs of its

@@ -67,13 +67,14 @@ export class LegLatency {
   }
 
   /**
-   * What the leg order goes by: the p50 of the leg's answers, null below ORDER_MIN_SAMPLES, and
-   * Infinity (behind the other measured legs) for a minute after a failed attempt.
+   * What the leg order goes by: Infinity (behind the other measured legs) for a minute after a failed
+   * attempt, however few answers the leg has; else the p50 of its answers, null below ORDER_MIN_SAMPLES.
    */
   orderMs(target, now) {
     const window = this.#legs.get(target);
-    if (!window || window.answers.length < ORDER_MIN_SAMPLES) return null;
+    if (!window) return null;
     if (window.failedAt != null && now - window.failedAt < FAILURE_HOLD_MS) return Infinity;
+    if (window.answers.length < ORDER_MIN_SAMPLES) return null;
     return p50([...window.answers].sort((a, b) => a - b));
   }
 
