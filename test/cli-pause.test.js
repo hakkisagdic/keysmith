@@ -674,23 +674,37 @@ test('K10: edge cases — prior failure, failed refresh after success, declared 
   }
 });
 
-test('K11: an empty listing never replaces the last good list a paused adapter answers with', async () => {
+test('K11: an empty listing never replaces the last good list, and an empty cache does not answer while paused', async () => {
   const dir = tmp();
-  const fake = fakeModelCli(dir, { models: [{ model_id: 'm-1' }] });
-  const pauseFile = path.join(dir, 'pause');
-  const adapter = new CliAdapter('kiro', {
-    kind: 'cli',
-    bin: fake.bin,
-    args: ['{prompt}'],
-    pauseFile,
-    modelsFrom: { args: ['--list-models'] },
-  });
-  assert.deepEqual((await adapter.models()).map((m) => m.id), ['m-1']);
-  fake.setModels([]);
-  adapter._modelCache = null;
-  assert.deepEqual(await adapter.models(), []);
-  fs.writeFileSync(pauseFile, 'paused\n');
-  adapter._modelCache = null;
-  assert.deepEqual((await adapter.models()).map((m) => m.id), ['m-1']);
-  assert.equal(started(fake).length, 2);
+  try {
+    for (const json of [true, false]) {
+      const sub = path.join(dir, json ? 'json' : 'never');
+      fs.mkdirSync(sub);
+      const fake = fakeModelCli(sub, { models: json ? [{ model_id: 'm-1' }] : [] });
+      const pauseFile = path.join(sub, 'pause');
+      const adapter = new CliAdapter('kiro', {
+        kind: 'cli',
+        bin: fake.bin,
+        args: ['{prompt}'],
+        pauseFile,
+        modelsFrom: { args: ['--list-models'] },
+      });
+      if (json) {
+        assert.deepEqual((await adapter.models()).map((m) => m.id), ['m-1']);
+        fake.setModels([]);
+        adapter._modelCache = null;
+        assert.deepEqual((await adapter.models()).map((m) => m.id), ['m-1']);
+        fs.writeFileSync(pauseFile, 'paused\n');
+        assert.deepEqual((await adapter.models()).map((m) => m.id), ['m-1']);
+        assert.equal(started(fake).length, 2);
+      } else {
+        assert.deepEqual(await adapter.models(), []);
+        fs.writeFileSync(pauseFile, 'paused\n');
+        await assert.rejects(adapter.models(), /paused/);
+        assert.equal(started(fake).length, 1);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
