@@ -6,6 +6,7 @@ import { HTTP_PROFILES, httpProfileFor } from './profiles.js';
 import { isKeyExpired, requestDecision } from './keys.js';
 import { redactSecrets, registerSecrets } from './redact.js';
 import { hostOf } from './usage.js';
+import { fromFrame, mergeReports, sumUsage, unknownUsage, zeroUsage } from './leg-usage.js';
 
 export const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 export const LIVE_UPGRADE_PATH = '/v1/live/gemini';
@@ -265,44 +266,42 @@ export function findGoogleLiveSource(gateway, cfg) {
 }
 
 /**
- * Track Gemini Live `usageMetadata` per turn (ending at `serverContent.turnComplete`)
- * and sum input/output tokens across turns. Returns `null` when unknown.
+ * What a Gemini Live session used: each turn's reports together, the turns added up. Null when none reported; a turn
+ * that did not, beside one that did, leaves the sum marked. A turn ends at `turnComplete`, or when it was `interrupted`
+ * and the next one begins; a report that comes after the end of a turn that gave none is that turn's. Google does not
+ * say whether a report after a tool call holds the tokens of the one before it: the larger stands, and is marked.
  */
 export function createUsageTracker() {
-  let currentTurn = null;
-  let totalInput = 0;
-  let totalOutput = 0;
-  let seenAny = false;
-
-  const commitTurn = () => {
-    if (!currentTurn) return;
-    totalInput += currentTurn.input;
-    totalOutput += currentTurn.output;
-    seenAny = true;
-    currentTurn = null;
+  let session = null;
+  let silent = false; // a turn before `turn` gave no report
+  let turn = null; // the last turn: { usage, state: 'running' | 'interrupted' | 'complete', called, apart }
+  const close = () => {
+    if (!turn) return;
+    session = sumUsage(session, turn.usage);
+    silent ||= !turn.usage;
+    turn = null;
   };
-
   return {
     onMessage(obj) {
-      if (!obj || typeof obj !== 'object') return;
-      const meta = obj.usageMetadata;
-      if (meta && typeof meta === 'object') {
-        const rawIn = meta.promptTokenCount;
-        const rawOut = meta.responseTokenCount ?? meta.candidatesTokenCount;
-        const hasIn = Number.isFinite(rawIn) && rawIn >= 0;
-        const hasOut = Number.isFinite(rawOut) && rawOut >= 0;
-        if (hasIn || hasOut) {
-          currentTurn = {
-            input: hasIn ? rawIn : 0,
-            output: hasOut ? rawOut : 0,
-          };
-        }
+      const said = fromFrame(obj, { dialect: 'gemini-live' });
+      const { modelTurn, turnComplete, interrupted } = obj?.serverContent || {};
+      const begins = !!(modelTurn || obj?.toolCall);
+      const next = begins ? turn?.state !== 'running' : turn?.state === 'complete' && (turnComplete || (said && turn.usage));
+      if (next) close();
+      if (!turn && !begins && !turnComplete && !said) return;
+      turn ??= { usage: null, state: 'running' };
+      if (begins) {
+        turn.apart ||= !!(turn.called && turn.usage); // the model went on after a tool call, and had reported before
+        turn.called = !!obj.toolCall;
       }
-      if (obj.serverContent?.turnComplete) commitTurn();
+      turn.usage = mergeReports(turn.usage, said);
+      if (said && turn.apart) turn.usage = mergeReports(turn.usage, unknownUsage('a turn reported tokens before and after a tool call'));
+      if (turnComplete) turn.state = 'complete';
+      else if (interrupted && turn.state === 'running') turn.state = 'interrupted';
     },
     finalize() {
-      commitTurn();
-      return seenAny ? { input: totalInput, output: totalOutput } : null;
+      close();
+      return session && silent ? sumUsage(session, unknownUsage('a turn reported no token counts')) : session;
     },
   };
 }
@@ -484,13 +483,13 @@ export function attachWsRelay(server, deps) {
     try {
       found.adapter.assertModelAllowed(model, model);
     } catch {
-      recordSession('refused', { ms: 0, bytesIn: 0, bytesOut: 0, tokens: null });
+      recordSession('refused', { ms: 0, bytesIn: 0, bytesOut: 0, tokens: zeroUsage() });
       return rejectUpgrade(socket, 403, `model "${model}" is not allowed`);
     }
 
     const scopeDec = requestDecision(who.scope, found.id, found.adapter, model);
     if (!scopeDec.ok) {
-      recordSession('refused', { ms: 0, bytesIn: 0, bytesOut: 0, tokens: null });
+      recordSession('refused', { ms: 0, bytesIn: 0, bytesOut: 0, tokens: zeroUsage() });
       return rejectUpgrade(socket, 403, scopeDec.reason || 'forbidden by key scope');
     }
     if (who.requireDataPolicy && !dataPolicyAllows(cfg, found.id, [who.requireDataPolicy])) {
@@ -500,7 +499,7 @@ export function attachWsRelay(server, deps) {
     try {
       gateway.checkSpend(found.adapter, model, who.scope, { sent: true });
     } catch (err) {
-      recordSession('refused', { ms: 0, bytesIn: 0, bytesOut: 0, tokens: null });
+      recordSession('refused', { ms: 0, bytesIn: 0, bytesOut: 0, tokens: zeroUsage() });
       return rejectRefusal(socket, err, who.scope);
     }
 
@@ -527,7 +526,7 @@ export function attachWsRelay(server, deps) {
           '\r\n',
       );
     } catch {
-      recordSession('client_gone', { ms: 0, bytesIn: 0, bytesOut: 0, tokens: null });
+      recordSession('client_gone', { ms: 0, bytesIn: 0, bytesOut: 0, tokens: zeroUsage() });
       try { socket.destroy(); } catch {}
       return;
     }
@@ -566,6 +565,7 @@ function runSession({ clientSocket, clientHead, found, model, now, log, recordSe
   let bytesIn = 0;
   let bytesOut = 0;
   let finalized = false;
+  let asked = false; // the setup went to the source: before that a session costs nothing
   let phase = 'setup'; // 'setup' | 'connecting' | 'relay' | 'closed'
   let upReq = null;
   let upSocket = null;
@@ -604,7 +604,7 @@ function runSession({ clientSocket, clientHead, found, model, now, log, recordSe
     phase = 'closed';
     activeSessions.delete(forceClose);
     const ms = Math.max(0, Math.round(now() - t0));
-    const tokens = usageTracker.finalize();
+    const tokens = asked ? usageTracker.finalize() : zeroUsage();
     log(`ws ${LIVE_UPGRADE_PATH} -> ${found.id} (${status}, ${ms}ms)`);
     recordSession(status, { ms, bytesIn, bytesOut, tokens });
     if (clientClosed && (upstreamClosed || !upSocket)) {
@@ -848,6 +848,7 @@ function runSession({ clientSocket, clientHead, found, model, now, log, recordSe
 
   function startRelay(upHead) {
     phase = 'relay';
+    asked = true;
     clientSocket.off('close', onClientCloseEarly);
     clientSocket.off('error', onClientCloseEarly);
 
@@ -892,10 +893,11 @@ function runSession({ clientSocket, clientHead, found, model, now, log, recordSe
 
     const inspectUsageBuffer = (buf) => {
       if (firstNonWsByte(buf) !== 0x7b) return; // fast check for '{'
+      let obj = buf.toString('utf8');
       try {
-        const obj = JSON.parse(buf.toString('utf8'));
-        usageTracker.onMessage(obj);
-      } catch {}
+        obj = JSON.parse(obj);
+      } catch {} // stays text: the tracker marks a report that cannot be read
+      usageTracker.onMessage(obj);
     };
 
     const onUpData = (chunk) => {

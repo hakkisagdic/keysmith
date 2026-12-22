@@ -13,6 +13,7 @@ import { Gateway } from '../src/gateway.js';
 import { HttpAdapter } from '../src/http-adapter.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
+import { createUsageTracker } from '../src/ws-relay.js';
 import { HTTP_PROFILES } from '../src/profiles.js';
 import { waitFor } from './wait-for.js';
 import { opencodeRetries } from './opencode-retry.js';
@@ -552,7 +553,7 @@ test('(c) bidirectional relay, fragmented setup + ping, exact bytes, per-turn us
   assert.ok(row.ms >= 0);
   assert.ok(row.bytesIn > 0);
   assert.ok(row.bytesOut > 0);
-  assert.deepEqual(row.usage, { input: 350, output: 100 });
+  assert.deepEqual(row.usage, { input: 350, output: 100, cacheRead: 0, cacheWrite: 0 });
 
   // Second session with NO usageMetadata -> usage stays null (unknown)
   nextStubBehavior = async (conn) => {
@@ -793,7 +794,7 @@ test('binary upstream frames: usageMetadata populates usage row and key token co
   await waitFor(() => readUsageRows().length === beforeRows + 1, 'binary usage row 1 written');
   const row1 = readUsageRows().at(-1);
   assert.equal(row1.status, 'ok');
-  assert.deepEqual(row1.usage, { input: 120, output: 47 });
+  assert.deepEqual(row1.usage, { input: 120, output: 47, cacheRead: 0, cacheWrite: 0 });
 
   const usageRes1 = await fetch(`${base}/v1/keysmith/usage`, {
     headers: { Authorization: `Bearer ${KEY_ADMIN}` },
@@ -834,7 +835,7 @@ test('binary upstream frames: usageMetadata populates usage row and key token co
   await waitFor(() => readUsageRows().length === beforeRows + 2, 'binary usage row 2 written');
   const row2 = readUsageRows().at(-1);
   assert.equal(row2.status, 'ok');
-  assert.deepEqual(row2.usage, { input: 300, output: 100 });
+  assert.deepEqual(row2.usage, { input: 300, output: 100, cacheRead: 0, cacheWrite: 0 });
 
   const usageRes2 = await fetch(`${base}/v1/keysmith/usage`, {
     headers: { Authorization: `Bearer ${KEY_ADMIN}` },
@@ -908,7 +909,7 @@ test('fragmented binary upstream frames: usageMetadata across continuation frame
   await waitFor(() => readUsageRows().length === beforeRows + 1, 'fragmented binary usage row written');
   const row = readUsageRows().at(-1);
   assert.equal(row.status, 'ok');
-  assert.deepEqual(row.usage, { input: 100, output: 50 });
+  assert.deepEqual(row.usage, { input: 100, output: 50, cacheRead: 0, cacheWrite: 0 });
 });
 
 test('large non-JSON binary frames are relayed unchanged and do not break later usage reading', async () => {
@@ -983,7 +984,7 @@ test('large non-JSON binary frames are relayed unchanged and do not break later 
   await waitFor(() => readUsageRows().length === beforeRows + 1, 'large binary relay usage row written');
   const row = readUsageRows().at(-1);
   assert.equal(row.status, 'ok');
-  assert.deepEqual(row.usage, { input: 100, output: 35 });
+  assert.deepEqual(row.usage, { input: 100, output: 35, cacheRead: 0, cacheWrite: 0 });
 });
 
 test('(i) no provider key, keysmith key, or query string ever appears in logs or usage.jsonl', () => {
@@ -1063,4 +1064,98 @@ test('K10 (round 6): the live usage row names the model the stub received, and a
   assert.match(JSON.parse(refused.body).error.message, /spend cap reached for adapter "livezero"/);
   assert.doesNotMatch(refused.body, /spent \$/);
   assert.equal(seenUpgrades.length, beforeUpgrades, 'the stub saw no connection');
+});
+
+test('FAB-5758: each turn of a session is counted once, whatever its report holds', () => {
+  const c = (input, output, more) => ({ input, output, cacheRead: 0, cacheWrite: 0, ...more });
+  const done = { serverContent: { turnComplete: true } };
+  const answer = { serverContent: { modelTurn: { parts: [{ text: 'ok' }] } } };
+  const cut = { serverContent: { interrupted: true } };
+  const call = { toolCall: { functionCalls: [] } };
+  const says = (promptTokenCount, responseTokenCount, more) => ({ usageMetadata: { promptTokenCount, responseTokenCount, ...more } });
+  const total = { usageMetadata: { totalTokenCount: 30 } };
+  const silent = 'a turn reported no token counts';
+  const around = 'a turn reported tokens before and after a tool call';
+  for (const [name, frames, want] of [
+    ['two turns, the second with only a total', [says(100, 40), done, total, done], c(100, 40, { unsplit: 30 })],
+    ['a total, then its split in the same turn', [total, says(20, 10), done], c(20, 10)],
+    ['a report that comes after its turn', [done, says(100, 40), done, says(250, 60)], c(350, 100)],
+    ['thoughts and the cache', [says(10, 5, { thoughtsTokenCount: 3, cachedContentTokenCount: 4 }), done], c(10, 8, { cacheRead: 4, reasoning: 3 })],
+    ['a malformed report between two good ones', [says(100, 40), done, says(8, -1), done, says(250, 60), done], c(358, 100, { reason: 'a token count was malformed' })],
+    ['a silent turn beside a counted one', [answer, says(100, 40), done, answer, done], c(100, 40, { reason: silent })],
+    ['a turn that is cut before its report', [answer, says(100, 40), done, answer], c(100, 40, { reason: silent })],
+    ['a report that comes after its turn, then an answer', [answer, done, says(100, 40), answer, says(250, 60), done], c(350, 100)],
+    ['the same before a smaller one that calls a tool', [answer, done, says(100, 40), call, says(50, 20), done], c(150, 60)],
+    ['an interrupted turn that is never said to be complete', [answer, says(100, 40), cut, answer, says(150, 50), done], c(250, 90)],
+    ['an interrupted turn, its end and its report after it', [answer, cut, says(100, 40), done, answer, says(150, 50), done], c(250, 90)],
+    ['an interrupted turn that did not report', [answer, cut, answer, says(150, 50), done], c(150, 50, { reason: silent })],
+    ['a turn that reports on both sides of a tool call', [call, says(100, 40), answer, says(150, 50), done], c(150, 50, { reason: around })],
+    ['the same around a call that was cancelled', [answer, says(100, 40), call, { toolCallCancellation: { ids: ['1'] } }, answer, says(150, 50), done], c(150, 50, { reason: around })],
+    ['a tool call in a turn that reports once', [answer, call, answer, says(90, 30), says(150, 50), done], c(150, 50)],
+    ['a tool call before the first of several reports', [answer, call, answer, says(90, 30), answer, says(150, 50), done], c(150, 50)],
+    ['an interruption when nothing is being answered', [answer, says(100, 40), done, cut, done, answer, says(150, 50), done], c(250, 90, { reason: silent })],
+    ['no report at all', [answer, done], null],
+  ]) {
+    const tracker = createUsageTracker();
+    for (const frame of [null, 'FAKE', ...frames]) tracker.onMessage(frame);
+    assert.deepEqual(tracker.finalize(), want, name);
+  }
+});
+
+test('FAB-5758: a session is in its row and on its counters once; one that never reached its source cost nothing', async () => {
+  const key = 'ks_FAKE_ws_usage';
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-ws-usage-'));
+  const file = path.join(d, 'usage.jsonl');
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  const pricing = { 'live/*': { input: 1000, output: 500 } };
+  const cfg = {
+    auth: { enabled: true, keys: [{ key, label: 'live', tokensPerDay: 1e6 }] },
+    pricing,
+    adapters: { live: { ...structuredClone(HTTP_PROFILES.google), profile: 'google', baseUrl: `http://127.0.0.1:${stubPort}/v1beta/openai`, liveUrl: `ws://127.0.0.1:${stubPort}`, apiKey: 'FAKE-live' } },
+  };
+  const start = async () => {
+    const log = new UsageLog(file, { pricing, now: () => now });
+    const g = new Gateway(cfg, { usage: log, log: () => {}, now: () => now });
+    const s = createServer(g, cfg, { usage: log, log: () => {}, now: () => now });
+    await new Promise((r) => s.listen(0, '127.0.0.1', r));
+    const url = `http://127.0.0.1:${s.address().port}`;
+    const tokens = async () => (await (await fetch(`${url}/v1/keysmith/usage`, { headers: { authorization: `Bearer ${key}` } })).json()).daily[0].tokens;
+    return { log, url, tokens, close: async () => { s.closeAllConnections(); await new Promise((r) => s.close(r)); await g.close?.(); } };
+  };
+  const first = await start();
+  try {
+    nextStubBehavior = async (conn) => {
+      await conn.waitMessage(0);
+      conn.sendText(JSON.stringify({ usageMetadata: { promptTokenCount: 100, responseTokenCount: 40 }, serverContent: { turnComplete: true } }));
+      conn.sendText('{"usageMetadata": FAKE');
+      conn.sendText(JSON.stringify({ usageMetadata: { totalTokenCount: 30 }, serverContent: { turnComplete: true } }));
+    };
+    const r = await wsClientConnect(first.url, '/v1/live/gemini?model=m', { headers: { Authorization: `Bearer ${key}` } });
+    r.conn.sendText(JSON.stringify({ setup: { model: 'm' } }));
+    await r.conn.waitMessage(2);
+    r.conn.sendClose(1000, 'bye');
+    await r.conn.waitSocketClosed();
+    await waitFor(() => first.log.readAll().length === 1, 'the row of the session');
+    const [row] = first.log.readAll();
+    const reason = 'the usage report could not be read';
+    assert.deepEqual([row.usage, row.usageReason, row.cost], [{ input: 100, output: 40, cacheRead: 0, cacheWrite: 0, unsplit: 30 }, reason, { usd: 0.12, basis: 'metered', reason }]);
+    assert.deepEqual([await first.tokens(), first.log.spendFor({ adapter: 'live' })], [170, 0.12]);
+
+    // The client says goodbye before its setup is whole: the source was never asked.
+    const early = await wsClientConnect(first.url, '/v1/live/gemini?model=m', { headers: { Authorization: `Bearer ${key}` } });
+    early.conn.sendClose(1000, 'bye');
+    await early.conn.waitSocketClosed();
+    await waitFor(() => first.log.readAll().length === 2, 'the row of the second session');
+    const gone = first.log.readAll()[1];
+    assert.deepEqual([gone.usage, gone.cost], [{ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, { usd: 0, basis: 'metered' }]);
+  } finally {
+    await first.close();
+  }
+  const second = await start();
+  try {
+    assert.deepEqual([await second.tokens(), second.log.spendFor({ adapter: 'live' })], [170, 0.12], 'after a restart');
+  } finally {
+    await second.close();
+    fs.rmSync(d, { recursive: true, force: true });
+  }
 });

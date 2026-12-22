@@ -29,16 +29,11 @@ const LEFT = {
   'bridge/index.js': [0, 0, 0, 1],
   'cli-adapter.js': [0, 0, 0, 2],
   'cli.js': [0, 2, 0, 0],
-  'gateway.js': [0, 0, 0, 1],
   'http-adapter.js': [67, 8, 3, 1],
   'parsers.js': [25, 14, 0, 4],
-  'protocols.js': [33, 17, 2, 0],
-  'server.js': [42, 2, 1, 3],
   'tools/emulate.js': [0, 0, 0, 2],
-  'tools/faces.js': [3, 0, 1, 0],
   'tools/router.js': [0, 0, 0, 2],
   'virtual-models.js': [0, 0, 0, 1],
-  'ws-relay.js': [4, 0, 0, 0],
 };
 
 /** Text that only names a provider's field. The exact words are taken out before the count, so a read beside them still fails. */

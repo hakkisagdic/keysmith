@@ -184,6 +184,21 @@ function read(raw, opts) {
   return make({ input: inTokens, output: outTokens, cacheRead: cacheRead.n, cacheWrite: written, cacheWrite1h: write1h.n, reasoning: reasoning.n, unsplit, costUsd, reason, cacheInclusive });
 }
 
+const IN_FRAME = { 'gemini-live': ['usageMetadata'] };
+
+/**
+ * The report a provider's frame (or whole body) holds, read by `fromProvider` with the same options; null when it holds
+ * none. A frame that could not be parsed is given as its text: when that names a report, there is one nobody can read.
+ */
+export function fromFrame(frame, opts) {
+  return safely(() => {
+    const places = Object.hasOwn(IN_FRAME, opts?.dialect) ? IN_FRAME[opts.dialect] : ['usage', 'message.usage'];
+    if (typeof frame === 'string') return frame.includes(`"${places[0]}"`) ? unknownUsage(UNREADABLE) : null;
+    if (!isObject(frame)) return null;
+    return places.reduce((u, place) => mergeReports(u, fromProvider(at(frame, place), opts)), null);
+  }, unknownUsage(UNREADABLE));
+}
+
 export function unknownUsage(reason, opts) {
   return make({ reason: reasonOf(reason, SILENT), costUsd: safely(() => costNumber(opts?.costUsd), undefined) });
 }
@@ -377,6 +392,48 @@ export function costOf(u, opts) {
     if (!isObject(rates)) return { usd: 0, basis: 'unpriced' };
     return { usd: tokensToUsd(v, rates), basis, ...(reason ? { partial: true, reason } : {}) };
   }, { ...UNPRICED });
+}
+
+/* ------------------------------------------------------------------ answers */
+
+/**
+ * A value in the words of an answer: `chat`, `messages` (a whole Message), `messages_start` and `messages_delta` (its
+ * stream's frames) or `responses`. An unknown one has the zeros and nulls its clients can read and says so
+ * (`keysmith_usage`, the rule in src/protocols.js); so does a bare total on the Messages wire, which has no field for it.
+ * Counts that are there are given as they are. `{ unknown: reason }` is taken for an unknown value.
+ */
+export function responseUsage(u, wire) {
+  const write = (x) => answer(x, wire);
+  return safely(() => write(typeof u?.unknown === 'string' ? unknownUsage(u.unknown) : usageOf(u)), null) ?? write(unknownUsage(UNREADABLE));
+}
+
+function answer(u, wire) {
+  if (wire === 'messages_start') return { input_tokens: 0, output_tokens: 0 };
+  if (!u && wire === 'messages_delta') return { output_tokens: 0 }; // nothing was said: the one count the frame must have
+  const v = u ?? zeroUsage();
+  const { input, output, cacheRead, cacheWrite, reasoning = 0 } = v;
+  const total = tokensOf(v);
+  const unknown = kindOf(v) === 'unknown';
+  const mark = (reason) => ({ keysmith_usage: 'unknown', reason });
+  if (wire === 'responses') {
+    return {
+      input_tokens: input,
+      input_tokens_details: { cached_tokens: cacheRead, ...(unknown ? {} : { cache_write_tokens: cacheWrite }) },
+      output_tokens: output,
+      output_tokens_details: { reasoning_tokens: reasoning },
+      total_tokens: total,
+      ...(unknown ? mark(v.reason) : {}),
+    };
+  }
+  if (wire === 'chat') {
+    return { prompt_tokens: input, completion_tokens: output, total_tokens: total, prompt_tokens_details: { cached_tokens: cacheRead }, completion_tokens_details: { reasoning_tokens: reasoning }, ...(unknown ? mark(v.reason) : {}) };
+  }
+  if (unknown || (v.unsplit > 0 && input + output === 0)) {
+    return { input_tokens: wire === 'messages_delta' ? null : 0, cache_creation_input_tokens: null, cache_read_input_tokens: null, output_tokens: 0, ...mark(v.reason || ONLY_TOTAL) };
+  }
+  // Anthropic counts the uncached input beside the cache's two counts; a provider that named its input with the cache in it keeps its own number.
+  const uncached = v.cacheInclusive ? input : Math.max(0, input - cacheRead - cacheWrite);
+  return { input_tokens: uncached, cache_creation_input_tokens: cacheWrite, cache_read_input_tokens: cacheRead, output_tokens: output };
 }
 
 /* --------------------------------------------------------------------- row */
