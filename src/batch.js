@@ -126,10 +126,10 @@ function validateRequests(rows, source) {
   });
 }
 
-/** The fewest tokens a cache entry needs, by model (prompt-caching docs, 2026-11-17); unknown models get the highest. */
+/** The fewest tokens a cache entry needs, by model (prompt-caching docs, 2026-12-22); unknown models get the highest. */
 export function cacheMinTokens(model) {
   const m = String(model || '');
-  if (/(fable|mythos-5|opus-5|sonnet-5-5|haiku-5-5|opus-5-5|sonnet-5.5|haiku-5.5|opus-5.5)/.test(m)) return 512;
+  if (/(fable|mythos-5|opus-5|sonnet-5[-.][56]|haiku-5[-.]5)/.test(m)) return 512;
   if (/(opus-4-7|opus-4\.7)/.test(m)) return 2048;
   if (/(opus-4-8|sonnet-5|sonnet-4|opus-4-1|opus-4\.8)/.test(m) && !/haiku/.test(m)) return 1024;
   return 4096;

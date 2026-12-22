@@ -20,10 +20,10 @@ import { parseValue, schemaFor } from '../src/config-edit.js';
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const MODELS = [
   'claude-fable-5', 'claude-fable-5-1', 'claude-fable-5-2', 'claude-haiku-4-5-20251001', 'claude-haiku-5-5',
-  'claude-opus-4-5-20251101', 'claude-opus-4-6', 'claude-opus-4-7', 'claude-opus-4-8', 'claude-opus-5', 'claude-opus-5-5',
-  'claude-sonnet-4-5-20250929', 'claude-sonnet-4-6', 'claude-sonnet-5', 'claude-sonnet-5-5',
+  'claude-opus-4-5-20251101', 'claude-opus-4-6', 'claude-opus-4-7', 'claude-opus-4-8', 'claude-opus-5', 'claude-opus-5-5', 'claude-opus-5-6',
+  'claude-sonnet-4-5-20250929', 'claude-sonnet-4-6', 'claude-sonnet-5', 'claude-sonnet-5-5', 'claude-sonnet-5-6',
 ];
-// Anthropic's page, 2026-11-17: [input, output, cache read, cache write 5m, cache write 1h]
+// Anthropic's page, 2026-12-22: [input, output, cache read, cache write 5m, cache write 1h]
 const PAGE = {
   'claude-fable-5': [10, 50, 1, 12.5, 20],
   'claude-fable-5-1': [10, 50, 0.25, 12.5, 20],
@@ -36,13 +36,15 @@ const PAGE = {
   'claude-opus-4-8': [5, 25, 0.5, 6.25, 10],
   'claude-opus-5': [5, 25, 0.5, 6.25, 10],
   'claude-opus-5-5': [4, 20, 0.2, 5, 8],
+  'claude-opus-5-6': [4, 20, 0.2, 5, 8],
   'claude-sonnet-4-5-20250929': [3, 15, 0.3, 3.75, 6],
   'claude-sonnet-4-6': [3, 15, 0.3, 3.75, 6],
   'claude-sonnet-5': [2, 10, 0.2, 2.5, 4],
   'claude-sonnet-5-5': [2, 10, 0.1, 2.5, 4],
+  'claude-sonnet-5-6': [2, 10, 0.1, 2.5, 4],
 };
 
-test('K2 all 15 listed Claude models have every rate, each the page\'s; the page and date are recorded', () => {
+test('K2 all 17 listed Claude models have every rate, each the page\'s; the page and date are recorded', () => {
   assert.match(PRICE_SOURCE.url, /^https:\/\/platform\.claude\.com\//);
   assert.match(PRICE_SOURCE.date, /^\d{4}-\d\d-\d\d$/);
   for (const m of MODELS) {
@@ -51,7 +53,7 @@ test('K2 all 15 listed Claude models have every rate, each the page\'s; the page
     assert.deepEqual([r.input, r.output, r.cacheRead, r.cacheWrite, r.cacheWrite1h], PAGE[m], m);
     assert.equal(r.batchFactor, 0.5, m);
   }
-  for (const m of ['claude-opus-5-6', 'claude-haiku-9', 'claude-fable-6']) assert.equal(matchPrice({}, 'claude-api', m), null, `${m} is not guessed`);
+  for (const m of ['claude-opus-5-7', 'claude-haiku-9', 'claude-fable-6']) assert.equal(matchPrice({}, 'claude-api', m), null, `${m} is not guessed`);
   assert.equal(matchPrice({}, 'claude-api', 'claude-opus-5-20261101').input, 5, 'a dated Opus 5 is Opus 5, not 5.5');
   assert.deepEqual(DEFAULTS.pricing, JSON.parse(JSON.stringify(DEFAULT_PRICING)), 'the shipped config default is the same table');
 });
@@ -135,7 +137,7 @@ test('K2 `price list` shows every model with its rates, the page and the date', 
   const r = sb.run('price', 'list');
   assert.equal(r.status, 0, r.stderr);
   for (const m of MODELS) assert.ok(r.stdout.includes(`*/${m.replace(/-20\d{6}$/, '')}`) || r.stdout.includes(`*/${m}`), m);
-  assert.match(r.stdout, /platform\.claude\.com\/docs\/en\/about-claude\/pricing read 2026-11-17/);
+  assert.match(r.stdout, /platform\.claude\.com\/docs\/en\/about-claude\/pricing read 2026-12-22/);
   const haiku = r.stdout.split('\n').find((l) => l.startsWith('*/claude-haiku-4-5*'));
   assert.match(haiku, /\s1\s+5\s+0\.1\s+1\.25\s+2\s+0\.5\s+https:\/\//);
 });
