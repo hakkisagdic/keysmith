@@ -200,7 +200,10 @@ export function applyAliasEdit(doc, spec = {}) {
     chain = op === 'prepend' ? [leg, ...rest] : op === 'append' ? [...rest, leg] : rest;
     if (!chain.length) fail(`that would leave alias "${name}" with no legs — keysmith alias ${name} --delete removes it`);
     allowExplicit = confirmGate(next, chain.filter(added), legFlags, spec);
-    if (op !== 'drop') checkLeg(next, leg, { ...legFlags, allowExplicitOnly: allowExplicit });
+    // A restriction named with the edit holds for the legs that stay too. Without one only the leg
+    // being put in is checked, so a chain with a dead leg can still be edited.
+    const checked = spec.localOnly || spec.noAllowExplicitOnly ? chain : op === 'drop' ? [] : [leg];
+    for (const l of checked) checkLeg(next, l, { ...legFlags, allowExplicitOnly: allowExplicit });
   } else if (legs.length) {
     chain = legs;
     allowExplicit = confirmGate(next, chain.filter(added), legFlags, spec);

@@ -75,6 +75,25 @@ test('applyAliasEdit sets, reorders and drops legs without mutating the input', 
   assert.deepEqual(listed.result.chain, ['free/m1']);
 });
 
+test('a restriction named with drop, prepend or append is checked on every leg that stays', () => {
+  const doc = baseDoc();
+  doc.aliases.karma = ['free/m1', 'kilo/m1', 'free/m2'];
+  doc.aliasPolicy.karma = { allowExplicitOnly: true };
+  for (const edit of [{ drop: 'free/m2' }, { prepend: 'free/m2' }, { append: 'free/m1' }]) {
+    const label = JSON.stringify(edit);
+    assert.throws(() => applyAliasEdit(doc, { name: 'karma', ...edit, localOnly: true }), (e) => e.code === 3 && /^kilo\/m1: /.test(e.message), label);
+    assert.throws(() => applyAliasEdit(doc, { name: 'karma', ...edit, noAllowExplicitOnly: true }), /^AliasAdminError: kilo\/m1: .*explicit-only/, label);
+    assert.doesNotThrow(() => applyAliasEdit(doc, { name: 'karma', ...edit }), label);
+  }
+  // Dropping the leg that breaks the restriction is the way to set it.
+  const freed = applyAliasEdit(doc, { name: 'karma', drop: 'kilo/m1', localOnly: true, noAllowExplicitOnly: true });
+  assert.deepEqual(freed.doc.aliases.karma, ['free/m1', 'free/m2']);
+  assert.deepEqual(freed.doc.aliasPolicy.karma, { localOnly: true });
+  // With no restriction named, a dead leg elsewhere in the chain does not block the edit.
+  doc.aliases.eski = ['yok/m1', 'free/m1', 'free/m2'];
+  assert.deepEqual(applyAliasEdit(doc, { name: 'eski', drop: 'free/m2' }).doc.aliases.eski, ['yok/m1', 'free/m1']);
+});
+
 test('applyAliasEdit deletes the chain and its policy, and refuses a second delete', () => {
   const made = applyAliasEdit(baseDoc(), { name: 'sil', legs: ['free/m1'], allowExplicitOnly: true });
   assert.equal(made.doc.aliasPolicy.sil.allowExplicitOnly, true);
