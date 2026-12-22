@@ -19,18 +19,20 @@ export function resolveRoutingOrder(cfg) {
 
 /**
  * `legs` reordered by latency: only inside a run of consecutive legs of the same group, and only
- * among the places of the legs `msOf` has a figure for (ties as declared). `first` (a leg, or null)
- * goes to the front of its run.
+ * among the places of the legs `msOf` has a figure for (ties as declared). A leg held back (Infinity)
+ * goes behind the unmeasured ones too. `first` (a leg, or null) goes to the front of its run.
  */
 export function latencyOrder(legs, { groupOf, msOf, first = null }) {
   const out = [];
   for (let start = 0, end; start < legs.length; start = end) {
     const group = groupOf(legs[start]);
     for (end = start + 1; end < legs.length && groupOf(legs[end]) === group; end++);
-    const run = legs.slice(start, end);
+    let run = legs.slice(start, end);
     const measured = run.map((leg, i) => ({ leg, i, ms: msOf(leg) })).filter((x) => x.ms != null);
     const byMs = [...measured].sort((a, b) => (a.ms === b.ms ? 0 : a.ms - b.ms));
     measured.forEach(({ i }, k) => { run[i] = byMs[k].leg; });
+    const held = new Set(measured.filter((x) => x.ms === Infinity).map((x) => x.leg));
+    if (held.size) run = [...run.filter((leg) => !held.has(leg)), ...run.filter((leg) => held.has(leg))];
     const at = run.indexOf(first);
     if (at > 0) run.unshift(...run.splice(at, 1));
     out.push(...run);
@@ -67,7 +69,7 @@ export class LegLatency {
   }
 
   /**
-   * What the leg order goes by: Infinity (behind the other measured legs) for a minute after a failed
+   * What the leg order goes by: Infinity (behind the other legs) for a minute after a failed
    * attempt, however few answers the leg has; else the p50 of its answers, null below ORDER_MIN_SAMPLES.
    */
   orderMs(target, now) {

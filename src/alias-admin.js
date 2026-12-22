@@ -16,7 +16,7 @@ const FORBIDDEN_FIELDS = new Set(['__proto__', 'prototype', 'constructor']);
 const ALIAS_EDITS = ['prepend', 'append', 'drop'];
 
 /** A config secret reference anywhere in a text. */
-const SECRET_REF = /\{\s*(?:env|exec|file|json|dotenv)\s*:/i;
+export const SECRET_REF = /\{\s*(?:env|exec|file|json|dotenv)\s*:/i;
 
 export class AliasAdminError extends Error {
   constructor(message, code = 1) {

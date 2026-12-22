@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { HttpAdapter, checkHttpAdapterPolicy } from './http-adapter.js';
 import { CliAdapter, adapterPaused, which } from './cli-adapter.js';
-import { HTTP_PROFILES, SOURCE_FACTS, httpProfileFor, isLoopbackUrl } from './profiles.js';
-import { LlmError, routeError, truncate } from './util.js';
+import { HTTP_PROFILES, SOURCE_FACTS, isLoopbackUrl, relayProfileFor } from './profiles.js';
+import { LlmError, REQUEST_FAULTS, routeError, truncate } from './util.js';
 import { aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, dataPolicyError, isLocalOnlyAlias, resolveSecret } from './config.js';
 import { dataPolicyAllows, dataPolicyRefusal } from './data-policy.js';
 import { headerSecrets, redactSecrets, registerSecrets } from './redact.js';
@@ -44,7 +44,6 @@ import { kindOf, own } from './util.js';
 export { kindOf, own };
 
 /** Refusals of the request itself, whichever leg gets it. */
-const REQUEST_FAULTS = new Set([400, 413, 422]);
 
 const configObject = (value) => value != null && typeof value === 'object' && !Array.isArray(value);
 
@@ -2014,7 +2013,8 @@ export class Gateway {
    * routing.order "latency" (default "declared"): `chain`, already filtered, permuted in place, so
    * the faster leg of a tier and cost class is asked first (src/leg-latency.js latencyOrder). The leg
    * holding the request's CLI session (`known`) stays ahead of its run; a leg whose place matters to
-   * a provider cache or a tool loop, like one without enough answers, keeps its own. `orderMs`
+   * a provider cache or a tool loop, like one without enough answers, keeps its own; one held back
+   * after a failure goes to the end of its run. `orderMs`
    * replaces this process's figures; `asked` marks a request, which counts toward measuring a leg
    * left behind anew. Returns one `{ target, p50Ms | held }` per leg that had a figure, or null.
    */
@@ -2028,7 +2028,7 @@ export class Gateway {
       if (ms != null) figures.set(leg, ms);
     }
     const first = known?.upstreamSession ? chain.find((leg) => leg.target === known.target && leg.adapter.resumable && known.adapter.deref() === leg.adapter) : null;
-    if (figures.size > 1 || first) {
+    if (figures.size > 1 || first || [...figures.values()].includes(Infinity)) {
       const groups = new Map(chain.map((leg) => [leg, `${leg.tier || ''}:${this.#costClass(leg)}`]));
       const declared = [...chain];
       const ordered = latencyOrder(chain, { groupOf: (leg) => groups.get(leg), msOf: (leg) => figures.get(leg), first });
@@ -2252,7 +2252,7 @@ export class Gateway {
     try {
       for await (const evt of events) {
         // Streaming faces can stop iterating at the terminal event without draining the generator.
-        if (evt.type === 'done' || evt.type === 'error') finishLatency(null, evt.type === 'done');
+        if (evt.type === 'done' || evt.type === 'error') finishLatency(null, evt.type === 'done' || (evt.requestFault || REQUEST_FAULTS.has(evt.status) ? null : false));
         seen = mergeReports(seen, usageOfEvent(evt));
         if (evt.type === 'upstream' && evt.upstreamId) seenUpstreamId = evt.upstreamId;
         if (evt.type === 'effort') {
@@ -2310,7 +2310,7 @@ export class Gateway {
           const message = redactSecrets(evt.message);
           if (state.emitted) {
             // The upstream started answering and then failed: it counts against the adapter.
-            this._breakerNote(adapter, { status: evt.status || 502 }, null, state);
+            this._breakerNote(adapter, { status: evt.status || (evt.requestFault ? 400 : 502) }, null, state);
             yield* waiting.splice(0);
             if (run.virtualState) {
               Object.assign(run.virtualState, { status: 'error', error: message, latency: Math.max(0, Date.now() - run.virtualState.t0) });
@@ -2318,7 +2318,8 @@ export class Gateway {
               run.onVirtual?.(snap);
               yield { type: 'virtual', virtual: snap };
             }
-            yield { ...evt, message };
+            const { requestFault, ...shown } = evt;
+            yield { ...shown, message };
             return;
           }
           throw new LlmError(message, { status: evt.status || 502, provider: adapter.id });
@@ -3081,7 +3082,7 @@ export function canSpend(cfg, adapter) {
   const wire = adapter.wire || raw?.wire; // a decision adapter carries no wire of its own
   if (wire === 'uhp' || wire === 'traycer') return true;
   if (adapter.kind === 'decision') {
-    if (raw?.relays === true || httpProfileFor(adapter.id, raw || { baseUrl: adapter.baseUrl })?.relays === true) return true;
+    if (raw?.relays === true || relayProfileFor(adapter.id, raw || { baseUrl: adapter.baseUrl })) return true;
     const credential = adapter._apiKey || raw?.apiKey || raw?.key || raw?.apiKeyEnv || headerSecrets(adapter.headers).length;
     return !isLoopbackUrl(adapter.baseUrl) || !!credential;
   }
@@ -3122,8 +3123,8 @@ export function checkLocalOnlyLeg(cfg, leg, { adapters = null } = {}) {
   if (!isLoopbackUrl(baseUrl)) {
     return { ok: false, reason: `baseUrl "${baseUrl || '(missing)'}" is not a loopback address (expected 127.0.0.1, localhost, or ::1)` };
   }
-  const profile = httpProfileFor(adapterId, raw || { baseUrl });
-  if (profile?.relays === true || raw?.relays === true) {
+  const profile = relayProfileFor(adapterId, raw || { baseUrl });
+  if (profile || raw?.relays === true) {
     const profileName =
       (profile && Object.entries(HTTP_PROFILES).find(([, p]) => p === profile)?.[0]) || adapterId;
     return {

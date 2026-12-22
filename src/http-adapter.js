@@ -1,4 +1,4 @@
-import { LlmError } from './util.js';
+import { LlmError, REQUEST_FAULTS } from './util.js';
 import { ThoughtSignatures, limitsFrom } from './thought-signatures.js';
 import { redactSecrets } from './redact.js';
 import { checkMedia, hasMedia, upstreamMessages } from './media.js';
@@ -1288,7 +1288,7 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
         usageSent = true;
         yield uEvt;
       }
-      yield { type: 'error', message: redactSecrets(msg) };
+      yield streamError(msg, errObj);
       yield { type: 'done', finishReason: 'stop' };
       return;
     }
@@ -1304,6 +1304,20 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
     yield { type: 'tool_call', id: cid, name: fc.name, arguments: rawArgs, args };
   }
   yield { type: 'done', finishReason: clientCalls.length ? 'tool_calls' : 'stop' };
+}
+
+/**
+ * An error the upstream put in its answer. `requestFault`: it is about the request (what an HTTP 400,
+ * 413 or 422 says), so it is no failure of the leg. A number the error carries decides; without one,
+ * only a type or code that names the request does, never one that names the key or the account.
+ */
+function streamError(message, err) {
+  const number = [err?.status, err?.status_code, err?.code].map(Number).find((n) => n >= 100 && n < 600);
+  const code = String(err?.code ?? '');
+  const about = number ? REQUEST_FAULTS.has(number)
+    : ['request_too_large', 'context_length_exceeded'].some((x) => x === err?.type || x === code)
+      || (err?.type === 'invalid_request_error' && !/key|auth|permission|quota|billing|limit|model/i.test(code));
+  return { type: 'error', message: redactSecrets(message), ...(about ? { requestFault: true } : {}) };
 }
 
 function* eventsFromUhpResponse(resp, { expectTools = false, adapter = null } = {}) {
@@ -1325,7 +1339,7 @@ function* eventsFromUhpResponse(resp, { expectTools = false, adapter = null } = 
     const msg = typeof errObj === 'string' ? errObj : errObj?.message || 'uhp response failed';
     const uEvt = usageEvent(resp.usage, { dialect: 'openai' });
     if (uEvt) yield uEvt;
-    yield { type: 'error', message: redactSecrets(msg) };
+    yield streamError(msg, errObj);
     yield { type: 'done', finishReason: 'stop' };
     return;
   }
@@ -1544,7 +1558,7 @@ async function* parseOpenaiStream(body, { reportsCost = false } = {}) {
     if (choice?.finish_reason) finishReason = choice.finish_reason;
     // Redacted here, at the source: a provider that rejects its key mid-stream quotes it, and
     // this message is written to clients, logs and the usage log further on.
-    if (d.error) yield { type: 'error', message: redactSecrets(typeof d.error === 'string' ? d.error : d.error.message || JSON.stringify(d.error)) };
+    if (d.error) yield streamError(typeof d.error === 'string' ? d.error : d.error.message || JSON.stringify(d.error), d.error);
   }
   yield { type: 'done', finishReason };
 }
@@ -1595,7 +1609,7 @@ async function* parseAnthropicStream(body) {
         return;
       }
       case 'error':
-        yield { type: 'error', message: redactSecrets(d.error?.message || 'anthropic stream error') };
+        yield streamError(d.error?.message || 'anthropic stream error', d.error);
         break;
       case 'message_stop':
         yield { type: 'done', finishReason };

@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { backupFile, knownKeys, unknownKeyError } from '../src/config-edit.js';
+import { backupFile, knownKeys, takeLock, unknownKeyError } from '../src/config-edit.js';
 import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
@@ -266,4 +266,43 @@ test('knownKeys and unknownKeyError list discovery.<adapter>.pricingUrl', (t) =>
   const bad = run('config', 'set', 'foo.bar', '1');
   assert.notEqual(bad.status, 0);
   assert.match(bad.stderr, /discovery\.<adapter>\.pricingUrl/);
+});
+
+test('a stale lock is taken over by one writer at a time, and a new one is never removed for it', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-stale-lock-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const lock = path.join(dir, 'c.json.lock');
+  const takeover = `${lock}.takeover`;
+  const old = new Date(Date.now() - 60_000);
+  const leave = (file, at) => { fs.writeFileSync(file, 'x'); if (at) fs.utimesSync(file, at, at); };
+
+  leave(lock, old);
+  takeLock(lock);
+  assert.equal(fs.readFileSync(lock, 'utf8'), '', 'the new lock, not the one left behind');
+  assert.equal(fs.existsSync(takeover), false);
+  fs.unlinkSync(lock);
+
+  // Another writer is taking the old lock over right now: this one waits and removes nothing.
+  leave(lock, old);
+  leave(takeover);
+  assert.throws(() => takeLock(lock), /held by another writer/);
+  assert.equal(fs.readFileSync(lock, 'utf8'), 'x');
+
+  // Both left behind by crashes.
+  leave(takeover, old);
+  takeLock(lock);
+  assert.equal(fs.readFileSync(lock, 'utf8'), '');
+  assert.deepEqual(fs.readdirSync(dir), ['c.json.lock']);
+
+  // The lock changed hands between the first look and the takeover: it is looked at again.
+  fs.unlinkSync(lock);
+  leave(lock, old);
+  const open = fs.openSync;
+  t.mock.method(fs, 'openSync', (file, ...rest) => {
+    const fd = open(file, ...rest);
+    if (file === takeover) { fs.unlinkSync(lock); leave(lock); }
+    return fd;
+  });
+  assert.throws(() => takeLock(lock), /held by another writer/);
+  assert.equal(fs.readFileSync(lock, 'utf8'), 'x', "the other writer's new lock stays");
 });

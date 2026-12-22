@@ -94,6 +94,20 @@ function sourceWriteFailure(code) {
   }
 }
 
+/** Whether `session` is the live one and its key still an enabled admin key of `draft`: asked again under the write lock. */
+export function stillSignedIn(ctx, draft, session, active) {
+  const { entry } = session;
+  return active?.token === session.token && authEnabled(draft)
+    && parseKeys(draft.auth?.keys).entries.some((key) =>
+      key.key === entry.key && key.keyHash === entry.keyHash && key.admin && !key.disabled && !ctx.isExpired(key.expires, ctx.now()));
+}
+
+/** Whether a name typed in the panel may be written: no secret reference, no configured secret, nothing shaped like a key. */
+export function safeId(text, secretCtx) {
+  return typeof text === 'string' && redactMcpText(text, secretCtx) === text && !/[{}]/.test(text)
+    && !/^(?:ks_|sk[-_]|gsk_|gh[pousr]_|xai-|AIza)/i.test(text);
+}
+
 export function createSourceWriter(ctx) {
   return {
     handles: (route) => route === TOGGLE || route === MODELS,
@@ -105,20 +119,14 @@ export function createSourceWriter(ctx) {
       if (route === TOGGLE && typeof enabled !== 'boolean') return sourceWriteFailure();
       const secretCtx = collectConfigSecrets(configFile);
       const safe = (text) => typeof text === 'string' && redactMcpText(text, secretCtx) === text;
-      if (!safe(source) || (route === MODELS && (!Array.isArray(models) || !models.every((id) =>
-        safe(id) && !/[{}]/.test(id) && !/^(?:ks_|sk[-_]|gsk_|gh[pousr]_|xai-|AIza)/i.test(id))))) {
+      if (!safe(source) || (route === MODELS && (!Array.isArray(models) || !models.every((id) => safeId(id, secretCtx))))) {
         return sourceWriteFailure();
       }
 
       const writeCtx = {
         configFile,
         authorizeSourceWrite(draft) {
-          const active = currentSession();
-          const entry = session.entry;
-          const signedIn = active?.token === session.token && authEnabled(draft)
-            && parseKeys(draft.auth?.keys).entries.some((key) =>
-              key.key === entry.key && key.keyHash === entry.keyHash && key.admin && !key.disabled && !ctx.isExpired(key.expires, ctx.now()));
-          if (!signedIn) throw new SourceWriteError('session_gone', 'login required');
+          if (!stillSignedIn(ctx, draft, session, currentSession())) throw new SourceWriteError('session_gone', 'login required');
         },
       };
       const result = route === MODELS

@@ -11,7 +11,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { Gateway, canSpend } from '../src/gateway.js';
+import { Gateway, canSpend, checkLocalOnlyLeg } from '../src/gateway.js';
+import { sourceCostBasis, sourceFacts } from '../src/mcp-write.js';
 import { submit } from '../src/batch.js';
 import { ClosedSources, closeSource, openSource } from '../src/closed-sources.js';
 import { parseKeys } from '../src/keys.js';
@@ -456,11 +457,19 @@ test('a broken file closes a keyless loopback decision runtime that forwards', a
   assert.equal((await decide('relay')).status, 200);
   write('{');
   const before = up.judge.hits.length;
-  // The closed source drops out of the choice, so its model is refused by the next source: nothing is sent on.
-  const refused = await decide('relay');
-  assert.equal(refused.status, 400, refused.text);
+  assertClosed(await decide('relay'), 'relay', dir);
   assert.equal(up.judge.hits.length, before);
   assert.equal((await decide('plain')).status, 200);
+});
+
+test('a closed decision source is named even when another one takes any model', async (t) => {
+  const { up, post, write, dir } = await setup(t, {
+    extra: (u) => ({ adapters: Object.fromEntries([['shut', { models: ['shut-j'] }], ['any', { models: [] }]].map(([id, more]) => [id, { kind: 'decision', baseUrl: u.judge.url, apiKey: false, ...more }])), aliases: {} }),
+  });
+  write(JSON.stringify({ closed: { shut: { reason: 'test' } } }));
+  const before = up.judge.hits.length;
+  assertClosed(await post('/v1/decisions', { model: 'shut-j', questions: [] }), 'shut', dir);
+  assert.equal(up.judge.hits.length, before, 'no other source answers in its name');
 });
 
 test('a broken file closes a keyless loopback relay the config marks as paid', async (t) => {
@@ -534,4 +543,25 @@ test('CLI: close, closed, open; status and doctor show it; closing works while t
   r = await run('close', 'paid', '--force');
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stderr, /entries it held are lost/);
+});
+
+test('a source whose entry names a forwarding profile can spend and is not local, whatever its id', () => {
+  const at = { kind: 'http', baseUrl: 'http://127.0.0.1:8000/v1', apiKey: false, models: ['m'] };
+  const of = (id, profile) => {
+    const gateway = new Gateway({ adapters: { [id]: { ...at, ...(profile ? { profile } : {}) } } }, { log: () => {} });
+    return [canSpend(gateway.cfg, gateway.adapters.get(id)), checkLocalOnlyLeg(gateway.cfg, `${id}/m`).ok];
+  };
+  assert.deepEqual(of('here'), [false, true]);
+  assert.deepEqual(of('here', 'harnessrouter'), [true, false]);
+  assert.deepEqual(of('ollama', 'harnessrouter'), [true, false], 'behind the id of a local server too');
+  assert.deepEqual(of('harnessrouter', 'ollama'), [true, false]);
+  assert.deepEqual(of('here', 'ollama'), [false, true]);
+});
+
+test('the panel and the write tools call a source paid when its profile is, whatever its id is known for', () => {
+  const entry = (profile) => ({ kind: 'http', baseUrl: 'https://api.example.test/v1', costBasis: 'free', profile });
+  assert.equal(sourceCostBasis('groq', entry('kilo-gateway'), {}), 'metered');
+  assert.equal(sourceFacts('groq', entry('kilo-gateway')).spendCapUsd, 25);
+  assert.equal(sourceCostBasis('groq', entry('mistral'), {}), 'free');
+  assert.equal(sourceCostBasis('groq', entry(undefined), {}), 'free');
 });
