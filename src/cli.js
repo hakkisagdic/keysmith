@@ -2368,13 +2368,16 @@ async function cmdUsageRecord(flags) {
     });
   }
   let written = 0;
+  let failed = 0;
   for (const r of records) {
     if (!r || typeof r !== 'object') continue;
     const res = usage.recordExternal(r);
     if (res.written) written++;
+    else if (res.failed) failed++;
     else out(`already recorded: ${r.id}`);
   }
   if (written) out(`recorded ${written} external ${written === 1 ? 'row' : 'rows'}`);
+  if (failed) fail(`usage record: ${failed} ${failed === 1 ? 'row was' : 'rows were'} not written: the usage log cannot be appended to`);
 }
 
 /* ------------------------------------------------------------------------- usage */

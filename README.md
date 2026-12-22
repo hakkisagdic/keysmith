@@ -1810,6 +1810,7 @@ keysmith usage record --from ~/runs.jsonl     # one JSON object per line, same f
 Each call appends one row with `face: "external"` (the adapter column is the `--source`), so
 `keysmith usage --by adapter` counts it. With `--id` a second call with the same id writes
 nothing (`already recorded`); a different `--accepted` for that id is added as an amending row.
+A row that cannot be written to the usage log makes the command exit 1.
 
 ### Free models: `discover` and `freeOnly`
 

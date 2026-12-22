@@ -50,6 +50,17 @@ test('K4: different ids add rows; --from file works and dedups', (t) => {
   assert.equal(b.lines().length, 3);
 });
 
+test('K4: a row the usage log cannot take exits 1 instead of reporting a recorded run', (t) => {
+  const b = box(t);
+  fs.mkdirSync(path.join(b.data, 'usage.jsonl'), { recursive: true });
+  for (const id of [['--id', 'lost'], []]) {
+    const r = b.run('usage', 'record', '--source', 'qoder', ...id);
+    assert.equal(r.status, 1, r.all);
+    assert.match(r.stderr, /1 row was not written/);
+    assert.doesNotMatch(r.stdout, /recorded 1/);
+  }
+});
+
 test('K4: record without --source fails cleanly and writes nothing', (t) => {
   const b = box(t);
   const r = b.run('usage', 'record', '--model', 'm');

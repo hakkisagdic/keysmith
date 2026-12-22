@@ -30,6 +30,7 @@
 
 ### Fixed
 
+- `keysmith usage record` exits 1 when the usage log cannot be written (`src/usage.js`, `src/cli.js`); it said nothing was wrong and the run was lost.
 - `keysmith batch status`, `results` and `cancel` answer for a job already sent while `batch.enabled` is off (`src/cli.js`); only `submit` needs the flag.
 - Chat completions: a run with no token counts now reports 0 (with `keysmith_usage: unknown` and the reason) instead of null, which the OpenAI .NET SDK rejects.
 - Hold a leg's `usage` and `usage_unknown` events in `Gateway._leg` (`src/gateway.js`) until the leg commits to answering, carry failed-leg usage via `failed_legs` before `done` in `Gateway._failover`, and consume `failed_legs` across all streamed and non-streamed faces in `src/server.js` so a failed leg's token counts stay on `failedLegs` / the usage row without leaking onto the wire or masking an answering leg's `usageReason`.
