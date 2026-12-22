@@ -4,6 +4,7 @@
  * JSON checks. A lowering is free; raising a cap, setting one where none was and clearing one
  * need `confirm: true`. Temp config and temp data dir only; nothing here touches a real gateway.
  */
+import './own-data.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

@@ -30,6 +30,7 @@
 
 ### Fixed
 
+- Two test files wrote made-up rows into the default data folder (`usage.jsonl`, `admin.jsonl`); they now use their own (`test/own-data.js`), and CI fails when any test does it again.
 - `keysmith usage record` exits 1 when the usage log cannot be written (`src/usage.js`, `src/cli.js`); it said nothing was wrong and the run was lost.
 - `keysmith batch status`, `results` and `cancel` answer for a job already sent while `batch.enabled` is off (`src/cli.js`); only `submit` needs the flag.
 - Chat completions: a run with no token counts now reports 0 (with `keysmith_usage: unknown` and the reason) instead of null, which the OpenAI .NET SDK rejects.

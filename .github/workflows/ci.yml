@@ -38,3 +38,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+      # A test that names no data folder writes into its owner's usage log on a real machine (test/own-data.js).
+      - name: no test wrote to the default data folder
+        run: |
+          left=$(find "${XDG_DATA_HOME:-$HOME/.local/share}/keysmith" -type f 2>/dev/null || true)
+          test -z "$left" || { echo "$left"; exit 1; }
