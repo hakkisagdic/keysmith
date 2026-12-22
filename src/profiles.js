@@ -1148,13 +1148,24 @@ export function httpProfileFor(id, raw = {}) {
   return null;
 }
 
+/** The forwarding profile that listens at `rawUrl` as shipped: its port on this machine and the start of its path. */
+function relayAtAddress(rawUrl) {
+  if (!isLoopbackUrl(rawUrl)) return null;
+  const { port, pathname } = new URL(String(rawUrl).trim());
+  return Object.values(HTTP_PROFILES).find((p) => {
+    if (p.relays !== true) return false;
+    const home = new URL(p.baseUrl);
+    return home.port === port && pathname.startsWith(home.pathname.replace(/\/v1\/?$/, ''));
+  }) ?? null;
+}
+
 /**
- * The forwarding profile (`relays: true`) of a source, or null: by its address and id, or by the
- * `profile` its entry names. Either one is enough, so an id that is a local server's hides nothing.
+ * The forwarding profile (`relays: true`) of a source, or null: by its address, its id, or the
+ * `profile` its entry names. Any one is enough, so an id that is a local server's hides nothing.
  */
 export function relayProfileFor(id, raw = {}) {
   const named = typeof raw?.profile === 'string' ? httpProfileFor(raw.profile) : null;
-  return [httpProfileFor(id, raw), named].find((p) => p?.relays === true) ?? null;
+  return [httpProfileFor(id, raw), named].find((p) => p?.relays === true) ?? relayAtAddress(raw?.baseUrl || raw?.url);
 }
 
 /**

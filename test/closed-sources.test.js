@@ -472,6 +472,26 @@ test('a closed decision source is named even when another one takes any model', 
   assert.equal(up.judge.hits.length, before, 'no other source answers in its name');
 });
 
+test('a closed decision source that has the model is named, not another one that is switched off', async (t) => {
+  const { post, write, dir } = await setup(t, {
+    extra: (u) => ({ adapters: Object.fromEntries([['off', { models: ['off-j'], disabled: true }], ['shut', { models: ['shut-j'] }]].map(([id, more]) => [id, { kind: 'decision', baseUrl: u.judge.url, apiKey: false, ...more }])), aliases: {} }),
+  });
+  write(JSON.stringify({ closed: { shut: { reason: 'test' } } }));
+  assertClosed(await post('/v1/decisions', { model: 'shut-j', questions: [] }), 'shut', dir);
+});
+
+test('canSpend: a local server\'s id at the address of a forwarding gateway can spend, at its own it cannot', () => {
+  const spends = (baseUrl, id = 'ollama') => {
+    const gateway = new Gateway({ adapters: { [id]: { kind: 'http', baseUrl, apiKey: false, models: ['m'] } } });
+    return canSpend(gateway.cfg, gateway.adapters.get(id));
+  };
+  for (const url of ['http://127.0.0.1:4000/v1', 'http://localhost:4000', 'http://127.0.0.1:8000/api/harness/v1']) {
+    assert.equal(spends(url), true, url);
+    assert.equal(spends(url, 'mine'), true, `${url}, a name of the user's own`);
+  }
+  for (const url of ['http://127.0.0.1:11434/v1', 'http://127.0.0.1:8000/v1', 'http://localhost:8080/v1']) assert.equal(spends(url), false, url);
+});
+
 test('a broken file closes a keyless loopback relay the config marks as paid', async (t) => {
   const { up, chat, write, dir } = await setup(t, {
     extra: (u) => ({ adapters: Object.fromEntries([['relay', { paid: true }], ['plain', {}]].map(([id, more]) => [id, { kind: 'http', wire: 'openai', baseUrl: `${u.local.url}/v1`, apiKey: false, models: ['m'], ...more }])), aliases: {} }),

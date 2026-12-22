@@ -2696,6 +2696,7 @@ const CHUNK_PADDING_KEYS = new Set(['obfuscation']);
  * (such as `prompt_filter_results`) is kept without `usage`.
  */
 function stripInjectedUsageSseEvent(eventBlock) {
+  if (!eventBlock.includes('"usage"')) return eventBlock; // most events of a long stream name none: nothing to parse
   const trailingMatch = eventBlock.match(/(\r?\n\r?\n|\r?\n)$/);
   const trailing = trailingMatch ? trailingMatch[1] : '';
   const bodyPart = trailing ? eventBlock.slice(0, -trailing.length) : eventBlock;
@@ -2753,7 +2754,7 @@ function relayedFrames(text) {
   const whole = /^[[{]/.test(trimmed) ? read(trimmed) : trimmed;
   if (typeof whole === 'object') return [whole].flat();
   if (!/^data:/m.test(text)) return [whole];
-  const events = text.split(/(?:\r\n|\n|\r){2,}/).filter((event) => event.includes('"usage"') && NAMES_USAGE.test(event));
+  const events = text.split(/(?:\r\n|\n|\r(?!\n)){2,}/).filter((event) => event.includes('"usage"') && NAMES_USAGE.test(event));
   return events.flatMap((event) => {
     const data = event.split(/\r\n|\n|\r/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim());
     const joined = read(data.join('\n'));

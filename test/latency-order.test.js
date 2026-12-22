@@ -395,7 +395,8 @@ test('an error inside the stream that is about the request does not hold the leg
     error = null;
     for (let i = 0; i < ORDER_MIN_SAMPLES; i++) await drain();
     error = err;
-    await drain().catch(() => {});
+    const failure = await drain().then(() => null, (e) => e);
+    assert.equal(failure?.status, held ? 502 : 400, `${JSON.stringify(err)}: a request at fault is not told to try again`);
     const [{ order: figure }] = gateway.legLatencySnapshot().legs;
     assert.equal(!!figure.held, held, JSON.stringify(err));
   }

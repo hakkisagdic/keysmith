@@ -427,6 +427,47 @@ test('the end of a long stream parses only the events that name a usage or an er
   }
 });
 
+test('relay: a report spread over several data lines is read whatever ends its lines', async () => {
+  for (const nl of ['\n', '\r\n', '\r']) {
+    const report = ['{"choices":[],', '"usage":{"prompt_tokens":6,', '"completion_tokens":2}}'].map((l) => `data: ${l}`).join(nl);
+    acts = { b: { chunks: [`data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}${nl}${nl}${report}${nl}${nl}data: [DONE]${nl}${nl}`] } };
+    const s = await boot({ wire: 'openai', route: ['b/m'] });
+    try {
+      await s.ask(...FACES.openai(true));
+      const { usage } = s.rows()[0];
+      assert.deepEqual([usage?.input, usage?.output], [6, 2], JSON.stringify(nl));
+    } finally {
+      await s.close();
+    }
+  }
+});
+
+test('a client that asked for no usage gets the other events as they came, unparsed, and none of the usage', async (t) => {
+  const piece = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: 'FAKEPIECE' } }] } }] })}\n\n`;
+  const [first, ...rest] = frames('openai', [named('openai', known.reports[0])]);
+  acts = { b: { chunks: [first + piece.repeat(500), rest.join('')] } };
+  const s = await boot({ wire: 'openai', route: ['b/m'] });
+  const parse = JSON.parse;
+  let parsed = 0;
+  const spy = t.mock.method(JSON, 'parse', (text, ...more) => {
+    if (typeof text === 'string' && text.includes('FAKEPIECE')) parsed += 1;
+    return parse(text, ...more);
+  });
+  try {
+    const [url, body] = FACES.openai(true);
+    const { stream_options, ...plain } = body;
+    const { text } = await s.ask(url, plain);
+    spy.mock.restore();
+    assert.equal(text.split(piece).length, 501);
+    assert.ok(!text.includes('"usage"'), 'nobody asked for it');
+    assert.equal(s.rows()[0].usage.input, 6, 'the row has it');
+    assert.ok(parsed < 50, `${parsed} of 500 pieces parsed`);
+  } finally {
+    spy.mock.restore();
+    await s.close();
+  }
+});
+
 test('an error inside a long stream is still found, by its shape or by the name of its event', async () => {
   for (const [wire, bad] of [['openai', 'data: {"error":{"message":"FAKE broke"}}\n\n'], ['anthropic', 'event: error\ndata: {"type":"error","error":{"message":"FAKE broke"}}\n\n'], ['anthropic', 'event: error\ndata: FAKE broke\n\n']]) {
     acts = { b: { chunks: [frames(wire, [])[0], bad] } };

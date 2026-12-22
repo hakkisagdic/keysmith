@@ -125,7 +125,9 @@ async function upstreamServer(t) {
 
 function tmp(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-quota-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // The gateway stores its source counters without waiting (writeSourceQuotaSnapshot), so a file can still land
+  // here. A removal that throws keeps the next hook, the server's close, from running, and the file never ends.
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }));
   return dir;
 }
 

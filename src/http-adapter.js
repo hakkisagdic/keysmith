@@ -967,7 +967,7 @@ export class HttpAdapter {
         const events = isUhp
           ? parseUhpStream({ headers: res.headers, body: bodyStream, json: () => res.json() }, { expectTools: !!(tools && tools.length), adapter: this })
           : isAnthropic
-            ? parseAnthropicStream(bodyStream)
+            ? parseAnthropicStream(bodyStream, { reportsCost: this.reportsCost })
             : parseOpenaiStream(bodyStream, { reportsCost: this.reportsCost });
         let sawUsage = false;
         let firstEvent = true;
@@ -1161,6 +1161,7 @@ function toUhpInputItems(messages) {
  */
 async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}) {
   const adapterId = adapter?.id || 'uhp';
+  const reportsCost = adapter?.reportsCost === true;
   const ct = res.headers?.get?.('content-type') || '';
   if (!ct.includes('text/event-stream')) {
     const body = await res.json().catch(() => null);
@@ -1195,10 +1196,10 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
       if (Array.isArray(ignored) && ignored.includes('tools')) {
         if (adapter) adapter._uhpToolsIgnored = true;
         if (expectTools) {
-          const uEvt = usageEvent(resp?.usage || d.usage, { dialect: 'openai' });
+          const usage = fromProvider(resp?.usage || d.usage, { dialect: 'openai', reportsCost });
           const err = new LlmError(`${adapterId}: upstream ignored tools field`, { status: 502, provider: adapter?.id });
           err.fallbackReason = 'uhp_tools_ignored';
-          if (uEvt?.usage) err.usage = uEvt.usage;
+          if (usage) err.usage = usage;
           throw err;
         }
       }
@@ -1273,7 +1274,7 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
         } catch {}
         yield { type: 'tool_call', id: cid, name: fc.name, arguments: rawArgs, args };
       }
-      const uEvt = usageEvent(resp.usage || d.usage, { dialect: 'openai' });
+      const uEvt = usageEvent(resp.usage || d.usage, { dialect: 'openai', reportsCost });
       if (uEvt) {
         usageSent = true;
         yield uEvt;
@@ -1283,7 +1284,7 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
     } else if (type === 'response.failed' || type === 'error') {
       const errObj = d.response?.error || d.error;
       const msg = typeof errObj === 'string' ? errObj : errObj?.message || 'uhp stream error';
-      const uEvt = usageEvent(d.response?.usage || d.usage, { dialect: 'openai' });
+      const uEvt = usageEvent(d.response?.usage || d.usage, { dialect: 'openai', reportsCost });
       if (uEvt && !usageSent) {
         usageSent = true;
         yield uEvt;
@@ -1322,14 +1323,15 @@ function streamError(message, err) {
 
 function* eventsFromUhpResponse(resp, { expectTools = false, adapter = null } = {}) {
   const adapterId = adapter?.id || 'uhp';
+  const reportsCost = adapter?.reportsCost === true;
   const ignored = resp?.metadata?.ignored_fields;
   if (Array.isArray(ignored) && ignored.includes('tools')) {
     if (adapter) adapter._uhpToolsIgnored = true;
     if (expectTools) {
-      const uEvt = usageEvent(resp?.usage, { dialect: 'openai' });
+      const usage = fromProvider(resp?.usage, { dialect: 'openai', reportsCost });
       const err = new LlmError(`${adapterId}: upstream ignored tools field`, { status: 502, provider: adapter?.id });
       err.fallbackReason = 'uhp_tools_ignored';
-      if (uEvt?.usage) err.usage = uEvt.usage;
+      if (usage) err.usage = usage;
       throw err;
     }
   }
@@ -1337,7 +1339,7 @@ function* eventsFromUhpResponse(resp, { expectTools = false, adapter = null } = 
   if (resp.status === 'failed' || resp.error) {
     const errObj = resp.error;
     const msg = typeof errObj === 'string' ? errObj : errObj?.message || 'uhp response failed';
-    const uEvt = usageEvent(resp.usage, { dialect: 'openai' });
+    const uEvt = usageEvent(resp.usage, { dialect: 'openai', reportsCost });
     if (uEvt) yield uEvt;
     yield streamError(msg, errObj);
     yield { type: 'done', finishReason: 'stop' };
@@ -1372,7 +1374,7 @@ function* eventsFromUhpResponse(resp, { expectTools = false, adapter = null } = 
     } catch {}
     yield { type: 'tool_call', id: cid, name: fc.name, arguments: rawArgs, args };
   }
-  const uEvt = usageEvent(resp.usage, { dialect: 'openai' });
+  const uEvt = usageEvent(resp.usage, { dialect: 'openai', reportsCost });
   if (uEvt) yield uEvt;
   yield { type: 'done', finishReason: clientCalls.length ? 'tool_calls' : uhpFinish(resp) };
 }
@@ -1573,7 +1575,7 @@ function anthropicFinish(stopReason) {
   return 'stop';
 }
 
-async function* parseAnthropicStream(body) {
+async function* parseAnthropicStream(body, { reportsCost = false } = {}) {
   let finishReason = 'stop';
   for await (const data of sseEvents(body)) {
     let d;
@@ -1589,13 +1591,13 @@ async function* parseAnthropicStream(body) {
         break;
       case 'message_start': {
         // Anthropic's input_tokens is the uncached input alone: the contract adds the cache read and written.
-        const said = usageEvent(d.message?.usage, { dialect: 'anthropic' });
+        const said = usageEvent(d.message?.usage, { dialect: 'anthropic', reportsCost });
         if (said) yield said;
         break;
       }
       case 'message_delta': {
         if (d.delta?.stop_reason) finishReason = anthropicFinish(d.delta.stop_reason);
-        const said = usageEvent(d.usage, { dialect: 'anthropic' });
+        const said = usageEvent(d.usage, { dialect: 'anthropic', reportsCost });
         if (said) yield said;
         break;
       }
@@ -1603,7 +1605,7 @@ async function* parseAnthropicStream(body) {
         for (const b of d.content || []) {
           if (b?.type === 'text' && b.text) yield { type: 'delta', text: b.text };
         }
-        const said = usageEvent(d.usage, { dialect: 'anthropic' });
+        const said = usageEvent(d.usage, { dialect: 'anthropic', reportsCost });
         if (said) yield said;
         yield { type: 'done', finishReason: anthropicFinish(d.stop_reason) };
         return;

@@ -139,6 +139,7 @@ function settle(draft, spec, secrets) {
     if (list.includes(value)) return value;
     const same = list.filter((v) => redactMcpText(v, secrets) === value);
     if (same.length === 1) return same[0];
+    if (same.length > 1) throw new BadRequest('Bu maskeli metin dosyada birden çok kayda uyuyor; değişikliği yapılandırma dosyasında yapın.');
     const [source, ...model] = String(value).split('/');
     // applyAliasEdit names a secret reference itself.
     if (typeof value === 'string' && !SECRET_REF.test(value) && ![value, source, model.join('/')].every((v) => safeId(v, secrets))) {
@@ -172,9 +173,10 @@ export function createRouteWriter(ctx) {
   function edit(body, session, currentSession) {
     const file = ctx.configFile?.();
     if (!file) return fail(409, 'Yapılandırma dosyası yok: takma adlar yalnız okunur.');
+    const secrets = collectConfigSecrets(file);
+    const answer = (res) => ({ ...res, payload: masked(res.payload, (text) => redactMcpText(text, secrets)) }); // a name or leg of the file may hold a secret
     try {
       const spec = aliasSpec(body);
-      const secrets = collectConfigSecrets(file);
       const { doc, result, backup } = applyKeyChange(file, (draft) => {
         if (!stillSignedIn(ctx, draft, session, currentSession())) throw new SessionGone();
         const change = applyAliasEdit(draft, settle(draft, spec, secrets));
@@ -184,11 +186,11 @@ export function createRouteWriter(ctx) {
       const { name, chain, deleted, allowExplicitOnly, localOnly } = result;
       const audited = audit(file, ctx.now(), deleted ? 'alias.delete' : 'alias.set', { alias: name });
       const live = aliasesLive(ctx.gateway, doc);
-      return { status: 200, payload: { ok: true, name, chain, deleted, allowExplicitOnly, localOnly, backup: !!backup, audited, live } };
+      return answer({ status: 200, payload: { ok: true, name, chain, deleted, allowExplicitOnly, localOnly, backup: !!backup, audited, live } });
     } catch (e) {
       if (e instanceof SessionGone) return fail(401, 'login required');
-      if (e instanceof AliasConfirmError) return fail(409, e.message, { needsConfirm: true, legs: e.legs });
-      if (e instanceof BadRequest || e instanceof AliasAdminError || e instanceof KeyAdminError) return fail(400, e.message);
+      if (e instanceof AliasConfirmError) return answer(fail(409, e.message, { needsConfirm: true, legs: e.legs }));
+      if (e instanceof BadRequest || e instanceof AliasAdminError || e instanceof KeyAdminError) return answer(fail(400, e.message));
       return fail(500, 'Yapılandırma dosyası okunamadı ya da yazılamadı.');
     }
   }

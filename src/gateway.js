@@ -2322,7 +2322,7 @@ export class Gateway {
             yield { ...shown, message };
             return;
           }
-          throw new LlmError(message, { status: evt.status || 502, provider: adapter.id });
+          throw new LlmError(message, { status: evt.status || (evt.requestFault ? 400 : 502), provider: adapter.id });
         }
         if (evt.type === 'session') {
           if (!sessions) continue;
