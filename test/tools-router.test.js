@@ -362,14 +362,14 @@ test('what failed EMULATE runs spent reaches the usage row: the error\'s row, an
   assert.equal(r.status, 200, r.text);
   row = lastRow();
   assert.deepEqual([row.toolMode, row.via, row.retries, row.usage], ['passthrough', 'passthrough', 1, both]);
-  assert.deepEqual(row.failedLegs, [{ target: 'agy/gemini-4-argon-high', adapter: 'agy', toolMode: 'emulate', status: 502, fallback: 'no_bridge', retries: 1, usage: both, cost: { usd: 0, basis: 'subscription' } }]);
+  assert.deepEqual(row.failedLegs, [{ target: 'agy/gemini-4-argon-high', kind: 'cli', adapter: 'agy', toolMode: 'emulate', status: 502, fallback: 'no_bridge', retries: 1, usage: both, cost: { usd: 0, basis: 'subscription' } }]);
 
   // Every leg refused: the error's row has the leg that failed before the last one too.
   r = await chat('emuagy', 'SCENARIO=exit-1');
   assert.equal(r.status, 502, r.text);
   row = lastRow();
   assert.equal(row.status, 'error');
-  assert.deepEqual(row.failedLegs, [{ target: 'emu/m', adapter: 'emu', toolMode: 'emulate', status: 502, ...SILENT }], 'exit-1 spends nothing it reports, and is not asked again');
+  assert.deepEqual(row.failedLegs, [{ target: 'emu/m', kind: 'cli', adapter: 'emu', toolMode: 'emulate', status: 502, ...SILENT }], 'exit-1 spends nothing it reports, and is not asked again');
 });
 
 test('on a stream, x-keysmith-mode names the engine running when the headers went out: none for the plain completion after the tool walk', async () => {
@@ -656,7 +656,7 @@ test('a bridge failure that ends the route (the tripwire): the next leg is not a
     r = await chat('brgoogle', 'SCENARIO=one-call');
     assert.equal(r.status, 200, r.text);
     assert.equal(hits.length, before + 1);
-    assert.deepEqual(lastRow().failedLegs, [{ target: 'bridged/m', adapter: 'bridged', toolMode: 'mcp', status: 502, failure: 'ready_timeout', ...SILENT }]);
+    assert.deepEqual(lastRow().failedLegs, [{ target: 'bridged/m', kind: 'cli', adapter: 'bridged', toolMode: 'mcp', status: 502, failure: 'ready_timeout', ...SILENT }]);
   } finally {
     gateway.toolEngines.mcp = null;
   }
