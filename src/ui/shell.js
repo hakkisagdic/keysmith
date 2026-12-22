@@ -45,7 +45,7 @@ main.appendChild(el('h2','','Yükleme hataları'));
 var errs=d.loadErrors.map(function(e){return[{t:e.adapter,cls:'bad'},{t:e.why,cls:'wrap'}]}).concat(d.usageErrors.map(function(e){return[{t:'kullanım günlüğü',cls:'bad'},{t:e,cls:'wrap'}]}));
 main.appendChild(errs.length?table(['nerede','neden'],errs):el('p','ok','Yok.'));}
 function apiPath(v){return v==='usage'?usageApiPath():v==='log'?logApiPath():'/ui/api/'+v}
-function load(){var current=view;return get(apiPath(current)).then(function(d){if(view===current)({status:status,sources:sourcesView,routes:routesScreen,keys:keysView,usage:usageView,log:logView})[current](d)}).catch(function(){})}
+function load(){var current=view;return get(apiPath(current)).then(function(d){if(view===current)({status:status,sources:sourcesView,routes:routesScreen,keys:keysView,usage:usageView,log:logView})[current](d)}).catch(function(e){if(view===current&&e.message!=='401')main.replaceChildren(el('p','bad','Ekran yüklenemedi: ağ geçidine ulaşılamıyor ya da yanıtı okunamadı. keysmith status ile bakın.'))})}
 document.querySelectorAll('nav button[data-v]').forEach(function(b){b.addEventListener('click',function(){view=b.getAttribute('data-v');document.querySelectorAll('nav button[data-v]').forEach(function(x){x.setAttribute('aria-current',String(x===b))});load()})});
 document.getElementById('logout').addEventListener('click',function(){fetch('/ui/api/logout',{method:'POST',credentials:'same-origin',headers:{'x-csrf-token':csrf}}).then(function(){location.reload()})});
 get('/ui/api/session').then(function(s){csrf=s.csrf;document.getElementById('who').textContent=s.label||('fp:'+s.fp);load();setInterval(function(){if(view==='status')load()},10000)});
@@ -113,7 +113,7 @@ export function createUiHandler(ctx) {
     const entry = ctx.authOn() ? ctx.matchKey(ctx.keys(), candidate) : null;
     if (!entry) return send(res, 401, HTML_HEADERS, loginPage({ failed: 'bu anahtar eşleşmedi' }));
     if (entry.disabled || ctx.isExpired(entry.expires, ctx.now())) return send(res, 403, HTML_HEADERS, loginPage({ failed: 'bu anahtar kapalı ya da süresi dolmuş' }));
-    if (!entry.admin) return send(res, 403, HTML_HEADERS, loginPage({ failed: 'bu anahtar yönetici değil (keysmith key add --admin)' }));
+    if (!entry.admin) return send(res, 403, HTML_HEADERS, loginPage({ failed: 'bu anahtar yönetici değil. Terminalde: keysmith key add panel --admin --reveal' }));
     res.writeHead(303, { location: '/ui', 'cache-control': 'no-store', 'set-cookie': sessionCookie(sessions.create(entry)) });
     return res.end();
   }

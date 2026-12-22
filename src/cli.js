@@ -1502,11 +1502,13 @@ async function cmdUi(flags) {
   const { configExists, loadConfig } = await import('./config.js');
   let configuredPort = 8787;
   let configuredHost = '';
+  let noWayIn = null;
   if (configExists()) {
     try {
       const cfg = loadConfig({ mint: false });
       if (Number.isInteger(cfg?.port) && cfg.port > 0 && cfg.port <= 65535) configuredPort = cfg.port;
       if (typeof cfg?.host === 'string') configuredHost = cfg.host.trim();
+      noWayIn = await panelLockedOut(cfg);
     } catch {}
   }
   // The panel answers loopback Host names only (src/ui/auth.js), so the URL host follows the bind host.
@@ -1532,6 +1534,7 @@ async function cmdUi(flags) {
 
   if (flags.json) out(JSON.stringify({ url, running: true }));
   else out(url);
+  if (noWayIn && !flags.json) warn(`! ${noWayIn}`);
 
   if (flags.open) {
     try {
@@ -1555,6 +1558,14 @@ async function probeGatewayHealthz(host, port) {
   } catch {
     return false;
   }
+}
+
+/** Why nobody can sign in to the panel yet, with the command that changes it; null when some key can. */
+async function panelLockedOut(cfg) {
+  if (cfg.auth?.enabled === false) return 'the panel asks for an admin key, and auth is off in this config (auth.enabled: false), so nobody can sign in';
+  const { isKeyExpired, parseKeys } = await import('./keys.js');
+  if (parseKeys(cfg.auth?.keys).entries.some((k) => k.admin && !k.disabled && !isKeyExpired(k.expires))) return null;
+  return 'no key can sign in to the panel yet: keysmith key add panel --admin --reveal makes one (--out <file> instead of --reveal writes it to a file)';
 }
 
 async function openBrowser(url) {
