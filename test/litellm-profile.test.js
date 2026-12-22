@@ -176,7 +176,7 @@ test('K1: source enable litellm writes Keychain ref, explicitOnly, loopbackOnly,
 
   // --key-file writes {file:...} and never leaks secret value
   const keyFile = path.join(s.home, 'litellm-master.key');
-  const masterSecret = 'sk-litellm-file-secret-0123456789abcdef';
+  const masterSecret = 'sk-litellm-FAKE-EXAMPLE-file-secret-0123456789abcdef';
   fs.writeFileSync(keyFile, masterSecret + '\n', { mode: 0o600 });
   const r3 = s.run('source', 'enable', 'litellm', '--key-file', keyFile, '--as', 'litellm3');
   assert.equal(r3.status, 0, r3.all);
@@ -207,7 +207,7 @@ test('K2: non-loopback baseUrl and literal apiKey are rejected in set, add, and 
   assert.equal(s.run('source', 'enable', 'litellm').status, 0);
 
   const keyFile = path.join(s.home, 'litellm-master.key');
-  fs.writeFileSync(keyFile, 'sk-litellm-master-0123456789\n', { mode: 0o600 });
+  fs.writeFileSync(keyFile, 'sk-litellm-FAKE-EXAMPLE-master-0123456789\n', { mode: 0o600 });
 
   for (const badUrl of [
     'http://10.0.0.5:4000/v1',
@@ -242,7 +242,7 @@ test('K2: non-loopback baseUrl and literal apiKey are rejected in set, add, and 
   }
 
   // Literal apiKey / key rejected in set and add
-  const literalSecret = 'sk-litellm-literal-secret-0123456789';
+  const literalSecret = 'sk-litellm-FAKE-EXAMPLE-literal-secret-0123456789';
   for (const args of [
     ['set', 'litellm', 'apiKey', literalSecret],
     ['set', 'litellm', 'key', literalSecret],
@@ -302,7 +302,7 @@ test('K2: non-loopback baseUrl and literal apiKey are rejected in set, add, and 
 
 test('K3: end-to-end keysmith chat litellm/ollama/<model> "merhaba" and keysmith usage --tail', async (t) => {
   const s = setup(t);
-  const masterSecret = 'sk-litellm-e2e-secret-9876543210abcdef';
+  const masterSecret = 'sk-litellm-FAKE-EXAMPLE-e2e-secret-9876543210abcdef';
   const keyFile = path.join(s.home, 'litellm-master.key');
   fs.writeFileSync(keyFile, masterSecret + '\n', { mode: 0o600 });
 

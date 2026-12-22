@@ -344,6 +344,10 @@ export class HttpAdapter {
         const isTimeout = e instanceof LlmError && e.status === 504;
         if (killed || isTimeout) {
           resolveDone({ code: 1, killed: true, stderr: stopReason || e?.message || 'timeout' });
+        } else if (e instanceof LlmError) {
+          // A refusal (this source's own cooldown, the upstream's 429) keeps its status and
+          // retry-after, as it does on a plain completion: the engine throws it as it is.
+          resolveDone({ code: 1, killed: false, stderr: e.message, abortError: e });
         } else {
           yield { type: 'error', message: e?.message || String(e) };
           resolveDone({ code: 1, killed: false, stderr: e?.message || String(e) });

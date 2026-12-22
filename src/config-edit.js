@@ -42,6 +42,7 @@ export const SCHEMA = {
   'batch.enabled': T.bool,
   'structuredOutput.mode': T.oneOf(['off', 'heal']),
   'routing.respectQuota': T.bool,
+  'routing.order': T.oneOf(['declared', 'latency']),
   'keyflip.url': T.loopbackHttp,
 };
 const DISCOVERY_LEAF = /^discovery\.([A-Za-z0-9_-]+)\.(inputPricePath|outputPricePath|pricingUrl)$/;
@@ -220,6 +221,31 @@ export function writeJsonAtomic(file, doc) {
   } catch (e) {
     try { fs.unlinkSync(tmp); } catch {}
     throw e;
+  }
+}
+
+const LOCK_STALE_MS = 30_000;
+const LOCK_WAIT_MS = 3_000;
+
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** Create `lock` exclusively, waiting for another writer for a moment; one left behind by a crash is taken over. */
+export function takeLock(lock, Err = Error) {
+  const t0 = Date.now();
+  for (;;) {
+    try {
+      fs.closeSync(fs.openSync(lock, 'wx', 0o600));
+      return;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      try {
+        if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) fs.unlinkSync(lock);
+      } catch { /* gone already */ }
+      if (Date.now() - t0 > LOCK_WAIT_MS) throw new Err(`${path.basename(lock)} is held by another writer — try again`);
+      sleepSync(25);
+    }
   }
 }
 

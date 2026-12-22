@@ -245,3 +245,19 @@ test('K8 (round 6): status, results and cancel of a sent job work when its sourc
   assert.match(refused.all, /batch refused for adapter "claude"/);
   assert.equal(s.posts(), 2, 'a $0 cap sends nothing');
 });
+
+test('a job sent before batches were turned off is still read; nothing new is sent (FAB-4987)', async (t) => {
+  const s = await stub(t); const sb = sandbox(t, s.port);
+  assert.equal((await sb.run('batch', 'submit', sb.input, '--adapter', 'claude', '--name', 'late', '--cap-usd', '5')).status, 0);
+  assert.equal((await sb.run('config', 'set', 'batch.enabled', 'false')).status, 0);
+  const st = await sb.run('batch', 'status', 'late');
+  assert.equal(st.status, 0, st.all);
+  assert.match(st.all, /late/);
+  const res = await sb.run('batch', 'results', 'late');
+  assert.doesNotMatch(res.all, /batch is off/);
+  s.log.length = 0;
+  const again = await sb.run('batch', 'submit', sb.input, '--adapter', 'claude', '--name', 'new', '--cap-usd', '5');
+  assert.notEqual(again.status, 0);
+  assert.match(again.all, /batch is off/);
+  assert.equal(s.log.filter((r) => r.method === 'POST').length, 0);
+});

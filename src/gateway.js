@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { HttpAdapter, checkHttpAdapterPolicy } from './http-adapter.js';
 import { CliAdapter, adapterPaused, which } from './cli-adapter.js';
-import { HTTP_PROFILES, httpProfileFor, isLoopbackUrl } from './profiles.js';
+import { HTTP_PROFILES, SOURCE_FACTS, httpProfileFor, isLoopbackUrl } from './profiles.js';
 import { LlmError, routeError, truncate } from './util.js';
 import { aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, dataPolicyError, isLocalOnlyAlias, resolveSecret } from './config.js';
 import { dataPolicyAllows, dataPolicyRefusal } from './data-policy.js';
@@ -13,15 +13,16 @@ import { describeUnsupported, relaysVerbatim, toolEvents, toolPath, toolSkipReas
 import { addUsage } from './tools/emulate.js';
 import { McpBridge } from './bridge/index.js';
 import { CatalogueLimiter, accountClosedError, catalogueSettings, loadCatalogue, noteSourceTokens } from './catalogue.js';
+import { ClosedSources, closedSourceError } from './closed-sources.js';
 import { CreditGuard, creditGuardError } from './credit-guard.js';
 import { QuotaHint, sourceVerdict } from './quota-view.js';
 import { CircuitBreakerRegistry, countsAsFailure, resolveBreakerConfig, retryAfterMs } from './circuit-breaker.js';
-import { LegLatency } from './leg-latency.js';
+import { LegLatency, latencyOrder, orderText, resolveRoutingOrder } from './leg-latency.js';
 import { checkPromptCache } from './prompt-cache.js';
 import { MAX_STRUCTURED_CHARS, enforceStructuredOutput, prependStructuredInstruction } from './structured-output.js';
 import { DRIVERS } from './bridge/drivers.js';
 import { resolveEffort, suffixedIds } from './effort.js';
-import { credentialAccount, execAccountMigrationWarnings, hostOf, isExecCredentialAdapter, matchPrice } from './usage.js';
+import { credentialAccount, execAccountMigrationWarnings, hostOf, isExecCredentialAdapter, matchPrice, pricesNaming } from './usage.js';
 import { spendCapMessage, spendRefusal } from './spend-guard.js';
 import {
   buildVirtualCandidateList,
@@ -41,6 +42,9 @@ import {
 import { kindOf, own } from './util.js';
 
 export { kindOf, own };
+
+/** Refusals of the request itself, whichever leg gets it. */
+const REQUEST_FAULTS = new Set([400, 413, 422]);
 
 const configObject = (value) => value != null && typeof value === 'object' && !Array.isArray(value);
 
@@ -159,7 +163,7 @@ export class DecisionAdapter {
 export class Gateway {
   #legLatency = new LegLatency();
 
-  constructor(cfg, { log = () => {}, usage = null, deferAdapterChecks = false, loadProbe = null, now = null, adapters = null, creditGuard = null, quotaHint = null } = {}) {
+  constructor(cfg, { log = () => {}, usage = null, deferAdapterChecks = false, loadProbe = null, now = null, adapters = null, creditGuard = null, quotaHint = null, closedSources = null } = {}) {
     this.cfg = cfg;
     this.usage = usage;
     this.loadProbe = typeof loadProbe === 'function' ? loadProbe : defaultLoadProbe;
@@ -167,6 +171,9 @@ export class Gateway {
     // Redacted here as well as by the CLI's writer: an embedding's own log function is
     // handed provider errors, and those can quote a key.
     this.log = (m) => log(redactSecrets(m));
+    // The shutoff file (src/closed-sources.js): refuses a source or a route whatever the config says.
+    this.closedSources = closedSources || new ClosedSources({ cfg, log: this.log });
+    this.closedSources.read(); // a broken one is said at start, not at the first request
     // Kiro's plan credits (src/credit-guard.js): a leg of an adapter that runs kiro-cli is passed
     // by while its plan is at or over its threshold. In memory unless the caller keeps the
     // readings in a file (the CLI does: dataDir()/credit-guard.json).
@@ -246,7 +253,11 @@ export class Gateway {
   }
 
   legLatencySnapshot() {
-    return this.#legLatency.snapshot();
+    return this.#legLatency.snapshot({ orderAt: this.#latencyOrdered ? this.now() : null });
+  }
+
+  get #latencyOrdered() {
+    return resolveRoutingOrder(this.cfg).order === 'latency';
   }
 
   _buildCatalogue(path) {
@@ -254,7 +265,7 @@ export class Gateway {
       catalogue: loadCatalogue(path, { log: this.log }),
       now: this.now,
       seedMonthTokens: (id) => this.usage?.monthTokensByAdapter?.()?.[id] ?? 0,
-      seedDayTokens: (id) => this.usage?.dayTokensByAdapter?.()?.[id] ?? 0,
+      seedDayTokens: (id, boundary) => this.usage?.dayTokensByAdapter?.(boundary)?.[id] ?? 0,
       log: this.log,
     }) : null;
   }
@@ -459,8 +470,38 @@ export class Gateway {
    * could never count toward the cap (400 invalid_request_error).
    */
   checkSpend(adapter, upstreamModel = '', scope = null, { sent = false } = {}) {
+    // Every request that reaches a provider reserves or checks its spend right before it is sent, so
+    // a source closed since its route was resolved is stopped here too.
+    const closed = this.closedError(adapter);
+    if (closed) throw closed;
     const err = this._spendError(adapter, upstreamModel, scope, sent);
     if (err) throw err;
+  }
+
+  /** The 403 the shutoff file (src/closed-sources.js) refuses `adapter` with now, or null. */
+  closedError(adapter) {
+    if (!adapter) return null;
+    const why = this.closedSources.why(adapter.id, () => canSpend(this.cfg, adapter));
+    return why ? closedSourceError('adapter', adapter.id, why) : null;
+  }
+
+  /** The same for an alias or a virtual model listed by its own name; its legs are judged one by one. */
+  closedRouteError(name) {
+    const why = this.closedSources.why(name);
+    return why ? closedSourceError(this.isVirtualModel(name) ? 'virtual model' : 'alias', name, why) : null;
+  }
+
+  /**
+   * What the shutoff file closes now: `{ problem, adapters, routes }`, or null when it closes nothing.
+   * For a key with a `scope`, only the names it may use, and never what is wrong with the file.
+   */
+  closedNow(scope = null) {
+    const read = this.closedSources.read();
+    const problem = scope ? null : read.problem;
+    const adapters = [...this.adapters.values()].filter((a) => this.adapterVisible(a.id, scope) && this.closedError(a)).map((a) => a.id);
+    const routes = [...new Set([...Object.keys(this.cfg?.aliases || {}), ...Object.keys(this.cfg?.virtualModels || {})])]
+      .filter((n) => (this.isVirtualModel(n) ? virtualDecision : aliasDecision)(scope, n).ok && this.closedSources.why(n));
+    return problem || adapters.length || routes.length ? { problem, adapters, routes } : null;
   }
 
   _spendError(adapter, upstreamModel = '', scope = null, sent = false) {
@@ -689,6 +730,7 @@ export class Gateway {
       const allowExplicit = aliasAllowsExplicitOnly(this.cfg, alias);
       const localOnly = isLocalOnlyAlias(this.cfg, alias);
       const problems = [];
+      if (this.closedRouteError(alias)) problems.push('is closed by the shutoff file');
       if (!Array.isArray(targets) || targets.length === 0) {
         problems.push('has no targets, so requesting it can only fail');
       } else {
@@ -713,6 +755,11 @@ export class Gateway {
           }
           if (adapter.disabled) {
             problems.push(`${leg}: adapter "${adapterId}" is disabled`);
+            continue;
+          }
+          const closed = this.closedError(adapter);
+          if (closed) {
+            problems.push(`${leg}: ${closed.message}`);
             continue;
           }
           if (adapter.kind === 'decision') {
@@ -781,7 +828,8 @@ export class Gateway {
     return eligible;
   }
 
-  _policyVirtualChoice(vspec, gate, messages, promptText, hasTools) {
+  /** The label a request gets without asking the classifier; `why` says why it was not asked. */
+  _policyVirtualChoice(vspec, gate, messages, promptText, hasTools, why = 'data_policy') {
     if (gate.congested) {
       return {
         label: vspec.tierLegs.congested ? 'congested' : 'medium',
@@ -789,7 +837,7 @@ export class Gateway {
       };
     }
     const rule = matchVirtualRule(vspec, { promptText, hasTools, hasMedia: messagesCarryMedia(messages) });
-    return { label: rule?.label || 'medium', reason: rule ? `rule:${rule.rule}` : 'data_policy (defaulted to medium)' };
+    return { label: rule?.label || 'medium', reason: rule ? `rule:${rule.rule}` : `${why} (defaulted to medium)` };
   }
 
   /** Resolve a route without calling its virtual classifier. */
@@ -818,11 +866,11 @@ export class Gateway {
   }
 
   get publicAdapters() {
-    return [...this.adapters.values()].filter((a) => !a.disabled);
+    return [...this.adapters.values()].filter((a) => !a.disabled && !this.closedError(a));
   }
 
   get decisionAdapters() {
-    return [...this.adapters.values()].filter((a) => !a.disabled && a.kind === 'decision');
+    return this.publicAdapters.filter((a) => a.kind === 'decision');
   }
 
   /**
@@ -943,6 +991,7 @@ export class Gateway {
       const vspec = this.getVirtualSpec(name);
       if (!vspec) continue;
       const problems = [];
+      if (this.closedRouteError(name)) problems.push('is closed by the shutoff file');
       const checkLeg = (label, leg) => {
         const adapter = this.adapters.get(leg.adapterId);
         if (!adapter) {
@@ -954,6 +1003,11 @@ export class Gateway {
         }
         if (adapter.disabled) {
           problems.push(`${label} (${leg.target}): adapter "${leg.adapterId}" is disabled`);
+          return;
+        }
+        const closed = this.closedError(adapter);
+        if (closed) {
+          problems.push(`${label} (${leg.target}): ${closed.message}`);
           return;
         }
         if (adapter.kind === 'decision') {
@@ -1114,6 +1168,8 @@ export class Gateway {
         const d = virtualDecision(scope, requested);
         if (!d.ok) throw scopeError(d.reason, null);
       }
+      const closedRoute = this.closedRouteError(requested);
+      if (closedRoute) throw closedRoute;
       const vspec = this.getVirtualSpec(requested);
       const candidates = buildVirtualCandidateList(vspec, {
         label: label || 'simple',
@@ -1137,6 +1193,7 @@ export class Gateway {
           }
         }
         const adapter = this.adapters.get(adapterId);
+        const closed = this.closedError(adapter);
         let err = null;
         if (!adapter) {
           const why = this.loadError(adapterId);
@@ -1149,6 +1206,8 @@ export class Gateway {
           );
         } else if (adapter.disabled) {
           err = new LlmError(`adapter "${adapterId}" is disabled`, { status: 503, provider: adapterId });
+        } else if (closed) {
+          err = closed;
         } else if (adapter.kind === 'decision') {
           err = new LlmError(`virtual model "${requested}": ${decisionChatReason(adapterId)}`, { status: 400, type: 'invalid_request_error', provider: null });
         } else if (adapter.explicitOnly) {
@@ -1160,6 +1219,7 @@ export class Gateway {
             this.log(`virtual model "${requested}" skipped a dead leg: ${err.message}`);
             // The same reason text an alias gives in `route explain`; the usage row names it.
             if (adapter?.disabled) disabledLegs.push({ target, reason: `adapter "${adapterId}" is disabled` });
+            else if (closed) disabledLegs.push({ target, reason: closed.message });
             continue;
           }
           throw err;
@@ -1193,6 +1253,8 @@ export class Gateway {
       const d = aliasDecision(scope, requested);
       if (!d.ok) throw scopeError(d.reason, null);
     }
+    const closedRoute = isAlias ? this.closedRouteError(requested) : null;
+    if (closedRoute) throw closedRoute;
     const isLocalOnly = isAlias && isLocalOnlyAlias(this.cfg, requested);
     const chain = isAlias ? aliasLegs(this.cfg, requested) : [requested];
     if (isAlias && !chain.length) {
@@ -1235,6 +1297,7 @@ export class Gateway {
         }
       }
       const adapter = this.adapters.get(adapterId);
+      const closed = this.closedError(adapter);
       let err = null;
       if (!adapter) {
         if (!isAlias && slash < 0) {
@@ -1252,6 +1315,8 @@ export class Gateway {
         err = new LlmError(why ? `adapter "${adapterId}" is configured but did not load: ${why}` : `no adapter named "${adapterId}" — try one of: ${live.join(', ')}`, { status: why ? 503 : 404, provider: why ? adapterId : null });
       } else if (adapter.disabled) {
         err = new LlmError(`adapter "${adapterId}" is disabled`, { status: 503, provider: adapterId });
+      } else if (closed) {
+        err = closed;
       } else if (adapter.kind === 'decision') {
         err = isAlias
           ? new LlmError(`alias "${requested}": ${decisionChatReason(adapterId)}`, { status: 400, type: 'invalid_request_error', provider: null })
@@ -1306,7 +1371,7 @@ export class Gateway {
   /**
    * Perform the virtual model routing decision for a single request (`loadGate` -> `classifier` -> tier candidates).
    */
-  async routeVirtual(requested, { messages = [], prompt = '', session = null, exclude = null, scope = null, signal = null, hasTools = false, dataPolicies = null } = {}) {
+  async routeVirtual(requested, { messages = [], prompt = '', session = null, exclude = null, scope = null, signal = null, hasTools = false, dataPolicies = null, offline = false } = {}) {
     if (!this.isVirtualModel(requested)) {
       throw new LlmError(`unknown virtual model "${requested}"`, { status: 404 });
     }
@@ -1314,6 +1379,9 @@ export class Gateway {
       const d = virtualDecision(scope, requested);
       if (!d.ok) throw scopeError(d.reason, null);
     }
+    // Before the classifier is asked: a closed route spends nothing at all.
+    const closedRoute = this.closedRouteError(requested);
+    if (closedRoute) throw closedRoute;
     const vspec = this.getVirtualSpec(requested);
     const gate = evaluateLoadGate(vspec.loadGate, this.loadProbe);
     const promptText = extractClassifierPrompt(messages, prompt);
@@ -1325,6 +1393,9 @@ export class Gateway {
     if (dataPolicies?.length) {
       // A classifier call could spend money and send the prompt before an empty chain is known.
       ({ label, reason: baseReason } = this._policyVirtualChoice(vspec, gate, messages, promptText, hasTools));
+    } else if (offline) {
+      // The panel's dry run: asking the classifier is a model call with its own usage row.
+      ({ label, reason: baseReason } = this._policyVirtualChoice(vspec, gate, messages, promptText, hasTools, 'classifier not asked'));
     } else if (gate.congested) {
       label = vspec.tierLegs.congested ? 'congested' : 'medium';
       baseReason = `congested (${gate.detail})`;
@@ -1334,8 +1405,8 @@ export class Gateway {
       // A classifier under the Kiro credit guard is asked only while its plan is under the
       // threshold, like any leg: held back, the request is labelled medium unasked. A paused
       // classifier is not asked at all, for the same reason a paused leg is passed by.
-      let unavailable = null;
-      if (clfAdapter && adapterPaused(clfAdapter)) {
+      let unavailable = clfAdapter ? this.closedError(clfAdapter)?.message || null : null;
+      if (!unavailable && clfAdapter && adapterPaused(clfAdapter)) {
         unavailable = `classifier adapter "${clfAdapter.id}" is paused by its own pauseFile until its sign-in is renewed`;
       }
       if (!unavailable && clfAdapter?.creditGuard && this.creditGuard) {
@@ -1454,9 +1525,9 @@ export class Gateway {
 
   /**
    * Dry-run a virtual model or alias routing decision (`keysmith route explain <vm|alias> "<prompt>"`)
-   * without calling the target adapter/model.
+   * without calling the target adapter/model. `offline` leaves a virtual model's classifier unasked too.
    */
-  async explainRoute(requested, prompt = '', { messages = null, scope = null, session = null, signal = null, hasTools = false } = {}) {
+  async explainRoute(requested, prompt = '', { messages = null, scope = null, session = null, signal = null, hasTools = false, orderMs = null, offline = false } = {}) {
     const t0 = Date.now();
     const msgs = Array.isArray(messages) && messages.length ? messages : [{ role: 'user', content: String(prompt || '') }];
     if (!this.isVirtualModel(requested) && own(this.cfg?.aliases, requested)) {
@@ -1464,6 +1535,8 @@ export class Gateway {
         const d = aliasDecision(scope, requested);
         if (!d.ok) throw scopeError(d.reason, null);
       }
+      const closedRoute = this.closedRouteError(requested);
+      if (closedRoute) throw closedRoute;
       const localOnly = isLocalOnlyAlias(this.cfg, requested);
       const allowExplicit = aliasAllowsExplicitOnly(this.cfg, requested);
       const targets = aliasLegs(this.cfg, requested);
@@ -1503,6 +1576,11 @@ export class Gateway {
           skippedLegs.push({ target: entry, reason: `adapter "${adapterId}" is disabled` });
           continue;
         }
+        const closed = this.closedError(adapter);
+        if (closed) {
+          skippedLegs.push({ target: entry, reason: closed.message });
+          continue;
+        }
         if (adapter.kind === 'decision') {
           skippedLegs.push({ target: entry, reason: decisionChatReason(adapterId) });
           continue;
@@ -1514,6 +1592,7 @@ export class Gateway {
         rawChain.push({ adapter, model: modelName || adapter.defaultModel || '', target: entry });
       }
       const { chain, skips: quotaSkips } = await this._quotaPass(requested, rawChain, false);
+      const order = this.#orderPass(chain, { hasTools, orderMs });
       const latency = Math.max(0, Date.now() - t0);
       const first = chain[0] || null;
       const fallbacks = chain.slice(1).map((c) => c.target);
@@ -1532,6 +1611,7 @@ export class Gateway {
         skippedLegs,
         ...(scopeSkipped.length ? { scopeSkipped } : {}),
         ...(quotaSkips.length ? { quotaSkipped: quotaSkips.map((q) => ({ target: q.leg.target, reason: q.reason })) } : {}),
+        ...(order ? { order } : {}),
         ...(localOnly && !chain.length ? { error: 'local_only_no_leg' } : {}),
         latency,
         dryRun: true,
@@ -1544,9 +1624,11 @@ export class Gateway {
       scope,
       signal,
       hasTools,
+      offline,
     });
     // routing.respectQuota passes the same legs by here as a real request would.
     const { chain, skips: quotaSkips } = await this._quotaPass(requested, routed.chain, true);
+    const order = this.#orderPass(chain, { hasTools, orderMs });
     const latency = Math.max(0, Date.now() - t0);
     const first = chain[0] || null;
     const fallbacks = chain.slice(1).map((c) => c.target);
@@ -1571,6 +1653,7 @@ export class Gateway {
       fallbacksTried: [],
       skipped: routed.skipped,
       ...(quotaSkips.length ? { quotaSkipped: quotaSkips.map((q) => ({ target: q.leg.target, reason: q.reason })) } : {}),
+      ...(order ? { order } : {}),
       latency,
       dryRun: true,
     };
@@ -1632,6 +1715,7 @@ export class Gateway {
       chain = routed.chain;
       disabledSkips = routed.skippedLegs;
       ({ chain, skips: quotaSkips } = await this._quotaPass(model, chain, true));
+      this.#orderPass(chain, { known, hasTools: !!tools, asked: true });
       const first = chain[0] || null;
       virtualState = {
         virtual: model,
@@ -1658,6 +1742,7 @@ export class Gateway {
     } else {
       chain = this.resolve(model, { exclude, scope, dataPolicies });
       ({ chain, skips: quotaSkips } = await this._quotaPass(model, chain, false));
+      this.#orderPass(chain, { known, hasTools: !!tools, asked: true });
     }
 
     const localHeld = [];
@@ -1819,12 +1904,12 @@ export class Gateway {
         }
         const err = this._legFailed(leg, e, state, args.signal, chain.length > 1 ? 'trying next candidate' : 'giving up');
         const failure = failureOf(err);
-        if (args.structured || err.usage || failure) {
+        if (args.structured || err.usage || err.usageReason || failure) {
           const entry = {
             target: leg.target || `${adapter.id}/${upstreamModel}`,
             status: err.status,
             ...(failure ? { failure } : {}),
-            ...(err.usage ? { usage: err.usage } : {}),
+            ...spentMarks(err),
           };
           Object.defineProperty(entry, 'error', { value: err, enumerable: false });
           failed.push(entry);
@@ -1941,6 +2026,58 @@ export class Gateway {
   }
 
   /**
+   * routing.order "latency" (default "declared"): `chain`, already filtered, permuted in place, so
+   * the faster leg of a tier and cost class is asked first (src/leg-latency.js latencyOrder). The leg
+   * holding the request's CLI session (`known`) stays ahead of its run; a leg whose place matters to
+   * a provider cache or a tool loop, like one without enough answers, keeps its own. `orderMs`
+   * replaces this process's figures; `asked` marks a request, which counts toward measuring a leg
+   * left behind anew. Returns one `{ target, p50Ms | held }` per leg that had a figure, or null.
+   */
+  #orderPass(chain, { known = null, hasTools = false, orderMs = null, asked = false } = {}) {
+    if (!this.#latencyOrdered) return null;
+    const now = this.now();
+    const keyOf = (leg) => `${leg.adapter.id}/${leg.model}`;
+    const figures = new Map();
+    for (const leg of chain) {
+      const ms = keepsPlace(leg.adapter, hasTools) ? null : orderMs ? orderMs(keyOf(leg)) : this.#legLatency.orderMs(keyOf(leg), now);
+      if (ms != null) figures.set(leg, ms);
+    }
+    const first = known?.upstreamSession ? chain.find((leg) => leg.target === known.target && leg.adapter.resumable && known.adapter.deref() === leg.adapter) : null;
+    if (figures.size > 1 || first) {
+      const groups = new Map(chain.map((leg) => [leg, `${leg.tier || ''}:${this.#costClass(leg)}`]));
+      const declared = [...chain];
+      const ordered = latencyOrder(chain, { groupOf: (leg) => groups.get(leg), msOf: (leg) => figures.get(leg), first });
+      ordered.forEach((leg, i) => {
+        chain[i] = leg;
+        if (asked && figures.has(leg) && i > declared.indexOf(leg)) this.#legLatency.keptBehind(keyOf(leg));
+      });
+    }
+    return chain.filter((leg) => figures.has(leg)).map((leg) => ({ target: leg.target, ...(figures.get(leg) === Infinity ? { held: true } : { p50Ms: figures.get(leg) }) }));
+  }
+
+  /** What a leg costs, as far as the config, the catalogue and the price table say: legs of two classes never trade places. */
+  #costClass({ adapter, model, target }) {
+    const raw = own(this.cfg?.adapters, adapter.id) ? this.cfg.adapters[adapter.id] : null;
+    const basis = adapter.costBasis || raw?.costBasis;
+    const upstreamModel = typeof adapter.upstreamModel === 'function' ? adapter.upstreamModel(model) : null;
+    // What says "paid" comes before what says "free". A price does so only when it is written for this source (the built-in
+    // table prices a model name wherever it runs), and not for a subscription, where it is the list price of a prepaid answer.
+    if (markedPaid(this.cfg, adapter)) return 'paid';
+    if (basis !== 'subscription') {
+      const named = matchPrice(this.cfg?.pricing, adapter.id, model, { upstreamModel, namedOnly: true });
+      if (hasNonZeroPriceRate(named) || modelEntries(raw).some((m) => m.id === model && entryPriced(m))) return 'paid';
+      // A server on this machine is a class of its own: speed alone never sends a prompt off it first. A loopback address the
+      // config calls paid or a subscription is a relay to somewhere else, and keeps the class of what it costs.
+      if (checkLocalOnlyLeg(this.cfg, target, { adapters: this.adapters }).ok) return 'local';
+    }
+    if (this.catalogue?.info(adapter.id, model)?.tier === 'free') return 'free';
+    if (basis === 'free' || basis === 'subscription') return basis;
+    if (adapter.freeOnly === true) return 'free';
+    const rate = matchPrice(this.cfg?.pricing, adapter.id, model, { upstreamModel });
+    return hasNonZeroPriceRate(rate) ? 'paid' : rate ? 'free' : 'unpriced';
+  }
+
+  /**
    * A leg passed by without being asked: kept on the request (`run.skips`, once per leg and
    * reason) for its usage row's `skippedLegs`, and logged.
    */
@@ -1956,6 +2093,19 @@ export class Gateway {
     this.log(`${target} passed by (${reason}): ${truncate(detail || reason, 240)}`);
   }
 
+  /** A leg whose source was closed while this request walked its route: passed by, like one held back. */
+  _closedLeg(leg, run) {
+    const err = this.closedError(leg?.adapter);
+    if (!err) return null;
+    err.leg = legMetaOf(leg.adapter, leg.model);
+    this._skipLeg(run, leg, 'closed', err.message);
+    if (run.virtualState) {
+      recordVirtualFallback(run.virtualState, leg, err);
+      run.onVirtual?.(snapshotVirtual(run.virtualState));
+    }
+    return err;
+  }
+
   /**
    * A leg's own pause file, and then the credit guard's word on it: null when it may be asked,
    * else the 403 (paused) or 429 (held back) a request that names it alone gets — the leg is
@@ -1963,6 +2113,8 @@ export class Gateway {
    */
   async _heldBack(leg, run) {
     const adapter = leg?.adapter;
+    const closed = this._closedLeg(leg, run);
+    if (closed) return closed;
     if (adapterPaused(adapter)) {
       const err = pausedError(adapter);
       err.leg = legMetaOf(adapter, leg.model);
@@ -2063,11 +2215,13 @@ export class Gateway {
   #startLegLatency({ adapter, model }, signal) {
     const started = this.now();
     let finished = false;
-    return (err) => {
+    // A request the upstream calls malformed says nothing about how the leg is doing: `ok` null.
+    return (err, ok = !err || (REQUEST_FAULTS.has(err.upstreamStatus ?? err.status) ? null : false)) => {
       if (finished) return;
       finished = true;
       if (!signal?.aborted && !err?.localFailure && !err?.clientError && !err?.scopeDenied) {
-        this.#legLatency.record(`${adapter.id}/${model}`, this.now() - started);
+        const at = this.now();
+        this.#legLatency.record(`${adapter.id}/${model}`, at - started, { ok, at });
       }
     };
   }
@@ -2076,7 +2230,7 @@ export class Gateway {
     const finishLatency = this.#startLegLatency(leg, signal);
     try {
       const relayed = await relay(leg);
-      if (relayed) finishLatency();
+      if (relayed) finishLatency(null, relayed !== 'broken');
       return relayed;
     } catch (err) {
       finishLatency(err);
@@ -2108,13 +2262,15 @@ export class Gateway {
     }
     yield { type: 'leg', leg: legMetaOf(adapter, upstreamModel) };
     let seenUsage = null;
+    let seenUsageReason = null;
     let seenUpstreamId = null;
     const finishLatency = this.#startLegLatency({ adapter, model: upstreamModel }, run.signal);
     try {
       for await (const evt of events) {
         // Streaming faces can stop iterating at the terminal event without draining the generator.
-        if (evt.type === 'done' || evt.type === 'error') finishLatency();
+        if (evt.type === 'done' || evt.type === 'error') finishLatency(null, evt.type === 'done');
         if (evt.type === 'usage' && evt.usage) seenUsage = addUsage(seenUsage, evt.usage);
+        if (evt.type === 'usage_unknown') seenUsageReason ||= evt.reason || null;
         if (evt.type === 'upstream' && evt.upstreamId) seenUpstreamId = evt.upstreamId;
         if (evt.type === 'effort') {
           effort = evt;
@@ -2178,6 +2334,12 @@ export class Gateway {
           if (state.emitted) {
             // The upstream started answering and then failed: it counts against the adapter.
             this._breakerNote(adapter, { status: evt.status || 502 }, null, state);
+            if (run.virtualState) {
+              Object.assign(run.virtualState, { status: 'error', error: message, latency: Math.max(0, Date.now() - run.virtualState.t0) });
+              const snap = snapshotVirtual(run.virtualState);
+              run.onVirtual?.(snap);
+              yield { type: 'virtual', virtual: snap };
+            }
             yield { ...evt, message };
             return;
           }
@@ -2190,7 +2352,7 @@ export class Gateway {
         if (evt.type === 'session') {
           if (!sessions) continue;
           if (evt.id) {
-            this._remember(run.sessionKey || run.publicId, { adapter: new WeakRef(adapter), upstreamSession: evt.id });
+            this._remember(run.sessionKey || run.publicId, { adapter: new WeakRef(adapter), upstreamSession: evt.id, target });
             if (!run.reportedSession) {
               run.reportedSession = true;
               yield { type: 'session', id: run.publicId, resumed: canResume };
@@ -2210,6 +2372,7 @@ export class Gateway {
       finishLatency(e);
       if (e && typeof e === 'object') {
         if (seenUsage && !e.usage) e.usage = seenUsage;
+        if (seenUsageReason && !e.usage) e.usageReason ||= seenUsageReason;
         if (seenUpstreamId && !e.upstreamId) e.upstreamId = seenUpstreamId;
         if (!e.leg) e.leg = legMetaOf(adapter, upstreamModel);
       }
@@ -2325,7 +2488,7 @@ export class Gateway {
       if (spec?.historyOnly) {
         tried.add(i);
         if (leg.adapter.kind === 'http' && relaysVerbatim(leg.adapter, face) && relay) {
-          const open = this._breakerOpen(leg, run, chain);
+          const open = this._closedLeg(leg, run) || this._breakerOpen(leg, run, chain);
           if (open) {
             heldBack ||= open;
             continue;
@@ -2406,12 +2569,12 @@ export class Gateway {
           }
           const err = this._legFailed(leg, e, st, args.signal, i + 1 < chain.length ? 'trying next candidate' : 'giving up');
           const failure = failureOf(err);
-          if (err.usage || failure) {
+          if (err.usage || err.usageReason || failure) {
             const entry = {
               target: leg.target || `${leg.adapter.id}/${leg.model}`,
               status: err.status,
               ...(failure ? { failure } : {}),
-              ...(err.usage ? { usage: err.usage } : {}),
+              ...spentMarks(err),
             };
             Object.defineProperty(entry, 'error', { value: err, enumerable: false });
             failed.push(entry);
@@ -2655,10 +2818,12 @@ export class Gateway {
     if (err?.message && (cliFailure || !(text || toolCalls.length))) {
       const e = new LlmError(err.message, { status: cliFailure ? err.status || 502 : 502, provider: leg?.adapter || null });
       if (usage) e.usage = usage;
+      else if (usageReason) e.usageReason = usageReason;
       if (leg) e.leg = leg;
       if (upstreamId) e.upstreamId = upstreamId;
       if (virtual) e.virtualRoute = virtual;
-      throw e;
+      if (skippedLegs.length) e.skippedLegs = skippedLegs;
+      throw withFailedLegs(e, [...(opts.tools?.state?.failed || []), ...(failedLegs || [])]);
     }
     return { text, reasoning, usage, usageReason, effort, session: sessionId, retries, cutAt, toolCalls, finishReason, toolMode, fallback, bridge, relayed, leg, upstreamId, ...(structured ? { structured } : {}), ...(failedLegs?.length ? { failedLegs } : {}), ...(virtual ? { virtual } : {}), ...(skippedLegs.length ? { skippedLegs } : {}) };
   }
@@ -2728,6 +2893,7 @@ async function* withEffort(events, planned) {
  */
 async function* withStructuredOutput(events, spec, adapterId) {
   let seenUsage = null;
+  let seenUsageReason = null;
   let seenUpstreamId = null;
   let text = '';
   let oversized = false;
@@ -2736,6 +2902,7 @@ async function* withStructuredOutput(events, spec, adapterId) {
   try {
     for await (const evt of events) {
       if (evt.type === 'usage' && evt.usage) seenUsage = mergeUsage(seenUsage, evt.usage);
+      if (evt.type === 'usage_unknown') seenUsageReason ||= evt.reason || null;
       if (evt.type === 'upstream' && evt.upstreamId) seenUpstreamId = evt.upstreamId;
       if (evt.type === 'error') {
         const err = new LlmError(redactSecrets(evt.message), { status: evt.status || 502, provider: adapterId });
@@ -2764,6 +2931,7 @@ async function* withStructuredOutput(events, spec, adapterId) {
   } catch (e) {
     if (e && typeof e === 'object') {
       if (seenUsage && !e.usage) e.usage = seenUsage;
+      if (seenUsageReason && !e.usage) e.usageReason ||= seenUsageReason;
       if (seenUpstreamId && !e.upstreamId) e.upstreamId = seenUpstreamId;
     }
     throw e;
@@ -2782,6 +2950,7 @@ async function* withStructuredOutput(events, spec, adapterId) {
     err.invalidOutput = true;
     err.fallbackReason = 'invalid_output';
     if (seenUsage) err.usage = seenUsage;
+    else if (seenUsageReason) err.usageReason = seenUsageReason;
     if (seenUpstreamId) err.upstreamId = seenUpstreamId;
     throw err;
   }
@@ -2850,7 +3019,7 @@ function mergeUsage(a, b) {
  */
 function engineMarks(e) {
   const out = {};
-  for (const k of ['toolMode', 'fallback', 'usage', 'retries', 'fallbackReason', 'noFallback', 'routeEnd']) if (e && typeof e === 'object' && e[k] != null) out[k] = e[k];
+  for (const k of ['toolMode', 'fallback', 'usage', 'usageReason', 'retries', 'fallbackReason', 'noFallback', 'routeEnd']) if (e && typeof e === 'object' && e[k] != null) out[k] = e[k];
   return out;
 }
 
@@ -2868,6 +3037,12 @@ export function failureOf(e) {
   return typeof r === 'string' && r ? r.slice(0, 40) : null;
 }
 
+/** What a failed leg spent, as its entry in `failedLegs` says it: its counts, or why it has none. */
+function spentMarks(err) {
+  if (err.usage) return { usage: err.usage };
+  return err.usageReason ? { usageReason: truncate(err.usageReason, 200) } : {};
+}
+
 /**
  * A tool-engine leg that failed before the route's answer, as a usage row names it: its target,
  * the engine, the status, and what it spent. Names and numbers only — never a message, which can
@@ -2882,7 +3057,7 @@ function failedLeg(leg, err) {
     ...(failure ? { failure } : {}),
     ...(err.fallback ? { fallback: err.fallback } : {}),
     ...(err.retries ? { retries: err.retries } : {}),
-    ...(err.usage ? { usage: err.usage } : {}),
+    ...spentMarks(err),
   };
   Object.defineProperty(entry, 'error', { value: err, enumerable: false });
   return entry;
@@ -2920,6 +3095,16 @@ export function keptOutOfAliases(id, adapter) {
     : `adapter "${id}" is explicit-only: it answers a request that names it, never an alias leg`;
 }
 
+/**
+ * Whether `routing.order: "latency"` leaves a leg where it was declared: a leg keysmith asks to cache
+ * the prompt, and, with tools, one that holds the loop's own state (an MCP bridge session, a
+ * provider's thought signatures), which the next turn has to find in the same place.
+ */
+function keepsPlace(adapter, hasTools) {
+  if (adapter.promptCache?.mode === 'on') return true;
+  return hasTools && (!!adapter.thoughtSignatures || (adapter.kind === 'cli' && (adapter.toolMode === 'mcp' || adapter.toolMode === 'auto')));
+}
+
 function hasNonZeroPriceRate(rate) {
   if (!rate || typeof rate !== 'object') return false;
   for (const field of ['input', 'output', 'cacheRead', 'cacheWrite', 'cacheWrite1h']) {
@@ -2927,6 +3112,58 @@ function hasNonZeroPriceRate(rate) {
     if (Number.isFinite(n) && n > 0) return true;
   }
   return false;
+}
+
+/** The entries of a source's `models` that are objects, each with its `id` (the field is a list, or an object by id). */
+function modelEntries(raw) {
+  const models = raw?.models;
+  if (Array.isArray(models)) return models.filter(configObject);
+  return configObject(models) ? Object.entries(models).filter(([, m]) => configObject(m)).map(([id, m]) => ({ ...m, id })) : [];
+}
+
+/** Whether a source's own `models` entry says the model costs money. */
+function entryPriced(entry) {
+  return entry?.free === false || hasNonZeroPriceRate(entry?.pricing) || Number(entry?.input) > 0 || Number(entry?.output) > 0;
+}
+
+/**
+ * Whether the config, or what keysmith knows of the source, calls every request to it paid: `paid`,
+ * `reportsCost`, a paid entry in SOURCE_FACTS, or a `costBasis` of `paid` or `metered`. `metered`
+ * counts only as written in the config: a loaded HTTP adapter has it by default, a local server too.
+ */
+function markedPaid(cfg, adapter) {
+  const raw = own(cfg?.adapters, adapter.id) ? cfg.adapters[adapter.id] : null;
+  const paidFacts = [adapter.id, raw?.profile].some((name) => own(SOURCE_FACTS, name) && SOURCE_FACTS[name].paid === true);
+  return raw?.paid === true || raw?.reportsCost === true || adapter.reportsCost === true || paidFacts
+    || adapter.costBasis === 'paid' || raw?.costBasis === 'paid' || raw?.costBasis === 'metered';
+}
+
+/**
+ * Whether a request to `adapter` can cost money, for a shutoff file that cannot be read
+ * (src/closed-sources.js). A source the config marks as paid (markedPaid), or has a price above 0
+ * for, can, whatever its kind. For the rest it is decided from what the adapter is and where it
+ * sends, never from the config saying it costs nothing (`costBasis`, a price of 0, `freeOnly`):
+ *  - a CLI: no — it runs here, on its own sign-in;
+ *  - an HTTP source or a decision runtime: yes, unless it is a keyless server on this machine — a
+ *    loopback `baseUrl`, no credential of any kind, and no protocol or profile known to forward
+ *    (checkLocalOnlyLeg, the test a `--local-only` alias leg passes);
+ *  - anything else: yes.
+ * A field can only add to the risk (a price, `relays: true`), never take it away.
+ */
+export function canSpend(cfg, adapter) {
+  if (!adapter) return true;
+  const raw = own(cfg?.adapters, adapter.id) ? cfg.adapters[adapter.id] : null;
+  if (markedPaid(cfg, adapter) || pricesNaming(cfg?.pricing, adapter.id).some(hasNonZeroPriceRate) || modelEntries(raw).some(entryPriced)) return true;
+  if (adapter.kind === 'cli') return false;
+  const wire = adapter.wire || raw?.wire; // a decision adapter carries no wire of its own
+  if (wire === 'uhp' || wire === 'traycer') return true;
+  if (adapter.kind === 'decision') {
+    if (raw?.relays === true || httpProfileFor(adapter.id, raw || { baseUrl: adapter.baseUrl })?.relays === true) return true;
+    const credential = adapter._apiKey || raw?.apiKey || raw?.key || raw?.apiKeyEnv || headerSecrets(adapter.headers).length;
+    return !isLoopbackUrl(adapter.baseUrl) || !!credential;
+  }
+  if (adapter.kind !== 'http') return true;
+  return !checkLocalOnlyLeg(cfg, adapter.id, { adapters: new Map([[adapter.id, adapter]]) }).ok;
 }
 
 /**
@@ -2994,12 +3231,7 @@ export function checkLocalOnlyLeg(cfg, leg, { adapters = null } = {}) {
     : raw?.models && typeof raw.models === 'object' && effectiveModel && own(raw.models, effectiveModel)
       ? raw.models[effectiveModel]
       : null;
-  if (
-    rawModelObj?.free === false ||
-    hasNonZeroPriceRate(rawModelObj?.pricing) ||
-    Number(rawModelObj?.input) > 0 ||
-    Number(rawModelObj?.output) > 0
-  ) {
+  if (entryPriced(rawModelObj)) {
     return { ok: false, reason: 'has non-zero price in pricing table (local-only legs must have 0 cost)' };
   }
   const rate = effectiveModel
@@ -3027,6 +3259,7 @@ export function localOnlyNoLegError(alias, detail = '', { cause = null } = {}) {
 function withLocalOnlyCause(localErr, cause, failed = null) {
   if (cause && typeof cause === 'object') {
     if (cause.usage && !localErr.usage) localErr.usage = cause.usage;
+    if (cause.usageReason && !localErr.usageReason) localErr.usageReason = cause.usageReason;
     if (cause.leg && !localErr.leg) localErr.leg = cause.leg;
     if (cause.upstreamId && !localErr.upstreamId) localErr.upstreamId = cause.upstreamId;
     if (Array.isArray(cause.failedLegs) && !localErr.failedLegs) localErr.failedLegs = cause.failedLegs;
@@ -3054,6 +3287,7 @@ export function formatRouteExplain(explanation) {
     if (explanation.quotaSkipped?.length) {
       lines.push(`quotaSkipped:  ${explanation.quotaSkipped.map((q) => `${q.target} (${q.reason})`).join('; ')}`);
     }
+    if (explanation.order) lines.push(`order:         ${orderText(explanation.order)}`);
     if (explanation.error) {
       lines.push(`error:         ${explanation.error}`);
     }

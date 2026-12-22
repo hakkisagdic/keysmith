@@ -161,7 +161,8 @@ export class SourceDailyQuota {
     this.usage = usage;
     this.log = log;
     this.day = dayOf(now());
-    this.sources = usage?.sourceQuotaSnapshot?.(this.day) ?? new Map();
+    this.sources = usage?.sourceQuotaSnapshot?.() ?? new Map();
+    this._dropPast(now());
     this.lines = [];
     // Only warnings survive a restart. The limiter resets request counts and seeds tokens lazily.
     for (const row of this.sources.values()) {
@@ -171,13 +172,20 @@ export class SourceDailyQuota {
     if (this.sources.size) this._publish();
   }
 
-  note(id, kind, used, t, entry = null) {
-    const day = dayOf(t);
-    if (this.day !== day) {
-      this.day = day;
-      this.sources.clear();
+  /** Each source rolls over at its own boundary, so a row is dropped only once its own day is past. */
+  _dropPast(t) {
+    const today = [dayKey(t), dayKey(t, 'utc')];
+    for (const [id, row] of this.sources) if (!today.includes(row.day)) this.sources.delete(id);
+  }
+
+  note(id, kind, used, t, entry = null, boundary = entry?.dayBoundary) {
+    this.day = dayOf(t);
+    const day = dayKey(t, boundary);
+    let row = this.sources.get(id);
+    if (row?.day !== day) {
+      this._dropPast(t);
+      row = { day };
     }
-    const row = this.sources.get(id) ?? {};
     if (row[kind] === used) return;
     row[kind] = used;
     this.sources.set(id, row);
@@ -188,7 +196,7 @@ export class SourceDailyQuota {
     if (bit && !(row[warnings] & bit)) {
       row[warnings] = (row[warnings] || 0) | bit;
       const threshold = state === 'near' ? '80% of ' : '';
-      const reset = new Date(nextMidnight(t)).toISOString();
+      const reset = new Date(nextMidnight(t, boundary)).toISOString();
       this.lines.push(`source ${JSON.stringify(entry.source)} is at ${threshold}its daily cap: ${used} of ${cap} ${kind} used (resets ${reset})`);
     }
     this._publish();
@@ -216,21 +224,32 @@ export class SourceDailyQuota {
   }
 }
 
-/** The local calendar day of `t` (ms), `2026-10-20`. */
-export function dayOf(t) {
+/**
+ * The calendar day of `t` (ms), `2026-10-20`. The day functions take a `boundary`: `local` (the
+ * default, this machine's zone) or `utc`, for a catalogue source whose provider's day is UTC.
+ */
+export function dayOf(t, boundary = 'local') {
   const d = new Date(t);
+  if (boundary === 'utc') return d.toISOString().slice(0, 10);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-/** Local midnight at the start of the day of `t`, in ms. */
-export function startOfDay(t) {
+/** `dayOf` with its boundary in it (`2026-10-20Z` for UTC): two boundaries never share a count. */
+export function dayKey(t, boundary = 'local') {
+  return `${dayOf(t, boundary)}${boundary === 'utc' ? 'Z' : ''}`;
+}
+
+/** Midnight at the start of the day of `t`, in ms. */
+export function startOfDay(t, boundary = 'local') {
   const d = new Date(t);
+  if (boundary === 'utc') return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
   return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
 }
 
-/** The next local midnight after `t`, in ms (a DST day is 23 or 25 hours long, and so is this). */
-export function nextMidnight(t) {
+/** The next midnight after `t`, in ms (a local DST day is 23 or 25 hours long, and so is this). */
+export function nextMidnight(t, boundary = 'local') {
   const d = new Date(t);
+  if (boundary === 'utc') return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
   return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
 }
 

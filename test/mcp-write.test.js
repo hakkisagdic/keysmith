@@ -213,7 +213,7 @@ test('keysmith_source_add writes Keychain exec reference, 0600 backup/files, val
       homeDir: sb.root,
       keychainTimeoutMs: scaled(10_000),
       keychainHas: async (svc, acct) => knownItems.has(`${svc}:${acct}`),
-      keychainRead: async (svc) => (svc === 'fake-svc-groq' ? 'tok_fakeGroqResolvedKey123456' : ''),
+      keychainRead: async (svc) => (svc === 'fake-svc-groq' ? 'tok_FAKEGroqResolvedKey123456' : ''),
       fetch: async (url) => {
         fetchCalls.push(url);
         return new Response(
@@ -270,8 +270,8 @@ test('keysmith_source_add writes Keychain exec reference, 0600 backup/files, val
   assert.equal(groqOut.modelsOnly, true);
   assert.deepEqual(groqOut.models, ['llama-3.1-8b-instant']);
   assert.equal(fetchCalls.length, 1);
-  assert.equal(fs.readFileSync(sb.configFile, 'utf8').includes('tok_fakeGroqResolvedKey123456'), false);
-  assert.equal(JSON.stringify(replies[2]).includes('tok_fakeGroqResolvedKey123456'), false);
+  assert.equal(fs.readFileSync(sb.configFile, 'utf8').includes('tok_FAKEGroqResolvedKey123456'), false);
+  assert.equal(JSON.stringify(replies[2]).includes('tok_FAKEGroqResolvedKey123456'), false);
 
   // 3. Add cloudflare with custom alias (`as`), custom `keyAccount`, 32-hex `accountId`, and explicit `models`.
   const cfAccount = crypto.randomBytes(16).toString('hex');
@@ -316,7 +316,7 @@ test('keysmith_source_add writes Keychain exec reference, 0600 backup/files, val
   assert.equal(replies[4].result.isError, true, `missing Keychain item was not rejected: ${toolError(replies[4].result)}`);
   assert.equal(JSON.stringify(replies[4]).includes('missing-svc'), false);
 
-  const rawSecretInput = 'sk' + '-fakeLiteralSecretShouldNeverBeAccepted1234';
+  const rawSecretInput = 'sk-FAKE-LiteralSecretShouldNeverBeAccepted1234';
   await callTool(server, 'keysmith_source_add', { profile: 'mistral', keyRef: rawSecretInput, models: ['m'], confirm: true }, 6);
   assert.equal(replies[5].result.isError, true, `raw secret keyRef was not rejected: ${toolError(replies[5].result)}`);
   assert.equal(JSON.stringify(replies[5]).includes(rawSecretInput), false);
@@ -526,7 +526,7 @@ test('keysmith_model_approve and keysmith_model_revoke update approved list, enf
   const kcExecRef = '{exec:/usr/bin/security find-generic-password -s fake-approve-svc -a keysmith -w}';
   const envName = 'KS_TEST_APPROVE_UPSTREAM_KEY';
   const prevEnv = process.env[envName];
-  process.env[envName] = 'tok_fakeApproveUpstream123456';
+  process.env[envName] = 'tok_FAKEApproveUpstream123456';
   cleanups.push(() => {
     if (prevEnv === undefined) delete process.env[envName];
     else process.env[envName] = prevEnv;
@@ -654,18 +654,18 @@ test('keysmith_model_approve and keysmith_model_revoke update approved list, enf
 test('redaction: write tools never leak fake secrets, key ref interiors, accountIds, workspaceFiles, or full directory paths', async () => {
   const sb = makeSandbox();
   const mintedKey = 'ks_' + crypto.randomBytes(24).toString('base64url');
-  const literalKey = 'tok_' + 'fakeWriteSliceLiteralSecret9911';
-  const bearerHeader = 'hdr_' + 'fakeWriteSliceBearerSecret8822';
-  const kcSvc = 'fake-write-kc-svc-701';
-  const kcAcct = 'fake-write-kc-acct-702';
-  const newKcSvc = 'fake-write-new-svc-703';
-  const newKcAcct = 'fake-write-new-acct-704';
-  const kcReadSecret = 'kc_' + 'fakeWriteKcReadSecret705';
+  const literalKey = 'tok_FAKEWriteSliceLiteralSecret9911';
+  const bearerHeader = 'hdr_FAKEWriteSliceBearerSecret8822';
+  const kcSvc = 'FAKE-write-kc-svc-701';
+  const kcAcct = 'FAKE-write-kc-acct-702';
+  const newKcSvc = 'FAKE-write-new-svc-703';
+  const newKcAcct = 'FAKE-write-new-acct-704';
+  const kcReadSecret = 'kc_FAKEWriteKcReadSecret705';
   const execInner = `/usr/bin/security find-generic-password -s ${kcSvc} -a ${kcAcct} -w`;
   const jsonFile = path.join(sb.root, 'creds-706.json');
   const jsonField = 'provider.secretToken706';
   const cfAccountId = crypto.randomBytes(16).toString('hex');
-  const wsContent = 'WS_WRITE_SLICE_SECRET_707_NEVER_LEAK';
+  const wsContent = 'FAKE_WS_WRITE_SLICE_SECRET_707_NEVER_LEAK';
 
   writeConfig(sb.configFile, {
     auth: { enabled: true, keys: [mintedKey] },
@@ -970,7 +970,7 @@ test('keysmith_source_add production Keychain path registers key value in redact
   const sb = makeSandbox();
   writeConfig(sb.configFile, { port: 8787, auth: { enabled: true, keys: [] }, adapters: {}, aliases: {} });
 
-  const prodSecret = 'plain_kc_' + 'prod_secret_99887766';
+  const prodSecret = 'plain_kc_prod_FAKE_secret_99887766';
   const secBin = path.join(sb.root, 'fake-prod-security');
   const secOut = path.join(sb.root, 'prod-sec-val.txt');
   fs.writeFileSync(secOut, prodSecret, { mode: 0o600 });
@@ -1041,7 +1041,7 @@ test('keysmith_source_add Keychain path: a value read that the redaction pre-rea
   const sb = makeSandbox();
   writeConfig(sb.configFile, { port: 8787, auth: { enabled: true, keys: [] }, adapters: {}, aliases: {} });
 
-  const prodSecret = 'plain_kc_' + 'late_read_secret_5544';
+  const prodSecret = 'plain_kc_late_FAKE_read_secret_5544';
   const secBin = path.join(sb.root, 'fake-flaky-security');
   const secOut = path.join(sb.root, 'flaky-sec-val.txt');
   const reads = path.join(sb.root, 'flaky-sec-reads.log');

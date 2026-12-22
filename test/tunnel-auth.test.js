@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { HANG_GUARD_MS } from './run-cli.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
-const KEY = 'ks_tunnelauthcase000111222333444555666';
+const KEY = 'ks_FAKEtunnelauthcase000111222333444555666';
 const TUNNEL_REFUSAL = 'keysmith: refusing to start a tunnel with auth.enabled === false: the tunnel is public, so authentication has to stay on\n';
 const SERVE_REFUSAL = 'keysmith: refusing to start with auth.enabled === false when a tunnel is configured or host is not loopback\n';
 

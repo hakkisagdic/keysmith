@@ -14,7 +14,7 @@ import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
-const GWKEY = 'ks_configedit_secret_0123456789abcdefghij';
+const GWKEY = 'ks_configedit_FAKE_secret_0123456789abcdefghij';
 const sha = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
 
 function setup(t, extra = {}) {

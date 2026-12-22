@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { LlmError } from './util.js';
+import { LlmError, truncate } from './util.js';
 import {
   chatId,
   openaiMessages,
@@ -33,6 +33,7 @@ import { isAccountRefusal, noteSourceTokens } from './catalogue.js';
 import { requestEffort } from './effort.js';
 import { creditGuardLines, creditGuardRows, recentSkips, skipLines } from './failover-report.js';
 import { TAIL_RING_MAX, RECENT_STATUSES, UsageLog, computeCost, credentialAccount, entryFilter, fmtUsd, parseFilterNumber, parseSpendCaps, parseSpendWindow, parseTag, utcMonth } from './usage.js';
+import { rowCounts, usageOf } from './leg-usage.js';
 import { formatPrometheus, PROMETHEUS_CONTENT_TYPE } from './metrics.js';
 import { cachePlanScope } from './prompt-cache.js';
 import { applySecretGuard, findSecrets, guardConfig } from './secret-guard.js';
@@ -106,6 +107,13 @@ function closedAccountRefusal(e) {
 // Keep the original 429 for alias failover; change only the answer sent to the client.
 export function finalRefusal(e, { fastRefusalSeconds = FAST_REFUSAL_SECONDS, now = Date.now(), scope = null, includeDailyWait = true } = {}) {
   if (!(e instanceof LlmError)) return e;
+  // A local-only route whose last leg was refused for a short while (its cooldown, its minute) says
+  // how long; a long refusal's cause comes back without a wait, so this answer names none either.
+  if (e.code === 'local_only_no_leg' && e.retryAfter == null) {
+    const cause = finalRefusal(e.cause, { fastRefusalSeconds, now, scope, includeDailyWait });
+    if (cause?.retryAfter && !cause.noRetryAfter) e.retryAfter = cause.retryAfter;
+    return e;
+  }
   if (e.status === LONG_REFUSAL_STATUS && (e.accountClosed || e.accountRefusal)) return closedAccountRefusal(e);
   if (e.status !== 429) return e;
   const spend = e.spendCap;
@@ -289,6 +297,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
           return false;
         }
         const disk = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+        // Valid JSON that is no config (`null`, `[]`, a string): kept out like invalid JSON, and said.
+        if (!disk || typeof disk !== 'object' || Array.isArray(disk)) throw new Error('the config is not a JSON object; the previous one stays in use');
         lastMtimeMs = st.mtimeMs;
         lastSize = st.size;
         lastIno = st.ino;
@@ -438,17 +448,26 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
         // Count toward the source BEFORE the row hits the log: a day-boundary re-seed reads the
         // log, so a request admitted before midnight and answered after it must not be counted
         // in both the seed and the answer. The source count does not depend on the log being on.
-        if (row) noteSourceTokens(gateway?.catalogue, row);
+        const counted = row && withTotals(row);
+        if (row) noteSourceTokens(gateway?.catalogue, counted);
         if (usage && row) {
-          usage.record(row);
-          if (row.status !== 'limited') {
-            const r = rowTokens(row);
-            if (who?.fp) {
-              quota.addTokens(who.fp, r.tokens, r.estimated);
-              if (who.tokensPerDay != null) logCapWarnings(who, 'tokens', quota.tokensToday(who.fp).tokens, who.tokensPerDay);
+          try {
+            usage.record(row);
+          } finally {
+            // The tokens were spent whether or not the row could be written: a log that fails must
+            // not leave the key's daily cap standing still.
+            if (row.status !== 'limited') {
+              const r = rowTokens(counted);
+              if (who?.fp) {
+                quota.addTokens(who.fp, r.tokens, r.estimated);
+                if (who.tokensPerDay != null) logCapWarnings(who, 'tokens', quota.tokensToday(who.fp).tokens, who.tokensPerDay);
+              }
             }
           }
         }
+      } catch (e) {
+        // The answer, or the refusal still to be sent, never depends on its usage row.
+        log(`usage row not written: ${truncate(e?.message || String(e), 200)}`);
       } finally {
         if (releaseHeldSpend) releaseHeldSpend();
       }
@@ -597,6 +616,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
           usageErrors: usage?.readErrors?.() || [],
           startedAt,
           loadErrors: visibleEntries(gateway.loadErrors, (id) => gateway.adapterVisible(id, scope)),
+          closed: gateway.closedNow(scope),
           aliasIssues: gateway.aliasIssuesFor(scope),
           viewer: viewer.entry
             ? {
@@ -725,7 +745,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
       if (harnessModelsMatch && req.method === 'GET') {
         const hid = decodeURIComponent(harnessModelsMatch[1]);
         const adapter = gateway.adapters.get(hid);
-        if (!adapter || adapter.disabled || adapter.kind === 'decision' || !gateway.adapterVisible(hid, scope)) {
+        if (!adapter || adapter.disabled || gateway.closedError(adapter) || adapter.kind === 'decision' || !gateway.adapterVisible(hid, scope)) {
           throw new LlmError(`unknown harness "${hid}"`, { status: 404, type: 'not_found_error' });
         }
         const { models } = await gateway.listModels({ refresh: url.searchParams.has('refresh'), scope, dataPolicies: who.requireDataPolicy ? [who.requireDataPolicy] : null });
@@ -736,7 +756,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
       if (harnessMatch && req.method === 'GET') {
         const hid = decodeURIComponent(harnessMatch[1]);
         const adapter = gateway.adapters.get(hid);
-        if (!adapter || adapter.disabled || adapter.kind === 'decision' || !gateway.adapterVisible(hid, scope)) {
+        if (!adapter || adapter.disabled || gateway.closedError(adapter) || adapter.kind === 'decision' || !gateway.adapterVisible(hid, scope)) {
           throw new LlmError(`unknown harness "${hid}"`, { status: 404, type: 'not_found_error' });
         }
         return json(res, 200, describeHarness(adapter));
@@ -753,6 +773,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
       if (route === '/v1/keysmith/routes' && req.method === 'GET') {
         const vms = gateway.virtualModelsFor(scope);
         const vmIssues = gateway.virtualModelIssuesFor(scope);
+        const closed = scope ? null : gateway.closedNow();
         return json(res, 200, {
           adapters: describeAdapters(gateway, scope).filter((a) => gateway.adapterVisible(a.id, scope)),
           failed_to_load: visibleEntries(gateway.loadErrors, (id) => gateway.adapterVisible(id, scope)),
@@ -761,6 +782,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
           ...(Object.keys(vms).length ? { virtual_models: vms, virtualModels: vms } : {}),
           ...(Object.keys(vmIssues).length ? { virtual_model_warnings: vmIssues } : {}),
           limits: visibleLimits(cfg, gateway, scope),
+          ...(closed ? { closed } : {}),
           ...visibleCreditGuards(gateway, scope),
         });
       }
@@ -2038,6 +2060,11 @@ async function handleCountTokens(req, res, gateway, { usage, scope = null, keyPo
   let lastError = null;
   const chain = dataPolicies.length ? gateway.filterDataPolicy(eligible, dataPolicies) : eligible;
   for (const { adapter, model } of chain) {
+    const closed = gateway.closedError(adapter);
+    if (closed) {
+      lastError ||= closed;
+      continue;
+    }
     try {
       const upstream = await adapter.rawCountTokens({ ...body, model }, { beta: req.headers['anthropic-beta'], signal });
       if (upstream.ok) {
@@ -2409,6 +2436,9 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
   }
   const adapter = gateway.adapters.get(adapterId);
   if (!adapter || adapter.kind !== 'http') throw new LlmError('embeddings need an HTTP adapter', { status: 400 });
+  if (adapter.disabled) throw new LlmError(`adapter "${adapterId}" is disabled`, { status: 503, provider: adapterId });
+  const closed = gateway.closedError(adapter);
+  if (closed) throw closed;
   if (!dataPolicyAllows(gateway.cfg, adapterId, dataPolicies)) throw dataPolicyRefusal();
   // One modelMap rewrite. Scope, spend and the usage row keep the name the client sent.
   const sent = adapter.upstreamModel(upstreamModel);
@@ -2671,7 +2701,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
       ...marks({ retries }),
     };
     record(usage, { ...row, status: 'error', ...(answered ? { answered: true } : {}), error: redactSecrets(e.message || String(e)) });
-    return true;
+    return 'broken';
   }
   res.end();
   const u = extractRelayedUsage(rawText);
@@ -2692,7 +2722,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
   // A provider can answer 200 and then put its error inside the stream: the row says so.
   const relayedError = extractRelayedError(rawText);
   record(usage, relayedError ? { ...row, status: 'error', answered: true, error: relayedError } : { ...row, status: 'ok' });
-  return true;
+  return relayedError ? 'broken' : true;
 }
 
 /**
@@ -2762,14 +2792,14 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
     log(`passthrough via ${adapter.id} failed after it had started answering: ${e.message}`);
     endBrokenRelay(res, e, { sse, anthropic: true });
     row('error', { ...(answered ? { answered: true } : {}), error: redactSecrets(e.message || String(e)) });
-    return true;
+    return 'broken';
   }
   res.end();
   // A provider can answer 200 and then send an `error` event inside the stream: the row says so.
   const relayedError = extractRelayedError(rawText);
   if (relayedError) row('error', { answered: true, error: relayedError });
   else row('ok');
-  return true;
+  return relayedError ? 'broken' : true;
 }
 
 /**
@@ -3157,8 +3187,11 @@ function errorMarks(e, meta = null) {
   const usage = (e && typeof e === 'object' ? e.usage : null) || meta?.partialUsage || null;
   if ((!e || typeof e !== 'object') && !usage) return {};
   const failure = failureOf(e);
+  // The leg that ended the request ran and had no counts: said so, whatever the legs before it spent.
+  const reason = (e?._ownUsage !== undefined ? e._ownUsage : usage) == null ? e?.usageReason : null;
   return {
-    ...(usage ? { usage } : {}),
+    ...(usage ? { usage } : reason ? { usage: null } : {}),
+    ...(reason ? { usageReason: reason } : {}),
     ...(e && typeof e === 'object' && e._ownUsage !== undefined ? { _ownUsage: e._ownUsage } : {}),
     ...(e && typeof e === 'object' ? marks({ retries: e.retries || 0, toolMode: e.toolMode || null, fallback: e.fallback || null }) : {}),
     // Why the engine failed, as a code (the bridge's: `foreign_tool` for the tripwire): the
@@ -3191,6 +3224,16 @@ function mergeUsage(a, b) {
     Object.defineProperty(out, 'cacheInclusive', { value: true, enumerable: false });
   }
   return out;
+}
+
+/** A fresh row as the limits count it: tokens a leg named only as a total are counted, as its stored row has them. */
+function withTotals(row) {
+  const whole = (x) => {
+    const said = usageOf(x);
+    return rowCounts({ usage: said }).unsplit ? said : x;
+  };
+  const failedLegs = row.failedLegs?.map((f) => ({ ...f, usage: whole(f?.usage) }));
+  return { ...row, usage: whole(row.usage), ...(failedLegs ? { failedLegs } : {}) };
 }
 
 function record(usage, entry) {
