@@ -55,6 +55,7 @@ export function sourceSettings(ctx) {
         paid: basis === 'metered' || basis === 'paid',
         models: file ? models : (live?.models ?? declared).map(redact),
         keyRef: keyRef ? redactMcpText(keyRef) : null,
+        hasKey: Boolean(entry.apiKey ?? entry.key ?? entry.apiKeyEnv),
         monthlyCap: caps.find((cap) => cap.source === source)?.usd ?? null,
         defaultCap: sourceFacts(source, entry)?.spendCapUsd ?? null,
         canToggle: editable && (!entry.unsafeTools || !entry.disabled),
@@ -206,7 +207,7 @@ function sourcesView(d){
     if(s.paid)name.append(document.createTextNode(' '),el('span','badge paid','ÜCRETLİ'));
     var health=s.health.state+(s.health.path?' ('+s.health.path+')':'');
     return [{node:name},s.kind,{t:s.enabled?'açık':'kapalı',cls:s.enabled?'ok':'mut'},health,
-      sourceModels(s,notice),s.costBasis,s.keyRef,{node:sourceActions(s,notice),cls:'acts'}];
+      sourceModels(s,notice),s.costBasis,s.keyRef||(s.hasKey?'var, adı yok':null),{node:sourceActions(s,notice),cls:'acts'}];
   });
   main.appendChild(rows.length?table(['kaynak','tür','kayıtlı durum','canlı sağlık','modeller','costBasis','anahtar referansı','işlem'],rows)
     :el('p','mut','Kaynak yok.'));
