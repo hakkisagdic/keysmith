@@ -142,6 +142,46 @@ test('an upstream refusal whose counts cannot be read keeps the cost it named, a
   assert.equal(free.costUsd, undefined, 'a source that is not trusted with its cost names none');
 });
 
+test('every wire keeps the cost its source names, and a UHP refusal of the tools field keeps why its counts are missing', async (t) => {
+  let reply;
+  const source = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': reply.json ? 'application/json' : 'text/event-stream' });
+    res.end(reply.json ? JSON.stringify(reply.json) : reply.events.map((d) => `data: ${JSON.stringify(d)}\n\n`).join(''));
+  });
+  await new Promise((r) => source.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => source.close(r)));
+  const run = async (wire, answer, tools) => {
+    reply = answer;
+    const a = new HttpAdapter('named', { wire, baseUrl: `http://127.0.0.1:${source.address().port}/v1`, apiKey: false, reportsCost: true });
+    const seen = [];
+    try {
+      for await (const e of a.complete({ model: 'm', messages: [{ role: 'user', content: 'x' }], ...(tools ? { tools } : {}) })) seen.push(e);
+    } catch (e) {
+      return e.usage;
+    }
+    return usageOfEvent(seen.findLast((e) => e.type === 'usage' || e.type === 'usage_unknown'));
+  };
+  const usage = { input_tokens: 6, output_tokens: 2, cost: 0.02 };
+  const response = { id: 'r1', status: 'completed', output: [], usage };
+  for (const [name, wire, answer] of [
+    ['a UHP stream', 'uhp', { events: [{ type: 'response.completed', response }] }],
+    ['a UHP body', 'uhp', { json: response }],
+    ['a failed UHP stream', 'uhp', { events: [{ type: 'response.failed', response: { ...response, status: 'failed', error: { message: 'FAKE' } } }] }],
+    ['an Anthropic stream', 'anthropic', { events: [{ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage }, { type: 'message_stop' }] }],
+  ]) {
+    const said = await run(wire, answer);
+    assert.deepEqual([said?.input, said?.output, said?.costUsd], [6, 2, 0.02], name);
+  }
+  const ignored = { id: 'r1', metadata: { ignored_fields: ['tools'] }, usage: { input_tokens: -1, output_tokens: -1, cost: 0.02 } };
+  const tools = [{ type: 'function', function: { name: 'look', parameters: { type: 'object', properties: {} } } }];
+  for (const answer of [{ events: [{ type: 'response.created', response: ignored }] }, { json: ignored }]) {
+    const said = await run('uhp', answer, tools);
+    assert.equal(said?.costUsd, 0.02);
+    assert.ok(said.reason);
+  }
+});
+
 /** A gateway of its own with one metered source that reports only a total, `total` tokens a run. */
 async function meteredOnTotal(t, { adapter, spend, usdPerMonth }) {
   const home = fs.mkdtempSync(path.join(dir, 'spend-'));

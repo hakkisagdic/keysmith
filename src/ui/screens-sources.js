@@ -102,10 +102,10 @@ export function stillSignedIn(ctx, draft, session, active) {
       key.key === entry.key && key.keyHash === entry.keyHash && key.admin && !key.disabled && !ctx.isExpired(key.expires, ctx.now()));
 }
 
-/** Whether a name typed in the panel may be written: no secret reference, no configured secret, nothing shaped like a key. */
+/** Whether a name typed in the panel may be written: no secret reference, no configured secret, nothing shaped like a key at its start or after a separator. */
 export function safeId(text, secretCtx) {
   return typeof text === 'string' && redactMcpText(text, secretCtx) === text && !/[{}]/.test(text)
-    && !/^(?:ks_|sk[-_]|gsk_|gh[pousr]_|xai-|AIza)/i.test(text);
+    && !/(?:^|[^A-Za-z0-9])(?:ks_|sk[-_]|gsk_|gh[pousr]_|xai-|AIza)/i.test(text);
 }
 
 export function createSourceWriter(ctx) {

@@ -77,8 +77,6 @@ function denyInvisibleScope(scope, sources, model) {
  */
 function selectDecisionSource(gateway, model, scope, dataPolicies) {
   const allSources = gateway.decisionAdapters;
-  if (!allSources.length) throw noDecisionSourceError(gateway);
-
   const owning = model ? allSources.filter((a) => a.ownsModel(model)) : [];
   if (model && !owning.length) {
     // The source that has this model is closed: say so, and never let another source answer in its name.
@@ -88,6 +86,7 @@ function selectDecisionSource(gateway, model, scope, dataPolicies) {
       if (closed) throw closed;
     }
   }
+  if (!allSources.length) throw noDecisionSourceError(gateway);
   let chosen;
   if (owning.length === 1) {
     chosen = owning[0];

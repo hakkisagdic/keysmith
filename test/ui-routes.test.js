@@ -337,6 +337,46 @@ test('a text shaped like a key is refused in a new alias name or leg, and shown 
   assert.deepEqual(p.disk().aliases.eski, ['free/m1']);
 });
 
+test('the answer to an alias edit shows no secret of the file, saved or refused', async (t) => {
+  const p = await panel(t);
+  const secret = `sk-${'FAKE'.repeat(6)}`;
+  const doc = p.disk();
+  doc.aliases.eski = [`free/${secret}`, 'free/m1'];
+  doc.aliases.pahali = [`paid/${secret}`, 'free/m1'];
+  fs.writeFileSync(p.file, JSON.stringify(doc));
+  const shown = (await p.routes()).aliases.find((a) => a.name === 'pahali').legs[0].target;
+  const saved = await p.post(ALIAS, { name: 'eski', append: 'free/m2' });
+  assert.equal(saved.status, 200, saved.text);
+  assert.ok(!saved.text.includes(secret), saved.text);
+  const asked = await p.post(ALIAS, { name: 'pahali', legs: ['free/m1', shown] });
+  assert.ok(!asked.text.includes(secret), asked.text);
+});
+
+test('a masked text that two legs share is refused: the panel does not guess which one is meant', async (t) => {
+  const p = await panel(t);
+  const legs = ['A', 'B'].map((x) => `free/{file:EXAMPLE_${x}}`);
+  const doc = p.disk();
+  doc.aliases.iki = [...legs, 'free/m1'];
+  fs.writeFileSync(p.file, JSON.stringify(doc));
+  const [a, b] = (await p.routes()).aliases.find((x) => x.name === 'iki').legs.map((l) => l.target);
+  assert.equal(a, b, 'the screen shows them alike');
+  const before = p.text();
+  const refused = await p.post(ALIAS, { name: 'iki', drop: a });
+  assert.equal(refused.status, 400, refused.text);
+  assert.match(refused.json().error, /birden çok kayda uyuyor/);
+  assert.equal(p.text(), before);
+});
+
+test('a key inside a longer name is refused too, a model name with those letters is not', async (t) => {
+  const p = await panel(t);
+  for (const name of ['yeni.sk-FAKE12', 'x/gsk_FAKE12', 'a:AIzaFAKE12']) {
+    assert.equal((await p.post(ALIAS, { name, legs: ['free/m1'] })).status, 400, name);
+  }
+  for (const name of ['risk-low', 'desk_top', 'mask-1']) {
+    assert.equal((await p.post(ALIAS, { name, legs: ['free/m1'] })).status, 200, name);
+  }
+});
+
 // ---- the page's own script ----
 
 async function screen(t) {
