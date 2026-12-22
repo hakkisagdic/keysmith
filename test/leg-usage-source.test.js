@@ -27,7 +27,7 @@ const RULES = [
 const LEFT = {
   'batch.js': [13, 0, 1, 0],
   'cli.js': [0, 2, 0, 0],
-  'http-adapter.js': [67, 8, 3, 1],
+  'http-adapter.js': [0, 2, 0, 0],
   'virtual-models.js': [0, 0, 0, 1],
 };
 

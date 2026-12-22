@@ -2733,7 +2733,14 @@ function stripInjectedUsageSseEvent(eventBlock) {
   }
 }
 
-/** The JSON of a relayed body: the whole of it, or each event of its stream. An event, or a body without one, that cannot be read stays text. */
+/** A `usage` with something in it. Many providers put `"usage":null` in every event of a stream but the last. */
+const NAMES_USAGE = /"usage"\s*:\s*(?!null|\s)/;
+
+/**
+ * The JSON of a relayed body that can hold a usage report: the whole of it, or the events of its stream that name one. An
+ * event, or a body without one, that cannot be read stays text. A stream can have hundreds of thousands of events and this
+ * runs in one go at its end, so an event that names no usage is not parsed.
+ */
 function relayedFrames(text) {
   const read = (json) => {
     try {
@@ -2742,14 +2749,16 @@ function relayedFrames(text) {
       return json;
     }
   };
-  const whole = read(text.trim());
+  const trimmed = text.trim();
+  const whole = /^[[{]/.test(trimmed) ? read(trimmed) : trimmed;
   if (typeof whole === 'object') return [whole].flat();
-  const events = text.split(/(?:\r\n|\n|\r){2,}/).flatMap((event) => {
+  if (!/^data:/m.test(text)) return [whole];
+  const events = text.split(/(?:\r\n|\n|\r){2,}/).filter((event) => event.includes('"usage"') && NAMES_USAGE.test(event));
+  return events.flatMap((event) => {
     const data = event.split(/\r\n|\n|\r/).filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim());
     const joined = read(data.join('\n'));
     return typeof joined === 'object' ? [joined] : data.map(read);
   });
-  return events.length ? events : [whole];
 }
 
 /** What a provider's own words, passed on as they are, say was used: one answer's frames together, or null when they say nothing. */
@@ -2810,6 +2819,7 @@ function extractRelayedError(rawText) {
       if (!line.startsWith('data:')) continue;
       const data = line.slice(5).trim();
       if (!data || data === '[DONE]') continue;
+      if (event !== 'error' && !data.includes('"error"')) continue; // a stream can have hundreds of thousands of these
       const obj = parse(data);
       found = pick(obj) || (event === 'error' ? (obj === undefined ? data : JSON.stringify(obj)) : null);
       if (found) break;

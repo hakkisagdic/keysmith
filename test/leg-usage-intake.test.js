@@ -177,3 +177,27 @@ test("a metered source that reports only a total reaches the key's monthly budge
     assert.deepEqual([await send(), await send()], [200, 402], adapter.kind);
   }
 });
+
+test('counts a provider sends as text are the numbers they say, on every wire: never joined into a larger one', async (t) => {
+  const said = { openai: { prompt_tokens: '100', completion_tokens: 5, prompt_tokens_details: { cached_tokens: '40' } }, uhp: { input_tokens: '100', output_tokens: 5, cache_read_input_tokens: '40', cache_creation_input_tokens: 0 }, anthropic: { input_tokens: '100', output_tokens: 5, cache_read_input_tokens: '40', cache_creation_input_tokens: 0 } };
+  const body = {
+    openai: (usage) => ({ choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage }),
+    uhp: (usage) => ({ id: 'r1', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }], usage }),
+    anthropic: (usage) => ({ type: 'message', role: 'assistant', content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage }),
+  };
+  let answer;
+  const source = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(answer));
+  });
+  await new Promise((r) => source.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => { source.closeAllConnections(); source.close(r); }));
+  for (const [wire, input] of [['openai', 100], ['uhp', 140], ['anthropic', 140]]) {
+    answer = body[wire](said[wire]);
+    const a = new HttpAdapter('texty', { wire, baseUrl: `http://127.0.0.1:${source.address().port}`, apiKey: false });
+    const events = await all(a.complete({ model: 'm', messages: [{ role: 'user', content: 'x' }] }));
+    const usage = usageOfEvent(events.find((e) => e.type === 'usage'));
+    assert.deepEqual([usage?.input, usage?.output, usage?.cacheRead], [input, 5, 40], wire);
+  }
+});

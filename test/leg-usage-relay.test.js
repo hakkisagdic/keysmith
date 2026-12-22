@@ -397,3 +397,45 @@ test('answers: each wire says the known, partial, unknown and total-only value w
   }
   assert.equal(L.responseUsage({ unknown: '' }, 'chat').reason, SILENT);
 });
+
+test('the end of a long stream parses only the events that name a usage or an error, not every one of them', async (t) => {
+  for (const wire of Object.keys(FACES)) {
+    const line = (d) => (wire === 'openai' ? `data: ${JSON.stringify(d)}\n\n` : `event: ${d.type}\ndata: ${JSON.stringify(d)}\n\n`);
+    const piece = wire === 'openai'
+      ? { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: 'FAKEPIECE' } }] } }], usage: null }
+      : { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: 'FAKEPIECE' } };
+    const [first, ...rest] = frames(wire, [named(wire, known.reports[0])]);
+    acts = { b: { chunks: [first + line(piece).repeat(5000), rest.join('')] } };
+    const s = await boot({ wire, route: ['b/m'] });
+    const parse = JSON.parse;
+    let parsed = 0;
+    const spy = t.mock.method(JSON, 'parse', (text, ...more) => {
+      if (typeof text === 'string' && text.includes('FAKEPIECE')) parsed += 1;
+      return parse(text, ...more);
+    });
+    try {
+      const { text } = await s.ask(...FACES[wire](true));
+      assert.equal(text.split('FAKEPIECE').length, 5001, `${wire}: the client gets all of it`);
+      spy.mock.restore();
+      const [row] = s.rows();
+      assert.deepEqual([row.usage.input, row.usage.output], [6, 2], wire);
+      assert.ok(parsed < 50, `${wire}: ${parsed} of 5000 pieces parsed`);
+    } finally {
+      spy.mock.restore();
+      await s.close();
+    }
+  }
+});
+
+test('an error inside a long stream is still found, by its shape or by the name of its event', async () => {
+  for (const [wire, bad] of [['openai', 'data: {"error":{"message":"FAKE broke"}}\n\n'], ['anthropic', 'event: error\ndata: {"type":"error","error":{"message":"FAKE broke"}}\n\n'], ['anthropic', 'event: error\ndata: FAKE broke\n\n']]) {
+    acts = { b: { chunks: [frames(wire, [])[0], bad] } };
+    const s = await boot({ wire, route: ['b/m'] });
+    try {
+      await s.ask(...FACES[wire](true));
+      assert.match(JSON.stringify(s.rows()[0]), /FAKE broke/, bad);
+    } finally {
+      await s.close();
+    }
+  }
+});
