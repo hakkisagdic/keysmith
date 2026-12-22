@@ -3,6 +3,7 @@ import { configPath } from './config.js';
 import { isKeyExpired } from './keys.js';
 import { fmtUsd, windowCapLabel } from './usage.js';
 import { quotaSectionHtml } from './quota-view.js';
+import { ICON_LINK } from './brand.js';
 
 /**
  * A one-screen status page at `/`. Not a product — a place to see, in a browser,
@@ -115,9 +116,10 @@ ${failed ? '<p class="bad">that key did not match</p>' : ''}
 const HEAD = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>keysmith</title>
+${ICON_LINK}
 <style>
  :root{color-scheme:dark} body{margin:0;padding:40px;background:#0d1017;color:#e6e9f0;font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
- h1{font-size:20px;margin:0 0 4px} h1 span{color:#7c8cff} .sub{color:#8891a6;margin-bottom:28px}
+ h1{font-size:20px;margin:0 0 4px} h1 span{color:#f5b83d} .sub{color:#8891a6;margin-bottom:28px}
  h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:#8891a6;margin:28px 0 10px}
  .grid{display:flex;flex-wrap:wrap;gap:10px}
  .card{background:#151a26;border:1px solid #232a3b;border-radius:8px;padding:10px 12px;min-width:180px}

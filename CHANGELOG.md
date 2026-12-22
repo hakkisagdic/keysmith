@@ -8,6 +8,7 @@
 
 ### Added
 
+- Add a logo, an icon and a brand page (`docs/brand`). The panel and the status page show the icon in the browser tab and use brass as their accent color.
 - Add `keysmith usage --features` (`src/feature-use.js`): how often each CLI command, MCP tool, gateway route and request feature was used in the last 7 and 30 days, and which were not. Commands, tools and routes that ask no model are now counted by name in `feature-use/<UTC day>.log` in the data directory (off with `log.usage: false`).
 - Fix the MCP bridge on opencode when `XDG_DATA_HOME` is set (`src/bridge/clis.js`): the session's agent now denies opencode's `tool-output` directory there too, so tool requests are no longer refused with a 502.
 

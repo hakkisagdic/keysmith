@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-dark.svg">
+  <img src="docs/brand/logo-light.svg" alt="" height="56">
+</picture>
+
 # keysmith
 
 **Forge an API key out of any coding CLI.**
