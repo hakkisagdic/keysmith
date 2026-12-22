@@ -22,7 +22,7 @@ import { checkPromptCache } from './prompt-cache.js';
 import { MAX_STRUCTURED_CHARS, enforceStructuredOutput, prependStructuredInstruction } from './structured-output.js';
 import { DRIVERS } from './bridge/drivers.js';
 import { resolveEffort, suffixedIds } from './effort.js';
-import { credentialAccount, execAccountMigrationWarnings, hostOf, isExecCredentialAdapter, matchPrice } from './usage.js';
+import { credentialAccount, execAccountMigrationWarnings, hostOf, isExecCredentialAdapter, matchPrice, pricesNaming } from './usage.js';
 import { spendCapMessage, spendRefusal } from './spend-guard.js';
 import {
   buildVirtualCandidateList,
@@ -2053,17 +2053,21 @@ export class Gateway {
   /** What a leg costs, as far as the config, the catalogue and the price table say: legs of two classes never trade places. */
   #costClass({ adapter, model, target }) {
     const raw = own(this.cfg?.adapters, adapter.id) ? this.cfg.adapters[adapter.id] : null;
-    const facts = [adapter.id, raw?.profile].map((name) => own(SOURCE_FACTS, name) && SOURCE_FACTS[name]).find(Boolean);
     const basis = adapter.costBasis || raw?.costBasis;
-    // A server on this machine is a class of its own: speed alone never sends a prompt off it first. A loopback address the
-    // config calls paid or a subscription is a relay to somewhere else, and keeps the class of what it costs.
-    const relay = raw?.paid === true || facts?.paid || basis === 'subscription';
-    if (!relay && checkLocalOnlyLeg(this.cfg, target, { adapters: this.adapters }).ok) return 'local';
+    const upstreamModel = typeof adapter.upstreamModel === 'function' ? adapter.upstreamModel(model) : null;
+    // What says "paid" comes before what says "free". A price does so only when it is written for this source (the built-in
+    // table prices a model name wherever it runs), and not for a subscription, where it is the list price of a prepaid answer.
+    if (markedPaid(this.cfg, adapter)) return 'paid';
+    if (basis !== 'subscription') {
+      const named = matchPrice(this.cfg?.pricing, adapter.id, model, { upstreamModel, namedOnly: true });
+      if (hasNonZeroPriceRate(named) || modelEntries(raw).some((m) => m.id === model && entryPriced(m))) return 'paid';
+      // A server on this machine is a class of its own: speed alone never sends a prompt off it first. A loopback address the
+      // config calls paid or a subscription is a relay to somewhere else, and keeps the class of what it costs.
+      if (checkLocalOnlyLeg(this.cfg, target, { adapters: this.adapters }).ok) return 'local';
+    }
     if (this.catalogue?.info(adapter.id, model)?.tier === 'free') return 'free';
-    if (raw?.paid === true || adapter.reportsCost === true || raw?.reportsCost === true || facts?.paid || basis === 'paid') return 'paid';
     if (basis === 'free' || basis === 'subscription') return basis;
     if (adapter.freeOnly === true) return 'free';
-    const upstreamModel = typeof adapter.upstreamModel === 'function' ? adapter.upstreamModel(model) : null;
     const rate = matchPrice(this.cfg?.pricing, adapter.id, model, { upstreamModel });
     return hasNonZeroPriceRate(rate) ? 'paid' : rate ? 'free' : 'unpriced';
   }
@@ -3105,10 +3109,35 @@ function hasNonZeroPriceRate(rate) {
   return false;
 }
 
+/** The entries of a source's `models` that are objects, each with its `id` (the field is a list, or an object by id). */
+function modelEntries(raw) {
+  const models = raw?.models;
+  if (Array.isArray(models)) return models.filter(configObject);
+  return configObject(models) ? Object.entries(models).filter(([, m]) => configObject(m)).map(([id, m]) => ({ ...m, id })) : [];
+}
+
+/** Whether a source's own `models` entry says the model costs money. */
+function entryPriced(entry) {
+  return entry?.free === false || hasNonZeroPriceRate(entry?.pricing) || Number(entry?.input) > 0 || Number(entry?.output) > 0;
+}
+
+/**
+ * Whether the config, or what keysmith knows of the source, calls every request to it paid: `paid`,
+ * `reportsCost`, a paid entry in SOURCE_FACTS, or a `costBasis` of `paid` or `metered`. `metered`
+ * counts only as written in the config: a loaded HTTP adapter has it by default, a local server too.
+ */
+function markedPaid(cfg, adapter) {
+  const raw = own(cfg?.adapters, adapter.id) ? cfg.adapters[adapter.id] : null;
+  const facts = [adapter.id, raw?.profile].map((name) => own(SOURCE_FACTS, name) && SOURCE_FACTS[name]).find(Boolean);
+  return raw?.paid === true || raw?.reportsCost === true || adapter.reportsCost === true || facts?.paid === true
+    || adapter.costBasis === 'paid' || raw?.costBasis === 'paid' || raw?.costBasis === 'metered';
+}
+
 /**
  * Whether a request to `adapter` can cost money, for a shutoff file that cannot be read
- * (src/closed-sources.js). Decided from what the adapter is and where it sends, never from what the
- * config says it costs (`costBasis`, a price of 0, `freeOnly`):
+ * (src/closed-sources.js). A source the config marks as paid (markedPaid), or has a price above 0
+ * for, can, whatever its kind. For the rest it is decided from what the adapter is and where it
+ * sends, never from the config saying it costs nothing (`costBasis`, a price of 0, `freeOnly`):
  *  - a CLI: no — it runs here, on its own sign-in;
  *  - an HTTP source or a decision runtime: yes, unless it is a keyless server on this machine — a
  *    loopback `baseUrl`, no credential of any kind, and no protocol or profile known to forward
@@ -3117,13 +3146,15 @@ function hasNonZeroPriceRate(rate) {
  * A field can only add to the risk (a price, `relays: true`), never take it away.
  */
 export function canSpend(cfg, adapter) {
-  if (adapter?.kind === 'cli') return false;
-  if (adapter?.kind === 'decision') {
-    const raw = own(cfg?.adapters, adapter.id) ? cfg.adapters[adapter.id] : null;
+  if (!adapter) return true;
+  const raw = own(cfg?.adapters, adapter.id) ? cfg.adapters[adapter.id] : null;
+  if (markedPaid(cfg, adapter) || pricesNaming(cfg?.pricing, adapter.id).some(hasNonZeroPriceRate) || modelEntries(raw).some(entryPriced)) return true;
+  if (adapter.kind === 'cli') return false;
+  if (adapter.kind === 'decision') {
     const credential = adapter._apiKey || raw?.apiKey || raw?.key || raw?.apiKeyEnv || headerSecrets(adapter.headers).length;
     return !isLoopbackUrl(adapter.baseUrl) || !!credential;
   }
-  if (adapter?.kind !== 'http' || adapter.wire === 'uhp' || adapter.wire === 'traycer') return true;
+  if (adapter.kind !== 'http' || adapter.wire === 'uhp' || adapter.wire === 'traycer') return true;
   return !checkLocalOnlyLeg(cfg, adapter.id, { adapters: new Map([[adapter.id, adapter]]) }).ok;
 }
 
@@ -3192,12 +3223,7 @@ export function checkLocalOnlyLeg(cfg, leg, { adapters = null } = {}) {
     : raw?.models && typeof raw.models === 'object' && effectiveModel && own(raw.models, effectiveModel)
       ? raw.models[effectiveModel]
       : null;
-  if (
-    rawModelObj?.free === false ||
-    hasNonZeroPriceRate(rawModelObj?.pricing) ||
-    Number(rawModelObj?.input) > 0 ||
-    Number(rawModelObj?.output) > 0
-  ) {
+  if (entryPriced(rawModelObj)) {
     return { ok: false, reason: 'has non-zero price in pricing table (local-only legs must have 0 cost)' };
   }
   const rate = effectiveModel

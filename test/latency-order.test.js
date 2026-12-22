@@ -140,7 +140,7 @@ test('a faster remote leg never passes a server on this machine, even a free one
 
 test('a loopback relay the config calls paid or a subscription never passes a server on this machine', async () => {
   const here = { kind: 'http', wire: 'openai', baseUrl: 'http://127.0.0.1:11434/v1', apiKey: false, models: ['m'] };
-  for (const cost of [{ paid: true }, { costBasis: 'paid' }, { reportsCost: true }, { costBasis: 'subscription' }]) {
+  for (const cost of [{ paid: true }, { costBasis: 'paid' }, { costBasis: 'metered' }, { reportsCost: true }, { costBasis: 'subscription' }]) {
     const g = new Gateway({
       adapters: { here, relay: { ...here, baseUrl: 'http://127.0.0.1:8080/v1', ...cost } },
       aliases: { route: ['here/m', 'relay/m'] },
@@ -149,6 +149,28 @@ test('a loopback relay the config calls paid or a subscription never passes a se
     const ms = { 'here/m': 900, 'relay/m': 20 };
     assert.deepEqual((await g.explainRoute('route', 'hello', { orderMs: (t) => ms[t] ?? null })).candidates, ['here/m', 'relay/m'], JSON.stringify(cost));
   }
+});
+
+test('what says "paid" wins over what says "free": a catalogue tier, costBasis or freeOnly', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ks-latency-paid-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const catalogue = path.join(dir, 'catalogue.json');
+  await fs.writeFile(catalogue, JSON.stringify({ version: 1, sources: ['gratis', 'costly'].map((id) => ({ id, reach: { keysmith: id }, models: [{ id: 'm', tier: 'free' }] })) }));
+  const remote = { kind: 'http', wire: 'openai', baseUrl: 'https://api.example.test/v1', apiKey: 'FAKE-key-0123456789', models: ['m'] };
+  const ms = { 'gratis/m': 900, 'costly/m': 20 };
+  const candidates = async (costly, cfg = {}) => {
+    const g = new Gateway({ adapters: { gratis: { ...remote, costBasis: 'free' }, costly: { ...remote, ...costly } }, aliases: { route: ['gratis/m', 'costly/m'] }, routing: { order: 'latency' }, ...cfg });
+    return (await g.explainRoute('route', 'hello', { orderMs: (target) => ms[target] ?? null })).candidates;
+  };
+  const kept = ['gratis/m', 'costly/m'];
+  assert.deepEqual(await candidates({}, { catalogue }), ['costly/m', 'gratis/m'], 'both free: the faster one first');
+  for (const mark of [{ paid: true }, { reportsCost: true }, { costBasis: 'paid' }, { costBasis: 'metered' }]) {
+    assert.deepEqual(await candidates(mark, { catalogue }), kept, JSON.stringify(mark));
+  }
+  const pricing = { 'costly/m': { input: 1, output: 2 } };
+  assert.deepEqual(await candidates({}, { catalogue, pricing }), kept, 'a price, with a free catalogue tier');
+  assert.deepEqual(await candidates({ costBasis: 'free' }, { pricing }), kept, 'a price, with costBasis free');
+  assert.deepEqual(await candidates({ costBasis: 'free' }, { pricing: { '*/m': { input: 1, output: 2 } } }), ['costly/m', 'gratis/m'], 'a list price for every source marks none of them');
 });
 
 test('a failing fast leg falls through, and its failures are not speed', async () => {

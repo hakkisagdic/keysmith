@@ -384,6 +384,37 @@ test('canSpend: decided by what a source is and where it sends, not by what the 
   assert.deepEqual(risky, ['remote', 'sub', 'keyed', 'relay', 'uhp', 'farJudge']);
 });
 
+test('canSpend: a source the config marks as paid can spend, a CLI and a local server too', () => {
+  const local = { kind: 'http', baseUrl: 'http://127.0.0.1:9/v1', apiKey: false, models: ['m'] };
+  const cli = { kind: 'cli', bin: 'x', args: ['{prompt}'], parser: 'raw', models: ['m'] };
+  const judge = { kind: 'decision', baseUrl: 'http://127.0.0.1:9', apiKey: false, models: ['j'] };
+  const spends = (raw, pricing) => {
+    const gateway = new Gateway({ adapters: { it: raw }, ...(pricing ? { pricing } : {}) });
+    return canSpend(gateway.cfg, gateway.adapters.get('it'));
+  };
+  for (const raw of [local, cli, judge]) {
+    assert.equal(spends(raw), false, `${raw.kind}, unmarked`);
+    assert.equal(spends(raw, { '*/m': { input: 1, output: 1 }, 'it/m': { input: 0, output: 0 }, 'other/m': { input: 1, output: 1 } }), false, `${raw.kind}, priced only elsewhere`);
+    for (const mark of [{ paid: true }, { reportsCost: true }, { costBasis: 'paid' }, { costBasis: 'metered' }]) {
+      assert.equal(spends({ ...raw, ...mark }), true, `${raw.kind} ${JSON.stringify(mark)}`);
+    }
+    assert.equal(spends(raw, { 'it/m': { input: 0, output: 2 } }), true, `${raw.kind}, a price of its own`);
+  }
+  assert.equal(spends({ ...local, models: [{ id: 'm', pricing: { input: 1, output: 1 } }] }), true, 'a price in its models');
+});
+
+test('a broken file closes a keyless loopback relay the config marks as paid', async (t) => {
+  const { up, chat, write, dir } = await setup(t, {
+    extra: (u) => ({ adapters: Object.fromEntries([['relay', { paid: true }], ['plain', {}]].map(([id, more]) => [id, { kind: 'http', wire: 'openai', baseUrl: `${u.local.url}/v1`, apiKey: false, models: ['m'], ...more }])), aliases: {} }),
+  });
+  assert.equal((await chat('relay/m')).status, 200);
+  write('{');
+  const before = up.local.hits.length;
+  assertClosed(await chat('relay/m'), 'relay', dir);
+  assert.equal(up.local.hits.length, before);
+  assert.equal((await chat('plain/m')).status, 200);
+});
+
 test('the writer: atomic, 0600, keeps other entries, refuses a broken file unless forced', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-closed-w-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

@@ -255,9 +255,11 @@ not have this shape closes **every source that can spend money**, plus every nam
 last read from it; `keysmith status`, `keysmith doctor`, the status page and one log line say so.
 Which sources can spend is a rule in the code (`canSpend` in `src/gateway.js`), not a setting: every
 HTTP source and decision runtime, except a keyless one on a loopback address that is not a known
-forwarder. `costBasis`, `freeOnly` or a price of 0 do not exempt a source. CLIs and local servers keep
-answering. Two things the rule cannot see, so close them by name: a CLI whose own sign-in bills per
-token, and a keyless proxy you run on loopback (or mark that one `relays: true`).
+forwarder, plus any source the config marks as paid: `paid`, `reportsCost`, a `costBasis` of `paid`
+or `metered`, or a price above 0 for it (in its `models`, or a `pricing` entry that names it). A `costBasis` of
+`free`, `freeOnly` or a price of 0 do not exempt a source. Other CLIs and local servers keep
+answering. Two things the rule cannot see unless you mark them (`paid: true`), or close them by name:
+a CLI whose own sign-in bills per token, and a keyless proxy you run on loopback (`relays: true` marks that one too).
 
 A script that writes the file should do what `keysmith close` does: hold `closed-sources.json.lock`
 (created exclusively), write a temp file with mode `0600` in the same directory, rename it over the

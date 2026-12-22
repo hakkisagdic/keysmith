@@ -1131,7 +1131,8 @@ An alias or a virtual model then asks its faster legs first, within what the dec
 
 - Legs trade places only inside a run of consecutive legs of the same tier **and** the same cost
   class: local (a server on this machine), free, subscription, paid, or no known price. A class comes from the catalogue tier, `costBasis`,
-  `freeOnly`, the source's kind and the price table. So tiers keep their order and a paid leg never
+  `freeOnly`, the source's kind and the price table; `paid`, `reportsCost`, a `costBasis` of `paid` or `metered`, or a
+  price above 0 written for the source make a leg paid whatever else says it is free (a subscription's price is only a list price). So tiers keep their order and a paid leg never
   passes a free one, and a remote leg never passes a local one. Scope, data policy, local-only, disabled and explicit-only legs are filtered
   first; the breaker, the credit guard and failover work on the reordered chain as before.
 - A leg is measured once it has 5 answers. Measured legs are sorted by the p50 of their last 100

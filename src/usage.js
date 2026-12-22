@@ -742,8 +742,9 @@ function splitTargetModel(model) {
  * Find the price entry for `(adapter, model)`.
  * When `anyAdapter` is true (used to look up a CLI model's list price), if no entry matches
  * `adapter/model` directly, any entry whose model glob matches `model` is used.
+ * `namedOnly` leaves out the entries for every adapter, such as the built-in list prices.
  */
-export function matchPrice(pricing, adapter, model, { upstreamModel = null, anyAdapter = false } = {}) {
+export function matchPrice(pricing, adapter, model, { upstreamModel = null, anyAdapter = false, namedOnly = false } = {}) {
   const parsed = splitTargetModel(model);
   const adapterId = adapter || parsed.adapter || '';
   const rawCandidates = [upstreamModel, parsed.model, String(model || '')].filter(Boolean);
@@ -756,6 +757,7 @@ export function matchPrice(pricing, adapter, model, { upstreamModel = null, anyA
 
   for (const { pattern, rates } of entries) {
     const [aGlob, mGlob] = splitPricePattern(pattern);
+    if (namedOnly && aGlob === '*') continue;
     if (!globToRegExp(aGlob).test(adapterId)) continue;
     const mRe = globToRegExp(mGlob);
     if (candidates.some((c) => mRe.test(c))) return rates;
@@ -768,6 +770,16 @@ export function matchPrice(pricing, adapter, model, { upstreamModel = null, anyA
     }
   }
   return null;
+}
+
+/** The rates of every price entry written for `adapterId` itself, whatever the model; not those for every adapter. */
+export function pricesNaming(pricing, adapterId) {
+  return mergedPriceEntries(pricing)
+    .filter(({ pattern }) => {
+      const [aGlob] = splitPricePattern(pattern);
+      return aGlob !== '*' && globToRegExp(aGlob).test(adapterId);
+    })
+    .map(({ rates }) => rates);
 }
 
 /** The Batch API share of the list price: the entry's `batchFactor` (0 to 1), else 0.5. */
