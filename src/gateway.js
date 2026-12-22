@@ -3140,8 +3140,8 @@ export function checkLocalOnlyLeg(cfg, leg, { adapters = null } = {}) {
   if (hasRawKey || hasLoadedKey || hasKeyEnv || hasAuthHeader) {
     return { ok: false, reason: `adapter "${adapterId}" has an API key configured (local-only legs must not use an API key)` };
   }
-  if (raw?.reportsCost === true || loaded?.reportsCost === true || raw?.costBasis === 'paid' || loaded?.costBasis === 'paid') {
-    return { ok: false, reason: `adapter "${adapterId}" reports paid usage (local-only legs must have 0 cost)` };
+  if (markedPaid(cfg, { id: adapterId, reportsCost: loaded?.reportsCost, costBasis: loaded?.costBasis })) {
+    return { ok: false, reason: `adapter "${adapterId}" is marked as paid, or reports what a request costs (local-only legs must have 0 cost)` };
   }
   const effectiveModel = model || loaded?.defaultModel || raw?.defaultModel || '';
   const mappedModel =

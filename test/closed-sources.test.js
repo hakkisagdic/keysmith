@@ -578,6 +578,12 @@ test('a source whose entry names a forwarding profile can spend and is not local
   assert.deepEqual(of('here', 'ollama'), [false, true]);
 });
 
+test('a server on this machine that the config marks as paid is no leg of a local-only alias', () => {
+  const ok = (more) => checkLocalOnlyLeg({ adapters: { here: { kind: 'http', baseUrl: 'http://127.0.0.1:8000/v1', apiKey: false, models: ['m'], ...more } } }, 'here/m').ok;
+  assert.equal(ok({}), true);
+  for (const more of [{ paid: true }, { costBasis: 'metered' }, { costBasis: 'paid' }, { reportsCost: true }, { profile: 'kilo-gateway' }]) assert.equal(ok(more), false, JSON.stringify(more));
+});
+
 test('the panel and the write tools call a source paid when its profile is, whatever its id is known for', () => {
   const entry = (profile) => ({ kind: 'http', baseUrl: 'https://api.example.test/v1', costBasis: 'free', profile });
   assert.equal(sourceCostBasis('groq', entry('kilo-gateway'), {}), 'metered');

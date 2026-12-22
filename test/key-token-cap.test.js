@@ -276,3 +276,23 @@ test('K7: a key over its token cap is refused (402, no retry-after) before the u
   clock.t = at(2026, 10, 21, 0, 0, 5);
   assert.equal((await call(KEY, say('four'))).status, 200);
 });
+
+test('a key\'s token cap counts also when no usage log is kept', async (t) => {
+  const up = http.createServer(upstream);
+  await new Promise((r) => up.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => up.close(r)));
+  const KEY = mint();
+  const cfg = {
+    auth: { enabled: true, keys: [{ key: KEY, tokensPerDay: 50 }] },
+    adapters: { up: { kind: 'http', wire: 'openai', baseUrl: `http://127.0.0.1:${up.address().port}/up/v1`, apiKey: false, models: ['m'] } },
+  };
+  const server = createServer(new Gateway(cfg), cfg);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const ask = async () => {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/v1/chat/completions`, { method: 'POST', headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' }, body: JSON.stringify({ model: 'up/m', messages: [{ role: 'user', content: 'hi' }] }) });
+    await res.text();
+    return res.status;
+  };
+  assert.deepEqual([await ask(), await ask()], [200, 402]);
+});

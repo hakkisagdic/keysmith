@@ -440,7 +440,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
   const makeStamped = (who, req, res, route, releaseHeldSpend = null) => ({
     record: (entry) => {
       try {
-        const row = usage || gateway?.catalogue ? stamp({ ts: new Date(now()).toISOString(), ...entry }, { who, req, res, route, gateway, cfg }) : null;
+        const row = usage || gateway?.catalogue || who?.fp ? stamp({ ts: new Date(now()).toISOString(), ...entry }, { who, req, res, route, gateway, cfg }) : null;
         // The one funnel every route's usage row goes through: what it spent counts toward its
         // key's token cap, and toward its source's catalogue token limit (a relay and a
         // translated request alike), from the same tokens its row reports or estimates.
@@ -448,9 +448,9 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
         // log, so a request admitted before midnight and answered after it must not be counted
         // in both the seed and the answer. The source count does not depend on the log being on.
         if (row) noteSourceTokens(gateway?.catalogue, row);
-        if (usage && row) {
+        if (row) {
           try {
-            usage.record(row);
+            usage?.record(row);
           } finally {
             // The tokens were spent whether or not the row could be written: a log that fails must
             // not leave the key's daily cap standing still.

@@ -66,11 +66,12 @@ test('the log keeps the name a row was asked under, also when the alias is gone'
     { ts: '2026-12-22T10:00:00.000Z', status: 'ok', model: 'fast', adapter: 'second', upstreamModel: 'm2' },
     { ts: '2026-12-22T10:00:00.000Z', status: 'ok', model: 'second/m2', adapter: 'second', upstreamModel: 'm2-full' },
     { ts: '2026-12-22T10:00:00.000Z', status: 'ok', model: 'm2', adapter: 'second', upstreamModel: 'm2' },
+    { ts: '2026-12-22T10:00:00.000Z', status: 'ok', model: 'second', adapter: 'second', upstreamModel: 'm2' },
   ]);
   const [head, ...lines] = csv.replace(/^\uFEFF/, '').trim().split(/\r?\n/).map((l) => l.split(',').map((v) => v.replaceAll('"', '')));
   const at = (name) => head.indexOf(name);
   assert.ok(at('model') >= 0 && at('takma_ad') >= 0, head.join());
-  assert.deepEqual(lines.map((l) => [l[at('model')], l[at('takma_ad')]]), [['m2', 'fast'], ['second/m2', ''], ['m2', '']]);
+  assert.deepEqual(lines.map((l) => [l[at('model')], l[at('takma_ad')]]), [['m2', 'fast'], ['second/m2', ''], ['m2', ''], ['m2', '']]);
 });
 
 /** An OpenAI-wire upstream: the key "bad" gets a 401, any other 1000 tokens in (900 of them read from the cache) and 10 out. */
