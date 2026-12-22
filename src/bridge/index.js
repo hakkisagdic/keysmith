@@ -2,7 +2,9 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { LlmError, truncate } from '../util.js';
 import { dataDir, expand } from '../config.js';
-import { addUsage, renderPrompt } from '../tools/emulate.js';
+import { kindOf, lessUsage, mergeReports, sumUsage, unknownUsage, usageOfEvent } from '../leg-usage.js';
+import { usageEvent } from '../parsers.js';
+import { renderPrompt } from '../tools/emulate.js';
 import { isPlainObject, newToolCallId } from '../tools/model.js';
 import { namesFit } from '../tools/router.js';
 import { HUB_DEFAULTS, Hub, SESSION_DEFAULTS } from './hub.js';
@@ -309,7 +311,7 @@ export class McpBridge {
       if (s.closed) {
         await proc.stop('session closed');
         driver.cleanup(adapter, s);
-        throw bridgeError(adapter, 'spawn_failed', 499, `bridge ${s.server}: session closed before spawn finished`);
+        throw bridgeError(adapter, 'spawn_failed', 499, `bridge ${s.server}: session closed before spawn finished`, { usage: unknownUsage(`${adapter.id} was stopped before it reported token counts`) });
       }
       this._pump(adapter, driver, s, proc);
     } catch (e) {
@@ -420,8 +422,8 @@ export class McpBridge {
     // reported — and the reason when there is none, never a 0. What it reports is the session's.
     const report = () => {
       if (!usage) return { type: 'usage_unknown', reason: driver.usageAtEnd ? `${adapter.id} reports a run's tokens once, when the run ends: this bridge session's are all on the answer that ends it` : `no model step of ${adapter.id} reported tokens in this turn: its call came from a step whose tokens an earlier answer reported` };
-      s.reported = addUsage(s.reported || null, usage);
-      return { type: 'usage', usage };
+      s.reported = sumUsage(s.reported, usage);
+      return usageEvent(usage);
     };
     const handOut = function* () {
       if (grace) t.clearTimeout(grace);
@@ -465,10 +467,14 @@ export class McpBridge {
             if (h.type === 'delta' && h.text) text = true;
             yield h;
           }
-        } else if (type === 'usage') {
+        } else if (type === 'usage' || type === 'usage_unknown') {
           // `run`: the run's whole spend so far (Claude Code's and qoder's result line, codex's
           // turn.completed), which the session's earlier answers reported part of already.
-          usage = evt.scope === 'run' ? lessUsage(evt.usage, s.reported) : addUsage(usage, evt.usage);
+          // A run's total that cannot be read in full, or adds nothing, leaves the steps' counts standing.
+          const said = usageOfEvent(evt);
+          const total = evt.scope === 'run' ? lessUsage(said, s.reported) : null;
+          if (evt.scope !== 'run') usage = sumUsage(usage, said);
+          else usage = kindOf(total) === 'known' ? total : mergeReports(usage, total);
         } else if (type === 'tool') {
           const name = String(evt.name || '');
           if (name.startsWith(driver.prefix(s.server))) {
@@ -624,14 +630,6 @@ export function toolsHash(tools) {
 function isForeign(driver, s, name) {
   const n = String(name || '');
   return !n.startsWith(driver.prefix(s.server)) && !driver.harnessTools.includes(n);
-}
-
-/** `total` less what `before` already reported, per field, never below 0. */
-function lessUsage(total, before) {
-  if (!before) return { ...total };
-  const out = {};
-  for (const [k, v] of Object.entries(total)) out[k] = typeof v === 'number' ? Math.max(0, v - (before[k] || 0)) : v;
-  return out;
 }
 
 function sameList(a, b) {

@@ -4567,12 +4567,12 @@ process.stdout.write(reply + '\\n');
     assert.equal(rows[1].adapter, 'claude-cli');
     assert.equal(rows[1].kind, 'cli');
     // Failed metered UHP leg is priced as metered spend ($0.00662), NOT subscription listUsd; CLI leg is priced as subscription listUsd ($0.002)
-    assert.deepEqual(rows[1].cost, { usd: 0.00662, basis: 'metered', listUsd: 0.002 });
+    assert.deepEqual(rows[1].cost, { usd: 0.00662, basis: 'metered', partial: true, listUsd: 0.002 }); // one of its two attempts named no counts
     assert.equal(rows[1].failedLegs.length, 1);
     assert.equal(rows[1].failedLegs[0].target, 'harnessrouter-auto/claude/claude-sonnet-5-5');
     assert.equal(rows[1].failedLegs[0].toolMode, 'emulate');
     assert.equal(rows[1].failedLegs[0].fallback, 'uhp_tools_ignored');
-    assert.deepEqual(rows[1].failedLegs[0].cost, { usd: 0.00662, basis: 'metered' });
+    assert.deepEqual(rows[1].failedLegs[0].cost, { usd: 0.00662, basis: 'metered', partial: true, reason: 'harnessrouter-auto reported no token counts before it failed (uhp)' });
     assert.equal(spendOf({ adapter: 'harnessrouter-auto' }), 0.00662);
     assert.equal(spendOf({ account: 'HARNESSROUTER_AUTO_KEY' }), 0.00662);
     assert.equal(spendOf({ adapter: 'claude-cli' }), 0);
@@ -4601,7 +4601,8 @@ process.stdout.write(reply + '\\n');
     rows = u.readAll();
     assert.equal(rows.length, 4);
     assert.equal(rows[3].status, 'error');
-    assert.deepEqual(rows[3].cost, { usd: 0.00662, basis: 'metered' });
+    // The CLI was asked and named no counts: what the request cost in all is not known, what `harnessrouter` cost is.
+    assert.deepEqual(rows[3].cost, { usd: null, basis: 'unpriced', reason: 'no token counts were reported' });
     assert.deepEqual(rows[3].failedLegs[0].cost, { usd: 0.00662, basis: 'metered' });
     // `harnessrouter` has now spent $0.00662 + $0.00662 = $0.01324 across two failed legs
     assert.equal(spendOf({ adapter: 'harnessrouter' }), 0.01324);

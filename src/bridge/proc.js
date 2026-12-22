@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getParser, toLines } from '../parsers.js';
-import { agentCleanEnv, keepTail, LlmError } from '../util.js';
-import { createExclusiveScratchDir, KEYSMITH_OPENCODE_ENV_ALLOWLIST, preflightOpencodePermissions, sanitizeOpencodeEnv, spawnCli, stopGroup, which } from '../cli-adapter.js';
+import { agentCleanEnv, keepTail } from '../util.js';
+import { createExclusiveScratchDir, KEYSMITH_OPENCODE_ENV_ALLOWLIST, leftBefore, preflightOpencodePermissions, sanitizeOpencodeEnv, spawnCli, stopGroup, which } from '../cli-adapter.js';
 import { redactSecrets } from '../redact.js';
 
 /**
@@ -54,7 +54,7 @@ export async function spawnGroup(adapter, { argv, env, stdinText = null, parser,
       await preflightOpencodePermissions(adapter, { runCwd, childEnv, mode: 'bridge', argv, signal });
     }
     if (signal?.aborted) {
-      throw new LlmError(`adapter "${adapter.id}": client disconnected`, { status: 499, provider: adapter.id });
+      throw leftBefore(adapter.id);
     }
     child = spawnCli(adapter.id, which(adapter.bin) || adapter.bin, argv, { cwd: runCwd, env: childEnv, detached: true, stdio: [stdin ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
   } catch (e) {
