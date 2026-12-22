@@ -275,7 +275,7 @@ export class CliAdapter {
     const fromJson = jsonModelList(out.stdout || out.stderr);
     if (fromJson) {
       const list = fromJson.filter((m) => !spec.drop?.some((d) => m.id.startsWith(d)));
-      this._lastListedModels = list;
+      if (list.length) this._lastListedModels = list;   // an empty answer (a sign-in notice) never replaces the last good list
       return list.slice();
     }
     const list = [];
@@ -287,7 +287,7 @@ export class CliAdapter {
       if (spec.drop?.some((d) => id.startsWith(d))) continue;
       list.push({ id, ...(m[2] ? { name: m[2].trim() } : {}) });
     }
-    this._lastListedModels = list;
+    if (list.length) this._lastListedModels = list;   // an empty answer (a sign-in notice) never replaces the last good list
     return list.slice();
   }
 
