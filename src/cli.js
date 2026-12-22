@@ -1811,7 +1811,7 @@ async function cmdDoctor(flags) {
     { resolveBreakerConfig },
     { which },
     { DEFAULT_HEALTH_TIMEOUT_MS, probeHttpHealth },
-    { UsageLog, accountHmacKey, execAccountMigrationWarnings },
+    { UsageLog, needsPrice, accountHmacKey, execAccountMigrationWarnings },
     { carriageLines, creditGuardLines, creditGuardRows, guardShiftLines, recentSkips, skipLines, toolCarriage },
     tunnel,
     { parseKeys, scopeWarnings },
@@ -1944,7 +1944,7 @@ async function cmdDoctor(flags) {
   }
   try {
     for (const m of usage.query({ by: ['model'] }).models || []) {
-      if (m.unpricedRequests > 0) rows.push([`price ${m.model}`, 'price warning', `${m.unpricedRequests} request(s) have no price: tokens counted, no dollars (keysmith price set ${(m.unpricedAs || ['<source>/<model>']).join(', ')})`]);
+      if (needsPrice(m) > 0) rows.push([`price ${m.model}`, 'price warning', `${needsPrice(m)} request(s) have no price: tokens counted, no dollars (keysmith price set ${(m.unpricedAs || ['<source>/<model>']).join(', ')})`]);
     }
   } catch { /* the usage log's own row says why */ }
 

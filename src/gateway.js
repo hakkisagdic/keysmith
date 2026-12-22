@@ -1496,7 +1496,7 @@ export class Gateway {
           ms: r.ms,
           usage,
           ...(r.error ? { error: String(r.error).slice(0, 300) } : {}),
-          _leg: { upstreamModel: upstream, costBasis: adapter.costBasis || null },
+          _leg: { adapter: adapter.id, upstreamModel: upstream, costBasis: adapter.costBasis || null },
         };
         // A classifier call counts toward its source's catalogue limits by the same rule as any
         // other row (noteSourceTokens): a call refused before it answered counts nothing.

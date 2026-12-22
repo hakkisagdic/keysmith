@@ -123,6 +123,11 @@ function addNames(b, names) {
   }
 }
 
+/** The unpriced requests of a report's model that a price still has to be set for. */
+export function needsPrice(m) {
+  return (m.unpricedRequests || 0) - (m.pricedLater || 0);
+}
+
 /** ` as source/model` for a model asked for under another name (an alias), else nothing. */
 export function unpricedNames(m) {
   const names = (m.unpricedAs || []).filter((n) => n !== m.model);
@@ -3452,6 +3457,11 @@ export class UsageLog {
     return 0;
   }
 
+  /** Whether the price table has an entry for this row today. */
+  _hasPrice(row, cost) {
+    return Boolean(matchPrice(this.pricing, row.adapter, row.model, { upstreamModel: row.upstreamModel || null, anyAdapter: cost?.basis === 'subscription' }));
+  }
+
   /** One part of a row (rowParts) into a cell or a bucket. Only the final leg is a request; a failed one adds what it spent. */
   _addPartToBucket(b, e, count = 1) {
     const n = Math.max(1, Number(count) || 1);
@@ -3486,7 +3496,9 @@ export class UsageLog {
     const cost = this._rowCost(e);
     if (this._rowUnpriced(e, cost)) {
       b[e.failedLeg ? 'unpricedLegs' : 'unpricedRequests'] += n;
-      if (!e.failedLeg) addNames(b, [priceName(e)]);
+      // A row that stays unpriced though its price is there by now (a CLI's old row) needs no advice to set one.
+      if (!e.failedLeg && this._hasPrice(e, cost)) b.pricedLater = (b.pricedLater || 0) + n;
+      else if (!e.failedLeg) addNames(b, [priceName(e)]);
     }
     if (cost?.partial) b.lowerBoundCosts += n; // its dollars are in the sum, so the sum is a lower bound too
     if (known || partial) {
@@ -3612,6 +3624,7 @@ export class UsageLog {
     dst.cacheWrite += src.cacheWrite;
     dst.savingsUsd = roundUsd((dst.savingsUsd || 0) + (src.savingsUsd || 0));
     dst.unpricedRequests = (dst.unpricedRequests || 0) + (src.unpricedRequests || 0);
+    if (src.pricedLater) dst.pricedLater = (dst.pricedLater || 0) + src.pricedLater;
     if (src.unpricedAs) addNames(dst, src.unpricedAs);
     dst.planRequests = (dst.planRequests || 0) + (src.planRequests || 0);
     dst.planTokens = (dst.planTokens || 0) + (src.planTokens || 0);
@@ -3838,7 +3851,7 @@ export class UsageLog {
     const models = [...agg.modelMap.values()]
       .map((b) => {
         const m = finalizeBucket(b, { model: b.dimValues[0] });
-        return b.unpricedAs ? { ...m, unpricedAs: [...b.unpricedAs].sort() } : m;
+        return { ...m, ...(b.pricedLater ? { pricedLater: b.pricedLater } : {}), ...(b.unpricedAs ? { unpricedAs: [...b.unpricedAs].sort() } : {}) };
       })
       .sort((a, b) => (a.model === '(other)' ? 1 : 0) - (b.model === '(other)' ? 1 : 0) || b.requests - a.requests || (b.meteredUsd + b.listUsd) - (a.meteredUsd + a.listUsd));
 
@@ -4123,9 +4136,9 @@ export function formatUsageTable(report, { spend = [], daily = [], sourceDaily =
   if (t.cachePlanRequests) {
     lines.push(`cache dry-run (ESTIMATE, not spent or saved): ${t.cachePlanRequests} request(s) would have cached ~${t.cachePlanTokens} tokens; estimated saving at list price if each request were reused once, write premium not subtracted ${fmtUsd(t.cachePlanSavingsUsd)}`);
   }
-  const unpricedModels = (report.models || []).filter((m) => m.unpricedRequests > 0);
+  const unpricedModels = (report.models || []).filter((m) => needsPrice(m) > 0);
   if (unpricedModels.length) {
-    lines.push(`unpriced (no entry in the price table: tokens are counted, no dollars; add one with \`keysmith price set\`): ${unpricedModels.map((m) => `${m.model} (${m.unpricedRequests})${unpricedNames(m)}`).join(', ')}`);
+    lines.push(`unpriced (no entry in the price table: tokens are counted, no dollars; add one with \`keysmith price set\`): ${unpricedModels.map((m) => `${m.model} (${needsPrice(m)})${unpricedNames(m)}`).join(', ')}`);
   }
   const allGroups = report.groups || [];
   const groups = allGroups.length > MAX_TABLE_GROUPS ? allGroups.slice(0, MAX_TABLE_GROUPS) : allGroups;

@@ -11,6 +11,7 @@ import path from 'node:path';
 import { runCli } from './run-cli.js';
 import { startPanel } from './ui-helpers.js';
 import { UsageLog, matchPrice, formatUsageTable } from '../src/usage.js';
+import { usageCsv } from '../src/ui/screens-usage.js';
 
 function sandbox(t, cfg) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-first-use-'));
@@ -43,6 +44,33 @@ test('an unpriced alias is reported under the name a price can be set for', (t) 
     assert.match(text, /fast \(3\) as acme\/big-1, other\/vendor\/big-2/);
     assert.match(text, /acme\/big-3 \(1\)(?! as)/);
   }
+});
+
+test('an old CLI row that keeps no list price is not advised a price that is there already', (t) => {
+  const s = sandbox(t, {});
+  const file = path.join(s.dir, 'usage.jsonl');
+  const row = { status: 'ok', kind: 'cli', adapter: 'agent', usage: { input: 1_000_000, output: 0 }, ms: 5, cost: { usd: 0, basis: 'subscription' } };
+  const log = new UsageLog(file);
+  log.record({ ...row, model: 'agent/new-1' });
+  log.record({ ...row, model: 'agent/new-2' });
+  assert.match(formatUsageTable(log.query({ by: ['model'] })), /keysmith price set`\): agent\/new-1 \(1\), agent\/new-2 \(1\)/);
+  for (const by of [['model'], ['day']]) {
+    const report = new UsageLog(file, { pricing: { 'agent/new-1': { input: 3, output: 1 } } }).query({ by });
+    assert.equal(report.unpricedRequests, 2, 'both still have no dollars');
+    assert.match(formatUsageTable(report), /keysmith price set`\): agent\/new-2 \(1\)/);
+  }
+});
+
+test('the log keeps the name a row was asked under, also when the alias is gone', () => {
+  const csv = usageCsv([
+    { ts: '2026-12-22T10:00:00.000Z', status: 'ok', model: 'fast', adapter: 'second', upstreamModel: 'm2' },
+    { ts: '2026-12-22T10:00:00.000Z', status: 'ok', model: 'second/m2', adapter: 'second', upstreamModel: 'm2-full' },
+    { ts: '2026-12-22T10:00:00.000Z', status: 'ok', model: 'm2', adapter: 'second', upstreamModel: 'm2' },
+  ]);
+  const [head, ...lines] = csv.replace(/^\uFEFF/, '').trim().split(/\r?\n/).map((l) => l.split(',').map((v) => v.replaceAll('"', '')));
+  const at = (name) => head.indexOf(name);
+  assert.ok(at('model') >= 0 && at('takma_ad') >= 0, head.join());
+  assert.deepEqual(lines.map((l) => [l[at('model')], l[at('takma_ad')]]), [['m2', 'fast'], ['second/m2', ''], ['m2', '']]);
 });
 
 /** An OpenAI-wire upstream: the key "bad" gets a 401, any other 1000 tokens in (900 of them read from the cache) and 10 out. */

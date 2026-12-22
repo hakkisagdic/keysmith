@@ -1251,6 +1251,21 @@ test('classifier metering: each classifier call writes a usage row with its toke
   }
 });
 
+test('classifier metering: a classifier whose adapter renames the model keeps the name it sent, which is the one a price is set for', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-vm-meter-name-'));
+  try {
+    const usage = new UsageLog(path.join(tmpDir, 'usage.jsonl'), { pricing: {} });
+    const { gw, clf } = clfGateway({ usage });
+    clf.upstreamModel = (m) => `vendor/${m}-v2`;
+    await gw.explainRoute('auto/text', 'Design a lock-free ring buffer');
+    await gw.settleClassifierCalls();
+    const [row] = fs.readFileSync(path.join(tmpDir, 'usage.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepEqual([row.model, row.upstreamModel], ['clf/tiny', 'vendor/tiny-v2']);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('classifier metering: the label returns at once, the reply is read on for its token counts, and a timeout or error still writes one row', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-vm-meter2-'));
   try {
