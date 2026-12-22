@@ -425,6 +425,42 @@ test('canSpend: a source the config marks as paid can spend, a CLI and a local s
   assert.equal(spends({ ...local, models: [{ id: 'm', pricing: { input: 1, output: 1 } }] }), true, 'a price in its models');
 });
 
+test('canSpend: a keyless loopback decision runtime that forwards can spend, like an HTTP source', () => {
+  const judge = { kind: 'decision', baseUrl: 'http://127.0.0.1:9', apiKey: false, models: ['j'] };
+  const spends = (id, more = {}) => {
+    const gateway = new Gateway({ adapters: { [id]: { ...judge, ...more } } });
+    return canSpend(gateway.cfg, gateway.adapters.get(id));
+  };
+  assert.equal(spends('judge'), false, 'one that does not forward');
+  assert.equal(spends('judge', { relays: true }), true, 'relays: true');
+  assert.equal(spends('judge', { wire: 'uhp' }), true, 'the uhp wire');
+  assert.equal(spends('judge', { wire: 'traycer' }), true, 'the traycer wire');
+  assert.equal(spends('harnessrouter'), true, 'a profile known to forward');
+});
+
+test('canSpend: paid by its id or by its profile is paid, whichever the other names', () => {
+  const spends = (id, profile) => {
+    const gateway = new Gateway({ adapters: { [id]: { kind: 'http', profile, baseUrl: 'http://127.0.0.1:9/v1', apiKey: false, models: ['m'] } } });
+    return canSpend(gateway.cfg, gateway.adapters.get(id));
+  };
+  assert.equal(spends('groq', 'mistral'), false, 'neither is paid');
+  assert.equal(spends('groq', 'kilo-gateway'), true, 'the profile is paid');
+  assert.equal(spends('kilo-gateway', 'groq'), true, 'the id is paid');
+});
+
+test('a broken file closes a keyless loopback decision runtime that forwards', async (t) => {
+  const { up, post, write, dir } = await setup(t, {
+    extra: (u) => ({ adapters: Object.fromEntries([['relay', { relays: true }], ['plain', {}]].map(([id, more]) => [id, { kind: 'decision', baseUrl: u.judge.url, apiKey: false, models: [`${id}-j`], ...more }])), aliases: {} }),
+  });
+  const decide = (id) => post('/v1/decisions', { model: `${id}-j`, questions: [] });
+  assert.equal((await decide('relay')).status, 200);
+  write('{');
+  const before = up.judge.hits.length;
+  assertClosed(await decide('relay'), 'relay', dir);
+  assert.equal(up.judge.hits.length, before);
+  assert.equal((await decide('plain')).status, 200);
+});
+
 test('a broken file closes a keyless loopback relay the config marks as paid', async (t) => {
   const { up, chat, write, dir } = await setup(t, {
     extra: (u) => ({ adapters: Object.fromEntries([['relay', { paid: true }], ['plain', {}]].map(([id, more]) => [id, { kind: 'http', wire: 'openai', baseUrl: `${u.local.url}/v1`, apiKey: false, models: ['m'], ...more }])), aliases: {} }),

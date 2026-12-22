@@ -3133,8 +3133,8 @@ function entryPriced(entry) {
  */
 function markedPaid(cfg, adapter) {
   const raw = own(cfg?.adapters, adapter.id) ? cfg.adapters[adapter.id] : null;
-  const facts = [adapter.id, raw?.profile].map((name) => own(SOURCE_FACTS, name) && SOURCE_FACTS[name]).find(Boolean);
-  return raw?.paid === true || raw?.reportsCost === true || adapter.reportsCost === true || facts?.paid === true
+  const paidFacts = [adapter.id, raw?.profile].some((name) => own(SOURCE_FACTS, name) && SOURCE_FACTS[name].paid === true);
+  return raw?.paid === true || raw?.reportsCost === true || adapter.reportsCost === true || paidFacts
     || adapter.costBasis === 'paid' || raw?.costBasis === 'paid' || raw?.costBasis === 'metered';
 }
 
@@ -3155,11 +3155,14 @@ export function canSpend(cfg, adapter) {
   const raw = own(cfg?.adapters, adapter.id) ? cfg.adapters[adapter.id] : null;
   if (markedPaid(cfg, adapter) || pricesNaming(cfg?.pricing, adapter.id).some(hasNonZeroPriceRate) || modelEntries(raw).some(entryPriced)) return true;
   if (adapter.kind === 'cli') return false;
+  const wire = adapter.wire || raw?.wire; // a decision adapter carries no wire of its own
+  if (wire === 'uhp' || wire === 'traycer') return true;
   if (adapter.kind === 'decision') {
+    if (raw?.relays === true || httpProfileFor(adapter.id, raw || { baseUrl: adapter.baseUrl })?.relays === true) return true;
     const credential = adapter._apiKey || raw?.apiKey || raw?.key || raw?.apiKeyEnv || headerSecrets(adapter.headers).length;
     return !isLoopbackUrl(adapter.baseUrl) || !!credential;
   }
-  if (adapter.kind !== 'http' || adapter.wire === 'uhp' || adapter.wire === 'traycer') return true;
+  if (adapter.kind !== 'http') return true;
   return !checkLocalOnlyLeg(cfg, adapter.id, { adapters: new Map([[adapter.id, adapter]]) }).ok;
 }
 
