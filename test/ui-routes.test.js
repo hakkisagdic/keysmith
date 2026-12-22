@@ -8,6 +8,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { loadConfig } from '../src/config.js';
+import { Gateway } from '../src/gateway.js';
 import { openPage } from './ui-dom.js';
 import { startPanel } from './ui-helpers.js';
 import { runCli } from './run-cli.js';
@@ -220,6 +222,52 @@ test('options change only when named; a delete takes the policy along; bad reque
   assert.equal(p.disk().aliases.yerel, undefined);
   assert.equal(p.disk().aliasPolicy, undefined);
   assert.equal(p.audit().at(-1).kind, 'alias.delete');
+});
+
+test('a secret reference in an alias name or leg is refused, not repeated, and the file stays as it was', async (t) => {
+  const p = await panel(t);
+  const before = p.text();
+  const names = p.names();
+  for (const ref of ['{env:EXAMPLE_NAME}', '{exec:EXAMPLE_COMMAND}', '{dotenv:EXAMPLE_FILE#NAME}', '{json:EXAMPLE_FILE#name}', '{file:EXAMPLE_FILE}']) {
+    for (const body of [
+      { name: `yeni${ref}`, legs: ['free/m1'] },
+      { name: 'yeni', legs: ['free/m1', `free/${ref}`] },
+      { name: 'yeni', legs: [`${ref}/m1`], force: true },
+      { name: 'ucuz', append: `free/${ref}`, confirm: true },
+      { name: 'ucuz', prepend: `free/${ref}` },
+    ]) {
+      const refused = await p.post(ALIAS, body);
+      assert.equal(refused.status, 400, `${JSON.stringify(body)}: ${refused.text}`);
+      assert.match(refused.json().error, /secret reference/);
+      assert.ok(!refused.text.includes('EXAMPLE'), refused.text);
+    }
+  }
+  assert.equal(p.text(), before);
+  assert.deepEqual(p.names(), names, 'no backup, no audit line');
+});
+
+test('a secret reference already in an alias of the file is never expanded, and the panel can drop it', async (t) => {
+  process.env.KS_EXAMPLE_ALIAS_REF = 'EXAMPLE-expanded-value';
+  t.after(() => { delete process.env.KS_EXAMPLE_ALIAS_REF; });
+  const p = await panel(t);
+  const ref = 'free/{env:KS_EXAMPLE_ALIAS_REF}';
+  const doc = p.disk();
+  doc.aliases['ad{env:KS_EXAMPLE_ALIAS_REF}'] = ['free/m1'];
+  doc.aliases.eski = [ref, 'free/m1'];
+  fs.writeFileSync(p.file, JSON.stringify(doc));
+  // The CLI loads the file the way the gateway does at start.
+  const listed = await p.cli('alias');
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.ok(listed.stdout.includes(ref) && listed.stdout.includes('ad{env:KS_EXAMPLE_ALIAS_REF}'), listed.stdout);
+  const cfg = loadConfig({ path: p.file });
+  assert.deepEqual(cfg.aliases.eski, doc.aliases.eski);
+  assert.ok(!JSON.stringify(cfg.aliases).includes('EXAMPLE-expanded-value'));
+  const leg = new Gateway(cfg, { log: () => {} }).resolve('eski')[0];
+  assert.equal(leg.model, '{env:KS_EXAMPLE_ALIAS_REF}', 'what a request to the leg sends');
+
+  const dropped = await p.post(ALIAS, { name: 'eski', drop: ref });
+  assert.equal(dropped.status, 200, dropped.text);
+  assert.deepEqual(p.disk().aliases.eski, ['free/m1']);
 });
 
 test('the routes need a session, CSRF, Origin and JSON, and a key that is still an admin', async (t) => {

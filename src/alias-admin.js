@@ -15,6 +15,9 @@ const FORBIDDEN_FIELDS = new Set(['__proto__', 'prototype', 'constructor']);
 
 const ALIAS_EDITS = ['prepend', 'append', 'drop'];
 
+/** A config secret reference anywhere in a text. */
+const SECRET_REF = /\{\s*(?:env|exec|file|json|dotenv)\s*:/i;
+
 export class AliasAdminError extends Error {
   constructor(message, code = 1) {
     super(message);
@@ -175,6 +178,12 @@ export function applyAliasEdit(doc, spec = {}) {
       if (!Object.keys(next.aliasPolicy).length) delete next.aliasPolicy;
     }
     return { doc: next, result: { name, chain: [], deleted: true, changed: true, allowExplicitOnly: false, localOnly: false }, warnings: [] };
+  }
+
+  // Nothing expands a secret reference in an alias today; the panel refuses one so that nothing ever
+  // can. The text is not repeated, and a leg that is already in the file can still be dropped.
+  if (spec.fromPanel && [name, spec.legs, spec.prepend, spec.append].flat().some((v) => SECRET_REF.test(String(v ?? '')))) {
+    fail('an alias name or leg cannot hold a secret reference ({env:…}, {exec:…}, {file:…}, {json:…}, {dotenv:…})');
   }
 
   // The gateway refuses to start on such a pair, so the panel never saves one.
