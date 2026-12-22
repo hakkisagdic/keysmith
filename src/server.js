@@ -451,12 +451,17 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
         const counted = row && withTotals(row);
         if (row) noteSourceTokens(gateway?.catalogue, counted);
         if (usage && row) {
-          usage.record(row);
-          if (row.status !== 'limited') {
-            const r = rowTokens(counted);
-            if (who?.fp) {
-              quota.addTokens(who.fp, r.tokens, r.estimated);
-              if (who.tokensPerDay != null) logCapWarnings(who, 'tokens', quota.tokensToday(who.fp).tokens, who.tokensPerDay);
+          try {
+            usage.record(row);
+          } finally {
+            // The tokens were spent whether or not the row could be written: a log that fails must
+            // not leave the key's daily cap standing still.
+            if (row.status !== 'limited') {
+              const r = rowTokens(counted);
+              if (who?.fp) {
+                quota.addTokens(who.fp, r.tokens, r.estimated);
+                if (who.tokensPerDay != null) logCapWarnings(who, 'tokens', quota.tokensToday(who.fp).tokens, who.tokensPerDay);
+              }
             }
           }
         }

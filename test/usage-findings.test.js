@@ -155,6 +155,18 @@ test('11: a usage row that cannot be made never changes the answer', async (t) =
   assert.ok(s.logs.some((l) => /usage row not written: no leg/.test(l)), s.logs.join('\n'));
 });
 
+test('a usage row that cannot be written still counts toward the key\'s daily tokens', async (t) => {
+  const s = await boot(t, { keyCaps: { tokensPerDay: 800 } });
+  s.gateway.usage.record = () => {
+    throw new Error('disk full');
+  };
+  assert.equal((await s.chat('total/m')).status, 200, 'the answer does not depend on its row');
+  assert.ok(s.logs.some((l) => /usage row not written: disk full/.test(l)), s.logs.join('\n'));
+  const refused = await s.chat('total/m');
+  assert.ok([402, 429].includes(refused.status), refused.text);
+  assert.match(refused.text, /daily cap on tokens/);
+});
+
 test('12: a provider\'s reason for missing counts is cut before it is written', async (t) => {
   const s = await boot(t);
   assert.equal((await s.chat('up/long-reason')).status, 200);
