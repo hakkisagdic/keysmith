@@ -456,11 +456,19 @@ test('a broken file closes a keyless loopback decision runtime that forwards', a
   assert.equal((await decide('relay')).status, 200);
   write('{');
   const before = up.judge.hits.length;
-  // The closed source drops out of the choice, so its model is refused by the next source: nothing is sent on.
-  const refused = await decide('relay');
-  assert.equal(refused.status, 400, refused.text);
+  assertClosed(await decide('relay'), 'relay', dir);
   assert.equal(up.judge.hits.length, before);
   assert.equal((await decide('plain')).status, 200);
+});
+
+test('a closed decision source is named even when another one takes any model', async (t) => {
+  const { up, post, write, dir } = await setup(t, {
+    extra: (u) => ({ adapters: Object.fromEntries([['shut', { models: ['shut-j'] }], ['any', { models: [] }]].map(([id, more]) => [id, { kind: 'decision', baseUrl: u.judge.url, apiKey: false, ...more }])), aliases: {} }),
+  });
+  write(JSON.stringify({ closed: { shut: { reason: 'test' } } }));
+  const before = up.judge.hits.length;
+  assertClosed(await post('/v1/decisions', { model: 'shut-j', questions: [] }), 'shut', dir);
+  assert.equal(up.judge.hits.length, before, 'no other source answers in its name');
 });
 
 test('a broken file closes a keyless loopback relay the config marks as paid', async (t) => {

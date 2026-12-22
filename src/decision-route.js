@@ -80,6 +80,14 @@ function selectDecisionSource(gateway, model, scope, dataPolicies) {
   if (!allSources.length) throw noDecisionSourceError(gateway);
 
   const owning = model ? allSources.filter((a) => a.ownsModel(model)) : [];
+  if (model && !owning.length) {
+    // The source that has this model is closed: say so, and never let another source answer in its name.
+    for (const a of gateway.adapters?.values?.() || []) {
+      if (a?.kind !== 'decision' || a.disabled || !a.ownsModel(model) || !gateway.adapterVisible(a.id, scope)) continue;
+      const closed = gateway.closedError(a);
+      if (closed) throw closed;
+    }
+  }
   let chosen;
   if (owning.length === 1) {
     chosen = owning[0];
