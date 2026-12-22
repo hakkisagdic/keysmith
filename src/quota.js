@@ -175,17 +175,17 @@ export class SourceDailyQuota {
   /** Each source rolls over at its own boundary, so a row is dropped only once its own day is past. */
   _dropPast(t) {
     const today = [dayKey(t), dayKey(t, 'utc')];
+    this.today = today.join();
     for (const [id, row] of this.sources) if (!today.includes(row.day)) this.sources.delete(id);
   }
 
   note(id, kind, used, t, entry = null, boundary = entry?.dayBoundary) {
     this.day = dayOf(t);
     const day = dayKey(t, boundary);
+    // At either midnight, whichever source asks first: a quiet source's row must not outlive its day.
+    if (this.today !== [dayKey(t), dayKey(t, 'utc')].join()) this._dropPast(t);
     let row = this.sources.get(id);
-    if (row?.day !== day) {
-      this._dropPast(t);
-      row = { day };
-    }
+    if (row?.day !== day) row = { day };
     if (row[kind] === used) return;
     row[kind] = used;
     this.sources.set(id, row);

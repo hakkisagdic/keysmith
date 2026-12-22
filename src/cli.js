@@ -862,7 +862,7 @@ function aliasBadges({ localOnly = false, allowExplicit = false } = {}) {
 async function cmdAlias(flags) {
   const [name, ...legs] = flags._;
   const cfg = await loadOrFail();
-  const { aliasAllowsExplicitOnly, aliasLegs, isLocalOnlyAlias, saveConfig } = await import('./config.js');
+  const { aliasAllowsExplicitOnly, aliasLegs, isLocalOnlyAlias } = await import('./config.js');
   cfg.aliases = cfg.aliases || {};
   if (!name) {
     const names = Object.keys(cfg.aliases);
@@ -873,10 +873,10 @@ async function cmdAlias(flags) {
         .join('\n'),
     );
   }
-  const aliasAdmin = await import('./alias-admin.js');
+  const [aliasAdmin, { applyKeyChange, KeyAdminError }] = await Promise.all([import('./alias-admin.js'), import('./key-admin.js')]);
   let edit;
   try {
-    edit = aliasAdmin.applyAliasEdit(cfg, {
+    const spec = {
       name,
       legs,
       prepend: flags.prepend,
@@ -888,16 +888,19 @@ async function cmdAlias(flags) {
       localOnly: flags.localOnly,
       noLocalOnly: flags.noLocalOnly,
       force: flags.force,
-    });
+    };
+    edit = aliasAdmin.applyAliasEdit(cfg, spec);
+    // The file is read again under its lock, so an edit made since (the panel, another command) stays.
+    if (edit.result.changed) edit = applyKeyChange(cfg._path, (doc) => aliasAdmin.applyAliasEdit(doc, spec));
   } catch (e) {
     if (e instanceof aliasAdmin.AliasAdminError) fail(e.message, e.code);
+    if (e instanceof KeyAdminError) fail(e.message);
     throw e;
   }
   const { chain, deleted, allowExplicitOnly, localOnly } = edit.result;
   if (!edit.result.changed) {
     return out(`${name.padEnd(12)} ${chain.join('  →  ')}${aliasBadges({ localOnly, allowExplicit: allowExplicitOnly })}`);
   }
-  saveConfig(edit.doc);
   if (deleted) {
     out(`removed alias "${name}"`);
     return noteLiveReload(`the removal of alias "${name}"`);
@@ -905,7 +908,7 @@ async function cmdAlias(flags) {
   out(`alias "${name}": ${chain.join('  →  ')}${aliasBadges({ localOnly, allowExplicit: allowExplicitOnly })}`);
   // The same check doctor and the status page run, so a model the adapter does not list is
   // said now rather than discovered as a slow failover later.
-  const { gateway } = await buildGateway(edit.doc);
+  const { gateway } = await buildGateway(await loadOrFail());
   for (const p of gateway.aliasIssues[name] || []) warn(`! ${p}`);
   noteLiveReload(`alias "${name}"`);
 }

@@ -556,10 +556,10 @@ async function handleSourceAdd(args, ctx) {
 }
 
 export function sourceFacts(source, entry) {
-  for (const name of [source, entry.profile]) {
-    if (typeof name === 'string' && Object.hasOwn(SOURCE_FACTS, name)) return SOURCE_FACTS[name];
-  }
-  return null;
+  const known = [source, entry.profile].filter((name) => typeof name === 'string' && Object.hasOwn(SOURCE_FACTS, name)).map((name) => SOURCE_FACTS[name]);
+  if (known.length < 2) return known[0] ?? null;
+  // The id's facts first, but a profile that is paid stays paid behind an id that is not.
+  return { ...known[1], ...known[0], paid: known.some((f) => f.paid === true) };
 }
 
 export function sourceCostBasis(source, entry, doc) {

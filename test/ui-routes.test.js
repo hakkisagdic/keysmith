@@ -10,6 +10,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { loadConfig } from '../src/config.js';
 import { Gateway } from '../src/gateway.js';
+import { parseKeys } from '../src/keys.js';
+import { createRouteWriter } from '../src/ui/screens-routes.js';
 import { openPage } from './ui-dom.js';
 import { startPanel } from './ui-helpers.js';
 import { runCli } from './run-cli.js';
@@ -283,6 +285,56 @@ test('the routes need a session, CSRF, Origin and JSON, and a key that is still 
   fs.writeFileSync(p.file, JSON.stringify(doc));
   assert.equal((await p.post(ALIAS, body)).status, 401);
   assert.equal(p.disk().aliases.yeni, undefined);
+});
+
+test('an alias write asks again for the live session, not only for a key with the same fingerprint', async (t) => {
+  const p = await panel(t);
+  const writer = createRouteWriter({ configFile: () => p.file, now: Date.now, isExpired: () => false, gateway: new Gateway(loadConfig({ path: p.file }), { log: () => {} }), reloadKeys: () => false });
+  const [entry] = parseKeys(p.disk().auth.keys).entries;
+  const session = { token: 'EXAMPLE-token', entry };
+  const body = { name: 'yeni', legs: ['free/m1'] };
+  const write = (active) => writer.run(ALIAS, body, session, () => active);
+  const before = p.text();
+  assert.equal(write(null).status, 401, 'signed out meanwhile');
+  assert.equal(write({ ...session, token: 'EXAMPLE-other' }).status, 401);
+  const open = p.disk();
+  open.auth.enabled = false;
+  fs.writeFileSync(p.file, JSON.stringify(open));
+  assert.equal(write(session).status, 401, 'key checks are off: nobody is signed in');
+  fs.writeFileSync(p.file, before);
+  assert.equal(write(session).status, 200);
+});
+
+test('a text shaped like a key is refused in a new alias name or leg, and shown masked when the file has one', async (t) => {
+  const p = await panel(t);
+  const secret = `sk-${'FAKE'.repeat(6)}`;
+  const before = p.text();
+  for (const body of [
+    { name: secret, legs: ['free/m1'] },
+    { name: 'yeni', legs: ['free/m1', `free/${secret}`] },
+    { name: 'yeni', legs: [`${secret}/m1`], force: true },
+    { name: 'ucuz', append: `free/${secret}` },
+    { name: 'yeni', legs: [`free/${ADMIN}`] },
+    { name: 'yeni', legs: [`free/x-${ADMIN}`] },
+  ]) {
+    const refused = await p.post(ALIAS, body);
+    assert.equal(refused.status, 400, refused.text);
+    assert.match(refused.json().error, /anahtara benzeyen/);
+    assert.ok(!refused.text.includes(secret) && !refused.text.includes(ADMIN), refused.text);
+  }
+  assert.equal(p.text(), before);
+
+  const doc = p.disk();
+  doc.aliases.eski = [`free/${secret}`, 'free/m1'];
+  fs.writeFileSync(p.file, JSON.stringify(doc));
+  const view = await p.routes();
+  assert.ok(!JSON.stringify(view).includes(secret), 'masked');
+  const shown = view.aliases.find((a) => a.name === 'eski').legs.map((l) => l.target);
+  // What the screen shows is what it sends back: reordering keeps the leg, dropping it works.
+  assert.equal((await p.post(ALIAS, { name: 'eski', legs: [...shown].reverse() })).status, 200);
+  assert.deepEqual(p.disk().aliases.eski, ['free/m1', `free/${secret}`]);
+  assert.equal((await p.post(ALIAS, { name: 'eski', drop: shown[0] })).status, 200);
+  assert.deepEqual(p.disk().aliases.eski, ['free/m1']);
 });
 
 // ---- the page's own script ----

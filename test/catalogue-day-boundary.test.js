@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { CatalogueLimiter, catalogueLimitError, loadCatalogue } from '../src/catalogue.js';
 import { Gateway } from '../src/gateway.js';
+import { SourceDailyQuota } from '../src/quota.js';
 import { finalRefusal } from '../src/server.js';
 import { UsageLog, formatUsageTable } from '../src/usage.js';
 import { runCli } from './run-cli.js';
@@ -249,4 +250,19 @@ test('doctor shows where each source\'s limits come from, and which sources say 
   assert.match(r.stdout, /! bare: 9 tokens\/month · no limitsSource/);
   assert.match(r.stdout, /✗ catalogue: catalogue\.json: source "wrong": dayBoundary must be "utc" or "local"/);
   assert.doesNotMatch(r.stdout, /unlimited/);
+});
+
+test('a source nobody asks any more leaves the saved view at its own midnight, though the one that asks is on the same day', async () => {
+  process.env.TZ = EAST;
+  const clock = { t: ms('2026-12-21T22:00:00Z') }; // 01:00 local on the 22nd; the UTC day is still the 21st
+  const quota = new SourceDailyQuota({ log: () => {}, now: () => clock.t });
+  const u = { source: 'u', limits: {}, dayBoundary: 'utc' };
+  const l = { source: 'l', limits: {} };
+  quota.note('u', 'requests', 1, clock.t, u);
+  quota.note('l', 'requests', 1, clock.t, l);
+  clock.t = ms('2026-12-22T01:00:00Z'); // past UTC midnight; the local day has not changed
+  quota.note('l', 'requests', 2, clock.t, l);
+  assert.deepEqual([...quota.sources.keys()], ['l']);
+  quota.note('u', 'requests', 1, clock.t, u);
+  assert.equal(quota.sources.get('u').day, '2026-12-22Z');
 });

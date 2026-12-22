@@ -231,6 +231,36 @@ function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+const isStale = (file) => {
+  try {
+    return Date.now() - fs.statSync(file).mtimeMs > LOCK_STALE_MS;
+  } catch {
+    return false; // gone already
+  }
+};
+
+/**
+ * Remove a lock a crash left behind. Only the writer holding `<lock>.takeover` removes it, and looks
+ * again first: two writers that both saw the old lock would otherwise remove each other's new one.
+ */
+function removeStaleLock(lock) {
+  if (!isStale(lock)) return;
+  const takeover = `${lock}.takeover`;
+  try {
+    fs.closeSync(fs.openSync(takeover, 'wx', 0o600));
+  } catch (e) {
+    if (e.code !== 'EEXIST') throw e;
+    // Held for an instant only, so one this old is a crash's too.
+    if (isStale(takeover)) try { fs.unlinkSync(takeover); } catch { /* gone already */ }
+    return;
+  }
+  try {
+    if (isStale(lock)) fs.unlinkSync(lock);
+  } catch { /* gone already */ } finally {
+    try { fs.unlinkSync(takeover); } catch { /* gone already */ }
+  }
+}
+
 /** Create `lock` exclusively, waiting for another writer for a moment; one left behind by a crash is taken over. */
 export function takeLock(lock, Err = Error) {
   const t0 = Date.now();
@@ -240,9 +270,7 @@ export function takeLock(lock, Err = Error) {
       return;
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
-      try {
-        if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) fs.unlinkSync(lock);
-      } catch { /* gone already */ }
+      removeStaleLock(lock);
       if (Date.now() - t0 > LOCK_WAIT_MS) throw new Err(`${path.basename(lock)} is held by another writer — try again`);
       sleepSync(25);
     }

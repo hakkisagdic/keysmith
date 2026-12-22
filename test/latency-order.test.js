@@ -356,3 +356,47 @@ test('the CLI: explain reads the running gateway, config set and doctor name a b
   await write('fastest');
   assert.match((await ks('doctor')).stdout, /config error.*routing\.order must be "declared" or "latency"/);
 });
+
+test('a leg that failed goes behind a fallback nobody has measured, and only for its minute', async () => {
+  const g = rig({ primary: { ms: 20 }, backup: { ms: 900 }, third: { ms: 5 } });
+  await g.measure('primary');
+  g.legs.primary.fail = 503;
+  assert.deepEqual((await g.ask()).asked, ['primary', 'backup']);
+  assert.deepEqual((await g.ask()).asked, ['backup']);
+  assert.deepEqual(await order(g), ['backup', 'third', 'primary']);
+  g.tick(60_000);
+  assert.deepEqual(await order(g), ['primary', 'backup', 'third']);
+});
+
+test('an error inside the stream that is about the request does not hold the leg back; one about the source does', async (t) => {
+  let error = null;
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(`data: ${JSON.stringify(error ? { error } : { choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  t.after(() => upstream.close());
+  const baseUrl = `http://127.0.0.1:${upstream.address().port}/v1`;
+  const cases = [
+    [{ message: 'bad field', code: 400 }, false],
+    [{ message: 'bad field', status: 422, type: 'server_error' }, false],
+    [{ message: 'too long', type: 'invalid_request_error', code: 'context_length_exceeded' }, false],
+    [{ message: 'bad field', type: 'invalid_request_error' }, false],
+    [{ message: 'no such key', type: 'invalid_request_error', code: 'invalid_api_key' }, true],
+    [{ message: 'no quota', type: 'invalid_request_error', code: 'insufficient_quota' }, true],
+    [{ message: 'slow down', type: 'invalid_request_error', code: 429 }, true],
+    [{ message: 'overloaded', type: 'overloaded_error' }, true],
+    ['down', true],
+  ];
+  for (const [err, held] of cases) {
+    const gateway = new Gateway({ adapters: { a: { kind: 'http', wire: 'openai', baseUrl, apiKey: false, models: ['m'] } }, routing: { order: 'latency' } }, { log: () => {} });
+    const drain = async () => { for await (const evt of gateway.complete({ model: 'a/m', messages, stream: true })) assert.equal('requestFault' in evt, false); };
+    error = null;
+    for (let i = 0; i < ORDER_MIN_SAMPLES; i++) await drain();
+    error = err;
+    await drain().catch(() => {});
+    const [{ order: figure }] = gateway.legLatencySnapshot().legs;
+    assert.equal(!!figure.held, held, JSON.stringify(err));
+  }
+});

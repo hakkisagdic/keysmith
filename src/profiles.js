@@ -1149,6 +1149,15 @@ export function httpProfileFor(id, raw = {}) {
 }
 
 /**
+ * The forwarding profile (`relays: true`) of a source, or null: by its address and id, or by the
+ * `profile` its entry names. Either one is enough, so an id that is a local server's hides nothing.
+ */
+export function relayProfileFor(id, raw = {}) {
+  const named = typeof raw?.profile === 'string' ? httpProfileFor(raw.profile) : null;
+  return [httpProfileFor(id, raw), named].find((p) => p?.relays === true) ?? null;
+}
+
+/**
  * Resolve the cheap GET health URL for an HTTP adapter (`healthPath` override > `raw.health` >
  * built-in profile `health` > `/models` fallback). Never emits a paid model call.
  */

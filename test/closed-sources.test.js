@@ -11,7 +11,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { Gateway, canSpend } from '../src/gateway.js';
+import { Gateway, canSpend, checkLocalOnlyLeg } from '../src/gateway.js';
+import { sourceCostBasis, sourceFacts } from '../src/mcp-write.js';
 import { submit } from '../src/batch.js';
 import { ClosedSources, closeSource, openSource } from '../src/closed-sources.js';
 import { parseKeys } from '../src/keys.js';
@@ -542,4 +543,25 @@ test('CLI: close, closed, open; status and doctor show it; closing works while t
   r = await run('close', 'paid', '--force');
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stderr, /entries it held are lost/);
+});
+
+test('a source whose entry names a forwarding profile can spend and is not local, whatever its id', () => {
+  const at = { kind: 'http', baseUrl: 'http://127.0.0.1:8000/v1', apiKey: false, models: ['m'] };
+  const of = (id, profile) => {
+    const gateway = new Gateway({ adapters: { [id]: { ...at, ...(profile ? { profile } : {}) } } }, { log: () => {} });
+    return [canSpend(gateway.cfg, gateway.adapters.get(id)), checkLocalOnlyLeg(gateway.cfg, `${id}/m`).ok];
+  };
+  assert.deepEqual(of('here'), [false, true]);
+  assert.deepEqual(of('here', 'harnessrouter'), [true, false]);
+  assert.deepEqual(of('ollama', 'harnessrouter'), [true, false], 'behind the id of a local server too');
+  assert.deepEqual(of('harnessrouter', 'ollama'), [true, false]);
+  assert.deepEqual(of('here', 'ollama'), [false, true]);
+});
+
+test('the panel and the write tools call a source paid when its profile is, whatever its id is known for', () => {
+  const entry = (profile) => ({ kind: 'http', baseUrl: 'https://api.example.test/v1', costBasis: 'free', profile });
+  assert.equal(sourceCostBasis('groq', entry('kilo-gateway'), {}), 'metered');
+  assert.equal(sourceFacts('groq', entry('kilo-gateway')).spendCapUsd, 25);
+  assert.equal(sourceCostBasis('groq', entry('mistral'), {}), 'free');
+  assert.equal(sourceCostBasis('groq', entry(undefined), {}), 'free');
 });

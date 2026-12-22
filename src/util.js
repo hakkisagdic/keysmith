@@ -303,3 +303,6 @@ export function kindOf(cfg) {
   if (cfg?.kind === 'decision') return 'decision';
   return cfg?.kind === 'cli' || cfg?.bin ? 'cli' : 'http';
 }
+
+/** Statuses that say the request itself is at fault: no failure of the source that answered so. */
+export const REQUEST_FAULTS = new Set([400, 413, 422]);

@@ -113,3 +113,30 @@ test('a CLI key scope writes nothing while the lock is held and keeps a change a
   assert.equal(after.find((e) => entryFp(e) === fpB).disabled, true, 'the key is disabled');
   assert.ok(after.some((e) => entryFp(e) === entryFp({ key: KEY_EXTRA })), 'the key written while the CLI waited survived');
 });
+
+test('`keysmith alias` waits for the config lock too, and keeps what another writer changed meanwhile', async (t) => {
+  const sb = sandbox(t);
+  const doc = sb.read();
+  doc.adapters = { a: { kind: 'http', baseUrl: 'http://127.0.0.1:9/v1', apiKey: false, models: ['m', 'n'] } };
+  doc.aliases = { route: ['a/m'] };
+  fs.writeFileSync(sb.config, JSON.stringify(doc));
+  fs.writeFileSync(sb.lock(), '', { mode: 0o600 });
+
+  const pending = runCli(['alias', 'route', '--append', 'a/n'], { env: sb.env });
+  await new Promise((r) => setTimeout(r, 1200));
+  doc.aliases.other = ['a/n'];
+  fs.writeFileSync(sb.config, JSON.stringify(doc));
+  fs.unlinkSync(sb.lock());
+
+  const r = await pending;
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /alias "route": a\/m {2}→ {2}a\/n/);
+  assert.deepEqual(sb.read().aliases, { route: ['a/m', 'a/n'], other: ['a/n'] });
+
+  fs.writeFileSync(sb.lock(), '', { mode: 0o600 });
+  const before = fs.readFileSync(sb.config, 'utf8');
+  const held = await runCli(['alias', 'route', '--delete'], { env: sb.env });
+  assert.equal(held.status, 1);
+  assert.match(held.stderr, /held by another writer/);
+  assert.equal(fs.readFileSync(sb.config, 'utf8'), before);
+});

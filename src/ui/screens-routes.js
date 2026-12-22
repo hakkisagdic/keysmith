@@ -2,14 +2,14 @@
 // box that explains a route without calling a model. Alias rules live in src/alias-admin.js, the
 // same ones `keysmith alias` applies; a paid or explicit-only leg needs `confirm: true` here.
 import { isDeepStrictEqual } from 'node:util';
-import { AliasAdminError, AliasConfirmError, applyAliasEdit, isPaidSource, legAdapter } from '../alias-admin.js';
+import { AliasAdminError, AliasConfirmError, applyAliasEdit, isPaidSource, legAdapter, SECRET_REF } from '../alias-admin.js';
 import { readRaw } from '../config-edit.js';
 import { aliasAllowsExplicitOnly, aliasLegs, isLocalOnlyAlias } from '../config.js';
 import { own } from '../gateway.js';
 import { applyKeyChange, KeyAdminError } from '../key-admin.js';
-import { parseKeys } from '../keys.js';
+import { collectConfigSecrets, redactMcpText } from '../mcp.js';
 import { isPlainObject } from '../tools/model.js';
-import { audit } from './screens-sources.js';
+import { audit, safeId, stillSignedIn } from './screens-sources.js';
 import { sourcesJson } from './screens-read.js';
 
 const ALIAS = '/ui/api/routes/alias';
@@ -21,6 +21,14 @@ const fail = (status, error, extra = {}) => ({ status, payload: { error, ...extr
 /** Whether the running gateway routes by the aliases `doc` holds (it reloads them without a restart). */
 function aliasesLive(gateway, doc) {
   return ['aliases', 'aliasPolicy'].every((k) => isDeepStrictEqual(gateway.cfg[k] ?? {}, doc[k] ?? {}));
+}
+
+/** `value` with every text in it as the panel may show it. */
+function masked(value, redact) {
+  if (typeof value === 'string') return redact(value);
+  if (Array.isArray(value)) return value.map((v) => masked(v, redact));
+  if (!isPlainObject(value)) return value;
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, masked(v, redact)]));
 }
 
 /** `open`, `disabled`, `breaker` (open or probing), `load-error` or `missing`: what the leg's source is in now. */
@@ -78,9 +86,10 @@ export function routesView(ctx) {
     const virtualIssues = gateway.virtualModelIssues;
     const running = gateway.cfg.virtualModels ?? {};
     const saved = doc.virtualModels ?? {};
+    const secrets = collectConfigSecrets(file);
     return {
       status: 200,
-      payload: {
+      payload: masked({
         canWrite: !!file,
         live,
         aliases: Object.keys(doc.aliases ?? {}).map((name) => ({
@@ -95,7 +104,7 @@ export function routesView(ctx) {
           issues: virtualIssues[name] ?? [],
         })),
         legChoices: sources.filter((s) => s.enabled).flatMap((s) => s.models.map((m) => `${s.id}/${m}`)),
-      },
+      }, (text) => redactMcpText(text, secrets)),
     };
   } catch {
     return fail(500, 'Yönlendirme ayarları okunamadı.');
@@ -121,6 +130,30 @@ function aliasSpec(body) {
   return spec;
 }
 
+/**
+ * The edit as the file means it. The screen shows a text that holds a secret masked, so a leg or name
+ * already in the file may come back masked; what is new may hold no secret at all, and is not repeated.
+ */
+function settle(draft, spec, secrets) {
+  const known = (list, value) => {
+    if (list.includes(value)) return value;
+    const same = list.filter((v) => redactMcpText(v, secrets) === value);
+    if (same.length === 1) return same[0];
+    const [source, ...model] = String(value).split('/');
+    // applyAliasEdit names a secret reference itself.
+    if (typeof value === 'string' && !SECRET_REF.test(value) && ![value, source, model.join('/')].every((v) => safeId(v, secrets))) {
+      throw new BadRequest('Takma ad ya da bacak, anahtara benzeyen bir metin içeremez.');
+    }
+    return value;
+  };
+  const name = known(Object.keys(draft.aliases ?? {}), spec.name);
+  const legs = own(draft.aliases, name) ? aliasLegs(draft, name) : [];
+  const out = { ...spec, name };
+  for (const k of ['prepend', 'append', 'drop']) if (out[k] !== undefined) out[k] = known(legs, out[k]);
+  if (Array.isArray(out.legs)) out.legs = out.legs.map((leg) => known(legs, leg));
+  return out;
+}
+
 /** The two POST routes, with the `{ handles, run }` shape of the panel's other writers. */
 export function createRouteWriter(ctx) {
   async function explain({ target, prompt }) {
@@ -136,16 +169,15 @@ export function createRouteWriter(ctx) {
     }
   }
 
-  function edit(body, session) {
+  function edit(body, session, currentSession) {
     const file = ctx.configFile?.();
     if (!file) return fail(409, 'Yapılandırma dosyası yok: takma adlar yalnız okunur.');
     try {
       const spec = aliasSpec(body);
+      const secrets = collectConfigSecrets(file);
       const { doc, result, backup } = applyKeyChange(file, (draft) => {
-        const signedIn = parseKeys(draft.auth?.keys).entries.some((e) =>
-          e.fp === session.entry.fp && e.admin && !e.disabled && !ctx.isExpired(e.expires, ctx.now()));
-        if (!signedIn) throw new SessionGone();
-        const change = applyAliasEdit(draft, spec);
+        if (!stillSignedIn(ctx, draft, session, currentSession())) throw new SessionGone();
+        const change = applyAliasEdit(draft, settle(draft, spec, secrets));
         if (!change.result.changed) throw new BadRequest('değişiklik yok');
         return change;
       }, { backup: true, signal: () => ctx.reloadKeys() });
@@ -164,7 +196,7 @@ export function createRouteWriter(ctx) {
   return {
     bodyLimit: 64 * 1024,
     handles: (route) => route === ALIAS || route === EXPLAIN,
-    run: (route, body, session) => (route === EXPLAIN ? explain(body) : edit(body, session)),
+    run: (route, body, session, currentSession) => (route === EXPLAIN ? explain(body) : edit(body, session, currentSession)),
   };
 }
 
