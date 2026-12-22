@@ -170,6 +170,7 @@ export class CliAdapter {
     this.costBasis = cfg.costBasis || 'subscription';
     this._sem = new Semaphore(cfg.maxConcurrent ?? 1);
     this._modelCache = null;
+    this._lastListedModels = null;
     this._sessionDirs = new Map();
     this._activeScratchRuns = new Map();
     this._preflightRuns = 0;
@@ -204,7 +205,8 @@ export class CliAdapter {
 
   async models() {
     if (this.disabled) return [];
-    if (this._modelCache && Date.now() - this._modelCache.at < 600_000) return this._modelCache.list;
+    // an empty cache does not answer for a paused adapter: that would read as "this source has no models"
+    if (this._modelCache && Date.now() - this._modelCache.at < 600_000 && (this._modelCache.list.length || !adapterPaused(this))) return this._modelCache.list;
     if (this.declaredModels) {
       const list = (Array.isArray(this.declaredModels) ? this.declaredModels : Object.keys(this.declaredModels)).map((m) =>
         typeof m === 'string' ? { id: m } : m,
@@ -240,7 +242,7 @@ export class CliAdapter {
    */
   async _staleOk(field, read) {
     const c = this[field];
-    if (!c) return read();
+    if (!c || (!c.list.length && adapterPaused(this))) return read();   // an empty catalogue does not answer for a paused adapter
     if (Date.now() - c.at >= 600_000 && !this[`${field}Refresh`]) {
       this[`${field}Refresh`] = Promise.resolve()
         .then(read)
@@ -250,8 +252,21 @@ export class CliAdapter {
     return c.list;
   }
 
+  /** A listing just read: an empty answer (a sign-in notice) never replaces the last good list, paused or not. */
+  _keepListing(list) {
+    if (list.length) this._lastListedModels = list;
+    return (this._lastListedModels ?? list).slice();
+  }
+
   /** The CLI's own model listing (`modelsFrom`), read now. */
   async _listModels() {
+    if (adapterPaused(this)) {
+      if (this._lastListedModels !== null) return this._lastListedModels.slice();
+      throw new LlmError(
+        `adapter "${this.id}": this source is paused by its pauseFile — its CLI is not started to list models; remove that file once it is renewed`,
+        { status: 503, provider: this.id, retriable: false },
+      );
+    }
     if (!which(this.bin)) throw new LlmError(`${this.bin} is not on PATH`, { status: 503, provider: this.id });
     const spec = this.modelsFrom;
     const out = await this._spawn({ args: spec.args || ['--list-models'], stdin: typeof spec.stdin === 'string' ? spec.stdin : null, timeoutMs: spec.timeoutMs ?? 30_000 });
@@ -265,7 +280,10 @@ export class CliAdapter {
     // Some CLIs list their models as JSON (`kiro-cli chat --list-models --format json`,
     // `oz model list --output-format json`, `codex debug models`): read that as JSON.
     const fromJson = jsonModelList(out.stdout || out.stderr);
-    if (fromJson) return fromJson.filter((m) => !spec.drop?.some((d) => m.id.startsWith(d)));
+    if (fromJson) {
+      const list = fromJson.filter((m) => !spec.drop?.some((d) => m.id.startsWith(d)));
+      return this._keepListing(list);
+    }
     const list = [];
     for (const line of (out.stdout || out.stderr).split('\n')) {
       const m = line.trim().match(/^(\S+)(?:(?:\t|\s{2,})\s*(.+))?$/);
@@ -275,7 +293,7 @@ export class CliAdapter {
       if (spec.drop?.some((d) => id.startsWith(d))) continue;
       list.push({ id, ...(m[2] ? { name: m[2].trim() } : {}) });
     }
-    return list;
+    return this._keepListing(list);
   }
 
   /** Throws the 503 a request to this adapter gets when it cannot run at all: disabled, or its binary is not on PATH. */
@@ -320,6 +338,7 @@ export class CliAdapter {
       const hit = readVersionCache(binPath);
       if (hit) return hit.installed;
     }
+    if (adapterPaused(this)) return null;
     const preStatKey = getBinStatKey(binPath);
     const flightKey = `${binPath}|${preStatKey || 'nostat'}|${force ? 'force' : 'cached'}`;
     if (_versionInFlight.has(flightKey)) {
