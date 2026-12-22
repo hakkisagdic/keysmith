@@ -77,7 +77,7 @@ class Node {
 }
 
 /** Open the page as `cookie`'s session. `settle()` resolves when no request is in flight. */
-export async function openPage(panel, cookie) {
+export async function openPage(panel, cookie, { wait = true } = {}) {
   const html = (await panel.req('GET', '/ui', { headers: { cookie } })).text;
   const tabs = [...html.matchAll(/<button type="button" data-v="(\w+)"/g)].map(([, v]) => {
     const b = new Node('button');
@@ -112,14 +112,16 @@ export async function openPage(panel, cookie) {
     setInterval() {},
     URLSearchParams,
   });
-  await settle();
+  if (wait) await settle();
+  const click = (view) => tabs.find((b) => b.getAttribute('data-v') === view).click();
   return {
+    click,
     main: byId.main,
     logout: byId.logout,
     settle,
     posts: () => requests.filter((r) => r.method === 'POST'),
     async open(view) {
-      tabs.find((b) => b.getAttribute('data-v') === view).click();
+      click(view);
       await settle();
     },
   };

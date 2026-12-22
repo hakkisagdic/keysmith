@@ -87,6 +87,26 @@ test('a gateway that goes away right after the page was served: the page says so
   }
 });
 
+test('one session question at a time, and a sign-out pressed before it is answered goes out with the token', async (t) => {
+  const panel = await setup(t);
+  const { cookie } = await panel.login(ADMIN);
+  const asked = [];
+  let answer;
+  const held = new Promise((r) => { answer = r; });
+  const page = await openPage({ ...panel, req: async (method, url, o) => {
+    asked.push([url, o.headers['x-csrf-token']]);
+    if (url === '/ui/api/session') await held;
+    return panel.req(method, url, o);
+  } }, cookie, { wait: false });
+  page.click('keys');
+  page.logout.click();
+  assert.deepEqual(asked.map(([url]) => url), ['/ui', '/ui/api/session']);
+  answer();
+  await page.settle();
+  assert.equal(asked.filter(([url]) => url === '/ui/api/session').length, 1);
+  assert.ok(asked.find(([url]) => url === '/ui/api/logout')?.[1], 'signed out, with the token');
+});
+
 test('a source with a key whose name is not shown does not look keyless, and the key stays hidden', async (t) => {
   const at = (apiKey) => ({ kind: 'http', baseUrl: 'http://127.0.0.1:9/v1', apiKey, models: ['m'] });
   const panel = await setup(t, { literal: at('literal-provider-value'), named: at('{env:SOME_KEY}'), open: at(false) });
