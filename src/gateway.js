@@ -491,11 +491,16 @@ export class Gateway {
     return why ? closedSourceError(this.isVirtualModel(name) ? 'virtual model' : 'alias', name, why) : null;
   }
 
-  /** What the shutoff file closes now: `{ problem, adapters, routes }`, or null when it closes nothing. */
-  closedNow() {
-    const { problem } = this.closedSources.read();
-    const adapters = [...this.adapters.values()].filter((a) => this.closedError(a)).map((a) => a.id);
-    const routes = [...new Set([...Object.keys(this.cfg?.aliases || {}), ...Object.keys(this.cfg?.virtualModels || {})])].filter((n) => this.closedSources.why(n));
+  /**
+   * What the shutoff file closes now: `{ problem, adapters, routes }`, or null when it closes nothing.
+   * For a key with a `scope`, only the names it may use, and never what is wrong with the file.
+   */
+  closedNow(scope = null) {
+    const read = this.closedSources.read();
+    const problem = scope ? null : read.problem;
+    const adapters = [...this.adapters.values()].filter((a) => this.adapterVisible(a.id, scope) && this.closedError(a)).map((a) => a.id);
+    const routes = [...new Set([...Object.keys(this.cfg?.aliases || {}), ...Object.keys(this.cfg?.virtualModels || {})])]
+      .filter((n) => (this.isVirtualModel(n) ? virtualDecision : aliasDecision)(scope, n).ok && this.closedSources.why(n));
     return problem || adapters.length || routes.length ? { problem, adapters, routes } : null;
   }
 

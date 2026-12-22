@@ -14,6 +14,7 @@ import path from 'node:path';
 import { Gateway, canSpend } from '../src/gateway.js';
 import { submit } from '../src/batch.js';
 import { ClosedSources, closeSource, openSource } from '../src/closed-sources.js';
+import { parseKeys } from '../src/keys.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
 import { runCli } from './run-cli.js';
@@ -181,6 +182,27 @@ test('a source in the file is refused on every path, with 0 requests to it', asy
   const routes = JSON.parse(await get('/v1/keysmith/routes'));
   assert.deepEqual(routes.closed, { problem: null, adapters: ['paid', 'claude', 'judge'], routes: [] });
   assert.match(await get('/status'), /paid<\/b>.*?<span class="pill">closed<\/span>/);
+});
+
+test('a scoped key sees only the closed names of its own scope, and not what is wrong with the file', async (t) => {
+  const mint = () => `ks_${crypto.randomBytes(24).toString('base64url')}`;
+  const [full, scoped] = [mint(), mint()];
+  const keys = [full, { key: scoped, allow: ['spare', 'alias:homely'] }];
+  const { gateway, write, base } = await setup(t, { extra: () => ({ auth: { enabled: true, keys } }) });
+  const { scope } = parseKeys(keys).entries.find((e) => e.key === scoped);
+  const status = async (key) => (await fetch(`${base}/status`, { headers: { authorization: `Bearer ${key}` } })).text();
+
+  write(['paid', 'spare', 'chain', 'homely']);
+  assert.deepEqual(gateway.closedNow(), { problem: null, adapters: ['paid', 'spare'], routes: ['chain', 'homely'] });
+  assert.deepEqual(gateway.closedNow(scope), { problem: null, adapters: ['spare'], routes: ['homely'] });
+  assert.match(await status(scoped), /spare<\/b>.*?<span class="pill">closed<\/span>/);
+  write(['paid', 'chain']);
+  assert.equal(gateway.closedNow(scope), null);
+
+  write('{');
+  assert.deepEqual(gateway.closedNow(scope).adapters, ['spare']);
+  assert.match(await status(full), /shutoff file: it is not valid JSON/);
+  assert.doesNotMatch(await status(scoped), /shutoff file/);
 });
 
 test('a source disabled in the config is refused for embeddings too, like the other paths', async (t) => {
@@ -467,6 +489,8 @@ test('CLI: close, closed, open; status and doctor show it; closing works while t
   r = await run('closed');
   assert.equal(r.status, 1);
   assert.match(r.stderr, /broken/);
+  fs.writeFileSync(config, JSON.stringify({ auth: { enabled: false }, adapters: { paid: { kind: 'http', baseUrl: `${up.paid.url}/v1`, apiKey: false } } }));
+  assert.match((await run('adapters')).stdout, /closed-sources\.json is broken: it is not valid JSON\. Every source that can spend money is refused/);
   assert.equal((await run('close', 'paid')).status, 1);
   assert.equal(fs.readFileSync(file, 'utf8'), '{');
   r = await run('close', 'paid', '--force');

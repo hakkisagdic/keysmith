@@ -148,6 +148,7 @@ test('K2: a paid, explicit-only source is refused with the CLI\'s own reason tex
   assert.notEqual(refused.status, 0);
   const cliReason = refused.stderr.replace(/^keysmith: /, '').trim();
   assert.equal(panelError.message, cliReason, 'the panel shows the reason the CLI prints');
+  assert.match(panelError.legs[0].reason, /is explicit-only.*is a paid source — a request to this alias can spend money/, 'the consent names the cost too');
 });
 
 test('K1: an edit through the module shows up in `keysmith alias` in the same order', async () => {

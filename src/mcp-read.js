@@ -441,7 +441,7 @@ async function handleSources(args, ctx) {
     const doc = cfgRes.doc || {};
     const adapters = isPlainObject(doc.adapters) ? doc.adapters : {};
     const includeDisabled = args?.includeDisabled !== false;
-    const { closed } = new ClosedSources({ cfg: { _path: ctx.configFile } }).read();
+    const { problem, closed } = new ClosedSources({ cfg: { _path: ctx.configFile } }).read();
 
     const sources = [];
     for (const [id, raw] of Object.entries(adapters)) {
@@ -479,6 +479,7 @@ async function handleSources(args, ctx) {
     return scrubOutput({
       ok: true,
       configLoaded: cfgRes.exists,
+      ...(problem ? { warning: `the shutoff file is broken: ${problem}. Every source that can spend money is refused until it is repaired` } : {}),
       sources,
       profiles,
     });

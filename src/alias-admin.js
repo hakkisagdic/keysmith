@@ -26,10 +26,13 @@ export class AliasAdminError extends Error {
   }
 }
 
-/** A panel edit that adds paid or explicit-only legs without `confirm: true`; `legs` names each one. */
+/**
+ * A panel edit that adds paid or explicit-only legs without `confirm: true`; `legs` names each one,
+ * with everything the consent covers in its `reason`. `message` is the first leg's refusal as the CLI prints it.
+ */
 export class AliasConfirmError extends AliasAdminError {
-  constructor(legs) {
-    super(legs[0].reason);
+  constructor(legs, message = legs[0].reason) {
+    super(message);
     this.name = 'AliasConfirmError';
     this.legs = legs;
   }
@@ -111,16 +114,20 @@ function checkLeg(doc, leg, { allowExplicitOnly = false, localOnly = false, forc
 function confirmGate(doc, introduced, flags, spec) {
   if (spec.fromPanel !== true) return flags.allowExplicitOnly;
   const asking = [];
+  let message;
   for (const leg of introduced) {
     checkLeg(doc, leg, { ...flags, allowExplicitOnly: true });
     const id = legAdapter(leg);
     const explicitOnly = !flags.allowExplicitOnly && own(doc.adapters, id) && !!doc.adapters[id]?.explicitOnly;
     const paid = isPaidSource(doc, id);
     if (!explicitOnly && !paid) continue;
-    const reason = explicitOnly ? explicitOnlyMessage(id) : `adapter "${id}" is a paid source — a request to this alias can spend money on it`;
-    asking.push({ target: leg, explicitOnly, paid, reason: `${leg}: ${reason}` });
+    const reasons = [];
+    if (explicitOnly) reasons.push(explicitOnlyMessage(id));
+    if (paid) reasons.push(`adapter "${id}" is a paid source — a request to this alias can spend money on it`);
+    message ??= `${leg}: ${reasons[0]}`;
+    asking.push({ target: leg, explicitOnly, paid, reason: `${leg}: ${reasons.join('. Also: ')}` });
   }
-  if (asking.length && spec.confirm !== true) throw new AliasConfirmError(asking);
+  if (asking.length && spec.confirm !== true) throw new AliasConfirmError(asking, message);
   if (!asking.some((l) => l.explicitOnly)) return flags.allowExplicitOnly;
   if (spec.noAllowExplicitOnly) fail('confirm cannot be combined with --no-allow-explicit-only: a leg being added is explicit-only');
   return true;

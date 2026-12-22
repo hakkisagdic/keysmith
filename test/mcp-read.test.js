@@ -215,6 +215,22 @@ test('keysmith_status reports launchd state, pid, port, /healthz result, and ena
   assert.equal(JSON.stringify(onReplies).includes('FAKE_HEALTHZ_EXTRA_SHOULD_BE_DROPPED'), false);
 });
 
+test('keysmith_sources warns when the shutoff file cannot be read, and only then', async () => {
+  const sb = makeSandbox();
+  writeConfig(sb.configFile, { adapters: { src: { kind: 'http', baseUrl: 'https://api.example.invalid/v1', apiKey: '{env:EXAMPLE_PUBLIC_ENV_VAR}' } } });
+  const reg = createToolRegistry();
+  await loadBuiltInTools(reg);
+  const replies = [];
+  const server = createMcpServer({ registry: reg, configFile: sb.configFile, dataDir: sb.dataDir, send: (m) => replies.push(m) });
+  await callTool(server, 'keysmith_sources', {}, 1);
+  fs.writeFileSync(path.join(sb.root, 'closed-sources.json'), '{');
+  await callTool(server, 'keysmith_sources', {}, 2);
+  const [fine, broken] = replies.map((r) => r.result.structuredContent);
+  assert.equal('warning' in fine, false);
+  assert.equal(broken.ok, true);
+  assert.match(broken.warning, /shutoff file is broken: it is not valid JSON\. Every source that can spend money is refused/);
+});
+
 test('keysmith_sources reports metadata, keyRefType, Keychain existence, and sanitized baseUrl', async () => {
   const sb = makeSandbox();
   const cfAcct = '00112233445566778899aabbccddeeff'; // made up; a Cloudflare account id is 32 hex digits, so it cannot say FAKE

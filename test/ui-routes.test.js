@@ -377,6 +377,7 @@ test('page: a paid leg shows the server\'s reason and is written only after the 
   name.value = 'yeni';
   await s.press('Kaydet');
   assert.match(s.main.textContent, /kilo-gateway\/m1: adapter "kilo-gateway" is explicit-only/);
+  assert.match(s.main.textContent, /adapter "kilo-gateway" is a paid source — a request to this alias can spend money on it/);
   assert.equal(s.text(), before);
   await s.press('Onaylıyorum, ekle');
   assert.deepEqual(s.disk().aliases.yeni, ['kilo-gateway/m1']);

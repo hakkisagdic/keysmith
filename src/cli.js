@@ -918,8 +918,8 @@ async function cmdAdapters() {
   const cfg = configExists() ? loadConfig() : { adapters: {} };
   const attached = Object.entries(cfg.adapters || {});
   const which = attached.some(([, a]) => kindOf(a) === 'cli') ? (await import('./cli-adapter.js')).which : null;
-  const { closed } = new (await import('./closed-sources.js')).ClosedSources({ file: closedSourcesPath() }).read();
-  const lines = [];
+  const { problem, closed, lines: closedText } = await closedLines();
+  const lines = problem ? [...closedText, ''] : [];
   lines.push('attached:');
   if (!attached.length) lines.push('  (none — keysmith add <profile>)');
   for (const [id, a] of attached) {
@@ -2157,12 +2157,12 @@ function closableNames(cfg) {
   return new Set([cfg?.adapters, cfg?.aliases, cfg?.virtualModels].flatMap((o) => Object.keys(o || {})));
 }
 
-/** The shutoff file as `status` and `closed` print it: `{ problem, lines }`. */
+/** The shutoff file as `status`, `closed` and `adapters` print it: `{ problem, closed, lines }`. */
 async function closedLines() {
   const { ClosedSources } = await import('./closed-sources.js');
   const { problem, closed } = new ClosedSources({ file: closedSourcesPath() }).read();
-  if (problem) return { problem, lines: [`✗ ${rel(closedSourcesPath())} is broken: ${problem}. Every source that can spend money is refused until it is repaired`] };
-  return { problem, lines: [...closed].map(([name, e]) => `${name}${typeof e.at === 'string' ? `  since ${truncate(e.at, 40)}` : ''}${e.reason ? `  ${truncate(e.reason, 160)}` : ''}`) };
+  if (problem) return { problem, closed, lines: [`✗ ${rel(closedSourcesPath())} is broken: ${problem}. Every source that can spend money is refused until it is repaired`] };
+  return { problem, closed, lines: [...closed].map(([name, e]) => `${name}${typeof e.at === 'string' ? `  since ${truncate(e.at, 40)}` : ''}${e.reason ? `  ${truncate(e.reason, 160)}` : ''}`) };
 }
 
 async function cmdClosed() {

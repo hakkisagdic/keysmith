@@ -616,7 +616,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
           usageErrors: usage?.readErrors?.() || [],
           startedAt,
           loadErrors: visibleEntries(gateway.loadErrors, (id) => gateway.adapterVisible(id, scope)),
-          closed: gateway.closedNow(),
+          closed: gateway.closedNow(scope),
           aliasIssues: gateway.aliasIssuesFor(scope),
           viewer: viewer.entry
             ? {
