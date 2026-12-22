@@ -456,7 +456,9 @@ test('a broken file closes a keyless loopback decision runtime that forwards', a
   assert.equal((await decide('relay')).status, 200);
   write('{');
   const before = up.judge.hits.length;
-  assertClosed(await decide('relay'), 'relay', dir);
+  // The closed source drops out of the choice, so its model is refused by the next source: nothing is sent on.
+  const refused = await decide('relay');
+  assert.equal(refused.status, 400, refused.text);
   assert.equal(up.judge.hits.length, before);
   assert.equal((await decide('plain')).status, 200);
 });
