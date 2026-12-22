@@ -1226,7 +1226,8 @@ keysmith key list                               # … 30 requests/minute · para
   credential account it reaches in the current UTC calendar month, seeded once from the month's
   `usage.jsonl` on start and updated in memory per row (so checks read no file on the request path).
   Unpriced rows (cost unknown, such as a flat-rate CLI or an adapter without a price table entry)
-  add nothing, as in `limits.spend`. An in-flight request holds an estimate of its own metered cost
+  add nothing, as in `limits.spend`. Tokens reported only as a total have no price in the reports, but both
+  limits count them at the dearer of the input and output rates. An in-flight request holds an estimate of its own metered cost
   (released on completion, stream abort, upstream error, or cache hit) so concurrent requests cannot
   overshoot the remaining budget together. `keysmith key list`, `keysmith key usage`, `keysmith usage`
   (including `keysmith usage --by label` and `?by=label`), and `/status` show month-to-date spend

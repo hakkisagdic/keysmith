@@ -181,8 +181,8 @@ const CASES = {
   C3: { a: FAILS, b: ANSWERS, row: { ...end('b', 'ok'), usage: c(26, 7), cost: paid(0.0295), own: B8, failedLegs: [A25] }, ...onBoth, told: [6, 2] },
   C4: {
     a: { fails: true, usage: { total_tokens: 40 } }, b: ANSWERS, told: [6, 2],
-    row: { ...end('b', 'ok'), usage: c(6, 2, { unsplit: 40 }), cost: paid(0.007), own: B8, failedLegs: [{ ...A, usage: c(0, 0, { unsplit: 40 }), cost: { usd: null, basis: 'unpriced', reason: 'only a total was reported' } }] },
-    key: 48, tokens: { a: 40, b: 8 }, spend: { b: 0.007 },
+    row: { ...end('b', 'ok'), usage: c(6, 2, { unsplit: 40 }), cost: paid(0.007), own: B8, failedLegs: [{ ...A, usage: c(0, 0, { unsplit: 40 }), cost: { usd: null, basis: 'unpriced', reason: 'only a total was reported', limitUsd: 0.04 } }] },
+    key: 48, tokens: { a: 40, b: 8 }, spend: { a: 0.04, b: 0.007 },
   },
   C5: {
     a: { throws: { status: 502, usage: { input: 0, output: 0, reason: WHY, costUsd: 0.02 } } }, b: ANSWERS, told: [6, 2],

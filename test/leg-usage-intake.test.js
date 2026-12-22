@@ -121,3 +121,59 @@ test('an upstream refusal (502) keeps the usage its body reported: on the error,
   assert.deepEqual(row.usage, { input: 120, output: 30, cacheRead: 0, cacheWrite: 0 });
   assert.deepEqual(limitTokens(row), { tokens: 150, estimated: false });
 });
+
+/** A gateway of its own with one metered source that reports only a total, `total` tokens a run. */
+async function meteredOnTotal(t, { adapter, spend, usdPerMonth }) {
+  const home = fs.mkdtempSync(path.join(dir, 'spend-'));
+  const pricing = { 'paid/m': { input: 100, output: 1000 } }; // USD per 1M tokens: 512 tokens are at most 0.512 USD
+  const cfg = {
+    auth: { enabled: true, keys: [{ key: KEY, ...(usdPerMonth ? { usdPerMonth } : {}) }] },
+    limits: { streamHoldMs: 200, streamKeepaliveMs: 0, ...(spend ? { spend } : {}) },
+    adapters: { paid: { ...adapter, costBasis: 'metered', models: ['m'] } },
+    pricing,
+  };
+  const file = path.join(home, 'usage.jsonl');
+  const usage = new UsageLog(file, { pricing });
+  const gw = new Gateway(cfg, { log: () => {} });
+  const srv = createServer(gw, cfg, { usage, log: () => {} });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    await gw.close();
+    await new Promise((r) => srv.close(r));
+  });
+  const send = async () => {
+    const res = await fetch(`http://127.0.0.1:${srv.address().port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'paid/m', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    await res.text();
+    return res.status;
+  };
+  return { send, usage, reread: () => new UsageLog(file, { pricing }) };
+}
+
+const goosePaid = () => ({ kind: 'cli', bin: stubCli('goose-paid', gooseRun(512)), args: ['{prompt}'], parser: 'harness-json', cwd: path.join(dir, 'ws-paid') });
+
+test('a metered source that reports only a total reaches its monthly spend cap: the total counts at the dearer rate, the report leaves it unpriced', async (t) => {
+  const { send, usage, reread } = await meteredOnTotal(t, { adapter: goosePaid(), spend: { paid: 0.5 } });
+  assert.equal(await send(), 200);
+  const { cost } = usage.tail(1)[0];
+  assert.deepEqual([cost.usd, cost.basis, cost.limitUsd], [null, 'unpriced', 0.512]);
+  assert.equal(await send(), 402, 'the cap of 0.5 USD is reached');
+  assert.equal(reread().checkSpendCap({ paid: 0.5 }, { id: 'paid' })?.spent, 0.512, 'read back from the log after a restart');
+});
+
+test("a metered source that reports only a total reaches the key's monthly budget, over HTTP as well", async (t) => {
+  const answers = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ id: 'c1', object: 'chat.completion', model: 'm', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { total_tokens: 512 } }));
+  });
+  await new Promise((r) => answers.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => answers.close(r)));
+  for (const adapter of [goosePaid(), { kind: 'http', baseUrl: `http://127.0.0.1:${answers.address().port}`, apiKey: false }]) {
+    const { send } = await meteredOnTotal(t, { adapter, usdPerMonth: 0.5 });
+    assert.deepEqual([await send(), await send()], [200, 402], adapter.kind);
+  }
+});

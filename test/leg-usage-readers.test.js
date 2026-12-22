@@ -139,7 +139,7 @@ const WHY = 'FAKE reason';
 const mark = { usageReason: WHY };
 const metered = (usd) => ({ usd, basis: 'metered' });
 const unpriced = (reason) => ({ usd: null, basis: 'unpriced', reason });
-const ONLY = unpriced('only a total was reported');
+const ONLY = { ...unpriced('only a total was reported'), limitUsd: 0.04 }; // 40 tokens at the dearer rate, for the spend limits alone
 const END = { model: 'alias', status: 'ok', ms: 9, adapter: 'b', account: 'ACC_B', kind: 'http', bytesIn: 400, bytesOut: 400 };
 const failed = (usage, cost, more = {}) => ({ target: 'a/m', kind: 'http', status: 502, adapter: 'a', account: 'ACC_A', usage, ...more, cost });
 const A25 = failed(c(20, 5), metered(0.0225));
@@ -156,7 +156,7 @@ const CASES = {
   C1: [{ ...END, usage: c(6, 2), cost: metered(0.007) }, [8, false], { b: 8 }, { ...spentB, key: 0.007 }],
   C2: [row(c(6, 2), metered(0.007), B8, [failed(Z, unpriced(WHY), mark)]), [8, false], { b: 8 }, { ...spentB, key: 0.007 }],
   C3: [row(c(26, 7), metered(0.0295), B8, [A25]), [33, false], { a: 25, b: 8 }, { ...spentA, ...spentB, key: 0.0295 }],
-  C4: [row(c(6, 2, { unsplit: 40 }), metered(0.007), B8, [failed(c(0, 0, { unsplit: 40 }), ONLY)]), [48, false], { a: 40, b: 8 }, { ...spentB, key: 0.007 }],
+  C4: [row(c(6, 2, { unsplit: 40 }), metered(0.007), B8, [failed(c(0, 0, { unsplit: 40 }), ONLY)]), [48, false], { a: 40, b: 8 }, { a: 0.04, ACC_A: 0.04, ...spentB, key: 0.047 }],
   C5: [row(c(6, 2), metered(0.027), B8, [failed(Z, { ...metered(0.02), reported: true }, mark)]), [8, false], { b: 8 }, { a: 0.02, ACC_A: 0.02, ...spentB, key: 0.027 }],
   'C5, a single leg': [{ ...END, usage: null, ...mark, cost: { ...metered(0.02), reported: true } }, [200, true], { b: 200 }, { b: 0.02, ACC_B: 0.02, key: 0.02 }],
   C6: [row(c(20, 5), unpriced(WHY), BNONE, [A25], mark), [225, true], { a: 25, b: 200 }, { ...spentA, key: 0.0225 }],
@@ -164,7 +164,7 @@ const CASES = {
   C8: [row(null, unpriced(WHY), BNONE, [failed(Z, unpriced(WHY), mark)], { ...mark, ...ERR }), [200, true], {}, {}],
   C9: [row(c(26, 7), metered(0.0295), B8, [{ ...A25, status: 429 }], ERR), [33, false], { a: 25, b: 8 }, { ...spentA, ...spentB, key: 0.0295 }],
   C12: [row(c(46, 12), metered(0.052), B8, [A25, A25]), [58, false], { a: 50, b: 8 }, { a: 0.045, ACC_A: 0.045, ...spentB, key: 0.052 }],
-  C24: [{ ...END, usage: c(0, 0, { unsplit: 40 }), cost: ONLY }, [40, false], { b: 40 }, {}],
+  C24: [{ ...END, usage: c(0, 0, { unsplit: 40 }), cost: ONLY }, [40, false], { b: 40 }, { b: 0.04, ACC_B: 0.04, key: 0.04 }],
   C25: [{ ...END, usage: c(8, 0), ...mark, cost: { ...metered(0.008), reason: WHY } }, [8, false], { b: 8 }, { b: 0.008, ACC_B: 0.008, key: 0.008 }],
   'a lower bound, the counts unknown': [{ ...END, usage: null, ...mark, cost: { ...metered(0.02), partial: true, reason: WHY } }, [200, true], { b: 200 }, { b: 0.02, ACC_B: 0.02, key: 0.02 }],
   C32: [row(c(20, 5), metered(0.0225), { usage: Z, cost: metered(0) }, [A25], ERR), [25, false], { a: 25 }, { ...spentA, key: 0.0225 }],

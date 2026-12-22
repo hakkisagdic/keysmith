@@ -377,6 +377,8 @@ const UNPRICED = Object.freeze({ usd: null, basis: 'unpriced', reason: 'the leg 
  * A row's `cost` for one leg. `basis`: `metered`, `subscription` or `local`; `rates`: its line of the price table.
  * `partial: true`: `usd` is a lower bound. Some of the leg's runs named a cost the table does not reach, or the
  * table priced token counts that are incomplete (`reason` says why).
+ * `limitUsd`: more than `usd`, for the spend limits only. Tokens known only as a total have no price in `usd`; a limit
+ * that left them out would never be reached, so it counts them at the dearer of the input and output rates.
  */
 export function costOf(u, opts) {
   return safely(() => {
@@ -386,18 +388,33 @@ export function costOf(u, opts) {
     if (basis === 'metered' && v?.costUsd !== undefined) return { usd: v.costUsd, basis, reported: true };
     const onlyTotal = v?.unsplit > 0 && v.input + v.output === 0;
     const reason = v?.reason || (v?.unsplit > 0 ? (onlyTotal ? ONLY_TOTAL : PART_TOTAL) : '');
+    const cap = basis === 'metered' ? limitCost(v, rates) : 0;
+    const capped = (cost) => (cap > (cost.usd || 0) ? { ...cost, limitUsd: cap } : cost);
     if (basis === 'metered' && v?.costUsdMin !== undefined) {
       const table = isObject(rates) && !onlyTotal && kindOf(v) !== 'unknown' ? tokensToUsd(v, rates) : null;
       const bound = table === null || v.costUsdMin > table;
-      return { usd: bound ? v.costUsdMin : table, basis, ...(bound || reason ? { partial: true } : {}), ...(reason ? { reason } : {}) };
+      return capped({ usd: bound ? v.costUsdMin : table, basis, ...(bound || reason ? { partial: true } : {}), ...(reason ? { reason } : {}) });
     }
     if (kindOf(v) === 'unknown') return { usd: null, basis: 'unpriced', ...(v ? { reason: v.reason } : {}) };
     if (basis === 'subscription') return { usd: 0, basis, ...(isObject(rates) && !onlyTotal ? { listUsd: tokensToUsd(v, rates) } : {}) };
     if (basis !== 'metered') return { usd: 0, basis: 'unpriced' };
-    if (onlyTotal) return { usd: null, basis: 'unpriced', reason: ONLY_TOTAL };
+    if (onlyTotal) return capped({ usd: null, basis: 'unpriced', reason: ONLY_TOTAL });
     if (!isObject(rates)) return { usd: 0, basis: 'unpriced' };
-    return { usd: tokensToUsd(v, rates), basis, ...(reason ? { partial: true, reason } : {}) };
+    return capped({ usd: tokensToUsd(v, rates), basis, ...(reason ? { partial: true, reason } : {}) });
   }, { ...UNPRICED });
+}
+
+/** What a value with tokens known only as a total costs at most by these rates; 0 when it has none, or no rate. */
+function limitCost(v, rates) {
+  if (!(v?.unsplit > 0) || !isObject(rates)) return 0;
+  const { rate } = priceParts(v, rates);
+  return roundUsd(tokensToUsd(v, rates) + (v.unsplit * Math.max(rate.input, rate.output)) / 1_000_000);
+}
+
+/** The dollars a spend limit counts for a leg's stored `cost`. */
+export function limitUsd(cost) {
+  const n = (x) => (Number.isFinite(x) && x > 0 ? x : 0);
+  return safely(() => Math.max(n(cost?.limitUsd), cost?.basis === 'metered' ? n(cost.usd) : 0), 0);
 }
 
 /* ------------------------------------------------------------------ answers */

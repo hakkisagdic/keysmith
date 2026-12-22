@@ -147,14 +147,14 @@ const own = { usage: c(6, 2), cost: paid(0.007) };
 
 const CASES = {
   C3: [{ a: { status: 502, reports: [[20, 5]] }, b: known }, { ...end('b'), usage: c(26, 7), cost: paid(0.0295), own, failedLegs: [leg('a', c(20, 5), paid(0.0225))] }, { key: 33, tokens: { a: 25, b: 8 }, spend: { a: 0.0225, b: 0.007 } }],
-  C4: [{ a: { status: 502, reports: [[, , 40]] }, b: known }, { ...end('b'), usage: c(6, 2, { unsplit: 40 }), cost: paid(0.007), own, failedLegs: [leg('a', c(0, 0, { unsplit: 40 }), none(ONLY))] }, { key: 48, tokens: { a: 40, b: 8 }, spend: { b: 0.007 } }],
+  C4: [{ a: { status: 502, reports: [[, , 40]] }, b: known }, { ...end('b'), usage: c(6, 2, { unsplit: 40 }), cost: paid(0.007), own, failedLegs: [leg('a', c(0, 0, { unsplit: 40 }), { ...none(ONLY), limitUsd: 0.04 })] }, { key: 48, tokens: { a: 40, b: 8 }, spend: { a: 0.04, b: 0.007 } }],
   'C8, a leg that fails alone and says nothing': [{ a: { status: 502 } }, { ...end('a', 'error'), usage: null, cost: none() }, { key: 'est' }, { route: ['a/m'] }],
   'a leg that fails alone and says what it used': [{ a: { status: 502, reports: [[20, 5]] } }, { ...end('a', 'error'), usage: c(20, 5), cost: paid(0.0225) }, { key: 25, tokens: { a: 25 }, spend: { a: 0.0225 } }, { route: ['a/m'] }],
   C20: [{ b: { reports: [[60, 20, , { input_tokens: 60, prompt_tokens: undefined, cache_read_input_tokens: 40 }]] } }, { ...end('b'), usage: c(100, 20, { cacheRead: 40 }), cost: paid(0.07) }, { key: 120, tokens: { b: 120 }, spend: { b: 0.07 } }],
   'C23, an answer without a count': [{ b: {} }, { ...end('b'), usage: null, cost: none() }, { key: 'est', tokens: { b: 'est' } }],
-  C24: [{ b: { reports: [[, , 40]] } }, { ...end('b'), usage: c(0, 0, { unsplit: 40 }), cost: none(ONLY) }, { key: 40, tokens: { b: 40 } }],
+  C24: [{ b: { reports: [[, , 40]] } }, { ...end('b'), usage: c(0, 0, { unsplit: 40 }), cost: { ...none(ONLY), limitUsd: 0.04 } }, { key: 40, tokens: { b: 40 }, spend: { b: 0.04 } }],
   C25: [{ b: { reports: [[8, -1]] } }, { ...end('b'), usage: c(8, 0), usageReason: BAD, cost: paid(0.008, { reason: BAD }) }, { key: 8, tokens: { b: 8 }, spend: { b: 0.008 } }],
-  C26: [{ b: { reports: [['x', -1, 40]] } }, { ...end('b'), usage: c(0, 0, { unsplit: 40 }), usageReason: BAD, cost: none(ONLY) }, { key: 40, tokens: { b: 40 } }],
+  C26: [{ b: { reports: [['x', -1, 40]] } }, { ...end('b'), usage: c(0, 0, { unsplit: 40 }), usageReason: BAD, cost: { ...none(ONLY), limitUsd: 0.04 } }, { key: 40, tokens: { b: 40 }, spend: { b: 0.04 } }],
   C27: [{ b: { reports: [[, , 40], [30, 10]] } }, { ...end('b'), usage: c(30, 10), cost: paid(0.035) }, { key: 40, tokens: { b: 40 }, spend: { b: 0.035 } }],
   'the unknown marker': [{ b: { reports: [[0, 0, 0, { keysmith_usage: 'unknown', reason: WHY }]] } }, { ...end('b'), usage: null, usageReason: WHY, cost: none(WHY) }, { key: 'est', tokens: { b: 'est' } }],
   'C5, the unknown marker with a cost': [{ b: { reports: [[, , , { keysmith_usage: 'unknown', reason: WHY, cost: 0.02 }]] } }, { ...end('b'), usage: null, usageReason: WHY, cost: paid(0.02, { reported: true }) }, { key: 'est', tokens: { b: 'est' }, spend: { b: 0.02 } }, { more: { reportsCost: true } }],
@@ -233,7 +233,7 @@ test('relay: over a chain of three sources the counters hold exactly what the fa
       try {
         await s.ask(...FACES[wire](stream));
         const [row] = s.rows();
-        const want = { tokens: { a: 25, b: 40, c: 8 }, spend: { a: 0.0225, c: 0.007 } };
+        const want = { tokens: { a: 25, b: 40, c: 8 }, spend: { a: 0.0225, b: 0.04, c: 0.007 } };
         assert.deepEqual(Object.fromEntries(L.limitTokensBySource(row)), want.tokens);
         const report = s.usage.query({ by: ['adapter'], hours: 24 });
         assert.deepEqual(Object.fromEntries(report.groups.map((g) => [g.adapter, g.input + g.output + (g.unsplit || 0)])), want.tokens, `${wire}, stream=${stream}`);

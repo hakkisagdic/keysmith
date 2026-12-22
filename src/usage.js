@@ -8,7 +8,7 @@ import { FILE_MODE, ensurePrivateDir, openPrivateLog } from './logfiles.js';
 import { fingerprint, redactSecrets } from './redact.js';
 import { capState, dayKey, dayOf, nextMidnight, rowTokens, sourceTokens, startOfDay } from './quota.js';
 import { formatRateLimitLines } from './ratelimits.js';
-import { costOf, mergeReports, roundUsd, rowCounts, rowParts, savingsOf, settleRow, tokensOf, tokensToUsd, unknownUsage, usageOf, zeroUsage } from './leg-usage.js';
+import { costOf, limitUsd, mergeReports, roundUsd, rowCounts, rowParts, savingsOf, settleRow, tokensOf, tokensToUsd, unknownUsage, usageOf, zeroUsage } from './leg-usage.js';
 
 export { cacheSavingsUsd, cacheWrite1hRate, roundUsd, tokensToUsd } from './leg-usage.js';
 
@@ -18,7 +18,7 @@ export { cacheSavingsUsd, cacheWrite1hRate, roundUsd, tokensToUsd } from './leg-
  * Keeps: timestamp, model, adapter, kind (http|cli), upstream host (for HTTP, no path or
  * query), credential account name (never its secret value), face
  * (chat|messages|responses|embeddings), status, duration ms, token counts
- * (input, output, cacheRead, cacheWrite), cost ({usd, basis, listUsd?}), bytesIn/bytesOut,
+ * (input, output, cacheRead, cacheWrite), cost ({usd, basis, listUsd?, limitUsd?}), bytesIn/bytesOut,
  * upstreamId, client tag (x-keysmith-tag), stream flag, user-agent, key fingerprint + label +
  * scope decision, and tool/retry marks.
  * Never keeps: the key, the prompt, the answer, a header or the request URL.
@@ -1662,8 +1662,7 @@ export class UsageLog {
         }
       }
     }
-    if (e.cost?.basis !== 'metered' || !(e.cost?.usd > 0)) return;
-    const ownUsd = roundUsd(Math.max(0, (Number(e.cost.usd) || 0) - failedMeteredUsd));
+    const ownUsd = roundUsd(Math.max(0, limitUsd(e.cost) - failedMeteredUsd));
     this._addMeteredSpend(state, {
       adapter: rawAdapter,
       account: e.account || null,
