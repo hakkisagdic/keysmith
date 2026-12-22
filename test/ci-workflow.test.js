@@ -99,7 +99,7 @@ test('K4: the workflow matrix is the four OS and Node jobs, and macOS-only tests
   const src = readWorkflow();
   const lines = codeLines(src).join('\n');
   const code = codeLines(src).join('\n');
-  assert.match(code, /^on:\n {2}push:\n {4}branches: \[main\]\n {2}pull_request:\n {2}workflow_dispatch:$/m);
+  assert.match(code, /^on:\n {2}push:\n {4}branches: \[main\]\n {2}pull_request:\n {2}merge_group:\n {2}workflow_dispatch:$/m);
   assert.equal(lines.includes('continue-on-error'), false);
   assert.equal(lines.includes('exclude:'), false);
   const jobs = flowList(src, 'os').flatMap((osName) => flowList(src, 'node').map((node) => `${osName} / ${node}`));

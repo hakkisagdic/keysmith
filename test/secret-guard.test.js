@@ -1,7 +1,7 @@
 /**
  * Outbound secret guard (`guard.secrets`: "off" | "block" | "mask"): unit tests for `findSecrets`,
  * `guardBody` and `guardMode`, plus HTTP and CLI tests for acceptance checks 1–8 against a local
- * stub upstream. Synthetic test secrets are constructed dynamically from split pieces at run time.
+ * stub upstream. Every key-shaped value says FAKE and is padded to the length its shape needs.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -20,17 +20,18 @@ import { findSecrets, guardBody, guardMode } from '../src/secret-guard.js';
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const mint = () => 'k' + 's_' + crypto.randomBytes(24).toString('base64url');
 
-// Synthetic secret builders (constructed at run time; never real-looking literals in source).
+// Made-up secrets: each has the prefix, charset and length its shape needs, and says FAKE.
+// A PEM header has no room for FAKE: its words are the whole shape, and no key follows it.
 const fakePem = (alg = 'RSA') => '-----' + 'BEGIN ' + (alg ? `${alg} ` : '') + 'PRIVATE ' + 'KEY-----';
-const fakeAws = (ch = 'A') => 'AK' + 'IA' + ch.repeat(16);
-const fakeGhp = (ch = 'a') => 'gh' + 'p_' + ch.repeat(36);
-const fakeGho = (ch = 'B') => 'gh' + 'o_' + ch.repeat(36);
-const fakeGhPat = () => 'github' + '_pat_' + 'a'.repeat(22) + '_' + 'b'.repeat(59);
-const fakeSlack = (t = 'b') => 'xo' + `x${t}-` + '1'.repeat(12) + '-' + '2'.repeat(13) + '-' + 'c'.repeat(24);
-const fakeGoogle = (ch = 'G') => 'AI' + 'za' + ch.repeat(35);
-const fakeSk = (ch = 'x', len = 32) => 's' + 'k-' + ch.repeat(len);
-const fakeAnthropicSk = () => 's' + 'k-ant-api03-' + 'z'.repeat(40);
-const fakeKs = (ch = 'Q') => 'k' + 's_' + ch.repeat(32);
+const fakeAws = (ch = 'A') => `AKIAFAKE${ch.repeat(12)}`;
+const fakeGhp = (ch = 'a') => `ghp_FAKE${ch.repeat(32)}`;
+const fakeGho = (ch = 'B') => `gho_FAKE${ch.repeat(32)}`;
+const fakeGhPat = () => `github_pat_FAKE${'a'.repeat(18)}_${'b'.repeat(59)}`;
+const fakeSlack = (t = 'b') => `xox${t}-${'1'.repeat(12)}-${'2'.repeat(13)}-FAKE${'c'.repeat(20)}`;
+const fakeGoogle = (ch = 'G') => `AIzaFAKE${ch.repeat(31)}`;
+const fakeSk = (ch = 'x', len = 32) => `sk-FAKE${ch.repeat(len - 4)}`;
+const fakeAnthropicSk = () => `sk-ant-api03-FAKE${'z'.repeat(36)}`;
+const fakeKs = (ch = 'Q') => `ks_FAKE${ch.repeat(28)}`;
 
 function assertNoSecret(text, secret, where) {
   assert.ok(!text.includes(secret), `${where}: full secret appeared`);
@@ -89,7 +90,7 @@ async function startGateway(t, { keys, dir, upRoot, guard }) {
     limits: { streamHoldMs: 250 },
     adapters: {
       up: { kind: 'http', wire: 'openai', baseUrl: `${upRoot}/v1`, apiKey: false, models: ['m', 'e'] },
-      anth: { kind: 'http', wire: 'anthropic', baseUrl: `${upRoot}/anth`, apiKey: 'anth-test-token', models: ['claude-stub'] },
+      anth: { kind: 'http', wire: 'anthropic', baseUrl: `${upRoot}/anth`, apiKey: 'FAKE-anth-test-token', models: ['claude-stub'] },
     },
     aliases: {},
   };
@@ -562,6 +563,7 @@ test('Check 8: normal prompt with long base64 text, git SHAs, UUIDs, public keys
   const deterministicBytes = Buffer.alloc(12_288);
   for (let i = 0; i < deterministicBytes.length; i++) deterministicBytes[i] = (i * 73 + 19) & 0xff;
   const b64 = deterministicBytes.toString('base64');
+  // Made-up git SHAs and an alphabet run: not secrets, and the guard must not take them for one.
   const sha1 = '698cf8d0fd70c78a1b2c3d4e5f60718293a4b5c6';
   const sha2 = 'fd70c7890123456789abcdef0123456789abcdef';
   const alpha36 = '0123456789abcdefghijklmnopqrstuvwxyz';

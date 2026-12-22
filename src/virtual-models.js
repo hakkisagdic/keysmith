@@ -24,6 +24,7 @@ import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { flattenMessages } from './util.js';
 import { RESERVED_MCP_REASON, isReservedMcpName } from './keys.js';
+import { orderText } from './leg-latency.js';
 
 export const TIER_ORDER = Object.freeze(['simple', 'medium', 'complex']);
 export const ALL_TIERS = Object.freeze(['simple', 'medium', 'complex', 'congested']);
@@ -1094,6 +1095,7 @@ export function formatRouteExplain(explanation) {
   if (explanation.skipped?.length) {
     lines.push(`skipped:       ${explanation.skipped.join(', ')}`);
   }
+  if (explanation.order) lines.push(`order:         ${orderText(explanation.order)}`);
   lines.push(`latency:       ${explanation.latency}ms (dry-run; target not called)`);
   return lines.join('\n');
 }

@@ -22,9 +22,10 @@ import { HttpAdapter } from '../src/http-adapter.js';
 import { HTTP_PROFILES } from '../src/profiles.js';
 import { isPublicAddress } from '../src/media.js';
 
-const KEY = 'ks_test_000000000000000000000000';
+const KEY = 'ks_FAKE_EXAMPLE_0000000000000000';
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 
+// A 1×1 PNG in base64: a picture, not a secret.
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(60, 7)]).toString('base64');
 const PDF = Buffer.from('%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n').toString('base64');

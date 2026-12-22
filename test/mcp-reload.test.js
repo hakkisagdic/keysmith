@@ -421,7 +421,7 @@ test('keysmith_reload refuses when requests are in flight unless force: true is 
         kind: 'http',
         wire: 'openai',
         baseUrl: `http://127.0.0.1:${upstream.address().port}/v1`,
-        apiKey: 'tok_fakeStubKey123456',
+        apiKey: 'tok_FAKEStubKey123456',
       },
     },
   });
@@ -816,25 +816,25 @@ test('redaction: planted fake secrets in config, catalogue, and /healthz never l
 
   const mintedKey = 'ks_' + crypto.randomBytes(24).toString('base64url');
   const scopedKey = 'ks_' + crypto.randomBytes(24).toString('base64url');
-  const literalKey = 'tok_' + 'fakeReloadSliceLiteral9911';
-  const bearerHeader = 'hdr_' + 'fakeReloadSliceBearer8822';
-  const envSecret = 'env_' + 'fakeReloadSliceEnvSecret7733';
-  const kcSvc = 'fake-reload-kc-svc-601';
-  const kcAcct = 'fake-reload-kc-acct-602';
+  const literalKey = 'tok_FAKEReloadSliceLiteral9911';
+  const bearerHeader = 'hdr_FAKEReloadSliceBearer8822';
+  const envSecret = 'env_FAKEReloadSliceEnvSecret7733';
+  const kcSvc = 'FAKE-reload-kc-svc-601';
+  const kcAcct = 'FAKE-reload-kc-acct-602';
   const execInner = `/usr/bin/security find-generic-password -s ${kcSvc} -a ${kcAcct} -w`;
   const jsonFile = path.join(sb.root, 'creds-603.json');
   const jsonField = 'provider.secretToken603';
-  const jsonValue = 'json_fakeReloadSecret603';
+  const jsonValue = 'json_FAKEReloadSecret603';
   const filePath = path.join(sb.root, 'token-604.txt');
-  const fileValue = 'file_fakeReloadSecret604';
+  const fileValue = 'file_FAKEReloadSecret604';
   const dotenvPath = path.join(sb.root, '.env.605');
   const dotenvVar = 'DOTENV_FAKE_RELOAD_605';
-  const dotenvValue = 'dotenv_fakeReloadSecret605';
-  const cfAccountId = '0f1e2d3c4b5a69788796a5b4c3d2e1f0';
-  const wsContent = 'WS_RELOAD_SLICE_SECRET_606_NEVER_LEAK';
-  const healthSecret = 'HEALTH_BODY_RELOAD_SECRET_607';
-  const errHealthSecret = 'HEALTH_ERR_BODY_RELOAD_SECRET_608';
-  const catExtraSecret = 'CATALOGUE_EXTRA_SECRET_609';
+  const dotenvValue = 'dotenv_FAKEReloadSecret605';
+  const cfAccountId = '0f1e2d3c4b5a69788796a5b4c3d2e1f0'; // made up; a Cloudflare account id is 32 hex digits, so it cannot say FAKE
+  const wsContent = 'FAKE_WS_RELOAD_SLICE_SECRET_606_NEVER_LEAK';
+  const healthSecret = 'FAKE_HEALTH_BODY_RELOAD_SECRET_607';
+  const errHealthSecret = 'FAKE_HEALTH_ERR_BODY_RELOAD_SECRET_608';
+  const catExtraSecret = 'FAKE_CATALOGUE_EXTRA_SECRET_609';
 
   fs.writeFileSync(jsonFile, JSON.stringify({ provider: { nested: jsonValue } }), { mode: 0o600 });
   fs.writeFileSync(filePath, fileValue + '\n', { mode: 0o600 });

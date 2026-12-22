@@ -104,8 +104,8 @@ test('UHP Server: GET /v1/harnesses, /v1/harnesses/:id, and /v1/harnesses/:id/mo
     auth: {
       enabled: true,
       keys: [
-        { key: 'ks-admin-key-123456', label: 'admin' },
-        { key: 'ks-scoped-key-123456', label: 'scoped', allow: ['harnessrouter/*'] },
+        { key: 'ks-FAKE-admin-key-123456', label: 'admin' },
+        { key: 'ks-FAKE-scoped-key-123456', label: 'scoped', allow: ['harnessrouter/*'] },
       ],
     },
     adapters: {
@@ -131,7 +131,7 @@ test('UHP Server: GET /v1/harnesses, /v1/harnesses/:id, and /v1/harnesses/:id/mo
   try {
     // Unscoped key sees both harnesses
     const allRes = await fetch(`${ks.base}/v1/harnesses`, {
-      headers: { Authorization: 'Bearer ks-admin-key-123456' },
+      headers: { Authorization: 'Bearer ks-FAKE-admin-key-123456' },
     });
     assert.equal(allRes.status, 200);
     const allBody = await allRes.json();
@@ -145,7 +145,7 @@ test('UHP Server: GET /v1/harnesses, /v1/harnesses/:id, and /v1/harnesses/:id/mo
 
     // Scoped key sees only harnessrouter
     const scopedRes = await fetch(`${ks.base}/v1/harnesses`, {
-      headers: { Authorization: 'Bearer ks-scoped-key-123456' },
+      headers: { Authorization: 'Bearer ks-FAKE-scoped-key-123456' },
     });
     assert.equal(scopedRes.status, 200);
     const scopedBody = await scopedRes.json();
@@ -156,7 +156,7 @@ test('UHP Server: GET /v1/harnesses, /v1/harnesses/:id, and /v1/harnesses/:id/mo
 
     // GET /v1/harnesses/:id for allowed harness
     const hRes = await fetch(`${ks.base}/v1/harnesses/harnessrouter`, {
-      headers: { Authorization: 'Bearer ks-scoped-key-123456' },
+      headers: { Authorization: 'Bearer ks-FAKE-scoped-key-123456' },
     });
     assert.equal(hRes.status, 200);
     const hBody = await hRes.json();
@@ -165,13 +165,13 @@ test('UHP Server: GET /v1/harnesses, /v1/harnesses/:id, and /v1/harnesses/:id/mo
 
     // GET /v1/harnesses/:id for out-of-scope harness returns 404
     const deniedRes = await fetch(`${ks.base}/v1/harnesses/openai-api`, {
-      headers: { Authorization: 'Bearer ks-scoped-key-123456' },
+      headers: { Authorization: 'Bearer ks-FAKE-scoped-key-123456' },
     });
     assert.equal(deniedRes.status, 404);
 
     // GET /v1/harnesses/:id/models lists models for that harness
     const mRes = await fetch(`${ks.base}/v1/harnesses/harnessrouter/models`, {
-      headers: { Authorization: 'Bearer ks-scoped-key-123456' },
+      headers: { Authorization: 'Bearer ks-FAKE-scoped-key-123456' },
     });
     assert.equal(mRes.status, 200);
     const mBody = await mRes.json();

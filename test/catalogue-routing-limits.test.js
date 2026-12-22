@@ -13,8 +13,8 @@ import { UsageLog } from '../src/usage.js';
 import { HTTP_PROFILES } from '../src/profiles.js';
 import { nextMidnight } from '../src/quota.js';
 
-const KEY = 'sk-s2-' + 'q1w2e3r4t5y6u7i8o9p0';
-const GW = 'ks_s2gatewaykey_0123456789abcdef0123456789ab';
+const KEY = 'sk-s2-FAKE-q1w2e3r4t5y6u7i8o9p0';
+const GW = 'ks_s2FAKEgatewaykey_0123456789abcdef0123456789ab';
 let dir, up, hits, mode;
 
 before(async () => {

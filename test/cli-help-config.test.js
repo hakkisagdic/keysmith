@@ -165,9 +165,9 @@ test('K7: child gateway on its own port: discover lists free, paid 400, free 200
   });
   await new Promise((r) => up.listen(0, '127.0.0.1', r));
   t.after(() => up.close());
-  const KEY = 'ks_qa_gateway_key_0123456789abcdefghijklmn';
+  const KEY = 'ks_qa_FAKE_gateway_key_0123456789abcdefghijklmn';
   const c = e.cfg();
-  c.adapters.tokenrouter = { kind: 'http', baseUrl: `http://127.0.0.1:${up.address().port}/v1`, apiKey: 'upstream-qa-literal', freeOnly: true, explicitOnly: true };
+  c.adapters.tokenrouter = { kind: 'http', baseUrl: `http://127.0.0.1:${up.address().port}/v1`, apiKey: 'FAKE-upstream-qa-literal', freeOnly: true, explicitOnly: true };
   c.discovery = { enabled: true, tokenrouter: { inputPricePath: 'pricing.prompt', outputPricePath: 'pricing.completion' } };
   c.auth = { enabled: true, keys: [KEY] };
   const port = await freePort();
@@ -195,7 +195,7 @@ test('K7: child gateway on its own port: discover lists free, paid 400, free 200
   await new Promise((r) => setTimeout(r, 500));
   const u = spawnSync(process.execPath, [CLI, 'usage', '--by', 'adapter'], { env: e.env, encoding: 'utf8' });
   assert.match(u.stdout, /tokenrouter/, u.stdout + u.stderr);
-  assert.ok(!(u.stdout + d.o).includes('upstream-qa-literal'));
+  assert.ok(!(u.stdout + d.o).includes('FAKE-upstream-qa-literal'));
   process.kill(pid, 'SIGTERM');
   await new Promise((r) => child.once('exit', r));
 });

@@ -181,7 +181,7 @@ When an alias must never fall through to a paid or remote upstream, pass `--loca
 keysmith alias local-triage ollama/<yerel-model> local-router/<yerel-model> --local-only
 ```
 
-Every leg must be an HTTP adapter whose `baseUrl` is loopback (`127.0.0.1`, `localhost`, or `::1`), with no API key configured and zero cost in the price table (CLI adapters are rejected). Note that `--local-only` checks only the **first hop** (the leg's own `baseUrl`, credentials, and pricing): a router or proxy listening on loopback can still forward requests to a remote paid provider, so known forwarding profiles (`harnessrouter`) are rejected, and treating a custom-named local router (such as `local-router`) as truly local is the user's responsibility. Adding a non-local or forwarding leg exits with code `3` and names the leg and reason; at request time, if no local leg answers, keysmith returns `503` with `local_only_no_leg` instead of falling through elsewhere. Every request on a `--local-only` alias is recorded with tag `local-only` and cost `0` (`keysmith usage --tail 20 --tag local-only`), and `keysmith route explain local-triage "<prompt>"` shows `localOnly` and any skipped legs without calling an upstream.
+Every leg must be an HTTP adapter whose `baseUrl` is loopback (`127.0.0.1`, `localhost`, or `::1`), with no API key configured and zero cost in the price table (CLI adapters are rejected). Note that `--local-only` checks only the **first hop** (the leg's own `baseUrl`, credentials, and pricing): a router or proxy listening on loopback can still forward requests to a remote paid provider, so known forwarding profiles (`harnessrouter`) are rejected, and treating a custom-named local router (such as `local-router`) as truly local is the user's responsibility. Adding a non-local or forwarding leg exits with code `3` and names the leg and reason; at request time, if no local leg answers, keysmith returns `503` with `local_only_no_leg` instead of falling through elsewhere (with `retry-after` when the last leg was refused for a short wait, such as a cooldown). Every request on a `--local-only` alias is recorded with tag `local-only` and cost `0` (`keysmith usage --tail 20 --tag local-only`), and `keysmith route explain local-triage "<prompt>"` shows `localOnly` and any skipped legs without calling an upstream.
 
 A running gateway checks `config.json` on every request (`mtime`, `size`, `inode`) and picks up
 changes to `auth.keys` (added keys, revocations, scopes, `perDay`/`tokensPerDay`/`perMinute`/`parallel`/`usdPerMonth` caps,
@@ -192,6 +192,12 @@ are rebuilt. A change to `promptCache` alone keeps the existing HTTP adapter and
 Requests already using an old instance finish on it. If a block fails to build,
 the gateway logs the refusal and keeps the previous instance, if one exists.
 Prices, other startup settings, and code updates still need a restart.
+
+If `config.json` breaks while the gateway runs (invalid JSON, or JSON that is not an object), the
+gateway keeps the last good config in memory, logs it once per change of the file and tries again
+on every request; it does not stop. Whatever was open then stays open, and `disabled` cannot be
+set until the file is repaired: close a source with the [shutoff file](#shutoff-file-close-a-source-whatever-the-config-says)
+instead. A gateway *started* on a broken config exits with the error.
 
 Failover can hide a typo in a chain: a leg naming an adapter
 you do not have gets skipped, and a leg naming a model the adapter never heard of gets
@@ -220,6 +226,45 @@ load); credentials are not resolved for that check, so a key only launchd can se
 What an entry has, and the rest of these commands: [Changing an attached adapter](#changing-an-attached-adapter).
 
 For `agy` text and EMULATE runs, a sign-in prompt fails the leg without writing a `pauseFile`, and a silent start is stopped after `firstEventTimeoutMs` (45 seconds by default, `0` to disable).
+
+## Shutoff file: close a source whatever the config says
+
+```bash
+keysmith close my-api --reason "over budget"   # a source, an alias or a virtual model; no restart
+keysmith closed                                # what is closed, since when and why (exit 1: the file is broken)
+keysmith open my-api
+```
+
+`closed-sources.json`, next to `config.json` (or `$KEYSMITH_CLOSED_SOURCES`), names what is refused
+even when the config says otherwise or cannot be read:
+
+```json
+{ "closed": { "my-api": { "reason": "over budget", "at": "2027-01-31T10:00:00.000Z" } } }
+```
+
+It is checked every time a source is about to be used, so the next request sees a change. A closed
+name gets a `403` `permission_error` with code `source_closed` (not the `503` of a disabled source,
+which clients retry), on every face, relayed or not, and at batch submit; its models are not listed
+or probed. In an alias or a virtual model a closed leg is passed by like a disabled one and the next
+leg answers. Closing an alias refuses that name only: its sources still answer when named. A request
+already sent finishes, an open Gemini Live session ends within about a second, and a batch already
+sent can still be read and cancelled.
+
+No file means nothing is closed. A file that is there but cannot be read, is not valid JSON or does
+not have this shape closes **every source that can spend money**, plus every name the running gateway
+last read from it; `keysmith status`, `keysmith doctor`, the status page and one log line say so.
+Which sources can spend is a rule in the code (`canSpend` in `src/gateway.js`), not a setting: every
+HTTP source and decision runtime, except a keyless one on a loopback address that is not a known
+forwarder, plus any source the config marks as paid: `paid`, `reportsCost`, a `costBasis` of `paid`
+or `metered`, or a price above 0 for it (in its `models`, or a `pricing` entry that names it). A `costBasis` of
+`free`, `freeOnly` or a price of 0 do not exempt a source. Other CLIs and local servers keep
+answering. Two things the rule cannot see unless you mark them (`paid: true`), or close them by name:
+a CLI whose own sign-in bills per token, and a keyless proxy you run on loopback (`relays: true` marks that one too).
+
+A script that writes the file should do what `keysmith close` does: hold `closed-sources.json.lock`
+(created exclusively), write a temp file with mode `0600` in the same directory, rename it over the
+old one. `close` and `open` refuse to write onto a broken file, since that would drop entries nobody
+can read; `--force` replaces it, keeps a dated copy and loses the entries.
 
 ## Virtual models: automatic complexity & congestion routing
 
@@ -530,7 +575,8 @@ never an argument or a result. What a tool engine spent is in the row even when 
 model step and then failed before any call (`auto` answering the same request with EMULATE) is
 counted in that answer's `usage`, the client's included; when a tool leg failed and a later leg
 answered (or failed too), `usage` and `retries` count every leg, and `failedLegs` names each
-tool leg that failed before — target, engine, status, `failure`, its own `retries` and `usage`.
+tool leg that failed before — target, engine, status, `failure`, its own `retries` and `usage`,
+or `usageReason` when it ran and named no counts.
 `GET /v1/keysmith/routes` lists each adapter's `tool_mode`, and the status page marks it.
 
 `keysmith set <adapter> toolMode auto` (or `emulate`) on an adapter attached before toolMode
@@ -1240,7 +1286,7 @@ keysmith key add ada --allow agy,alias:argon --out ~/.config/ada/keysmith.key
 
 ## Batch jobs: work that can wait, at half the price
 
-Off by default. The CLI and gateway batch routes are available only when `batch.enabled` is `true`. Restart the gateway to apply a change to this flag.
+Off by default. The CLI and gateway batch routes are available only when `batch.enabled` is `true`. Restart the gateway to apply a change to this flag. While it is off nothing new can be submitted, but the CLI still answers `status`, `results` and `cancel` for a job it sent before.
 
 ```
 keysmith batch submit jobs.jsonl --adapter anthropic --name eval-1 --cap-usd 5 [--key fp:<8 hex>|<label>] [--cache]
@@ -1356,6 +1402,10 @@ keysmith config set routing.respectQuota true
 ```
 
 With it on, an alias or an `auto/*` virtual model passes a leg by when the panel says its source is out: a keysmith source row in state `out`, or, for a provider with several accounts (the Claude CLI), every account `out` or, by pace, `rest`. The usage row's `skippedLegs` has `reason: "quota"`. A request that names an adapter is never refused by this, a one-leg alias is left alone, a source with no reading is never passed by, and when every leg of a route is out the route is asked as written. The panel is read at most once a minute; a read older than five minutes (keyflipd went quiet) is not acted on, nor is an `out` row with no reset time that is older than an hour. `keysmith route explain` lists the legs it would pass by as `quotaSkipped`. The quota pass runs before the credit guard, the circuit breaker and the tool-capability check: when those then rule out the legs that are left, the request fails as it would have with those legs alone, so turn it on for routes whose remaining legs can carry the traffic.
+
+### Latency order: `routing.order` (off by default)
+
+`keysmith config set routing.order latency` lets an alias or an `auto/*` virtual model ask its faster legs first: legs with at least 5 answers are sorted by p50, only among consecutive legs of the same tier and the same cost class (local, free, subscription, paid), so the tier order and free-before-paid hold. A leg with fewer answers keeps its declared place. Details and limits: [docs/adapters.md](docs/adapters.md#latency-order-routingorder-off-by-default).
 
 ## Exact response cache
 
@@ -1667,17 +1717,30 @@ an unreadable or invalid one is logged once and ignored.
       "id": "tokenrouter",
       "reach": { "keysmith": "tokenrouter" },
       "limits": { "requestsPerMinute": 20, "requestsPerDay": 200, "tokensPerMonth": 5000000 },
+      "limitsSource": { "url": "https://docs.example.com/limits", "read": "2026-12-22" },
+      "dayBoundary": "utc",
       "models": [{ "id": "some-model", "tier": "free" }]
     }
   ]
 }
 ```
 
-Only `reach.keysmith` (the adapter id), `group`, `limits` and `models[].tier` are read; unknown
-fields are ignored. A `group` names sources that share one account: when one answers so no key
+Only `reach.keysmith` (the adapter id), `group`, `limits`, `limitsSource`, `dayBoundary` and
+`models[].tier` are read; unknown fields are ignored.
+
+`limitsSource` says where the limits come from: `{ "url", "read" }`, the provider's document and
+the day it was read, or `{ "estimate": true, "by", "read" }`, a guess, who made it and when. Either
+takes an optional `note`, such as how the day boundary was measured. `keysmith doctor` lists it per
+source and marks the sources with limits that have none. keysmith never changes a limit itself, and
+you should not raise one on an estimate: only the provider's document, named in `limitsSource`, is
+a reason to. `dayBoundary` is the midnight at which the source's daily limits start again: `"local"`
+(this machine's zone, the default) or `"utc"` for a provider that counts UTC days. Both fields are
+optional; a wrong shape is logged and that field alone is ignored, so the limits still hold.
+
+A `group` names sources that share one account: when one answers so no key
 can use it (`402`, `403`, or a `429` whose text says quota, billing, balance or credit), the whole
 group is passed by for the rest of that alias or `auto/*` walk, the refusing source included,
-until its `retry-after` (seconds or an HTTP date) or the next local midnight. A request that
+until its `retry-after` (seconds or an HTTP date) or the next midnight of its `dayBoundary`. A request that
 names the adapter itself is served as before while its source is open and keeps the provider's
 answer; once that refusal closed the source, a later request naming it is refused locally
 (`402` `quota_exceeded_error`, no `retry-after`) before anything is sent, while another source
@@ -1693,12 +1756,12 @@ requests streamed or not. `count_tokens` and model listings are free. Over a lim
 is sent upstream, and a token limit counts each answer's usage row once (its usage, or the same
 `(bytes in + bytes out) / 4` estimate the row gets when it has none), so tool answers and
 answers cut short spend it too. The adapter's refusal is a `429` with a
-`retry-after` of the time until the minute, local day or month window opens again, so an alias
+`retry-after` of the time until the minute, day (the source's `dayBoundary`) or month window opens again, so an alias
 moves on to its next leg. What the client gets: a wait up to `limits.fastRefusalSeconds`
 (default 300 s, a per-minute limit) stays that `429`; a longer one (a day or month limit) is a
 **402** (`quota_exceeded_error`) with no `retry-after`, which no client retries, and the text
 `<adapter>: local limit reached (requests per day | tokens per day | tokens per month); resets at 00:00 local`
-(a date before the time when the reset is more than a day away), and the cap's number in
+(the reset in local time, so `03:00 local` for a UTC day at UTC+3; a date before the time when the reset is more than a day away), and the cap's number in
 `x-keysmith-limit` (`5000 requests/day`, `429000 tokens/day`, `9000000 tokens/month`), never in the body.
 A source ID that matches a client retry pattern is replaced with `this source`; `keysmith doctor`
 warns about these IDs. The same applies
@@ -1706,20 +1769,21 @@ when every leg of an alias is refused. After
 an upstream `429` the translated path cools the adapter down for that response's `retry-after`,
 or 60 s without one; a relayed or embeddings `429` does so only when the source has limits, and a
 source without limits passes it through and is asked again. Requests inside a cooldown get a
-local `429`. Counters live in memory (the month's tokens
+local `429` with `retry-after` (the seconds left, rounded up) on every face, also when a tool
+engine runs the request on an HTTP source. Counters live in memory (the month's tokens
 are seeded from the usage file at start). A usage row gets `source` and `tier` when the
 catalogue knows the model; without a catalogue the rows are unchanged.
 
 For `requestsPerDay` and `tokensPerDay`, the gateway log warns once per source and limit at
-80% and once at the cap each local day. A charge that crosses both thresholds logs only the
+80% and once at the cap each day of the source. A charge that crosses both thresholds logs only the
 cap warning. The line names the source, used amount, limit and reset time, never a key or
 fingerprint. Warnings do not change which requests are refused. The usage log's source quota
 sidecar remembers today's warnings across restarts.
 
-`keysmith usage` shows the local day's quota counters in **source daily caps**, with used
-amounts, limits and percentages. `keysmith usage --format json` reports them in `sourceDaily`.
+`keysmith usage` shows the day's quota counters in **source daily caps**, with used
+amounts, limits and percentages; a source on UTC days carries its own day and reset time. `keysmith usage --format json` reports them in `sourceDaily`.
 The counters are published in the background. As in the limiter, a restart resets source
-request counts and re-seeds token counts from the usage log. Historical totals and CSV do
+request counts and re-seeds token counts from the usage log's rows since the source's midnight. Historical totals and CSV do
 not include these quota records.
 
 ### Recording external usage

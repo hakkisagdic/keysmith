@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { newUniqueApiKey, aliasLegs } from './config.js';
-import { backupFile, writeJsonAtomic } from './config-edit.js';
+import { backupFile, takeLock, writeJsonAtomic } from './config-edit.js';
 import { own as gatewayOwn } from './gateway.js';
 import {
   compileScope, describeParallel, describePerDay, describePerMinute, describeScope, describeTokensPerDay, describeUsdPerMonth, entryFp, hashKey,
@@ -280,30 +280,6 @@ export function setDisabled(doc, fp, disabled) {
   return scopeKey(doc, fp, disabled ? { disable: true } : { enable: true });
 }
 
-const LOCK_STALE_MS = 30_000;
-const LOCK_WAIT_MS = 3_000;
-
-function sleepSync(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-function takeLock(lock) {
-  const t0 = Date.now();
-  for (;;) {
-    try {
-      fs.closeSync(fs.openSync(lock, 'wx', 0o600));
-      return;
-    } catch (e) {
-      if (e.code !== 'EEXIST') throw e;
-      try {
-        if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) fs.unlinkSync(lock);
-      } catch { /* gone already */ }
-      if (Date.now() - t0 > LOCK_WAIT_MS) throw new KeyAdminError(`${path.basename(lock)} is held by another writer — try again`);
-      sleepSync(25);
-    }
-  }
-}
-
 /**
  * Read `file` (JSON), run `fn(doc)` → `{ doc, result, warnings }`, and write `doc` back: under a
  * lock, with an optional backup (`backup: true`), atomically, 0600. `signal()` runs only after
@@ -311,7 +287,7 @@ function takeLock(lock) {
  */
 export function applyKeyChange(file, fn, { backup = false, signal } = {}) {
   const lock = `${file}.lock`;
-  takeLock(lock);
+  takeLock(lock, KeyAdminError);
   let res;
   let backupPath = null;
   try {

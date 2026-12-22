@@ -3,7 +3,7 @@ import fs, { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fingerprint, knownSecrets, redactKey, redactSecrets, registerSecrets, streamRedactor } from './redact.js';
-import { configPath, dataDir, workspaceDir } from './paths.js';
+import { closedSourcesPath, configPath, dataDir, workspaceDir } from './paths.js';
 import { kindOf, own, rel, truncate } from './util.js';
 
 const PKG = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -25,6 +25,12 @@ function helpText() {
   keysmith upgrade [<adapter>…]      what its built-in profile has and it lacks (a dry run); --apply writes it,
                                      --take <field,…> replaces a field you changed with the profile's
   keysmith enable|disable <adapter>  serve it, or stop: set <adapter> disabled false|true
+  keysmith close <source|alias> [--reason text] [--force]
+                                     refuse a source, an alias or a virtual model at once, whatever the config says (even a
+                                     broken one): written to the shutoff file, no restart. --force replaces a shutoff file
+                                     that is broken: the entries in it are lost (a dated copy is kept when it can be read)
+  keysmith open <name> [--force]     take it out of the shutoff file (it does not undo a disable in the config)
+  keysmith closed                    what the shutoff file closes, and why; exit 1 when the file is broken
   keysmith vision <adapter> on|off   let an adapter see images: set <adapter> vision true|false
   keysmith tools <adapter> <mode>    how a CLI takes tool requests, off|emulate|mcp|auto: set <adapter> toolMode <mode>
   keysmith alias [<name> <leg>…]     list aliases, or set one; --prepend/--append/--drop <leg>, --local-only, --allow-explicit-only, --delete
@@ -47,8 +53,8 @@ function helpText() {
                                      the filters keep --tail's recent rows only, and need --tail
   keysmith batch submit <file.jsonl> --adapter A --name N --cap-usd X [--key fp:<8 hex>|label] [--cache] [--dry-run]
   keysmith batch status [name] | results <name> | cancel <name>
-                                     work that can wait, at half price, on an anthropic-wire adapter; off
-                                     unless "batch": { "enabled": true } is in the config (see README)
+                                     work that can wait, at half price, on an anthropic-wire adapter; submit
+                                     is off unless "batch": { "enabled": true } is in the config (see README)
   keysmith price list [<model>] | set <adapter/model pattern> --input N --output N --cache-read N --cache-write-5m N [--cache-write-1h N] [--batch-factor F] [--dry-run]
                                      the price table (USD per million tokens, with the page and date it was read);
                                      set writes one entry to the config after a dated backup, 0600; the running
@@ -164,6 +170,12 @@ export async function main(argv) {
         return await cmdEnable(flags, false);
       case 'disable':
         return await cmdEnable(flags, true);
+      case 'close':
+        return await cmdClose(flags, true);
+      case 'open':
+        return await cmdClose(flags, false);
+      case 'closed':
+        return await cmdClosed(flags);
       case 'vision':
         return await cmdVision(flags);
       case 'tools':
@@ -861,108 +873,41 @@ async function cmdAlias(flags) {
         .join('\n'),
     );
   }
-  if (name.includes('/') || /\s/.test(name)) fail(`alias names cannot contain "/" or spaces: "${name}"`);
-  if (FORBIDDEN_FIELDS.has(name)) fail(`"${name}" cannot be an alias name`);
-  if (own(cfg.adapters, name)) fail(`"${name}" is an adapter: an alias with that name would hide it`);
-  if (flags.allowExplicitOnly && flags.noAllowExplicitOnly) fail('choose one of --allow-explicit-only or --no-allow-explicit-only');
-  if (flags.allowExplicitOnly !== undefined && flags.allowExplicitOnly !== true) fail('--allow-explicit-only takes no value');
-  if (flags.noAllowExplicitOnly !== undefined && flags.noAllowExplicitOnly !== true) fail('--no-allow-explicit-only takes no value');
-  if (flags.localOnly && flags.noLocalOnly) fail('choose one of --local-only or --no-local-only');
-  if (flags.localOnly !== undefined && flags.localOnly !== true) fail('--local-only takes no value');
-  if (flags.noLocalOnly !== undefined && flags.noLocalOnly !== true) fail('--no-local-only takes no value');
-  const exists = own(cfg.aliases, name);
-  const current = exists ? aliasLegs(cfg, name) : [];
-
-  if (flags.delete) {
-    if (!exists) fail(`no alias named "${name}"`);
-    delete cfg.aliases[name];
-    if (cfg.aliasPolicy && own(cfg.aliasPolicy, name)) {
-      delete cfg.aliasPolicy[name];
-      if (!Object.keys(cfg.aliasPolicy).length) delete cfg.aliasPolicy;
-    }
-    saveConfig(cfg);
+  const aliasAdmin = await import('./alias-admin.js');
+  let edit;
+  try {
+    edit = aliasAdmin.applyAliasEdit(cfg, {
+      name,
+      legs,
+      prepend: flags.prepend,
+      append: flags.append,
+      drop: flags.drop,
+      delete: flags.delete,
+      allowExplicitOnly: flags.allowExplicitOnly,
+      noAllowExplicitOnly: flags.noAllowExplicitOnly,
+      localOnly: flags.localOnly,
+      noLocalOnly: flags.noLocalOnly,
+      force: flags.force,
+    });
+  } catch (e) {
+    if (e instanceof aliasAdmin.AliasAdminError) fail(e.message, e.code);
+    throw e;
+  }
+  const { chain, deleted, allowExplicitOnly, localOnly } = edit.result;
+  if (!edit.result.changed) {
+    return out(`${name.padEnd(12)} ${chain.join('  →  ')}${aliasBadges({ localOnly, allowExplicit: allowExplicitOnly })}`);
+  }
+  saveConfig(edit.doc);
+  if (deleted) {
     out(`removed alias "${name}"`);
     return noteLiveReload(`the removal of alias "${name}"`);
   }
-
-  const effectiveAllowExplicit = flags.noAllowExplicitOnly ? false : flags.allowExplicitOnly ? true : aliasAllowsExplicitOnly(cfg, name);
-  const effectiveLocalOnly = flags.noLocalOnly ? false : flags.localOnly ? true : isLocalOnlyAlias(cfg, name);
-  const legFlags = { ...flags, _allowExplicitOnly: effectiveAllowExplicit, _localOnly: effectiveLocalOnly };
-  const edits = ['prepend', 'append', 'drop'].filter((k) => flags[k] !== undefined);
-  if (edits.length > 1 || (edits.length && legs.length)) fail('one change at a time: legs to set the chain, or one of --prepend / --append / --drop');
-  let chain;
-  if (edits.length) {
-    const op = edits[0];
-    const leg = flags[op];
-    if (typeof leg !== 'string' || !leg) fail(`--${op} takes a leg: adapter/model`);
-    if (op !== 'drop') await checkAliasLeg(cfg, leg, legFlags);
-    if (op === 'drop' && !current.includes(leg)) fail(`alias "${name}" has no leg ${leg}`);
-    const rest = current.filter((l) => l !== leg);
-    chain = op === 'prepend' ? [leg, ...rest] : op === 'append' ? [...rest, leg] : rest;
-    if (!chain.length) fail(`that would leave alias "${name}" with no legs — keysmith alias ${name} --delete removes it`);
-  } else if (legs.length) {
-    for (const leg of legs) await checkAliasLeg(cfg, leg, legFlags);
-    if (new Set(legs).size !== legs.length) fail('a leg is named twice: each one is tried once, in order');
-    chain = legs;
-  } else if (flags.allowExplicitOnly || flags.noAllowExplicitOnly || flags.localOnly || flags.noLocalOnly) {
-    if (!exists) fail(`no alias named "${name}" — keysmith alias ${name} <adapter/model> [<adapter/model>…] creates it`);
-    for (const leg of current) await checkAliasLeg(cfg, leg, legFlags);
-    chain = current;
-  } else {
-    if (!exists) fail(`no alias named "${name}" — keysmith alias ${name} <adapter/model> [<adapter/model>…] creates it`);
-    return out(`${name.padEnd(12)} ${current.join('  →  ')}${aliasBadges({ localOnly: isLocalOnlyAlias(cfg, name), allowExplicit: aliasAllowsExplicitOnly(cfg, name) })}`);
-  }
-  cfg.aliases[name] = chain;
-  if (effectiveAllowExplicit || effectiveLocalOnly) {
-    cfg.aliasPolicy = cfg.aliasPolicy || {};
-    const policy = own(cfg.aliasPolicy, name) ? { ...cfg.aliasPolicy[name] } : {};
-    if (effectiveAllowExplicit) policy.allowExplicitOnly = true;
-    else delete policy.allowExplicitOnly;
-    if (effectiveLocalOnly) policy.localOnly = true;
-    else delete policy.localOnly;
-    cfg.aliasPolicy[name] = policy;
-  } else if (cfg.aliasPolicy && own(cfg.aliasPolicy, name)) {
-    delete cfg.aliasPolicy[name].allowExplicitOnly;
-    delete cfg.aliasPolicy[name].localOnly;
-    if (!Object.keys(cfg.aliasPolicy[name]).length) delete cfg.aliasPolicy[name];
-    if (!Object.keys(cfg.aliasPolicy).length) delete cfg.aliasPolicy;
-  }
-  saveConfig(cfg);
-  out(`alias "${name}": ${chain.join('  →  ')}${aliasBadges({ localOnly: effectiveLocalOnly, allowExplicit: effectiveAllowExplicit })}`);
+  out(`alias "${name}": ${chain.join('  →  ')}${aliasBadges({ localOnly, allowExplicit: allowExplicitOnly })}`);
   // The same check doctor and the status page run, so a model the adapter does not list is
   // said now rather than discovered as a slow failover later.
-  const { gateway } = await buildGateway(cfg);
+  const { gateway } = await buildGateway(edit.doc);
   for (const p of gateway.aliasIssues[name] || []) warn(`! ${p}`);
   noteLiveReload(`alias "${name}"`);
-}
-
-async function checkAliasLeg(cfg, leg, flags) {
-  if (typeof leg !== 'string' || !leg.trim() || /\s/.test(leg)) fail(`not a leg: "${leg}" — adapter/model, e.g. agy/gemini-4-argon-high`);
-  const id = legAdapter(leg);
-  if (own(cfg.aliases, leg)) fail(`${leg} is an alias: aliases cannot nest — name the adapter/model directly`);
-  if (flags._localOnly) {
-    const { checkLocalOnlyLeg } = await import('./gateway.js');
-    const chk = checkLocalOnlyLeg(cfg, leg);
-    if (!chk.ok) fail(`${leg}: ${chk.reason}`, 3);
-  }
-  const entry = own(cfg.adapters, id) ? cfg.adapters[id] : null;
-  if (!entry || typeof entry !== 'object') {
-    if (!flags.force) fail(`no adapter named "${id}" — keysmith add ${id} first (or --force to save the leg anyway)`);
-    return;
-  }
-  if (kindOf(entry) === 'decision') {
-    fail(`${leg}: adapter "${id}" is a decision adapter (${id} serves decisions, not chat completions; use /v1/decisions or /v1/systemone)`);
-  }
-  // `--force` never lets these in: a tool-capable agent in a route the gateway picks legs from
-  // on its own is exactly what the marks exist to prevent.
-  const { autoApproveFlag } = await import('./cli-adapter.js');
-  const approving = autoApproveFlag(entry);
-  if (entry.unsafeTools || approving) {
-    fail(`${leg}: adapter "${id}" can run commands and edit files (${entry.unsafeTools ? 'unsafeTools' : `its argv passes ${approving}`}), so keysmith keeps it out of every alias`);
-  }
-  if (entry.explicitOnly && !flags._allowExplicitOnly) {
-    fail(`${leg}: adapter "${id}" is explicit-only — it answers requests that name it, never an alias. Pass --allow-explicit-only on the alias (or \`keysmith set ${id} explicitOnly false\`) first if you mean it`);
-  }
 }
 
 async function cmdAdapters() {
@@ -973,13 +918,14 @@ async function cmdAdapters() {
   const cfg = configExists() ? loadConfig() : { adapters: {} };
   const attached = Object.entries(cfg.adapters || {});
   const which = attached.some(([, a]) => kindOf(a) === 'cli') ? (await import('./cli-adapter.js')).which : null;
-  const lines = [];
+  const { problem, closed, lines: closedText } = await closedLines();
+  const lines = problem ? [...closedText, ''] : [];
   lines.push('attached:');
   if (!attached.length) lines.push('  (none — keysmith add <profile>)');
   for (const [id, a] of attached) {
     const k = kindOf(a);
     const state = k === 'cli' ? (which(a.bin || id) ? 'binary ok' : `MISSING ${a.bin || id}`) : k === 'decision' ? `${a.baseUrl || ''}` : `key ${maskRef(a.apiKey)}`;
-    const marks = `${a.disabled ? ' · disabled' : ''}${a.unsafeTools ? ' · unsafeTools' : a.explicitOnly ? ' · explicit-only' : ''}${a.toolMode && a.toolMode !== 'off' ? ` · toolMode ${a.toolMode}` : ''}${a.maxTools != null ? ` · maxTools ${a.maxTools}` : ''}`;
+    const marks = `${a.disabled ? ' · disabled' : ''}${closed.has(id) ? ' · closed' : ''}${a.unsafeTools ? ' · unsafeTools' : a.explicitOnly ? ' · explicit-only' : ''}${a.toolMode && a.toolMode !== 'off' ? ` · toolMode ${a.toolMode}` : ''}${a.maxTools != null ? ` · maxTools ${a.maxTools}` : ''}`;
     lines.push(`  ${id.padEnd(14)} ${String(a.kind).padEnd(8)} ${a.wire || a.parser || ''}  ${state}${marks}`);
     if (a.kind === 'http' && a.promptCache && a.promptCache.mode && a.promptCache.mode !== 'off' && (a.wire || 'openai') !== 'anthropic') {
       lines.push(`  ! ${id}: promptCache is on but its wire is ${a.wire || 'openai'}; only the anthropic wire carries cache_control, so nothing is cached`);
@@ -1047,6 +993,7 @@ async function cmdServe(flags) {
     { resolveCacheConfig },
     { resolveBreakerConfig },
     { resolveStructuredConfig },
+    { resolveRoutingOrder },
   ] = await Promise.all([
     import('./keys.js'),
     import('./server.js'),
@@ -1055,6 +1002,7 @@ async function cmdServe(flags) {
     import('./response-cache.js'),
     import('./circuit-breaker.js'),
     import('./structured-output.js'),
+    import('./leg-latency.js'),
   ]);
   if (flags.port) cfg.port = Number(flags.port);
   if (flags.host) cfg.host = flags.host;
@@ -1094,6 +1042,8 @@ async function cmdServe(flags) {
   else if (cacheResolved.warning) warn(`! cache: ${cacheResolved.warning}`);
   const breakerResolved = resolveBreakerConfig(cfg?.circuitBreaker, cfg?.adapters);
   if (breakerResolved.error) warn(`! circuitBreaker: ${breakerResolved.error}`);
+  const orderResolved = resolveRoutingOrder(cfg);
+  if (orderResolved.error) warn(`! ${orderResolved.error}`);
   const structuredResolved = resolveStructuredConfig(cfg?.structuredOutput);
   if (structuredResolved.error) warn(`! structuredOutput: ${structuredResolved.error}`);
   if (!process.env.KEYSMITH_VERBOSE || !gateway._warnedExecMigration) {
@@ -1431,6 +1381,7 @@ async function cmdStatus() {
   const lines = [];
   lines.push(`process : ${rec && alive(rec.pid) ? `running (pid ${rec.pid}, port ${rec.port})` : 'not running'}`);
   lines.push(`config  : ${rel(configPath())}${cfg ? '' : ' (missing — keysmith init)'}`);
+  for (const l of (await closedLines()).lines) lines.push(`closed  : ${l}`);
   if (cfg) {
     const [
       { UsageLog },
@@ -1504,17 +1455,17 @@ async function liveBreakers(cfg, port) {
   }
 }
 
-async function legLatencyLines(cfg, rec) {
+/** The running gateway's leg latencies: undefined when none runs on this config, null when it cannot be asked. */
+async function liveLegLatency(cfg, rec) {
   if (!Number.isInteger(rec?.pid) || rec.pid <= 0 || !alive(rec.pid)
-    || typeof rec.config !== 'string' || path.resolve(rec.config) !== path.resolve(configPath())) return [];
-  const unavailable = ['latency : live report unavailable'];
-  if (!Number.isInteger(rec.port) || rec.port <= 0 || rec.port > 65535) return unavailable;
+    || typeof rec.config !== 'string' || path.resolve(rec.config) !== path.resolve(configPath())) return undefined;
+  if (!Number.isInteger(rec.port) || rec.port <= 0 || rec.port > 65535) return null;
   const { authEnabled, isKeyExpired, parseKeys } = await import('./keys.js');
   let key;
   if (authEnabled(cfg)) {
     const { entries } = parseKeys(Array.isArray(cfg.auth?.keys) ? cfg.auth.keys : []);
     key = entries.find((e) => e.key && !e.scope && !e.disabled && !isKeyExpired(e.expires))?.key;
-    if (!key) return unavailable;
+    if (!key) return null;
   }
   try {
     const r = await fetch(`http://127.0.0.1:${rec.port}/v1/keysmith/leg-latency`, {
@@ -1522,15 +1473,21 @@ async function legLatencyLines(cfg, rec) {
       redirect: 'error',
       signal: AbortSignal.timeout(3000),
     });
-    if (!r.ok) return unavailable;
+    if (!r.ok) return null;
     const { legs } = await r.json();
-    if (!Array.isArray(legs)) return unavailable;
-    if (!legs.length) return ['latency : no leg samples since startup'];
-    return legs.map(({ target, count, p50Ms, p95Ms }) =>
-      `latency : ${target} — p50 ${p50Ms} ms / p95 ${p95Ms} ms (${count} ${count === 1 ? 'sample' : 'samples'})`);
+    return Array.isArray(legs) ? legs : null;
   } catch {
-    return unavailable;
+    return null;
   }
+}
+
+async function legLatencyLines(cfg, rec) {
+  const legs = await liveLegLatency(cfg, rec);
+  if (legs === undefined) return [];
+  if (!legs) return ['latency : live report unavailable'];
+  if (!legs.length) return ['latency : no leg samples since startup'];
+  return legs.map(({ target, count, p50Ms, p95Ms }) =>
+    `latency : ${target} — p50 ${p50Ms} ms / p95 ${p95Ms} ms (${count} ${count === 1 ? 'sample' : 'samples'})`);
 }
 
 async function cmdUi(flags) {
@@ -1718,11 +1675,14 @@ async function cmdRoute(flags) {
   }
   const prompt = promptParts.join(' ');
   const cfg = await loadOrFail();
-  const [{ gateway }, { formatRouteExplain }] = await Promise.all([
+  const [{ gateway }, { formatRouteExplain }, { orderMsFrom, resolveRoutingOrder }] = await Promise.all([
     buildGateway(cfg, { deferAdapterChecks: true }),
     import('./gateway.js'),
+    import('./leg-latency.js'),
   ]);
-  const explanation = await gateway.explainRoute(targetName, prompt);
+  // The samples are the running gateway's; this process has none.
+  const legs = resolveRoutingOrder(cfg).order === 'latency' ? await liveLegLatency(cfg, readPid()) : null;
+  const explanation = await gateway.explainRoute(targetName, prompt, { orderMs: orderMsFrom(legs || []) });
   // The classifier call writes its usage row once its reply has ended.
   await gateway.settleClassifierCalls();
   if (flags.json || flags.format === 'json') {
@@ -1813,6 +1773,7 @@ async function cmdDoctor(flags) {
   const [
     { gateway, usage, log },
     { guardConfig },
+    { resolveRoutingOrder },
     { resolveBreakerConfig },
     { which },
     { DEFAULT_HEALTH_TIMEOUT_MS, probeHttpHealth },
@@ -1825,9 +1786,11 @@ async function cmdDoctor(flags) {
     { resolveStructuredConfig },
     { dataPolicyError },
     { matchesClientRetryText },
+    { catalogueLimitLines, catalogueSettings, loadCatalogue },
   ] = await Promise.all([
     buildGateway(cfg),
     import('./secret-guard.js'),
+    import('./leg-latency.js'),
     import('./circuit-breaker.js'),
     import('./cli-adapter.js'),
     import('./http-adapter.js'),
@@ -1840,13 +1803,22 @@ async function cmdDoctor(flags) {
     import('./structured-output.js'),
     import('./config.js'),
     import('./retry-text.js'),
+    import('./catalogue.js'),
   ]);
   const rows = [];
   out(`keysmith ${PKG.version} — config ${rel(configPath())}\n`);
   for (const e of guardConfig(cfg).errors) rows.push(['config', 'config error', `guard.${e.key}: ${e.message}`]);
+  const orderCfg = resolveRoutingOrder(cfg);
+  if (orderCfg.error) rows.push(['config', 'config error', orderCfg.error]);
   const breakerCfg = resolveBreakerConfig(cfg?.circuitBreaker, cfg?.adapters);
   if (breakerCfg.error) rows.push(['config', 'config error', `circuitBreaker: ${breakerCfg.error}`]);
   else if (breakerCfg.enabled || Object.values(breakerCfg.adapters).some((a) => a.enabled)) rows.push(['config', 'circuit breaker', `on: ${breakerCfg.failureThreshold} failures open an adapter for ${Math.round(breakerCfg.cooldownMs / 1000)} s (keysmith status shows the open ones)`]);
+
+  const shutoff = gateway.closedSources.read();
+  if (shutoff.problem) rows.push(['shutoff file', 'unreadable', `${shutoff.problem}: every source that can spend money is refused until it is repaired`]);
+  for (const name of shutoff.closed.keys()) {
+    if (!closableNames(cfg).has(name)) rows.push([name, 'closed warning', 'in the shutoff file, but no source, alias or virtual model has this name']);
+  }
 
   const rawTimeout = flags.timeout != null ? Number(flags.timeout) : process.env.KEYSMITH_TEST_TIMEOUT_MS ? Number(process.env.KEYSMITH_TEST_TIMEOUT_MS) : DEFAULT_HEALTH_TIMEOUT_MS;
   const doctorTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_HEALTH_TIMEOUT_MS;
@@ -1868,6 +1840,11 @@ async function cmdDoctor(flags) {
       }
       if (adapter.disabled) {
         adapterRows.push([id, 'disabled', adapter.unsafeTools ? `can run commands and edit files (unsafeTools) — keysmith set ${id} disabled false --allow-unsafe-tools serves it` : 'disabled in the config']);
+        return adapterRows;
+      }
+      const closed = gateway.closedError(adapter);
+      if (closed) {
+        adapterRows.push([id, 'closed', shutoff.closed.has(id) ? `by the shutoff file — keysmith open ${id} takes it back` : 'it can spend money, and the shutoff file cannot be read']);
         return adapterRows;
       }
       const tag = adapter.unsafeTools ? ' · UNSAFE TOOLS: can run commands, never an alias' : adapter.explicitOnly ? ' · explicit-only' : '';
@@ -1941,7 +1918,7 @@ async function cmdDoctor(flags) {
   for (const [id, state, detail] of rows) {
     // '!' rather than '✗': the route still answers, because the next leg in the chain picks it
     // up. What is broken is the ordering you asked for, and the money you think you are saving.
-    out(`  ${state === 'ok' ? '✓' : state.endsWith(' warning') ? '!' : state === 'disabled' || state === 'dataPolicy' ? '·' : '✗'} ${id.padEnd(w)}  ${state.padEnd(16)} ${detail}`);
+    out(`  ${state === 'ok' ? '✓' : state.endsWith(' warning') ? '!' : state === 'disabled' || state === 'closed' || state === 'dataPolicy' ? '·' : '✗'} ${id.padEnd(w)}  ${state.padEnd(16)} ${detail}`);
   }
 
   for (const line of await legLatencyLines(cfg, readPid())) out(`  ${line}`);
@@ -1977,6 +1954,15 @@ async function cmdDoctor(flags) {
   for (const issue of keyIssues) out(`             ✗ ${issue}`);
   for (const w of scopeWarnings(cfg, keyEntries)) out(`             ! ${w.message}`);
   if (Number(cfg?.limits?.maxConcurrent) === 4) out(`  limits     ! ${LEGACY_MAX_CONCURRENT_WARNING}`);
+  const cataloguePath = catalogueSettings(cfg).path;
+  if (cataloguePath) {
+    const problems = [];
+    const lines = catalogueLimitLines(loadCatalogue(cataloguePath, { log: (m) => problems.push(m) }).get());
+    out('  catalogue  local limits per source, and where each comes from:');
+    for (const m of problems) out(`             ✗ ${m}`);
+    for (const l of lines) out(`             ${l.mark} ${l.text}`);
+    if (!problems.length && !lines.length) out('             · no source has a limit');
+  }
   const cacheResolved = resolveCacheConfig(cfg?.cache);
   if (cacheResolved.error) out(`  cache      ✗ cache: ${cacheResolved.error}`);
   else if (cacheResolved.warning) out(`  cache      ! cache: ${cacheResolved.warning}`);
@@ -2070,7 +2056,10 @@ async function cmdBatch(flags) {
     { expand },
     { fmtUsd },
   ] = await Promise.all([import('./batch.js'), import('./config.js'), import('./usage.js')]);
-  if (!batchEnabled(cfg)) {
+  // The flag holds back new spend. A job sent before it was turned off can still be asked for, read
+  // and cancelled: none of the three sends a request that costs money.
+  const sent = ['status', 'results', 'cancel'].includes(sub);
+  if (!batchEnabled(cfg) && !(sent && listJobs().some((job) => !job.owner))) {
     const note = typeof cfg?.batch?.note === 'string' ? cfg.batch.note.trim() : '';
     fail(note ? `batch is off: ${note}` : 'batch is off (set "batch": { "enabled": true } in the config)');
   }
@@ -2132,6 +2121,54 @@ async function cmdConfig(flags) {
       await noteRestart(key);
     }
   }
+}
+
+/**
+ * `keysmith close|open <name>`: one entry of the shutoff file (src/closed-sources.js). The config is
+ * read only to say that a name is in it: closing has to work while the config is broken.
+ */
+async function cmdClose(flags, close) {
+  const [name] = flags._;
+  if (!name || flags._.length !== 1 || flags.reason === true || (flags.force !== undefined && flags.force !== true)) {
+    fail(close ? 'usage: keysmith close <source|alias> [--reason text] [--force]' : 'usage: keysmith open <name> [--force]');
+  }
+  const { closeSource, openSource } = await import('./closed-sources.js');
+  const file = closedSourcesPath();
+  const force = flags.force === true;
+  const res = close ? closeSource(file, name, { reason: flags.reason, force }) : openSource(file, name, { force });
+  if (res.replaced) warn(`! ${rel(file)} was broken and has been replaced: the entries it held are lost${res.backup ? ` (a copy: ${rel(res.backup)})` : ' (it could not be copied)'} — close again whatever else has to stay closed`);
+  if (!close) {
+    if (!res.result && !res.replaced) fail(`"${name}" is not in ${rel(file)} — keysmith closed lists what is`);
+    return out(`${name} is not closed any more (${rel(file)})`);
+  }
+  out(`${name} is closed (${rel(file)}): refused from the next request on — keysmith open ${name} takes it back`);
+  let cfg = null;
+  try {
+    const { loadConfig } = await import('./config.js');
+    cfg = loadConfig({ mint: false });
+  } catch {
+    return warn('! the config could not be read, so the name was not checked against it');
+  }
+  if (!closableNames(cfg).has(name)) warn(`! no source, alias or virtual model named "${name}" is in the config: this entry refuses nothing until there is one`);
+}
+
+/** Every name the shutoff file can close: a source's id, an alias's or a virtual model's name. */
+function closableNames(cfg) {
+  return new Set([cfg?.adapters, cfg?.aliases, cfg?.virtualModels].flatMap((o) => Object.keys(o || {})));
+}
+
+/** The shutoff file as `status`, `closed` and `adapters` print it: `{ problem, closed, lines }`. */
+async function closedLines() {
+  const { ClosedSources } = await import('./closed-sources.js');
+  const { problem, closed } = new ClosedSources({ file: closedSourcesPath() }).read();
+  if (problem) return { problem, closed, lines: [`✗ ${rel(closedSourcesPath())} is broken: ${problem}. Every source that can spend money is refused until it is repaired`] };
+  return { problem, closed, lines: [...closed].map(([name, e]) => `${name}${typeof e.at === 'string' ? `  since ${truncate(e.at, 40)}` : ''}${e.reason ? `  ${truncate(e.reason, 160)}` : ''}`) };
+}
+
+async function cmdClosed() {
+  const { problem, lines } = await closedLines();
+  if (problem) fail(lines[0].slice(2));
+  out(lines.length ? lines.join('\n') : '(nothing is closed)');
 }
 
 async function cmdPrice(flags) {

@@ -212,6 +212,9 @@ function firstDiagnosticLine(stderr, stdout, adapter, safePath) {
   return line ? truncate(scrubGuardText(line, adapter, safePath), 160) : '';
 }
 
+/** What a reading that came too late may only mean. */
+const LOAD_HINT = 'possible slow start under machine load';
+
 function formatWait(ms) {
   return ms >= 1000 && ms % 1000 === 0 ? `${ms / 1000} s` : `${ms} ms`;
 }
@@ -274,8 +277,7 @@ export function runKiroUsage(
       fn(value);
     };
     const why = () => (stderr ? `: ${truncate(scrubGuardText(stripAnsi(stderr), adapter, lookedAt), 160)}` : '');
-    const loadHint = 'possible slow start under machine load';
-    const runTimeoutMsg = `Kiro /usage run timeout after ${formatWait(timeoutMs)} (${loadHint})`;
+    const runTimeoutMsg = `Kiro /usage run timeout after ${formatWait(timeoutMs)} (${LOAD_HINT})`;
     const armStall = () => {
       if (!(stallMs > 0 && stallMs < timeoutMs)) return;
       if (stallTimer) {
@@ -286,7 +288,7 @@ export function runKiroUsage(
         setTimeout(() => {
           if (settled || timedOut || stallMsg) return;
           const diag = firstDiagnosticLine(stderr, stdout, adapter, lookedAt);
-          stallMsg = `Kiro /usage stall timeout after ${formatWait(stallMs)} (${stdout ? 'no new stdout' : 'no first stdout'}; ${loadHint})${diag ? `: ${diag}` : ''}`;
+          stallMsg = `Kiro /usage stall timeout after ${formatWait(stallMs)} (${stdout ? 'no new stdout' : 'no first stdout'}; ${LOAD_HINT})${diag ? `: ${diag}` : ''}`;
           stopGroup(child, { killGraceMs: killAfterMs });
           addTimer(setTimeout(() => settle(reject, hungError(stallMsg)), killAfterMs + settleAfterMs));
         }, stallMs),
@@ -428,7 +430,7 @@ export class CreditGuard {
     this._save();
     let deadline;
     const late = new Promise((_, reject) => {
-      deadline = setTimeout(() => reject(hungError(`no answer after ${Math.round(this.runDeadlineMs / 1000)} s`)), this.runDeadlineMs);
+      deadline = setTimeout(() => reject(hungError(`Kiro /usage gave no answer after ${formatWait(this.runDeadlineMs)} (${LOAD_HINT})`)), this.runDeadlineMs);
       // A real reading's child keeps the process alive while it runs; this timer never does.
       deadline.unref?.();
     });

@@ -46,7 +46,7 @@ test('the header value is read from the environment, from a file, and left off w
   const prev = process.env.KILOCODE_ORG_ID;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-kilo-'));
   try {
-    const raw = { ...structuredClone(HTTP_PROFILES['kilo-gateway']), apiKey: 'literal-test-key-0000' };
+    const raw = { ...structuredClone(HTTP_PROFILES['kilo-gateway']), apiKey: 'FAKE-literal-test-key-0000' };
     delete process.env.KILOCODE_ORG_ID;
     assert.deepEqual(prepareAdapter('kilo-gateway', raw).headers, {}, 'unset reference: no header');
     process.env.KILOCODE_ORG_ID = ORG;
@@ -95,7 +95,7 @@ before(async () => {
   const cfg = {
     auth: { enabled: true, keys: [GATEWAY_KEY] },
     adapters: {
-      'kilo-gateway': { ...structuredClone(HTTP_PROFILES['kilo-gateway']), baseUrl: `http://127.0.0.1:${upstream.address().port}/api/gateway`, apiKey: 'kilo-test-key-0123456789', headers: { [HEADER]: `{file:${path.join(dir, 'org')}}` } },
+      'kilo-gateway': { ...structuredClone(HTTP_PROFILES['kilo-gateway']), baseUrl: `http://127.0.0.1:${upstream.address().port}/api/gateway`, apiKey: 'FAKE-kilo-test-key-0123456789', headers: { [HEADER]: `{file:${path.join(dir, 'org')}}` } },
     },
     aliases: { fast: ['kilo-gateway/vendor/cheap-model'] },
   };

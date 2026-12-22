@@ -184,7 +184,7 @@ test('keysmith_status reports launchd state, pid, port, /healthz result, and ena
             adapters: 2,
             failed_to_load: 0,
             alias_warnings: 1,
-            internalSecretField: 'HEALTHZ_EXTRA_SHOULD_BE_DROPPED',
+            internalSecretField: 'FAKE_HEALTHZ_EXTRA_SHOULD_BE_DROPPED',
           }),
           { status: 200, headers: { 'content-type': 'application/json' } },
         );
@@ -212,12 +212,28 @@ test('keysmith_status reports launchd state, pid, port, /healthz result, and ena
     failedToLoad: 0,
     aliasWarnings: 1,
   });
-  assert.equal(JSON.stringify(onReplies).includes('HEALTHZ_EXTRA_SHOULD_BE_DROPPED'), false);
+  assert.equal(JSON.stringify(onReplies).includes('FAKE_HEALTHZ_EXTRA_SHOULD_BE_DROPPED'), false);
+});
+
+test('keysmith_sources warns when the shutoff file cannot be read, and only then', async () => {
+  const sb = makeSandbox();
+  writeConfig(sb.configFile, { adapters: { src: { kind: 'http', baseUrl: 'https://api.example.invalid/v1', apiKey: '{env:EXAMPLE_PUBLIC_ENV_VAR}' } } });
+  const reg = createToolRegistry();
+  await loadBuiltInTools(reg);
+  const replies = [];
+  const server = createMcpServer({ registry: reg, configFile: sb.configFile, dataDir: sb.dataDir, send: (m) => replies.push(m) });
+  await callTool(server, 'keysmith_sources', {}, 1);
+  fs.writeFileSync(path.join(sb.root, 'closed-sources.json'), '{');
+  await callTool(server, 'keysmith_sources', {}, 2);
+  const [fine, broken] = replies.map((r) => r.result.structuredContent);
+  assert.equal('warning' in fine, false);
+  assert.equal(broken.ok, true);
+  assert.match(broken.warning, /shutoff file is broken: it is not valid JSON\. Every source that can spend money is refused/);
 });
 
 test('keysmith_sources reports metadata, keyRefType, Keychain existence, and sanitized baseUrl', async () => {
   const sb = makeSandbox();
-  const cfAcct = '00112233445566778899aabbccddeeff';
+  const cfAcct = '00112233445566778899aabbccddeeff'; // made up; a Cloudflare account id is 32 hex digits, so it cannot say FAKE
   writeConfig(sb.configFile, {
     adapters: {
       kc_present: {
@@ -424,7 +440,7 @@ test('keysmith_source_models returns approved flags and discovered free diff, or
 
 test('keysmith_test probes one source with latency and status without reading or returning HTTP bodies', async () => {
   const sb = makeSandbox();
-  const cfAcct = 'abcdef0123456789abcdef0123456789';
+  const cfAcct = 'abcdef0123456789abcdef0123456789'; // made up; a Cloudflare account id is 32 hex digits, so it cannot say FAKE
   writeConfig(sb.configFile, {
     adapters: {
       healthy: {
@@ -444,7 +460,7 @@ test('keysmith_test probes one source with latency and status without reading or
         wire: 'openai',
         baseUrl: `https://api.cloudflare.com/client/v4/accounts/${cfAcct}/ai/v1`,
         accountId: cfAcct,
-        apiKey: 'tok_fakeDownKey1234567890',
+        apiKey: 'tok_FAKEDownKey1234567890',
       },
       missing_kc: {
         kind: 'http',
@@ -488,9 +504,9 @@ test('keysmith_test probes one source with latency and status without reading or
     dataDir: sb.dataDir,
     send: (m) => replies.push(m),
     context: {
-      env: { TEST_ANTHROPIC_KEY: 'ant_fakeTestSecretKey987654' },
+      env: { TEST_ANTHROPIC_KEY: 'ant_FAKETestSecretKey987654' },
       keychainHas: async (svc) => svc === 'fake-ok-svc',
-      keychainRead: async (svc) => (svc === 'fake-ok-svc' ? 'kc_fakeResolvedToken998877' : ''),
+      keychainRead: async (svc) => (svc === 'fake-ok-svc' ? 'kc_FAKEResolvedToken998877' : ''),
       which: (bin) => (bin === 'fake-cli-bin' ? '/fake/bin/fake-cli-bin' : null),
       fetch: async (url, init) => {
         requests.push({ url, headers: init.headers });
@@ -536,8 +552,8 @@ test('keysmith_test probes one source with latency and status without reading or
   await callTool(server, 'keysmith_test', { source: 'cli_missing' }, 8);
 
   assert.equal(requests.length, 3, 'disabled, invalid, missing_kc, and cli sources did not trigger HTTP fetch');
-  assert.equal(requests[0].headers.authorization, 'Bearer kc_fakeResolvedToken998877');
-  assert.equal(requests[1].headers['x-api-key'], 'ant_fakeTestSecretKey987654');
+  assert.equal(requests[0].headers.authorization, 'Bearer kc_FAKEResolvedToken998877');
+  assert.equal(requests[1].headers['x-api-key'], 'ant_FAKETestSecretKey987654');
   assert.equal(bodyCancelled, true, 'HTTP response body stream cancelled without reading');
 
   const rHealthy = replies[0].result.structuredContent;
@@ -567,7 +583,7 @@ test('keysmith_test probes one source with latency and status without reading or
 test('keysmith_usage reports per-source requests, tokens, spend, and remaining headroom to limits.spend', async () => {
   const sb = makeSandbox();
   const fixedNow = Date.parse('2026-11-18T12:00:00.000Z');
-  const kcSecretService = 'kc-usage-service-secret-99';
+  const kcSecretService = 'FAKE-kc-usage-service-secret-99';
 
   writeConfig(sb.configFile, {
     limits: {
@@ -757,25 +773,25 @@ test('redaction: none of the 6 read tools leak fake secrets, key ref interiors, 
   const sb = makeSandbox();
   const mintedKey = 'ks_' + crypto.randomBytes(24).toString('base64url');
   const scopedKey = 'ks_' + crypto.randomBytes(24).toString('base64url');
-  const literalKey = 'tok_' + 'fakeReadSliceLiteralSecret9911';
-  const bearerHeader = 'hdr_' + 'fakeReadSliceBearerSecret8822';
-  const envSecret = 'env_' + 'fakeReadSliceEnvSecret7733';
-  const kcResolved = 'kc_' + 'fakeReadSliceKeychainResolved6644';
-  const kcSvc = 'fake-read-kc-svc-550';
-  const kcAcct = 'fake-read-kc-acct-551';
+  const literalKey = 'tok_FAKEReadSliceLiteralSecret9911';
+  const bearerHeader = 'hdr_FAKEReadSliceBearerSecret8822';
+  const envSecret = 'env_FAKEReadSliceEnvSecret7733';
+  const kcResolved = 'kc_FAKEReadSliceKeychainResolved6644';
+  const kcSvc = 'FAKE-read-kc-svc-550';
+  const kcAcct = 'FAKE-read-kc-acct-551';
   const execInner = `/usr/bin/security find-generic-password -s ${kcSvc} -a ${kcAcct} -w`;
   const jsonFile = path.join(sb.root, 'creds-552.json');
   const jsonField = 'provider.nestedSecretToken';
-  const jsonValue = 'json_fakeReadSliceSecret552';
+  const jsonValue = 'json_FAKEReadSliceSecret552';
   const filePath = path.join(sb.root, 'token-553.txt');
-  const fileValue = 'file_fakeReadSliceSecret553';
+  const fileValue = 'file_FAKEReadSliceSecret553';
   const dotenvPath = path.join(sb.root, '.env.554');
   const dotenvVar = 'DOTENV_FAKE_READ_VAR_554';
-  const dotenvValue = 'dotenv_fakeReadSliceSecret554';
-  const cfAccountId = 'f0e1d2c3b4a5968778695a4b3c2d1e0f';
-  const wsContent = 'WS_READ_SLICE_SECRET_555_NEVER_LEAK';
-  const healthBodySecret = 'HEALTH_BODY_SECRET_556_NEVER_LEAK';
-  const modelsBodySecret = 'MODELS_BODY_SECRET_557_NEVER_LEAK';
+  const dotenvValue = 'dotenv_FAKEReadSliceSecret554';
+  const cfAccountId = 'f0e1d2c3b4a5968778695a4b3c2d1e0f'; // made up; a Cloudflare account id is 32 hex digits, so it cannot say FAKE
+  const wsContent = 'FAKE_WS_READ_SLICE_SECRET_555_NEVER_LEAK';
+  const healthBodySecret = 'FAKE_HEALTH_BODY_SECRET_556_NEVER_LEAK';
+  const modelsBodySecret = 'FAKE_MODELS_BODY_SECRET_557_NEVER_LEAK';
 
   fs.writeFileSync(jsonFile, JSON.stringify({ provider: { nestedSecretToken: jsonValue } }), { mode: 0o600 });
   fs.writeFileSync(filePath, fileValue + '\n', { mode: 0o600 });
@@ -1055,9 +1071,9 @@ function runCliAsync(args, env) {
 test('keysmith_test uses per-profile health path (Cloudflare token verify), respects explicit healthPath, never POSTs or reads bodies', async (t) => {
   assert.equal(DEFAULT_HEALTH_TIMEOUT_MS, 15_000);
   const sb = makeSandbox();
-  const cfAcct = 'cfae0123456789ab' + 'cdef0123456789ab';
-  const cfToken = 'tok_' + 'cloudflare_secret_987654';
-  const bodySecret = 'ks_' + 'BodySecretValueNeverShown1234';
+  const cfAcct = 'cfae0123456789abcdef0123456789ab'; // made up; a Cloudflare account id is 32 hex digits, so it cannot say FAKE
+  const cfToken = 'tok_FAKE_cloudflare_secret_987654';
+  const bodySecret = 'ks_FAKEBodyValueNeverShown1234';
   const prevCfEnv = process.env.TEST_CF_HEALTH_KEY;
   process.env.TEST_CF_HEALTH_KEY = cfToken;
   t.after(() => {
@@ -1174,8 +1190,8 @@ test('keysmith_test uses per-profile health path (Cloudflare token verify), resp
 
 test('keysmith_test classifies timeout, unreachable, unauthorized, no_such_endpoint vs no_models_endpoint, rate_limited, and http_error', async (t) => {
   const sb = makeSandbox();
-  const cfAcct = 'def00123456789ab' + 'cdef0123456789cd';
-  const genericToken = 'tok_' + 'generic_health_123456';
+  const cfAcct = 'def00123456789abcdef0123456789cd'; // made up; a Cloudflare account id is 32 hex digits, so it cannot say FAKE
+  const genericToken = 'tok_FAKE_generic_health_123456';
   const prevEnv = process.env.TEST_HEALTH_GENERIC_KEY;
   process.env.TEST_HEALTH_GENERIC_KEY = genericToken;
   t.after(() => {
@@ -1267,8 +1283,8 @@ test('keysmith_test classifies timeout, unreachable, unauthorized, no_such_endpo
 
 test('keysmith doctor shares health probe, distinguishes timeout/unreachable/auth/missing-endpoint, and never leaks keys or account IDs', async (t) => {
   const sb = makeSandbox();
-  const cfAcct = '1122334455667788' + '99aabbccddeeff00';
-  const doctorKey = 'tok_' + 'doctor_secret_xyz999';
+  const cfAcct = '112233445566778899aabbccddeeff00'; // made up; a Cloudflare account id is 32 hex digits, so it cannot say FAKE
+  const doctorKey = 'tok_FAKE_doctor_secret_xyz999';
   const srv = await startHealthServer(t, (req, res) => {
     if (req.url === `/client/v4/accounts/${cfAcct}/ai/v1/models`) return res.writeHead(405).end();
     if (req.url === `/client/v4/accounts/${cfAcct}/tokens/verify`) return res.writeHead(200).end('{"success":true}');
@@ -1357,7 +1373,7 @@ function installFakeSecurity(t, readBody) {
 }
 
 test('resolveHttpProbeKey registers Keychain value on spawnSync exit 0', async (t) => {
-  const val = 'kc_fakeProbeSecOk112233';
+  const val = 'kc_FAKEProbeSecOk112233';
   t.after(() => forgetSecrets([val]));
   assert.equal(redactSecrets('x ' + val + ' y').includes(val), true);
 
@@ -1375,7 +1391,7 @@ test('resolveHttpProbeKey registers Keychain value on spawnSync exit 0', async (
 });
 
 test('resolveHttpProbeKey registers partial stdout and hides value on spawnSync timeout', async (t) => {
-  const val = 'kc_fakeProbeSecTimeout445566';
+  const val = 'kc_FAKEProbeSecTimeout445566';
   t.after(() => forgetSecrets([val]));
   assert.equal(redactSecrets('x ' + val + ' y').includes(val), true);
 
@@ -1404,7 +1420,7 @@ test('resolveHttpProbeKey registers partial stdout and hides value on spawnSync 
 });
 
 test('resolveHttpProbeKey registers stdout and hides value on spawnSync exit 1', async (t) => {
-  const val = 'kc_fakeProbeSecFail778899';
+  const val = 'kc_FAKEProbeSecFail778899';
   t.after(() => forgetSecrets([val]));
   assert.equal(redactSecrets('x ' + val + ' y').includes(val), true);
 
@@ -1424,7 +1440,7 @@ test('resolveHttpProbeKey registers stdout and hides value on spawnSync exit 1',
 });
 
 test('resolveHttpProbeKey registers Keychain value returned by ctx.keychainRead', async (t) => {
-  const val = 'kc_fakeProbeReadCb113355';
+  const val = 'kc_FAKEProbeReadCb113355';
   t.after(() => forgetSecrets([val]));
   assert.equal(redactSecrets('x ' + val + ' y').includes(val), true);
 
@@ -1444,7 +1460,7 @@ test('resolveHttpProbeKey registers Keychain value returned by ctx.keychainRead'
 });
 
 test('keysmith_test redacts Keychain value when fetch throws an error quoting it', async (t) => {
-  const val = 'kc_fakeProbeToolErr224466';
+  const val = 'kc_FAKEProbeToolErr224466';
   t.after(() => forgetSecrets([val]));
   assert.equal(redactSecrets('x ' + val + ' y').includes(val), true);
 

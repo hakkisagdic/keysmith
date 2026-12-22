@@ -6,7 +6,7 @@ import { dataDir } from './config.js';
 import { CLAUDE_PRICING, PRICE_SOURCE } from './prices.js';
 import { FILE_MODE, ensurePrivateDir, openPrivateLog } from './logfiles.js';
 import { fingerprint, redactSecrets } from './redact.js';
-import { capState, dayOf, nextMidnight, rowTokens, sourceTokens, startOfDay } from './quota.js';
+import { capState, dayKey, dayOf, nextMidnight, rowTokens, sourceTokens, startOfDay } from './quota.js';
 import { formatRateLimitLines } from './ratelimits.js';
 import { costOf, mergeReports, roundUsd, rowCounts, rowParts, savingsOf, settleRow, tokensOf, tokensToUsd, unknownUsage, usageOf, zeroUsage } from './leg-usage.js';
 
@@ -742,8 +742,9 @@ function splitTargetModel(model) {
  * Find the price entry for `(adapter, model)`.
  * When `anyAdapter` is true (used to look up a CLI model's list price), if no entry matches
  * `adapter/model` directly, any entry whose model glob matches `model` is used.
+ * `namedOnly` leaves out the entries for every adapter, such as the built-in list prices.
  */
-export function matchPrice(pricing, adapter, model, { upstreamModel = null, anyAdapter = false } = {}) {
+export function matchPrice(pricing, adapter, model, { upstreamModel = null, anyAdapter = false, namedOnly = false } = {}) {
   const parsed = splitTargetModel(model);
   const adapterId = adapter || parsed.adapter || '';
   const rawCandidates = [upstreamModel, parsed.model, String(model || '')].filter(Boolean);
@@ -756,6 +757,7 @@ export function matchPrice(pricing, adapter, model, { upstreamModel = null, anyA
 
   for (const { pattern, rates } of entries) {
     const [aGlob, mGlob] = splitPricePattern(pattern);
+    if (namedOnly && aGlob === '*') continue;
     if (!globToRegExp(aGlob).test(adapterId)) continue;
     const mRe = globToRegExp(mGlob);
     if (candidates.some((c) => mRe.test(c))) return rates;
@@ -768,6 +770,16 @@ export function matchPrice(pricing, adapter, model, { upstreamModel = null, anyA
     }
   }
   return null;
+}
+
+/** The rates of every price entry written for `adapterId` itself, whatever the model; not those for every adapter. */
+export function pricesNaming(pricing, adapterId) {
+  return mergedPriceEntries(pricing)
+    .filter(({ pattern }) => {
+      const [aGlob] = splitPricePattern(pattern);
+      return aGlob !== '*' && globToRegExp(aGlob).test(adapterId);
+    })
+    .map(({ rates }) => rates);
 }
 
 /** The Batch API share of the list price: the entry's `batchFactor` (0 to 1), else 0.5. */
@@ -1820,11 +1832,14 @@ export class UsageLog {
     return path.join(path.dirname(this.file), `.${path.basename(this.file)}.source-quota`);
   }
 
-  sourceQuotaSnapshot(day) {
+  /** Every stored source row, each with the day it counts (`dayKey`); the caller drops past ones. */
+  sourceQuotaSnapshot() {
     try {
       const snapshot = JSON.parse(fs.readFileSync(this._sourceQuotaSidecarFile(), 'utf8'));
-      if (snapshot.day === day && Array.isArray(snapshot.sources)) {
-        return new Map(snapshot.sources.filter((row) => Array.isArray(row) && typeof row[0] === 'string' && row[1] && typeof row[1] === 'object'));
+      if (Array.isArray(snapshot.sources)) {
+        return new Map(snapshot.sources
+          .filter((row) => Array.isArray(row) && typeof row[0] === 'string' && row[1] && typeof row[1] === 'object')
+          .map(([id, row]) => [id, { day: snapshot.day, ...row }])); // a row of an older file has no day of its own
       }
     } catch {}
     return new Map();
@@ -1847,21 +1862,22 @@ export class UsageLog {
 
   sourceDailySummary(catalogue) {
     const now = this._nowDate().getTime();
-    const day = dayOf(now);
-    const snapshot = this.sourceQuotaSnapshot(day);
-    const resetsAt = new Date(nextMidnight(now)).toISOString();
+    const snapshot = this.sourceQuotaSnapshot();
     const meter = (used, limit) => limit > 0 ? { used, limit, percent: used * 100 / limit } : null;
-    let tokenSeed;
+    const tokenSeeds = {}; // by day boundary
     const rows = [];
-    for (const [adapter, { source, limits }] of catalogue) {
+    for (const [adapter, { source, limits, limitsSource, dayBoundary }] of catalogue) {
       const { requestsPerDay, tokensPerDay } = limits;
       if (!requestsPerDay && !tokensPerDay) continue;
-      const counts = snapshot.get(adapter);
+      const stored = snapshot.get(adapter);
+      const counts = stored?.day === dayKey(now, dayBoundary) ? stored : null;
       const requests = meter(counts?.requests ?? 0, requestsPerDay);
       // Before its first use, the limiter would seed the token counter from today's usage rows.
-      if (tokensPerDay && counts?.tokens == null) tokenSeed ??= this.dayTokensByAdapter();
+      const tokenSeed = tokensPerDay && counts?.tokens == null ? (tokenSeeds[dayBoundary] ??= this.dayTokensByAdapter(dayBoundary)) : null;
       const tokens = meter(counts?.tokens ?? (Object.hasOwn(tokenSeed ?? {}, adapter) ? tokenSeed[adapter] : 0), tokensPerDay);
-      rows.push({ source, adapter, day, resetsAt, ...(requests ? { requests } : {}), ...(tokens ? { tokens } : {}) });
+      const day = dayOf(now, dayBoundary);
+      const resetsAt = new Date(nextMidnight(now, dayBoundary)).toISOString();
+      rows.push({ source, adapter, day, ...(dayBoundary === 'utc' ? { dayBoundary } : {}), resetsAt, ...(limitsSource ? { limitsSource } : {}), ...(requests ? { requests } : {}), ...(tokens ? { tokens } : {}) });
     }
     return rows;
   }
@@ -2229,10 +2245,9 @@ export class UsageLog {
     return out;
   }
 
-  /** Today's (local day) tokens per source, as `monthTokensByAdapter` counts the month. */
-  dayTokensByAdapter() {
-    const now = this._nowDate();
-    const since = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  /** Today's tokens per source, as `monthTokensByAdapter` counts the month; `boundary`: `local` or `utc` day. */
+  dayTokensByAdapter(boundary = 'local') {
+    const since = startOfDay(this._nowDate().getTime(), boundary);
     const out = {};
     for (const row of this.rowsSince(since)) {
       for (const [id, n] of sourceTokens(row)) {
@@ -2283,7 +2298,8 @@ export class UsageLog {
     if (row.own) return row;
     const own = _ownUsage !== undefined ? _ownUsage : row.usage;
     const said = row.usageReason && own ? mergeReports(own, unknownUsage(row.usageReason)) : usageOf(own);
-    const reason = row.usageReason || said?.reason || null;
+    // A provider's own words: cut and redacted as the contract does it.
+    const reason = row.usageReason ? unknownUsage(String(row.usageReason)).reason : said?.reason || null;
     const mixed = row.failedLegs?.some((f) => f?.usage); // `usage` is then the request's total, not the final leg's
     const informs = tokensOf(said) > 0 || costOf(said, { basis: 'metered' }).usd !== null;
     if (said && !mixed && (rowCounts({ usage: said }).unsplit || (reason && (informs || !row.failedLegs?.length)))) {
@@ -4132,12 +4148,14 @@ export function formatUsageTable(report, { spend = [], daily = [], sourceDaily =
     }
   }
   if (sourceDaily.length) {
-    lines.push('', `source daily caps (${sourceDaily[0].day}, resets at local midnight):`);
-    for (const { source, adapter, requests, tokens } of sourceDaily) {
+    const local = sourceDaily.find((r) => r.dayBoundary !== 'utc');
+    lines.push('', local ? `source daily caps (${local.day}, resets at local midnight):` : 'source daily caps:');
+    for (const { source, adapter, requests, tokens, day, dayBoundary, resetsAt } of sourceDaily) {
       const name = source === adapter ? source : `${source} (${adapter})`;
       const parts = [];
       if (requests) parts.push(`${requests.used} / ${requests.limit} requests (${requests.percent.toFixed(1)}%)`);
       if (tokens) parts.push(`${tokens.used} / ${tokens.limit} tokens (${tokens.percent.toFixed(1)}%)`);
+      if (dayBoundary === 'utc') parts.push(`UTC day ${day}, resets ${resetsAt}`);
       lines.push(`  ${name}  ${parts.join(' · ')}`);
     }
   }

@@ -22,10 +22,10 @@ import { openaiMessages, anthropicMessages, responsesMessages } from '../src/pro
 import { flattenMessages } from '../src/util.js';
 import { readPart, mediaPrompt, sniffMedia, MEDIA_LIMITS } from '../src/media.js';
 
-const KEY = 'ks_test_000000000000000000000000';
+const KEY = 'ks_FAKE_EXAMPLE_0000000000000000';
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 
-// A real 1×1 PNG, and bytes that open the way a JPEG does (keysmith reads the signature, not the picture).
+// A real 1×1 PNG in base64 (a picture, not a secret), and bytes that open the way a JPEG does (keysmith reads the signature, not the picture).
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 const PNG_BYTES = Buffer.from(PNG, 'base64').length;
 const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(60, 7)]).toString('base64');
