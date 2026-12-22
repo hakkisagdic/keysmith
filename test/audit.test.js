@@ -4572,7 +4572,7 @@ process.stdout.write(reply + '\\n');
     assert.equal(rows[1].failedLegs[0].target, 'harnessrouter-auto/claude/claude-sonnet-5-5');
     assert.equal(rows[1].failedLegs[0].toolMode, 'emulate');
     assert.equal(rows[1].failedLegs[0].fallback, 'uhp_tools_ignored');
-    assert.deepEqual(rows[1].failedLegs[0].cost, { usd: 0.00662, basis: 'metered' });
+    assert.deepEqual(rows[1].failedLegs[0].cost, { usd: 0.00662, basis: 'metered', reason: 'harnessrouter-auto reported no token counts before it failed (uhp)' });
     assert.equal(spendOf({ adapter: 'harnessrouter-auto' }), 0.00662);
     assert.equal(spendOf({ account: 'HARNESSROUTER_AUTO_KEY' }), 0.00662);
     assert.equal(spendOf({ adapter: 'claude-cli' }), 0);

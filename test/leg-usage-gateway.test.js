@@ -185,7 +185,7 @@ const CASES = {
     key: 48, tokens: { a: 40, b: 8 }, spend: { b: 0.007 },
   },
   C5: {
-    a: { throws: { status: 502, usage: { input: 0, output: 0, reason: WHY, costUsd: 0.02 } } }, b: ANSWERS, told: [6, 2], faces: ['chat', 'messages', 'responses'], // an engine drops the reason until D5
+    a: { throws: { status: 502, usage: { input: 0, output: 0, reason: WHY, costUsd: 0.02 } } }, b: ANSWERS, told: [6, 2],
     row: { ...end('b', 'ok'), usage: c(6, 2), cost: paid(0.027), own: B8, failedLegs: [{ ...A, usage: c(0, 0), usageReason: WHY, cost: paid(0.02, { reported: true }) }] },
     ...onB, spend: { a: 0.02, b: 0.007 },
   },
@@ -376,6 +376,37 @@ test('not asked: the client leaves after a leg failed and before the next one is
         await check(s, s.rows()[0], onA, face);
       } finally {
         await s.close();
+      }
+    }
+  }
+});
+
+test('not asked: the client leaves while its request waits for a free CLI process', async () => {
+  const cli = { kind: 'cli', bin: process.execPath, args: [bin, '{prompt}'], emulateArgs: [bin, '{prompt}'], parser: 'agy-stream-json', costBasis: 'metered', toolMode: 'emulate', cwd: path.join(dir, 'cli-cwd'), maxConcurrent: 1 };
+  for (const face of Object.keys(FACES)) {
+    for (const stream of [false, true]) {
+      for (const route of [['cli/m'], ['a/m', 'cli/m']]) {
+        acts = { a: FAILS };
+        const gone = new AbortController();
+        const s = await boot({ route, adapters: { cli } });
+        const at = `${face}, stream=${stream}, ${route}`;
+        try {
+          const adapter = s.gateway.adapters.get('cli');
+          const free = await adapter.acquire();
+          const asked = s.ask(...FACES[face](stream), gone.signal).catch(() => {});
+          while (!adapter._sem.waiters.length) await new Promise((r) => setTimeout(r, 5));
+          gone.abort();
+          if (!s.sockets[0].destroyed) await once(s.sockets[0], 'close');
+          free();
+          await asked;
+          while (!s.rows().length) await new Promise((r) => setTimeout(r, 5));
+          const leg = face === 'chat with tools' ? { ...A25, toolMode: 'uhp' } : A25;
+          const behind = { usage: c(20, 5), cost: paid(0.0225), own: { usage: c(0, 0), cost: paid(0) }, failedLegs: [leg] };
+          assert.deepEqual(part(s.rows()[0]), { ...end('cli', 'error'), ...(route.length > 1 ? behind : { cost: paid(0) }) }, at);
+          if (route.length > 1) await check(s, s.rows()[0], onA, at);
+        } finally {
+          await s.close();
+        }
       }
     }
   }

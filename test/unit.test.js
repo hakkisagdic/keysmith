@@ -120,7 +120,7 @@ test('parsers ignore lines they do not understand', async () => {
 
 test('a total-only usage report stays a total, never an invented split', async () => {
   const events = await collect(opencodeNdjson(asLines(['{"type":"step_finish","part":{"tokens":{"total":14329}}}'])));
-  assert.deepEqual(events.find((e) => e.type === 'usage').usage, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 14329 });
+  assert.deepEqual(events.find((e) => e.type === 'usage').usage, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, unsplit: 14329 });
 });
 
 test('opencode flushes whole text blocks; only the tail is forwarded', async () => {

@@ -26,13 +26,8 @@ const RULES = [
 /** What each file still holds: S1, S2, S3, S4. A slice lowers the numbers of its own files, never another's. */
 const LEFT = {
   'batch.js': [13, 0, 1, 0],
-  'bridge/index.js': [0, 0, 0, 1],
-  'cli-adapter.js': [0, 0, 0, 2],
   'cli.js': [0, 2, 0, 0],
   'http-adapter.js': [67, 8, 3, 1],
-  'parsers.js': [25, 14, 0, 4],
-  'tools/emulate.js': [0, 0, 0, 2],
-  'tools/router.js': [0, 0, 0, 2],
   'virtual-models.js': [0, 0, 0, 1],
 };
 

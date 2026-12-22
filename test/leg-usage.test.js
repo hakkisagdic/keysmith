@@ -254,8 +254,9 @@ test('costUsdMin: what some runs named, a lower bound that is never too high', (
   assert.deepEqual(mergeReports(min(0.25), whole(0.5)), whole(0.5));
   assert.deepEqual(mergeReports(whole(0.25), min(0.5)), min(0.5), 'a cost below the bound is not the whole');
   const more = (u) => c(40, 10, u);
-  assert.deepEqual(lessUsage(more({ costUsdMin: 0.75 }), min(0.25)), min(0), 'the new cost may be of the part before');
-  assert.deepEqual(lessUsage(more({ costUsd: 0.75 }), c(20, 5)), min(0), 'also when that part named none');
+  const late = c(20, 5, { costUsdMin: 0, reason: 'a cost was named for tokens that were reported before' });
+  assert.deepEqual(lessUsage(more({ costUsdMin: 0.75 }), min(0.25)), late, 'the new cost may be of the part before');
+  assert.deepEqual(lessUsage(more({ costUsd: 0.75 }), c(20, 5)), late, 'also when that part named none');
   assert.deepEqual(lessUsage(more({ costUsd: 0.75 }), whole(0.25)), whole(0.5));
   assert.deepEqual(lessUsage(more({ costUsd: 0.75 }), Z), c(40, 10, { costUsd: 0.75 }));
   assert.equal(lessUsage(sumUsage(c(10, 0, { costUsd: 0.1 }), c(10, 0, { costUsd: 0.2 })), c(20, 0, { costUsd: 0.3 })), null, 'decimal costs leave no rest');
@@ -263,8 +264,23 @@ test('costUsdMin: what some runs named, a lower bound that is never too high', (
   assert.deepEqual(sumUsage(whole(0.02), unk), c(20, 5, { costUsdMin: 0.02, reason: WHY }), 'a silent run is not free');
   assert.deepEqual(costOf(sumUsage(whole(0.02), unk), { basis: 'metered' }), { usd: 0.02, basis: 'metered', partial: true, reason: WHY });
   assert.deepEqual(lessUsage(more({ costUsdMin: 0.75 }), whole(0.5)), min(0.25));
-  assert.deepEqual(lessUsage(more({ costUsd: 0.75 }), min(0.25)), min(0), 'the rest may belong to the runs before');
+  assert.deepEqual(lessUsage(more({ costUsd: 0.75 }), min(0.25)), late, 'the rest may belong to the runs before');
   for (const a of VALUES) for (const b of VALUES) assert.ok((named(lessUsage(sumUsage(a, b), b)) ?? 0) <= (named(a) ?? 0));
+});
+
+test('lessUsage: a cost that is named late is kept, or marked when it may be booked already', () => {
+  const named = 'a cost was named for tokens that were reported before';
+  const unk = unknownUsage(WHY);
+  // Nobody priced a run that gave no count, so what is named now for all of them is still to be booked.
+  assert.deepEqual(lessUsage(usageOf(c(26, 7, { costUsd: 0.05 })), unk), c(26, 7, { costUsd: 0.05 }));
+  assert.deepEqual(lessUsage(usageOf(c(26, 7, { costUsd: 0.05 })), sumUsage(unk, unknownUsage(WHY, { costUsd: 0.02 }))), c(26, 7, { costUsd: 0.03 }));
+  assert.deepEqual(lessUsage(unknownUsage(WHY, { costUsd: 0.02 }), unk), c(0, 0, { costUsd: 0.02, reason: WHY }));
+  // Nor does a price table reach tokens that came only as a total.
+  assert.deepEqual(lessUsage(usageOf({ unsplit: 40, costUsd: 0.05 }), usageOf({ unsplit: 40 })), c(0, 0, { costUsd: 0.05 }));
+  assert.deepEqual(lessUsage(usageOf(c(30, 10, { costUsd: 0.05 })), usageOf({ unsplit: 40 })), c(0, 0, { costUsd: 0.05 }));
+  // Tokens reported without a cost have the table's price by now: the cost is no second one, and not silence either.
+  assert.deepEqual(lessUsage(usageOf(c(20, 5, { costUsd: 0.05 })), c(20, 5)), c(0, 0, { costUsdMin: 0, reason: named }));
+  assert.equal(lessUsage(usageOf(c(20, 5, { costUsd: 0.05 })), c(20, 5, { costUsd: 0.05 })), null);
 });
 
 /* -------------------------------------------------------------------- cost */
