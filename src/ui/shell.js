@@ -45,10 +45,12 @@ main.appendChild(el('h2','','Yükleme hataları'));
 var errs=d.loadErrors.map(function(e){return[{t:e.adapter,cls:'bad'},{t:e.why,cls:'wrap'}]}).concat(d.usageErrors.map(function(e){return[{t:'kullanım günlüğü',cls:'bad'},{t:e,cls:'wrap'}]}));
 main.appendChild(errs.length?table(['nerede','neden'],errs):el('p','ok','Yok.'));}
 function apiPath(v){return v==='usage'?usageApiPath():v==='log'?logApiPath():'/ui/api/'+v}
-function load(){var current=view;return get(apiPath(current)).then(function(d){if(view===current)({status:status,sources:sourcesView,routes:routesScreen,keys:keysView,usage:usageView,log:logView})[current](d)}).catch(function(e){if(view===current&&e.message!=='401')main.replaceChildren(el('p','bad','Ekran yüklenemedi: ağ geçidine ulaşılamıyor ya da yanıtı okunamadı. keysmith status ile bakın.'))})}
+function failed(){main.replaceChildren(el('p','bad','Ekran yüklenemedi: ağ geçidine ulaşılamıyor ya da yanıtı okunamadı. keysmith status ile bakın.'))}
+function session(){return get('/ui/api/session').then(function(s){if(!s.csrf)throw new Error('session');csrf=s.csrf;document.getElementById('who').textContent=s.label||('fp:'+s.fp);return load()}).catch(function(e){if(e.message!=='401')failed()})}
+function load(){if(!csrf)return session();var current=view;return get(apiPath(current)).then(function(d){if(view===current)({status:status,sources:sourcesView,routes:routesScreen,keys:keysView,usage:usageView,log:logView})[current](d)}).catch(function(e){if(view===current&&e.message!=='401')failed()})}
 document.querySelectorAll('nav button[data-v]').forEach(function(b){b.addEventListener('click',function(){view=b.getAttribute('data-v');document.querySelectorAll('nav button[data-v]').forEach(function(x){x.setAttribute('aria-current',String(x===b))});load()})});
 document.getElementById('logout').addEventListener('click',function(){fetch('/ui/api/logout',{method:'POST',credentials:'same-origin',headers:{'x-csrf-token':csrf}}).then(function(){location.reload()})});
-get('/ui/api/session').then(function(s){csrf=s.csrf;document.getElementById('who').textContent=s.label||('fp:'+s.fp);load();setInterval(function(){if(view==='status')load()},10000)});
+load();setInterval(function(){if(view==='status'||!csrf)load()},10000);
 })();`;
 
 const sha = (s) => `'sha256-${crypto.createHash('sha256').update(s).digest('base64')}'`;

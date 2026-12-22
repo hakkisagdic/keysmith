@@ -115,6 +115,7 @@ export async function openPage(panel, cookie) {
   await settle();
   return {
     main: byId.main,
+    logout: byId.logout,
     settle,
     posts: () => requests.filter((r) => r.method === 'POST'),
     async open(view) {

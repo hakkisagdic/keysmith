@@ -67,6 +67,26 @@ test('a screen that cannot be loaded says so, and comes back when the gateway do
   assert.match(page.main.textContent, /Çalışma süresi/);
 });
 
+test('a gateway that goes away right after the page was served: the page says so, and a tab works again once it is back', async (t) => {
+  const panel = await setup(t);
+  for (const broken of [() => Promise.reject(new Error('fetch failed')), async () => ({ status: 503, json: () => ({ error: 'busy' }) })]) {
+    const { cookie } = await panel.login(ADMIN);
+    let down = true;
+    const sent = [];
+    const page = await openPage({ ...panel, req: (method, url, o) => {
+      sent.push([url, o.headers['x-csrf-token']]);
+      return down && url !== '/ui' ? broken() : panel.req(method, url, o);
+    } }, cookie);
+    assert.match(page.main.textContent, /Ekran yüklenemedi/);
+    down = false;
+    await page.open('status');
+    assert.match(page.main.textContent, /Çalışma süresi/);
+    page.logout.click();
+    await page.settle();
+    assert.ok(sent.at(-1)[0] === '/ui/api/logout' && sent.at(-1)[1], 'what it posts carries the token');
+  }
+});
+
 test('a source with a key whose name is not shown does not look keyless, and the key stays hidden', async (t) => {
   const at = (apiKey) => ({ kind: 'http', baseUrl: 'http://127.0.0.1:9/v1', apiKey, models: ['m'] });
   const panel = await setup(t, { literal: at('literal-provider-value'), named: at('{env:SOME_KEY}'), open: at(false) });
