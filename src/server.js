@@ -32,7 +32,7 @@ import { DailyQuota, MinuteLimiter, overCapMessage, overMinuteMessage, overToken
 import { isAccountRefusal, noteSourceTokens } from './catalogue.js';
 import { requestEffort } from './effort.js';
 import { creditGuardLines, creditGuardRows, recentSkips, skipLines } from './failover-report.js';
-import { TAIL_RING_MAX, RECENT_STATUSES, UsageLog, computeCost, credentialAccount, entryFilter, fmtUsd, parseFilterNumber, parseSpendCaps, parseSpendWindow, parseTag, utcMonth } from './usage.js';
+import { TAIL_RING_MAX, RECENT_STATUSES, UsageLog, computeCost, credentialAccount, entryFilter, fmtUsd, parseFilterNumber, parseSpendCaps, parseSpendWindow, parseTag, sentModel, utcMonth } from './usage.js';
 import { formatPrometheus, PROMETHEUS_CONTENT_TYPE } from './metrics.js';
 import { cachePlanScope } from './prompt-cache.js';
 import { applySecretGuard, findSecrets, guardConfig } from './secret-guard.js';
@@ -3000,7 +3000,7 @@ function extractW3cTrace(req, res) {
 /* ---------------------------------------------------------------------- plumbing */
 
 /** What the gateway says of a request's legs: the one at work, its upstream id and usage, and those that failed before it. */
-function noteLeg(meta, evt) {
+export function noteLeg(meta, evt) {
   if (evt.type === 'leg') meta.leg = evt.leg;
   else if (evt.type === 'upstream') meta.upstreamId = evt.upstreamId || meta.upstreamId;
   else if (evt.type === 'failed_legs') meta.failed = evt.failedLegs;
@@ -3010,7 +3010,7 @@ function noteLeg(meta, evt) {
 }
 
 /** The same, of an answer that gateway.collect() gave whole. */
-function keepLegs(meta, { leg, upstreamId, usage, failedLegs }) {
+export function keepLegs(meta, { leg, upstreamId, usage, failedLegs }) {
   Object.assign(meta, { leg, upstreamId, usage, failed: failedLegs });
 }
 
@@ -3019,7 +3019,7 @@ function keepLegs(meta, { leg, upstreamId, usage, failedLegs }) {
  * (null: it named none; undefined: the row says nothing of it). `asked: false`: the last one was refused
  * here, before its source heard of it.
  */
-function legsEntry({ leg, upstreamId, usage, failed, asked = true }) {
+export function legsEntry({ leg, upstreamId, usage, failed, asked = true }) {
   const own = asked ? { ...leg, upstreamModel: leg?.upstreamModel || leg?.model, usage } : undefined;
   return {
     ...(leg ? { _leg: leg } : {}),
@@ -3029,7 +3029,7 @@ function legsEntry({ leg, upstreamId, usage, failed, asked = true }) {
 }
 
 /** What a request that ends on an error asked and spent, for its row: the gateway's list of it, else what the face was told. */
-function errorMarks(e, meta) {
+export function errorMarks(e, meta) {
   const err = e && typeof e === 'object' ? e : {};
   const { last, asked, failed = [] } = err.legs ?? { last: { ...err, failure: failureOf(err) }, failed: meta.failed };
   const leg = last.adapter ? last : err.leg || meta.leg;
@@ -3102,6 +3102,7 @@ function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
     ...rest,
     _legs: _legs ?? { own: said === undefined ? undefined : { usage: said } },
     ...virtualFields,
+    ...sentModel({ ...rest, adapter }, leg),
     ...(plan && rest.cachePlan === undefined ? { cachePlan: plan } : {}),
     ...(req?._guard && rest.guard === undefined ? req._guard : {}),
     ...(legSkips?.length ? { skippedLegs: legSkips.map((x) => ({ ...x })) } : {}),

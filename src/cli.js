@@ -1723,16 +1723,20 @@ async function cmdRoute(flags) {
  * `keysmith chat` talks to the gateway object directly, not through the server that writes usage
  * rows, so it records its own: a metered request made here counts toward the spend caps like any other.
  */
-function recordChat(usage, gateway, model, started, { status = 'ok', usage: used = null, usageReason = null, error = null, isLocalOnlyAlias = () => false } = {}) {
+function recordChat(usage, gateway, model, started, { status = 'ok', legs = {}, error = null, isLocalOnlyAlias = () => false } = {}) {
   try {
-    const leg = gateway.resolveLegMeta(model) || {};
+    // The leg that answered, and those that failed before it: an alias's first leg is only the one asked first.
+    const { _leg, _legs, usage: used = null, upstreamId, failure } = legs;
+    const leg = _leg || gateway.resolveLegMeta(model) || {};
     const localOnly = isLocalOnlyAlias(gateway?.cfg, model);
+    const basis = (l) => (localOnly ? { ...l, costBasis: 'local' } : l);
     usage.record({
       model,
       status,
       ms: Date.now() - started,
-      usage: used,
-      ...(usageReason ? { usageReason } : {}),
+      ...(_legs ? { _legs: { own: _legs.own && basis(_legs.own), failed: _legs.failed.map(basis) } } : { usage: used, ...(used?.reason ? { usageReason: used.reason } : {}) }),
+      ...(upstreamId ? { upstreamId } : {}),
+      ...(failure ? { failure } : {}),
       stream: false,
       client: 'keysmith-chat',
       adapter: leg.adapter ?? null,
@@ -1742,7 +1746,7 @@ function recordChat(usage, gateway, model, started, { status = 'ok', usage: used
       face: 'cli',
       ...(localOnly ? { tag: 'local-only', cost: { usd: 0, basis: 'local' } } : {}),
       error: error ? redactSecrets(String(error)).slice(0, 300) : null,
-      _leg: { upstreamModel: leg.upstreamModel || leg.model || null, costBasis: leg.costBasis || null },
+      _leg: basis({ ...leg, upstreamModel: leg.upstreamModel || leg.model || null, costBasis: leg.costBasis || null }),
     });
   } catch { /* a usage row never fails the chat */ }
 }
@@ -1751,10 +1755,12 @@ async function cmdChat(flags) {
   const [model, ...prompt] = flags._;
   if (!model || !prompt.length) fail('usage: keysmith chat <adapter/model> "prompt"  [--stream]');
   const cfg = await loadOrFail();
-  const [{ gateway, usage }, { isLocalOnlyAlias }] = await Promise.all([
+  const [{ gateway, usage }, { isLocalOnlyAlias }, { errorMarks, keepLegs, legsEntry, noteLeg }] = await Promise.all([
     buildGateway(cfg),
     import('./config.js'),
+    import('./server.js'),
   ]);
+  const meta = {};
   const messages = [{ role: 'user', content: prompt.join(' ') }];
   const started = Date.now();
   if (!flags.stream) {
@@ -1762,10 +1768,11 @@ async function cmdChat(flags) {
     try {
       res = await gateway.collect({ model, messages });
     } catch (e) {
-      recordChat(usage, gateway, model, started, { status: 'error', usage: e?.usage ?? null, error: e?.message, isLocalOnlyAlias });
+      recordChat(usage, gateway, model, started, { status: 'error', legs: errorMarks(e, meta), error: e?.message, isLocalOnlyAlias });
       throw e;
     }
-    recordChat(usage, gateway, model, started, { usage: res.usage, usageReason: res.usageReason, isLocalOnlyAlias });
+    keepLegs(meta, res);
+    recordChat(usage, gateway, model, started, { legs: legsEntry(meta), isLocalOnlyAlias });
     out(`${res.text.trim()}\n\n— ${model}, ${((Date.now() - started) / 1000).toFixed(1)}s`);
     await gateway.settleClassifierCalls();
     return;
@@ -1773,20 +1780,22 @@ async function cmdChat(flags) {
   // A delta is a token or two, so a key is never inside one: each is redacted as part of
   // the text around it, with the tail that could still be a key held for the next delta.
   const redactor = streamRedactor();
-  let used = null;
-  let usageReason = null;
   let failed = null;
-  for await (const evt of gateway.complete({ model, messages })) {
-    if (evt.type === 'delta') process.stdout.write(redactor.push(evt.text));
-    if (evt.type === 'usage' && evt.usage) used = { ...(used || {}), ...evt.usage };
-    if (evt.type === 'usage_unknown') usageReason ||= evt.reason || 'unknown';
-    if (evt.type === 'error') {
-      failed = evt.message;
-      process.stdout.write(redactor.end());
-      warn(`\nerror: ${evt.message}`);
+  try {
+    for await (const evt of gateway.complete({ model, messages })) {
+      if (noteLeg(meta, evt)) continue;
+      if (evt.type === 'delta') process.stdout.write(redactor.push(evt.text));
+      if (evt.type === 'error') {
+        failed = evt.message;
+        process.stdout.write(redactor.end());
+        warn(`\nerror: ${evt.message}`);
+      }
     }
+  } catch (e) {
+    recordChat(usage, gateway, model, started, { status: 'error', legs: errorMarks(e, meta), error: e?.message, isLocalOnlyAlias });
+    throw e;
   }
-  recordChat(usage, gateway, model, started, { status: failed ? 'error' : 'ok', usage: used, usageReason, error: failed, isLocalOnlyAlias });
+  recordChat(usage, gateway, model, started, { status: failed ? 'error' : 'ok', legs: legsEntry(meta), error: failed, isLocalOnlyAlias });
   process.stdout.write(`${redactor.end()}\n\n— ${model}, ${((Date.now() - started) / 1000).toFixed(1)}s\n`);
   await gateway.settleClassifierCalls();
 }
@@ -1935,7 +1944,7 @@ async function cmdDoctor(flags) {
   }
   try {
     for (const m of usage.query({ by: ['model'] }).models || []) {
-      if (m.unpricedRequests > 0) rows.push([`price ${m.model}`, 'price warning', `${m.unpricedRequests} request(s) have no price: tokens counted, no dollars (keysmith price set ${(m.unpricedAs || []).join(', ') || m.model})`]);
+      if (m.unpricedRequests > 0) rows.push([`price ${m.model}`, 'price warning', `${m.unpricedRequests} request(s) have no price: tokens counted, no dollars (keysmith price set ${(m.unpricedAs || ['<source>/<model>']).join(', ')})`]);
     }
   } catch { /* the usage log's own row says why */ }
 
@@ -3183,7 +3192,7 @@ async function cmdScrubLogs(flags) {
 /** Every value a flag was given, in order, under `flags[ALL][name]`: `--allow a --allow b`. */
 const ALL = Symbol('every value of each flag');
 
-const BOOL_FLAGS = new Set(['local-only', 'no-local-only', 'allow-explicit-only', 'no-allow-explicit-only', 'probe-models', 'no-per-minute', 'no-parallel', 'no-usd-per-month', 'no-expires', 'disable', 'enable', 'admin', 'json', 'open']);
+const BOOL_FLAGS = new Set(['local-only', 'no-local-only', 'allow-explicit-only', 'no-allow-explicit-only', 'probe-models', 'no-per-minute', 'no-parallel', 'no-usd-per-month', 'no-expires', 'disable', 'enable', 'admin', 'json', 'open', 'stream']);
 
 function parseFlags(args) {
   const out = { _: [] };

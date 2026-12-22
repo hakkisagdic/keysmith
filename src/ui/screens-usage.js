@@ -70,7 +70,8 @@ export function sourceOf(row) {
 }
 
 export function modelOf(row) {
-  return row?.resolvedModel || row?.model || splitModel(row).model || null;
+  const sent = row?.upstreamModel && !String(row.model || '').includes('/') ? row.upstreamModel : null;
+  return row?.resolvedModel || sent || row?.model || splitModel(row).model || null;
 }
 
 export function aliasOf(row, cfg = null) {

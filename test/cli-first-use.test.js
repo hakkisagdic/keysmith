@@ -6,8 +6,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
+import http from 'node:http';
 import path from 'node:path';
 import { runCli } from './run-cli.js';
+import { startPanel } from './ui-helpers.js';
 import { UsageLog, matchPrice, formatUsageTable } from '../src/usage.js';
 
 function sandbox(t, cfg) {
@@ -18,7 +20,7 @@ function sandbox(t, cfg) {
   const env = { ...process.env, HOME: dir, KEYSMITH_CONFIG: file, KEYSMITH_DATA: path.join(dir, 'data') };
   return { dir, file, env, run: (...a) => runCli(a, { env }) };
 }
-const http = (models) => ({ kind: 'http', baseUrl: 'http://127.0.0.1:9/v1', wire: 'openai', apiKey: 'literal-test-value', models });
+const source = (models) => ({ kind: 'http', baseUrl: 'http://127.0.0.1:9/v1', wire: 'openai', apiKey: 'literal-test-value', models });
 
 test('an unpriced alias is reported under the name a price can be set for', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-first-use-'));
@@ -43,9 +45,65 @@ test('an unpriced alias is reported under the name a price can be set for', (t) 
   }
 });
 
+/** An OpenAI-wire upstream: the key "bad" gets a 401, any other 1000 tokens in (900 of them read from the cache) and 10 out. */
+async function upstream(t) {
+  const server = http.createServer(async (req, res) => {
+    let text = '';
+    for await (const c of req) text += c;
+    if (req.headers.authorization === 'Bearer bad') return res.writeHead(401, { 'content-type': 'application/json' }).end('{"error":{"message":"bad key"}}');
+    const usage = { prompt_tokens: 1000, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 900 } };
+    if (JSON.parse(text || '{}').stream) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      return res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: 'stop' }] })}\n\ndata: ${JSON.stringify({ choices: [], usage })}\n\ndata: [DONE]\n\n`);
+    }
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }], usage }));
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const at = (apiKey) => ({ kind: 'http', baseUrl: `http://127.0.0.1:${server.address().port}/v1`, wire: 'openai', apiKey, models: ['m1', 'm2'] });
+  return { adapters: { first: at('bad'), second: at('fine') }, aliases: { fast: ['first/m1', 'second/m2'] } };
+}
+const rowsOf = (file) => fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+
+test('`chat` on an alias logs the source that answered, the model it was sent and the leg that failed', async (t) => {
+  const s = sandbox(t, await upstream(t));
+  assert.equal((await s.run('chat', 'fast', 'a')).status, 0);
+  assert.equal((await s.run('chat', '--stream', 'fast', 'a')).status, 0, '--stream takes no value');
+  assert.equal((await s.run('chat', 'first/m1', 'a')).status, 1);
+  const rows = rowsOf(path.join(s.dir, 'data', 'usage.jsonl'));
+  assert.equal(rows.length, 3);
+  for (const row of rows.slice(0, 2)) {
+    assert.deepEqual([row.model, row.adapter, row.upstreamModel, row.status, row.usage.input], ['fast', 'second', 'm2', 'ok', 1000]);
+    assert.deepEqual(row.failedLegs.map((l) => [l.target, l.status]), [['first/m1', 401]]);
+  }
+  assert.deepEqual([rows[2].adapter, rows[2].status, 'upstreamModel' in rows[2]], ['first', 'error', false]);
+  assert.match((await s.run('usage')).stdout, /fast \(2\) as second\/m2/);
+  assert.match((await s.run('doctor')).stdout, /price fast .*keysmith price set second\/m2\)/);
+});
+
+test('a served alias row carries the model it was sent, so its cache use is priced', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-first-use-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const usageFile = path.join(dir, 'usage.jsonl');
+  const panel = await startPanel(t, { keys: ['ks_first-use-test-key'], ...(await upstream(t)), usageFile });
+  for (const model of ['fast', 'second/m2']) {
+    const r = await panel.req('POST', '/v1/chat/completions', { headers: { authorization: 'Bearer ks_first-use-test-key', 'content-type': 'application/json' }, body: JSON.stringify({ model, messages: [{ role: 'user', content: 'a' }] }) });
+    assert.equal(r.status, 200, r.text);
+  }
+  const rows = rowsOf(usageFile);
+  assert.deepEqual(rows.map((r) => [r.model, r.adapter, r.upstreamModel]), [['fast', 'second', 'm2'], ['second/m2', 'second', undefined]]);
+  const pricing = { 'second/m2': { input: 1, output: 1, cacheRead: 0.1, cacheWrite5m: 1 } };
+  const priced = new UsageLog(path.join(dir, 'priced.jsonl'), { pricing });
+  const { cost, ...fast } = rows[0];
+  priced.record({ ...fast, cost: { usd: 0.0002, basis: 'metered' } });
+  const m = priced.query({ by: ['model'] }).models.find((x) => x.model === 'fast');
+  assert.equal(m.unpricedRequests, 0);
+  assert.ok(m.cacheSavingsUsd > 0);
+});
+
 test('remove names the aliases that still point at the adapter, and the alias list marks the leg', async (t) => {
   const s = sandbox(t, {
-    adapters: { acme: http(['m']), other: http(['m']) },
+    adapters: { acme: source(['m']), other: source(['m']) },
     aliases: { fast: ['acme/m', 'other/m'], solo: ['acme/m'], fine: ['other/m'] },
   });
   const r = await s.run('remove', 'acme');

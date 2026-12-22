@@ -99,17 +99,25 @@ function histPercentile(hist, q) {
 
 const MAX_PRICE_NAMES = 5;
 
-/** The name a price entry matches for this row: its source and the model it sent, never the alias it was asked for. */
+/** The name a price entry matches for this row: its source and the model it sent. None for an old alias row, which does not say. */
 function priceName(row) {
-  const model = String(row.model || '');
-  if (!row.adapter) return capDim(model);
-  const own = model.startsWith(`${row.adapter}/`) ? model.slice(row.adapter.length + 1) : model;
-  return capDim(`${row.adapter}/${row.upstreamModel || own}`);
+  if (row.adapter && row.upstreamModel) return capDim(`${row.adapter}/${row.upstreamModel}`);
+  return row.model && splitTargetModel(row.model).adapter === row.adapter ? capDim(row.model) : null;
+}
+
+/** `{ upstreamModel }` for the row of a source that was asked under another name (an alias), so that the row still finds its price; else nothing. */
+export function sentModel(row, leg) {
+  const sent = leg?.upstreamModel || leg?.model;
+  if (!sent || !leg.adapter || leg.adapter === 'virtual' || leg.adapter !== row?.adapter) return {};
+  if (row.upstreamModel !== undefined || ['limited', 'denied', 'blocked'].includes(row.status)) return {};
+  const asked = splitTargetModel(row.model);
+  return asked.adapter === row.adapter && asked.model === sent ? {} : { upstreamModel: sent };
 }
 
 /** Adds price names to a bucket; the first few are enough to act on. */
 function addNames(b, names) {
   for (const name of names) {
+    if (!name) continue;
     b.unpricedAs ??= new Set();
     if (b.unpricedAs.size < MAX_PRICE_NAMES) b.unpricedAs.add(name);
   }
@@ -2305,6 +2313,7 @@ export class UsageLog {
    */
   _settled(entry) {
     const { _leg, ...row } = entry ?? {};
+    Object.assign(row, sentModel(row, _leg));
     const failed = row._legs?.failed;
     const isFailed = (leg) => Array.isArray(failed) && failed.some((f) => f === leg || (f && f === leg.usage)); // a leg, or its bare usage
     const meta = (leg) => (isFailed(leg) ? null : _leg); // `_leg` describes the final leg alone
