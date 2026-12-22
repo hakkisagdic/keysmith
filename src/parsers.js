@@ -573,9 +573,8 @@ export async function* harnessJson(lines) {
       normaliseUsage(d.message?.usage) ||
       normaliseUsage(d.llm_metrics?.accumulated_token_usage) ||
       normaliseUsage(d.meta?.agentMeta?.usage) ||
-      (d.type === 'complete' && typeof d.total_tokens === 'number'
-        ? { input: 0, output: d.total_tokens, cacheRead: 0, cacheWrite: 0 }
-        : null) ||
+      // Goose's `total_tokens` is input and output together: a total, never output; 0 is no report.
+      (d.type === 'complete' ? normaliseUsage({ total_tokens: d.total_tokens }) : null) ||
       extractGeminiStatsUsage(d.stats);
     if (u) lastUsage = u;
 

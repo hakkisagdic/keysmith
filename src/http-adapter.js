@@ -942,7 +942,7 @@ export class HttpAdapter {
         if (!res.ok) {
           const text = await res.text().catch(() => '');
           cleanup();
-          throw upstreamError(this.id, res, text, { catalogue: this.limiter?.catalogue });
+          throw upstreamError(this.id, res, text, { catalogue: this.limiter?.catalogue, withUsage: true });
         }
         // Reset the idle clock on every upstream chunk too, so a comment or a keepalive is
         // traffic, not silence (a chunk can carry no complete event).
@@ -1776,8 +1776,10 @@ async function* iterate(body) {
  * travels with them, so a client's own backoff sees what it would have seen talking to the
  * provider directly. Anything else is a 502 from the gateway's point of view — except on
  * the tool-call relay (`keepStatus`), which answers with whatever status the provider did.
+ * `withUsage`: the usage the refusal's body reported rides on the error, as on the UHP refusal
+ * that ignored the tools field (parseUhpStream): those tokens were spent, and the row says so.
  */
-export function upstreamError(id, res, text, { keepStatus = false, catalogue = null } = {}) {
+export function upstreamError(id, res, text, { keepStatus = false, catalogue = null, withUsage = false } = {}) {
   const status = res.status;
   const kept = keepStatus || status === 401 || status === 403 || status === 429 || status === 503;
   const err = new LlmError(`${id} ${status}: ${describeErrorBody(text)}`, {
@@ -1803,7 +1805,18 @@ export function upstreamError(id, res, text, { keepStatus = false, catalogue = n
   if (retryAfter) err.retryAfter = retryAfter;
   const upstreamId = upstreamIdFromHeaders(res.headers);
   if (upstreamId) err.upstreamId = upstreamId;
+  const uEvt = withUsage ? extractUhpUsage(bodyJson(text)?.usage, id) : null;
+  if (uEvt?.usage) err.usage = uEvt.usage;
   return err;
+}
+
+/** An error body as JSON, or null when it is none. */
+function bodyJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
 }
 
 /**
