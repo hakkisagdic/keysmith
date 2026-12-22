@@ -113,7 +113,8 @@ test('2: a leg that ran and failed without counts is among the failed legs, with
   for (const stream of [false, true]) {
     assert.equal((await s.chat('two', { stream })).status, 200);
     const row = s.rows().at(-1);
-    assert.deepEqual(row.failedLegs, [{ target: 'broken/m', status: 502, usageReason: 'broken reported no token counts for this run (parser harness-json)' }]);
+    const reason = 'broken reported no token counts for this run (parser harness-json)';
+    assert.deepEqual(row.failedLegs, [{ target: 'broken/m', kind: 'cli', status: 502, adapter: 'broken', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, usageReason: reason, cost: { usd: null, basis: 'unpriced', reason } }]);
     assert.deepEqual([row.status, row.usage.input, row.usage.output, row.usageReason], ['ok', 7, 3, undefined], 'the answering leg keeps its own counts');
   }
 });
@@ -126,7 +127,7 @@ test('4: an answer that broke carries the legs before it, and its virtual route 
   const opts = { model: 'auto/text', messages: [{ role: 'user', content: 'hi' }] };
   const err = await s.gateway.collect({ ...opts, onVirtual: (v) => seen.push(v.status) }).then(() => null, (e) => e);
   assert.match(err?.message ?? '', /the session broke/);
-  assert.deepEqual(err.failedLegs?.map((f) => f.target), ['broken/m']);
+  assert.deepEqual(err.legs?.failed.map((f) => f.target), ['broken/m']);
   assert.deepEqual(err.skippedLegs?.map((x) => x.target), ['off/m']);
   assert.equal(err.virtualRoute.status, 'error');
   assert.equal(seen.at(-1), 'error');
@@ -244,5 +245,5 @@ test('3, 8, 10: a refused tool beside text is no error, prompt goes before input
   live.onMessage({ usageMetadata: { promptTokenCount: 10, responseTokenCount: 4 } });
   live.onMessage({ usageMetadata: { totalTokenCount: 14 }, serverContent: { turnComplete: true } });
   live.onMessage({ usageMetadata: { totalTokenCount: 5 }, serverContent: { turnComplete: true } });
-  assert.deepEqual(live.finalize(), { input: 10, output: 4 });
+  assert.deepEqual(live.finalize(), { input: 10, output: 4, cacheRead: 0, cacheWrite: 0, unsplit: 5 }, 'a turn known only as a total is counted beside the others');
 });

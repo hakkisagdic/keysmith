@@ -1138,7 +1138,7 @@ test('FAB-5758: a session is in its row and on its counters once; one that never
     await waitFor(() => first.log.readAll().length === 1, 'the row of the session');
     const [row] = first.log.readAll();
     const reason = 'the usage report could not be read';
-    assert.deepEqual([row.usage, row.usageReason, row.cost], [{ input: 100, output: 40, cacheRead: 0, cacheWrite: 0, unsplit: 30 }, reason, { usd: 0.12, basis: 'metered', reason }]);
+    assert.deepEqual([row.usage, row.usageReason, row.cost], [{ input: 100, output: 40, cacheRead: 0, cacheWrite: 0, unsplit: 30 }, reason, { usd: 0.12, basis: 'metered', partial: true, reason }]);
     assert.deepEqual([await first.tokens(), first.log.spendFor({ adapter: 'live' })], [170, 0.12]);
 
     // The client says goodbye before its setup is whole: the source was never asked.

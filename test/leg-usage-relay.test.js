@@ -138,7 +138,7 @@ async function check(s, row, { key, tokens = {}, spend = {} }, name) {
 }
 
 const c = (input, output, more) => ({ input, output, cacheRead: 0, cacheWrite: 0, ...more });
-const paid = (usd, more) => ({ usd, basis: 'metered', ...more });
+const paid = (usd, more) => ({ usd, basis: 'metered', ...(more?.reason ? { partial: true } : {}), ...more });
 const none = (reason) => ({ usd: null, basis: 'unpriced', ...(reason ? { reason } : {}) });
 const end = (adapter, status = 'ok') => ({ adapter, status });
 const leg = (id, usage, cost) => ({ target: `${id}/m`, adapter: id, status: 502, usage, cost });

@@ -161,9 +161,10 @@ async function check(s, row, want, name) {
 const SILENT = 'no token counts were reported';
 const WHY = 'FAKE reason';
 const c = (input, output, more) => ({ input, output, cacheRead: 0, cacheWrite: 0, ...more });
-const paid = (usd, more) => ({ usd, basis: 'metered', ...more });
+/** A cost by the price table; one with a `reason` came from incomplete counts, so it is a lower bound. */
+const paid = (usd, more) => ({ usd, basis: 'metered', ...(more?.reason ? { partial: true } : {}), ...more });
 const silent = (reason = SILENT) => ({ usage: c(0, 0), usageReason: reason, cost: { usd: null, basis: 'unpriced', reason } });
-const A = { target: 'a/m', adapter: 'a', account: 'FAKE_KEY_A', status: 502 };
+const A = { target: 'a/m', kind: 'http', adapter: 'a', account: 'FAKE_KEY_A', status: 502 };
 const A25 = { ...A, usage: c(20, 5), cost: paid(0.0225) };
 const B8 = { usage: c(6, 2), cost: paid(0.007) };
 const ANSWERS = { text: 'ok', usage: { prompt_tokens: 6, completion_tokens: 2 } };
@@ -253,7 +254,7 @@ test('C10, C11, C22: a CLI asked twice in one leg is one leg; a silent second ru
 
 test('every way to ask a leg puts its failure on the one list, in order, and the sources add up to what they reported', async () => {
   const called = [...messages, { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'look', arguments: '{}' } }] }, { role: 'tool', tool_call_id: 'call_1', content: 'done' }];
-  const B503 = { target: 'b/m', adapter: 'b', status: 503, ...silent() };
+  const B503 = { target: 'b/m', kind: 'http', adapter: 'b', status: 503, ...silent() };
   const ways = {
     'plain completions': [{}, {}],
     'a tool history (relay, then a completion)': [{ messages: called }, {}],
