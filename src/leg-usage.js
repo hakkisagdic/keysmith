@@ -22,6 +22,7 @@ const MALFORMED = 'a token count was malformed';
 const UNREADABLE = 'the usage report could not be read';
 const ONLY_TOTAL = 'only a total was reported';
 const PART_TOTAL = 'some tokens were reported only as a total';
+const LATE_COST = 'a cost was named for tokens that were reported before';
 const made = new WeakSet(); // the values built here: no other object is taken for one unchecked
 
 const isObject = (x) => x !== null && typeof x === 'object';
@@ -184,8 +185,24 @@ function read(raw, opts) {
   return make({ input: inTokens, output: outTokens, cacheRead: cacheRead.n, cacheWrite: written, cacheWrite1h: write1h.n, reasoning: reasoning.n, unsplit, costUsd, reason, cacheInclusive });
 }
 
+const IN_FRAME = { 'gemini-live': ['usageMetadata'] };
+
+/**
+ * The report a provider's frame (or whole body) holds, read by `fromProvider` with the same options; null when it holds
+ * none. A frame that could not be parsed is given as its text: when that names a report, there is one nobody can read.
+ */
+export function fromFrame(frame, opts) {
+  return safely(() => {
+    const places = Object.hasOwn(IN_FRAME, opts?.dialect) ? IN_FRAME[opts.dialect] : ['usage', 'message.usage'];
+    if (typeof frame === 'string') return frame.includes(`"${places[0]}"`) ? unknownUsage(UNREADABLE) : null;
+    if (!isObject(frame)) return null;
+    return places.reduce((u, place) => mergeReports(u, fromProvider(at(frame, place), opts)), null);
+  }, unknownUsage(UNREADABLE));
+}
+
 export function unknownUsage(reason, opts) {
-  return make({ reason: reasonOf(reason, SILENT), costUsd: safely(() => costNumber(opts?.costUsd), undefined) });
+  const cost = (k) => safely(() => costNumber(opts?.[k]), undefined);
+  return make({ reason: reasonOf(reason, SILENT), costUsd: cost('costUsd'), costUsdMin: cost('costUsdMin') });
 }
 
 export function zeroUsage() {
@@ -244,11 +261,14 @@ function summedCost(a, b) {
   return isPriced(a) && isPriced(b) ? { costUsd: sum } : { costUsdMin: sum };
 }
 
-/** What the cost grew by, never more than it did: after a part that was not priced, the new cost may be that part's, so the bound is 0. */
+/** Whether all that a part cost is booked as it was named: it named it, or it has no tokens that a price table could have priced (a total alone has no price). */
+const isBooked = (u) => isPriced(u) || u.input + u.output === 0;
+
+/** What the cost grew by, never more than it did: after tokens that named no cost, the new cost may be theirs, which the table priced, so the bound is 0. */
 function grownCost(t, b) {
   if (named(t) === undefined) return {};
-  const grown = isPriced(b) ? Math.max(0, roundUsd(named(t) - (named(b) ?? 0))) : 0;
-  return t.costUsd !== undefined && isPriced(b) ? { costUsd: grown } : { costUsdMin: grown };
+  const grown = isBooked(b) ? Math.max(0, roundUsd(named(t) - (named(b) ?? 0))) : 0;
+  return t.costUsd !== undefined && isBooked(b) ? { costUsd: grown } : { costUsdMin: grown };
 }
 
 /** Two reports of the SAME run: per field the larger; a total that its split follows is counted once; a reason stays. */
@@ -292,8 +312,9 @@ export function lessUsage(total, before) {
   }
   const cost = grownCost(t, b);
   const left = COUNTS.some((k) => v[k] > 0) || named(cost) > 0;
-  if (!left && (!t.reason || t.reason === b.reason)) return null;
-  return make({ ...v, ...cost, reason: t.reason, cacheInclusive: t.cacheInclusive });
+  const late = !isBooked(b) && named(t) > (named(b) ?? 0) ? LATE_COST : ''; // the table priced those tokens: the cost is marked, not booked again and not dropped
+  if (!left && !late && (!t.reason || t.reason === b.reason)) return null;
+  return make({ ...v, ...cost, reason: t.reason || late, cacheInclusive: t.cacheInclusive });
 }
 
 /* -------------------------------------------------------------------- read */
@@ -356,6 +377,8 @@ const UNPRICED = Object.freeze({ usd: null, basis: 'unpriced', reason: 'the leg 
  * A row's `cost` for one leg. `basis`: `metered`, `subscription` or `local`; `rates`: its line of the price table.
  * `partial: true`: `usd` is a lower bound. Some of the leg's runs named a cost the table does not reach, or the
  * table priced token counts that are incomplete (`reason` says why).
+ * `limitUsd`: more than `usd`, for the spend limits only. Tokens known only as a total have no price in `usd`; a limit
+ * that left them out would never be reached, so it counts them at the dearer of the input and output rates.
  */
 export function costOf(u, opts) {
   return safely(() => {
@@ -365,18 +388,75 @@ export function costOf(u, opts) {
     if (basis === 'metered' && v?.costUsd !== undefined) return { usd: v.costUsd, basis, reported: true };
     const onlyTotal = v?.unsplit > 0 && v.input + v.output === 0;
     const reason = v?.reason || (v?.unsplit > 0 ? (onlyTotal ? ONLY_TOTAL : PART_TOTAL) : '');
+    const cap = basis === 'metered' ? limitCost(v, rates) : 0;
+    const capped = (cost) => (cap > (cost.usd || 0) ? { ...cost, limitUsd: cap } : cost);
     if (basis === 'metered' && v?.costUsdMin !== undefined) {
       const table = isObject(rates) && !onlyTotal && kindOf(v) !== 'unknown' ? tokensToUsd(v, rates) : null;
       const bound = table === null || v.costUsdMin > table;
-      return { usd: bound ? v.costUsdMin : table, basis, ...(bound || reason ? { partial: true } : {}), ...(reason ? { reason } : {}) };
+      return capped({ usd: bound ? v.costUsdMin : table, basis, ...(bound || reason ? { partial: true } : {}), ...(reason ? { reason } : {}) });
     }
     if (kindOf(v) === 'unknown') return { usd: null, basis: 'unpriced', ...(v ? { reason: v.reason } : {}) };
     if (basis === 'subscription') return { usd: 0, basis, ...(isObject(rates) && !onlyTotal ? { listUsd: tokensToUsd(v, rates) } : {}) };
     if (basis !== 'metered') return { usd: 0, basis: 'unpriced' };
-    if (onlyTotal) return { usd: null, basis: 'unpriced', reason: ONLY_TOTAL };
+    if (onlyTotal) return capped({ usd: null, basis: 'unpriced', reason: ONLY_TOTAL });
     if (!isObject(rates)) return { usd: 0, basis: 'unpriced' };
-    return { usd: tokensToUsd(v, rates), basis, ...(reason ? { partial: true, reason } : {}) };
+    return capped({ usd: tokensToUsd(v, rates), basis, ...(reason ? { partial: true, reason } : {}) });
   }, { ...UNPRICED });
+}
+
+/** What a value with tokens known only as a total costs at most by these rates, from the cost some of its runs named when that is above the table's; 0 when it has no such tokens, or no rate. */
+function limitCost(v, rates) {
+  if (!(v?.unsplit > 0) || !isObject(rates)) return 0;
+  const { rate } = priceParts(v, rates);
+  return roundUsd(Math.max(tokensToUsd(v, rates), v.costUsdMin || 0) + (v.unsplit * Math.max(rate.input, rate.output)) / 1_000_000);
+}
+
+/** The dollars a spend limit counts for a leg's stored `cost`. */
+export function limitUsd(cost) {
+  const n = (x) => (Number.isFinite(x) && x > 0 ? x : 0);
+  return safely(() => Math.max(n(cost?.limitUsd), cost?.basis === 'metered' ? n(cost.usd) : 0), 0);
+}
+
+/* ------------------------------------------------------------------ answers */
+
+/**
+ * A value in the words of an answer: `chat`, `messages` (a whole Message), `messages_start` and `messages_delta` (its
+ * stream's frames) or `responses`. An unknown one has the zeros and nulls its clients can read and says so
+ * (`keysmith_usage`, the rule in src/protocols.js); so does a bare total on the Messages wire, which has no field for it.
+ * Counts that are there are given as they are. `{ unknown: reason }` is taken for an unknown value.
+ */
+export function responseUsage(u, wire) {
+  const write = (x) => answer(x, wire);
+  return safely(() => write(typeof u?.unknown === 'string' ? unknownUsage(u.unknown) : usageOf(u)), null) ?? write(unknownUsage(UNREADABLE));
+}
+
+function answer(u, wire) {
+  if (wire === 'messages_start') return { input_tokens: 0, output_tokens: 0 };
+  if (!u && wire === 'messages_delta') return { output_tokens: 0 }; // nothing was said: the one count the frame must have
+  const v = u ?? zeroUsage();
+  const { input, output, cacheRead, cacheWrite, reasoning = 0 } = v;
+  const total = tokensOf(v);
+  const unknown = kindOf(v) === 'unknown';
+  const mark = (reason) => ({ keysmith_usage: 'unknown', reason });
+  if (wire === 'responses') {
+    return {
+      input_tokens: input,
+      input_tokens_details: { cached_tokens: cacheRead, ...(unknown ? {} : { cache_write_tokens: cacheWrite }) },
+      output_tokens: output,
+      output_tokens_details: { reasoning_tokens: reasoning },
+      total_tokens: total,
+      ...(unknown ? mark(v.reason) : {}),
+    };
+  }
+  if (wire === 'chat') {
+    return { prompt_tokens: input, completion_tokens: output, total_tokens: total, prompt_tokens_details: { cached_tokens: cacheRead }, completion_tokens_details: { reasoning_tokens: reasoning }, ...(unknown ? mark(v.reason) : {}) };
+  }
+  if (unknown || (v.unsplit > 0 && input + output === 0)) {
+    return { input_tokens: wire === 'messages_delta' ? null : 0, cache_creation_input_tokens: null, cache_read_input_tokens: null, output_tokens: 0, ...mark(v.reason || ONLY_TOTAL) };
+  }
+  // Anthropic counts the uncached input beside the cache's two counts; a provider that named its input with the cache in it keeps its own number.
+  const uncached = v.cacheInclusive ? input : Math.max(0, input - cacheRead - cacheWrite);
+  return { input_tokens: uncached, cache_creation_input_tokens: cacheWrite, cache_read_input_tokens: cacheRead, output_tokens: output };
 }
 
 /* --------------------------------------------------------------------- row */

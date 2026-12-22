@@ -5,7 +5,7 @@
  * Canonical events:
  *   {type:'delta', text}            append to the assistant message
  *   {type:'reasoning', text}        thinking text (only forwarded when the client asked)
- *   {type:'usage', usage:{input,output,cacheRead,cacheWrite,reasoning?}, scope?}
+ *   {type:'usage', usage, scope?}   a value of src/leg-usage.js:
  *                                   `input` is every input token the upstream charged, the
  *                                   ones it read from or wrote to its cache included (OpenAI's
  *                                   reading of prompt_tokens); `cacheRead`/`cacheWrite` say how
@@ -15,6 +15,7 @@
  *                                   cache back. `scope: 'run'`: the run's whole spend so far (a
  *                                   result line), not one model step's — the MCP bridge, whose
  *                                   one run answers several HTTP turns, reads it that way
+ *   {type:'usage_unknown', reason}  a report with no count that could be read, and why
  *   {type:'session', id}            resumable conversation id
  *   {type:'error', message, code?}  code 'tool_denied': the run called a tool the
  *                                   harness refused, and answered nothing
@@ -25,54 +26,40 @@
  * just noise, and killing a half-finished completion over it would be worse.
  */
 
+import { fromProvider, kindOf, lessUsage, mergeReports, sumUsage } from './leg-usage.js';
 import { truncate } from './util.js';
 
 const EV = {
   delta: (text) => ({ type: 'delta', text }),
-  usage: (usage) => ({ type: 'usage', usage }),
   session: (id) => ({ type: 'session', id }),
   error: (message, code) => ({ type: 'error', message, ...(code ? { code } : {}) }),
   tool: (name) => ({ type: 'tool', name }),
   done: (finishReason = 'stop') => ({ type: 'done', finishReason }),
 };
 
-/**
- * Every harness spells token counts differently. Map to one shape and never invent a
- * split: an upstream that reports only `total` gets `total`, because the input/output
- * breakdown is exactly what people use to reason about quota.
- */
-function normaliseUsage(u = {}) {
-  if (!u || typeof u !== 'object') return null;
-  const pick = (...keys) => {
-    for (const k of keys) if (typeof u[k] === 'number') return u[k];
-    return 0;
-  };
-  const cache = u.cache && typeof u.cache === 'object' ? u.cache : {};
-  const usage = {
-    input: pick('inputTokens', 'input_tokens', 'prompt_tokens', 'input', 'tokensIn'),
-    output: pick('outputTokens', 'output_tokens', 'completion_tokens', 'output', 'tokensOut'),
-    cacheRead: pick('cacheReadTokens', 'cache_read_input_tokens', 'cache_read_tokens', 'cached_tokens', 'cached', 'cacheReads', 'cacheRead') || cache.read || 0,
-    cacheWrite: pick('cacheWriteTokens', 'cache_creation_input_tokens', 'cache_write_tokens', 'cacheWrites', 'cacheWrite') || cache.write || 0,
-  };
-  const reasoning = pick('reasoning_output_tokens', 'reasoningTokens', 'reasoning_tokens', 'thoughts');
-  if (reasoning) usage.reasoning = reasoning;
-  const total = pick('total', 'total_tokens');
-  if (total && !usage.input && !usage.output) usage.total = total;
-  return usage.input || usage.output || usage.total ? usage : null;
+/** A usage value as an event: `usage`, or `usage_unknown` when it holds no count. */
+export function usageEvent(usage, extra = {}) {
+  if (kindOf(usage) !== 'unknown') return { type: 'usage', usage, ...extra };
+  const { reason, costUsd, costUsdMin } = usage;
+  return { type: 'usage_unknown', reason, ...(costUsd === undefined ? {} : { costUsd }), ...(costUsdMin === undefined ? {} : { costUsdMin }), ...extra };
 }
 
+const harness = (raw) => fromProvider(raw, { dialect: 'harness' });
 /**
  * Usage of a harness that counts the uncached input alone — the Anthropic API's `input_tokens`
- * (Claude Code's result and assistant lines), opencode's `tokens.input` — with the cache read and
- * written added back into `input`: what the upstream charged as input, the harness's own system
- * prompt (cached, as a rule) included.
+ * (Claude Code's result and assistant lines), opencode's `tokens.input`: the cache read and written
+ * is added back, so `input` is what the upstream charged.
  */
-function cacheExclusive(u) {
-  const usage = normaliseUsage(u);
-  if (!usage || usage.total) return usage;
-  usage.input += usage.cacheRead + usage.cacheWrite;
-  return usage;
+const harnessExclusive = (raw) => fromProvider(raw, { dialect: 'harness-exclusive' });
+
+/** The first of several places a line may keep its report with a count in it, else the first that says why it has none. */
+function firstReport(...raws) {
+  const reports = raws.map(harness);
+  return reports.find((u) => kindOf(u) !== 'unknown') || reports.find(Boolean) || null;
 }
+
+/** The numbers a line carries itself, for one that is its own report: text under a count's name is no count there. */
+const numbersOf = (line) => Object.fromEntries(Object.entries(line).filter(([, v]) => typeof v === 'number'));
 
 function json(line) {
   try {
@@ -129,7 +116,10 @@ export async function* cmdNdjson(lines) {
       const e = d.event || {};
       if (e.type === 'text_delta' && e.delta) yield EV.delta(e.delta);
       else if (e.type === 'thinking_delta' && e.delta) yield { type: 'reasoning', text: e.delta };
-      else if (e.type === 'model_request_end' && e.usage) yield EV.usage(normaliseUsage(e.usage));
+      else if (e.type === 'model_request_end') {
+        const u = harness(e.usage);
+        if (u) yield usageEvent(u);
+      }
       else if ((e.type === 'tool_queued' || e.type === 'tool_running') && (e.toolName || e.toolCallId)) {
         const key = e.toolCallId || `${e.toolName}#${tools.size}`;
         if (!tools.has(key)) {
@@ -142,7 +132,8 @@ export async function* cmdNdjson(lines) {
     if (d.type === 'result') {
       done = true;
       if (d.sessionId) yield EV.session(d.sessionId);
-      if (d.usage) yield EV.usage(normaliseUsage(d.usage));
+      const u = harness(d.usage);
+      if (u) yield usageEvent(u);
       if (d.subtype && d.subtype !== 'success') yield EV.error(`cmd: ${d.subtype}${d.error ? ' — ' + d.error : ''}`);
       yield EV.done(d.stopReason === 'aborted' ? 'stop' : 'stop');
     }
@@ -201,8 +192,8 @@ export async function* opencodeNdjson(lines) {
     } else if (d.type === 'step_finish') {
       // opencode's tokens.input leaves out what was read from the cache (it subtracts it from the
       // provider's count): added back, so `input` is what the provider charged.
-      const u = cacheExclusive(part.tokens) || normaliseUsage(part.completion_tokens);
-      if (u) yield EV.usage(u);
+      const u = harnessExclusive(part.tokens);
+      if (u) yield usageEvent(u);
       if (d.sessionID) yield EV.session(d.sessionID);
     } else if (d.type === 'error') {
       const why = part.message || d.error?.message || d.error?.data?.message;
@@ -225,14 +216,14 @@ export async function* claudeStreamJson(lines, { perMessageUsage = false } = {})
     const d = json(line);
     if (!d) continue;
     if (d.type === 'assistant' && Array.isArray(d.message?.content)) {
-      if (perMessageUsage && d.message.usage && typeof d.message.id === 'string') {
+      if (perMessageUsage && typeof d.message.id === 'string') {
         // Each message's usage once, and after that only what it grew by: a run's messages add up.
-        const now = cacheExclusive(d.message.usage);
         const was = spentBy.get(d.message.id) || null;
-        const grew = now && usageGrowth(was, now);
+        const now = mergeReports(was, harnessExclusive(d.message.usage));
+        const grew = lessUsage(now, was);
         if (grew) {
           spentBy.set(d.message.id, now);
-          yield { type: 'usage', usage: grew, scope: 'step' };
+          yield usageEvent(grew, { scope: 'step' });
         }
       }
       for (const block of d.message.content) {
@@ -254,8 +245,8 @@ export async function* claudeStreamJson(lines, { perMessageUsage = false } = {})
         }
       }
     } else if (d.type === 'result') {
-      const u = d.usage ? cacheExclusive(d.usage) : null;
-      if (u) yield { type: 'usage', usage: u, scope: 'run' };
+      const u = harnessExclusive(d.usage);
+      if (u) yield usageEvent(u, { scope: 'run' });
       if (d.session_id) yield EV.session(d.session_id);
       // On a failed run Claude Code leaves `result` null and puts the reason in
       // `errors[]`; the subtype alone ("error_during_execution") tells the user nothing.
@@ -276,8 +267,7 @@ export async function* agyStreamJson(lines, { perStepUsage = false } = {}) {
   let emitted = false;
   let sessionSent = false;
   let lastToolStep = null;
-  const spent = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  let stepUsage = false;
+  let spent = null; // the steps' usage, added up
   const session = function* (id) {
     if (id && !sessionSent) {
       sessionSent = true;
@@ -296,12 +286,9 @@ export async function* agyStreamJson(lines, { perStepUsage = false } = {}) {
         emitted = true;
         yield EV.delta(s.text_delta);
       }
-      const u = s.step_type === 'agent_response' ? normaliseUsage(s.usage) : null;
-      if (u) {
-        stepUsage = true;
-        if (perStepUsage) yield EV.usage(u);
-        else for (const k of Object.keys(spent)) spent[k] += u[k] || 0;
-      }
+      const u = s.step_type === 'agent_response' ? harness(s.usage) : null;
+      spent = sumUsage(spent, u);
+      if (u && perStepUsage) yield usageEvent(u);
       if (s.step_type === 'tool') {
         // ACTIVE then DONE/ERROR arrive for the same step: one call, one event.
         const step = s.step_index ?? `${s.tool_name}`;
@@ -317,8 +304,10 @@ export async function* agyStreamJson(lines, { perStepUsage = false } = {}) {
         emitted = true;
         yield EV.delta(r.response);
       }
-      const usage = stepUsage ? (perStepUsage ? null : spent) : normaliseUsage(r.usage);
-      if (usage && (usage.input || usage.output || usage.total)) yield EV.usage(usage);
+      // A resumed conversation's result counts the whole thread, so it is read only when no step gave a count.
+      const steps = perStepUsage ? null : spent;
+      const usage = kindOf(spent) === 'unknown' ? harness(r.usage) || steps : steps;
+      if (usage) yield usageEvent(usage);
       const denied = Array.isArray(r.denied_actions) ? r.denied_actions : [];
       if (r.status && r.status !== 'SUCCESS') {
         const why = typeof r.error === 'string' ? r.error : r.error?.message || r.message || '';
@@ -333,21 +322,8 @@ export async function* agyStreamJson(lines, { perStepUsage = false } = {}) {
       yield EV.error(truncate(`agy: ${typeof d.error === 'string' ? d.error : d.error?.message || d.message || 'error'}`, 400));
     }
   }
-  if (stepUsage && !perStepUsage && (spent.input || spent.output)) yield EV.usage(spent);
+  if (spent && !perStepUsage) yield usageEvent(spent);
   yield EV.done('stop');
-}
-
-/** What `now` adds to `was` (two reports of one message), per field; null when it adds nothing. */
-function usageGrowth(was, now) {
-  if (!was) return now;
-  const out = {};
-  let any = false;
-  for (const [k, v] of Object.entries(now)) {
-    const d = typeof v === 'number' ? v - (was[k] || 0) : 0;
-    out[k] = d > 0 ? d : 0;
-    if (d > 0) any = true;
-  }
-  return any ? out : null;
 }
 
 /** Text out of an ACP content block: `{type:'text', text}`, an array of them, or a string. */
@@ -375,8 +351,7 @@ export async function* kiroStreamJson(lines) {
       yield EV.session(data.sessionId);
     }
     if (d.type === 'metadata') {
-      const u = normaliseUsage(data.tokenUsage) || normaliseUsage(data.usage) || normaliseUsage(data);
-      if (u) usage = u;
+      usage = mergeReports(usage, firstReport(data.tokenUsage, data.usage, numbersOf(data)));
     } else if (d.type === 'sessionUpdate') {
       const up = data.update && typeof data.update === 'object' ? data.update : data;
       const text = acpText(up.content);
@@ -397,7 +372,7 @@ export async function* kiroStreamJson(lines) {
         emitted = true;
         yield EV.delta(data.finalText);
       }
-      if (usage) yield EV.usage(usage);
+      if (usage) yield usageEvent(usage);
       yield EV.done('stop');
       return;
     } else if (d.type === 'runError') {
@@ -405,7 +380,7 @@ export async function* kiroStreamJson(lines) {
       yield EV.error(truncate(`kiro: ${why}`, 400));
     }
   }
-  if (usage) yield EV.usage(usage);
+  if (usage) yield usageEvent(usage);
   yield EV.done('stop');
 }
 
@@ -478,11 +453,8 @@ export async function* codexJson(lines, { finalOnly = false } = {}) {
     } else if (d.type === 'turn.completed') {
       held = null;
       yield* flush();
-      const u = d.usage && typeof d.usage === 'object' ? d.usage : null;
-      if (u) {
-        const usage = normaliseUsage({ input_tokens: u.input_tokens, output_tokens: u.output_tokens, cache_read_input_tokens: u.cached_input_tokens, reasoning_output_tokens: u.reasoning_output_tokens });
-        if (usage) yield { type: 'usage', usage, scope: 'run' };
-      }
+      const usage = harness(d.usage);
+      if (usage) yield usageEvent(usage, { scope: 'run' });
     } else if (d.type === 'turn.failed') {
       const why = typeof d.error === 'string' && d.error ? d.error : d.error?.message || held || 'turn failed';
       held = null;
@@ -564,20 +536,18 @@ export async function* harnessJson(lines) {
     if (sid) yield* emitSession(sid);
 
     // 2. Usage extraction (including Gemini stats.models, OpenHands llm_metrics, OpenSquilla meta, Goose total_tokens, Pi turn_end)
-    const u =
-      normaliseUsage(d.usage) ||
-      normaliseUsage(d.tokens) ||
-      normaliseUsage(d.tokenUsage) ||
-      normaliseUsage(d.metrics) ||
-      normaliseUsage(d.result?.usage) ||
-      normaliseUsage(d.message?.usage) ||
-      normaliseUsage(d.llm_metrics?.accumulated_token_usage) ||
-      normaliseUsage(d.meta?.agentMeta?.usage) ||
-      (d.type === 'complete' && typeof d.total_tokens === 'number'
-        ? { input: 0, output: d.total_tokens, cacheRead: 0, cacheWrite: 0 }
-        : null) ||
-      extractGeminiStatsUsage(d.stats);
-    if (u) lastUsage = u;
+    const u = firstReport(
+      d.usage,
+      d.tokens,
+      d.tokenUsage,
+      d.metrics,
+      d.result?.usage,
+      d.message?.usage,
+      d.llm_metrics?.accumulated_token_usage,
+      d.meta?.agentMeta?.usage,
+      d.type === 'complete' ? numbersOf(d) : null, // Goose's `total_tokens`: input and output together, a total and never output
+    );
+    lastUsage = mergeReports(lastUsage, kindOf(u) === 'unknown' ? geminiStats(d.stats) || u : u);
 
     // 3. Cline (`type: "say"`)
     if (d.type === 'say') {
@@ -588,8 +558,7 @@ export async function* harnessJson(lines) {
         yield* emitTool(tj?.tool || tj?.name || 'tool', tj?.id);
       } else if (d.say === 'api_req_started' && typeof d.text === 'string') {
         const uj = json(d.text);
-        const cu = normaliseUsage(uj);
-        if (cu) lastUsage = cu;
+        lastUsage = mergeReports(lastUsage, harness(uj));
       } else if ((d.say === 'text' || !d.say) && typeof d.text === 'string' && d.text) {
         const b = blocks('cline_say', d.text);
         if (b.text) {
@@ -820,37 +789,14 @@ export async function* harnessJson(lines) {
     const text = plainLines.join('\n').replace(/^\n+/, '');
     if (text.trim()) yield EV.delta(text);
   }
-  if (lastUsage) yield EV.usage(lastUsage);
+  if (lastUsage) yield usageEvent(lastUsage);
   yield EV.done('stop');
 }
 
-function extractGeminiStatsUsage(stats) {
-  if (!stats || typeof stats !== 'object') return null;
-  if (stats.input_tokens != null || stats.output_tokens != null) {
-    return normaliseUsage(stats);
-  }
-  const models = stats.models;
-  if (!models || typeof models !== 'object') return null;
-  let input = 0;
-  let output = 0;
-  let cacheRead = 0;
-  let reasoning = 0;
-  for (const m of Object.values(models)) {
-    const t = m?.tokens;
-    if (!t || typeof t !== 'object') continue;
-    input += Number(t.prompt || t.input || 0);
-    output += Number(t.candidates || t.output || 0);
-    cacheRead += Number(t.cached || 0);
-    reasoning += Number(t.thoughts || 0);
-  }
-  if (!input && !output) return null;
-  return {
-    input,
-    output,
-    cacheRead,
-    cacheWrite: 0,
-    ...(reasoning ? { reasoning } : {}),
-  };
+/** Gemini CLI's stats: each model's counts added up, and the run's own counts, two reports of one run. */
+function geminiStats(stats) {
+  const models = Object.values(stats?.models || {}).reduce((sum, m) => sumUsage(sum, fromProvider(m?.tokens, { dialect: 'gemini-stats' })), null);
+  return mergeReports(models, harness(stats));
 }
 
 /** Anything that just prints the answer. */

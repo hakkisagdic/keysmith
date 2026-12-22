@@ -141,7 +141,7 @@ test('a failed turn still spent its runs: the error carries their usage, added u
   // once reported nothing of its own, and was not asked again.
   r = await drive(emu(tmp()), { spec: spec(), messages: ask('exit-1'), carried: { input: 5, output: 1 } });
   assert.equal(r.error?.status, 502);
-  assert.deepEqual(r.error.usage, { input: 5, output: 1 });
+  assert.deepEqual(r.error.usage, { input: 5, output: 1, cacheRead: 0, cacheWrite: 0, reason: 'agy reported no token counts for this run (parser agy-stream-json)' });
   assert.equal(r.error.retries, undefined);
 });
 

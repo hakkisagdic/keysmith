@@ -1,3 +1,4 @@
+import { responseUsage } from './leg-usage.js';
 import { randomUUID } from 'node:crypto';
 import { contentToText, keepMediaParts } from './util.js';
 
@@ -88,8 +89,8 @@ export function openaiResult({ id, model, created, text, usage, finishReason = '
 }
 
 /**
- * The usage a face is handed: canonical counts (parsers.js: `input` every input token charged, the
- * cache's included), `{ unknown: reason }` when the CLI that answered reported none, or null, when
+ * The usage a face is handed: a value of src/leg-usage.js (`input` every input token charged, the
+ * cache's included; a `reason` when the one that answered reported no counts), or null, when
  * nothing was said at all (an upstream that sent no usage: the zeros every face wrote before).
  *
  * Unknown usage on the wire — the rule. A count the CLI did not report is null wherever the clients'
@@ -119,65 +120,23 @@ export function openaiResult({ id, model, created, text, usage, finishReason = '
  *
  * The usage row (usage.jsonl) is no wire: it keeps `usage: null` with `usageReason`, never a 0.
  */
-export function usageUnknown(u) {
-  return !!u && typeof u === 'object' && typeof u.unknown === 'string' ? u.unknown : null;
-}
-
-/** What marks a face's usage object as no count: the extension fields of the rule above. */
-export const USAGE_UNKNOWN = 'unknown';
-const unknownMarks = (reason) => ({ keysmith_usage: USAGE_UNKNOWN, reason });
-
-export function openaiUsage(u) {
-  const unknown = usageUnknown(u);
-  if (unknown) return { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, prompt_tokens_details: { cached_tokens: 0 }, completion_tokens_details: { reasoning_tokens: 0 }, ...unknownMarks(unknown) };
-  const input = u?.input || 0;
-  const output = u?.output || 0;
-  return {
-    prompt_tokens: input,
-    completion_tokens: output,
-    total_tokens: u?.total || input + output,
-    prompt_tokens_details: { cached_tokens: u?.cacheRead || 0 },
-    completion_tokens_details: { reasoning_tokens: u?.reasoning || 0 },
-  };
-}
+export const openaiUsage = (u) => responseUsage(u, 'chat');
 
 /**
  * A Messages usage, a whole Message's: Anthropic counts the uncached input in `input_tokens` and
  * the cache's two counts beside it, so the three add up to what `input` holds. Unknown: the two
- * counts a Message requires are 0, the cache's null (the rule, usageUnknown above).
+ * counts a Message requires are 0, the cache's null (the rule above).
  */
-export function anthropicUsage(u) {
-  const unknown = usageUnknown(u);
-  if (unknown) return { input_tokens: 0, cache_creation_input_tokens: null, cache_read_input_tokens: null, output_tokens: 0, ...unknownMarks(unknown) };
-  const cacheRead = u?.cacheRead || 0;
-  const cacheWrite = u?.cacheWrite || 0;
-  const inputTokens = u?.cacheInclusive ? (u?.input || 0) : Math.max(0, (u?.input || 0) - cacheRead - cacheWrite);
-  return { input_tokens: inputTokens, cache_creation_input_tokens: cacheWrite, cache_read_input_tokens: cacheRead, output_tokens: u?.output || 0 };
-}
+export const anthropicUsage = (u) => responseUsage(u, 'messages');
 
 /**
  * message_delta's usage: a Message's, but an unknown `input_tokens` stays null — nullable in
  * message_delta (MessageDeltaUsage), and a client keeps message_start's count when it is.
  */
-export function anthropicDeltaUsage(u) {
-  const usage = anthropicUsage(u);
-  return usageUnknown(u) ? { ...usage, input_tokens: null } : usage;
-}
+export const anthropicDeltaUsage = (u) => responseUsage(u, 'messages_delta');
 
-/** A Responses usage object, with every field the openai SDK's model asks for. Unknown: every count 0, and the marker (the rule, usageUnknown above). */
-export function responsesUsage(u) {
-  const unknown = usageUnknown(u);
-  if (unknown) return { input_tokens: 0, input_tokens_details: { cached_tokens: 0 }, output_tokens: 0, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 0, ...unknownMarks(unknown) };
-  const input = u?.input || 0;
-  const output = u?.output || 0;
-  return {
-    input_tokens: input,
-    input_tokens_details: { cached_tokens: u?.cacheRead || 0, cache_write_tokens: u?.cacheWrite || 0 },
-    output_tokens: output,
-    output_tokens_details: { reasoning_tokens: u?.reasoning || 0 },
-    total_tokens: u?.total || input + output,
-  };
-}
+/** A Responses usage object, with every field the openai SDK's model asks for. Unknown: every count 0, and the marker (the rule above). */
+export const responsesUsage = (u) => responseUsage(u, 'responses');
 
 /* ------------------------------------------------------------------ Anthropic */
 
@@ -197,7 +156,7 @@ export function anthropicMessages(body) {
 export function anthropicStreamEvents({ id, model, text, usage }) {
   const msgId = `msg_${id}`;
   return [
-    { event: 'message_start', data: { type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model, content: [], usage: { input_tokens: 0, output_tokens: 0 } } } },
+    { event: 'message_start', data: { type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model, content: [], usage: responseUsage(null, 'messages_start') } } },
     { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } },
     { event: 'ping', data: { type: 'ping' } },
     { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } } },
