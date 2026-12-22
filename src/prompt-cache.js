@@ -18,7 +18,7 @@ const MAX_BREAKPOINTS = 4; // the API's limit, the client's own counted
 /**
  * Minimum cacheable prompt length per model, read from Anthropic's prompt caching page
  * ("Cache limitations"): https://platform.claude.com/docs/en/build-with-claude/prompt-caching
- * Read on 2026-11-17 (Claude API, Claude Platform on AWS, Google Cloud, Microsoft Foundry; Bedrock has its own).
+ * Read on 2026-12-22 (Claude API, Claude Platform on AWS, Google Cloud, Microsoft Foundry; Bedrock has its own).
  * First match wins, so a more specific pattern sits above a looser one. A model that is not
  * here gets the largest minimum in the table (a mark that is ignored still costs the write
  * price), and `promptCache.minTokens` overrides the table.
@@ -28,8 +28,8 @@ export const MIN_TOKENS_TABLE = [
   [new RegExp(`(fable|mythos)${V}5${V}[12]\\b`, 'i'), 512],
   [new RegExp(`(fable|mythos)${V}5(?!${V}\\d(?!\\d))`, 'i'), 512],
   [new RegExp(`opus${V}5(?!${V}\\d(?!\\d))`, 'i'), 512],
-  [new RegExp(`opus${V}5${V}5(?!\\d)`, 'i'), 512],
-  [new RegExp(`sonnet${V}5${V}5(?!\\d)`, 'i'), 512],
+  [new RegExp(`opus${V}5${V}[56](?!\\d)`, 'i'), 512],
+  [new RegExp(`sonnet${V}5${V}[56](?!\\d)`, 'i'), 512],
   [new RegExp(`haiku${V}5${V}5(?!\\d)`, 'i'), 512],
   [/mythos[-.]preview/i, 2048],
   [new RegExp(`opus${V}4${V}7(?!\\d)`, 'i'), 2048],

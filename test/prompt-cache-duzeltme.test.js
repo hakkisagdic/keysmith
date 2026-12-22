@@ -133,5 +133,5 @@ test('K4: checkAdapters warns for promptCache on a non-anthropic wire, not for a
 test('K5b: an unlisted Opus 5.x version gets the largest minimum', async () => {
   const { minFor, UNKNOWN_MODEL_MIN_TOKENS } = await import('../src/prompt-cache.js');
   for (const m of ['claude-opus-5-1', 'claude-opus-5-2']) assert.equal(minFor(null, m), UNKNOWN_MODEL_MIN_TOKENS);
-  for (const m of ['claude-opus-5', 'claude-opus-5-5']) assert.equal(minFor(null, m), 512);
+  for (const m of ['claude-opus-5', 'claude-opus-5-5', 'claude-opus-5-6', 'claude-sonnet-5-6']) assert.equal(minFor(null, m), 512);
 });

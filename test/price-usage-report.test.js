@@ -75,7 +75,7 @@ test('K2 price list shows 15 models with the page and the date', (t) => {
   const r = b.run('price', 'list');
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /https:\/\/platform\.claude\.com\/docs\/en\/about-claude\/pricing/);
-  assert.match(r.stdout, /2026-11-17/);
+  assert.match(r.stdout, /2026-12-22/);
   for (const m of MODELS) {
     const one = b.run('price', 'list', m.replace(/-20\d{6}$/, '')).stdout;
     assert.match(one, /\*\/claude-/, m);

@@ -3,9 +3,9 @@
  * `config.js` (the shipped `pricing` default) and `usage.js` (the fallback table) read one copy.
  *
  * Source: https://platform.claude.com/docs/en/about-claude/pricing (Anthropic's official pricing
- * page, "Model pricing" and "Batch processing" tables), opened and read on 2026-11-17.
+ * page, "Model pricing" and "Batch processing" tables), opened and read on 2026-12-22.
  *  - `cacheWrite` is the 5-minute write rate, `cacheWrite1h` the 1-hour one, `cacheRead` the
- *    "cache hits and refreshes" rate (Fable 5.1/5.2: 0.025x input; Opus 5.5 and Sonnet 5.5: 0.05x).
+ *    "cache hits and refreshes" rate (Fable 5.1/5.2: 0.025x input; Opus and Sonnet 5.5 and 5.6: 0.05x).
  *  - `batchFactor` is the Batch API share of the list price (the page: 50 percent off, every model).
  *  - Claude Haiku 5.5 is priced by prompt length; this table holds its rate for prompts up to
  *    100,000 tokens (a request over 100K pays 5x: 0.50 in / 2.50 out; one rate cannot tell them apart).
@@ -15,7 +15,7 @@
  */
 export const PRICE_SOURCE = {
   url: 'https://platform.claude.com/docs/en/about-claude/pricing',
-  date: '2026-11-17',
+  date: '2026-12-22',
 };
 
 const row = (input, output, cacheRead, cacheWrite, cacheWrite1h) => ({
@@ -27,6 +27,7 @@ export const CLAUDE_PRICING = {
   '*/claude-fable-5-1*': row(10, 50, 0.25, 12.5, 20),
   '*/claude-fable-5': row(10, 50, 1, 12.5, 20),
   '*/claude-fable-5-20*': row(10, 50, 1, 12.5, 20),
+  '*/claude-opus-5-6*': row(4, 20, 0.2, 5, 8),
   '*/claude-opus-5-5*': row(4, 20, 0.2, 5, 8),
   '*/claude-opus-5': row(5, 25, 0.5, 6.25, 10),
   '*/claude-opus-5-20*': row(5, 25, 0.5, 6.25, 10),
@@ -34,6 +35,7 @@ export const CLAUDE_PRICING = {
   '*/claude-opus-4-7*': row(5, 25, 0.5, 6.25, 10),
   '*/claude-opus-4-6*': row(5, 25, 0.5, 6.25, 10),
   '*/claude-opus-4-5*': row(5, 25, 0.5, 6.25, 10),
+  '*/claude-sonnet-5-6*': row(2, 10, 0.1, 2.5, 4),
   '*/claude-sonnet-5-5*': row(2, 10, 0.1, 2.5, 4),
   '*/claude-sonnet-5': row(2, 10, 0.2, 2.5, 4),
   '*/claude-sonnet-5-20*': row(2, 10, 0.2, 2.5, 4),

@@ -1494,9 +1494,9 @@ its `usage.jsonl.YYYY-MM`). Nothing is ever deleted.
 **Price table (`pricing`).** Keyed by `adapter/model` glob in `config.json`, in USD per million
 tokens for `input`, `output`, `cacheRead`, `cacheWrite` (5-minute) and, optionally, `cacheWrite1h`
 (1-hour; 2x `input` when absent) and `batchFactor` (the Batch API's share of the price; 0.5 when
-absent). keysmith ships defaults for all 15 Claude models `keysmith models` lists, read from
+absent). keysmith ships defaults for the 17 Claude models from 4.5 to 5.6, read from
 Anthropic's official pricing page, https://platform.claude.com/docs/en/about-claude/pricing, on
-2026-11-17 (the batch discount is 50% on every model there). `keysmith price list` prints the table with
+2026-12-22 (the batch discount is 50% on every model there). `keysmith price list` prints the table with
 that page and date beside each entry.
 
 | Glob | `input` | `output` | `cacheRead` | `cacheWrite` 5m | `cacheWrite1h` |
@@ -1504,9 +1504,9 @@ that page and date beside each entry.
 | `*/claude-fable-5-2*` | `$8` | `$40` | `$0.2` | `$10` | `$16` |
 | `*/claude-fable-5-1*` | `$10` | `$50` | `$0.25` | `$12.5` | `$20` |
 | `*/claude-fable-5*` | `$10` | `$50` | `$1` | `$12.5` | `$20` |
-| `*/claude-opus-5-5*` | `$4` | `$20` | `$0.2` | `$5` | `$8` |
+| `*/claude-opus-5-6*, 5-5` | `$4` | `$20` | `$0.2` | `$5` | `$8` |
 | `*/claude-opus-5*, 4-8, 4-7, 4-6, 4-5` | `$5` | `$25` | `$0.5` | `$6.25` | `$10` |
-| `*/claude-sonnet-5-5*` | `$2` | `$10` | `$0.1` | `$2.5` | `$4` |
+| `*/claude-sonnet-5-6*, 5-5` | `$2` | `$10` | `$0.1` | `$2.5` | `$4` |
 | `*/claude-sonnet-5*` | `$2` | `$10` | `$0.2` | `$2.5` | `$4` |
 | `*/claude-sonnet-4-6*, 4-5` | `$3` | `$15` | `$0.3` | `$3.75` | `$6` |
 | `*/claude-haiku-5-5*` | `$0.1` | `$0.5` | `$0.01` | `$0.125` | `$0.2` |
