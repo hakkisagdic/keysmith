@@ -2211,7 +2211,8 @@ export class UsageLog {
 
   /**
    * Record one run that happened outside keysmith (a CLI or tool the owner drove by hand), as a
-   * single appended line. Returns { written, reason }. With `id`, the same id is written once
+   * single appended line. Returns { written, reason, failed }: `failed` when the row could not be
+   * appended, so the caller can keep the run elsewhere. With `id`, the same id is written once
    * (a lock file serialises two writers); a changed `accepted` on a known id adds an `amends` row.
    */
   recordExternal(entry = {}) {
@@ -2228,7 +2229,8 @@ export class UsageLog {
     if (ms !== null) row.ms = ms;
     const hasAccepted = entry.accepted !== undefined && entry.accepted !== null && entry.accepted !== '';
     if (hasAccepted) row.accepted = entry.accepted === true || entry.accepted === 'true' || entry.accepted === '1' || entry.accepted === 1;
-    if (!row.id) { this.record(row); return { written: true }; }
+    const append = (r, extra) => (this.record(r, { requireWrite: true }) ? { written: true, ...extra } : { written: false, failed: true, reason: 'not written' });
+    if (!row.id) return append(row);
     const lock = path.join(path.dirname(this.file), 'usage-record.lock');
     const release = acquireLock(lock);
     try {
@@ -2236,13 +2238,11 @@ export class UsageLog {
       if (prior.length) {
         const last = [...prior].reverse().find((r) => r.accepted !== undefined);
         if (hasAccepted && (!last || last.accepted !== row.accepted)) {
-          this.record({ ts: row.ts, face: 'external', adapter: source, source, id: row.id, requests: 1, status: 'ok', amends: true, accepted: row.accepted, usage: zeroUsage() });
-          return { written: true, amended: true };
+          return append({ ts: row.ts, face: 'external', adapter: source, source, id: row.id, requests: 1, status: 'ok', amends: true, accepted: row.accepted, usage: zeroUsage() }, { amended: true });
         }
         return { written: false, reason: 'already recorded' };
       }
-      this.record(row);
-      return { written: true };
+      return append(row);
     } finally {
       release();
     }
