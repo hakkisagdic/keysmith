@@ -7,10 +7,11 @@ import { keysJson, createKeyWriter, KEY_BODY_LIMIT, KEYS_CSS, KEYS_JS } from './
 import { sourceSettings, createSourceWriter, SOURCES_JS } from './screens-sources.js';
 import { routesView, createRouteWriter, ROUTES_CSS, ROUTES_JS } from './screens-routes.js';
 import { usageJson, logJson, logCsvResponse, createSpendWriter, USAGE_CSS, USAGE_JS } from './screens-usage.js';
+import { ICON_LINK } from '../brand.js';
 
 const CSS = `
-:root{color-scheme:light dark;--bg:#f6f7fb;--fg:#1a1f2e;--mut:#5b6478;--card:#fff;--line:#d9deea;--bad:#b3261e;--ok:#12703a;--acc:#4452d6}
-@media (prefers-color-scheme:dark){:root{--bg:#0d1017;--fg:#e6e9f0;--mut:#9aa3b8;--card:#151a26;--line:#2a3247;--bad:#ff8a80;--ok:#6ee7a0;--acc:#9aa8ff}}
+:root{color-scheme:light dark;--bg:#f6f7fb;--fg:#1a1f2e;--mut:#5b6478;--card:#fff;--line:#d9deea;--bad:#b3261e;--ok:#12703a;--acc:#9a5b00}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1017;--fg:#e6e9f0;--mut:#9aa3b8;--card:#151a26;--line:#2a3247;--bad:#ff8a80;--ok:#6ee7a0;--acc:#f5b83d}}
 *{box-sizing:border-box}body{margin:0;padding:24px;background:var(--bg);color:var(--fg);font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
 h1{font-size:20px;margin:0 0 4px}h1 span{color:var(--acc)}h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--mut);margin:24px 0 10px}
 nav{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0 0}nav button,button,input,select{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:6px 12px}
@@ -55,7 +56,7 @@ load();setInterval(function(){if(view==='status'||!csrf)load()},10000);
 })();`;
 
 const sha = (s) => `'sha256-${crypto.createHash('sha256').update(s).digest('base64')}'`;
-const CSP = `default-src 'self'; script-src ${sha(JS)}; style-src ${sha(CSS)}; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`;
+const CSP = `default-src 'self'; img-src data:; script-src ${sha(JS)}; style-src ${sha(CSS)}; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`;
 const HTML_HEADERS = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': CSP, 'x-content-type-options': 'nosniff' };
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
 const CSV_HEADERS = { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': 'attachment; filename="keysmith-istek-gunlugu.csv"', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
@@ -64,7 +65,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<
 
 function shellPage() {
   return `<!doctype html>
-<html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>keysmith · panel</title><style>${CSS}</style></head>
+<html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>keysmith · panel</title>${ICON_LINK}<style>${CSS}</style></head>
 <body><h1>key<span>smith</span> panel</h1><div class="mut">yönetici: <span id="who"></span></div>
 <nav><button type="button" data-v="status" aria-current="true">Canlı durum</button><button type="button" data-v="sources" aria-current="false">Kaynaklar</button><button type="button" data-v="routes" aria-current="false">Yönlendirme</button><button type="button" data-v="keys" aria-current="false">Anahtarlar</button><button type="button" data-v="usage" aria-current="false">Kullanım</button><button type="button" data-v="log" aria-current="false">İstek günlüğü</button><button type="button" id="logout">Çıkış</button></nav>
 <div id="main"></div><script>${JS}</script></body></html>`;
@@ -72,7 +73,7 @@ function shellPage() {
 
 function loginPage({ failed = '' } = {}) {
   return `<!doctype html>
-<html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>keysmith · giriş</title><style>${CSS}</style></head>
+<html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>keysmith · giriş</title>${ICON_LINK}<style>${CSS}</style></head>
 <body><h1>key<span>smith</span> panel</h1><div class="mut">yönetici anahtarı gerekir</div><h2>Giriş</h2>
 <form method="post" action="/ui/login"><input type="password" name="api_key" autocomplete="current-password" placeholder="ks_…" required autofocus> <button type="submit">aç</button></form>
 ${failed ? `<p class="bad">${esc(failed)}</p>` : ''}
