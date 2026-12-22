@@ -71,7 +71,7 @@ test('every usage event carries a value of the contract, an unknown one is a usa
     const good = (await parse(name, lines({ [input]: 20, [output]: 5 }))).find((e) => e.type === 'usage');
     assert.ok(Object.isFrozen(good.usage), name);
     const bad = await parse(name, lines({ [input]: -1, [output]: -1 }));
-    assert.deepEqual(bad.filter((e) => e.type.startsWith('usage')), [{ type: 'usage_unknown', reason: BAD }], name);
+    assert.deepEqual(bad.filter((e) => e.type.startsWith('usage')), [{ type: 'usage_unknown', reason: BAD, ...(good.scope ? { scope: good.scope } : {}) }], name);
   }
 });
 
@@ -254,6 +254,12 @@ test('a value without a count keeps its cost, whole or a lower bound, as an even
   for (const u of [unknownUsage('FAKE reason', { costUsd: 0.02 }), sumUsage(unknownUsage('FAKE reason', { costUsd: 0.02 }), unknownUsage('FAKE reason'))]) {
     assert.deepEqual(usageOfEvent(usageEvent(u)), u);
   }
+});
+
+test('a run total without a count says that it is the whole run, so a bridge does not add its cost to what earlier answers booked', () => {
+  const total = usageEvent(unknownUsage('FAKE reason', { costUsd: 0.05 }), { scope: 'run' });
+  assert.deepEqual(total, { type: 'usage_unknown', reason: 'FAKE reason', costUsd: 0.05, scope: 'run' });
+  assert.equal(Object.hasOwn(usageEvent(unknownUsage('FAKE reason')), 'scope'), false, 'none is made up');
 });
 
 /* ------------------------------------------- the CLI adapter, and a gateway */

@@ -122,6 +122,26 @@ test('an upstream refusal (502) keeps the usage its body reported: on the error,
   assert.deepEqual(limitTokens(row), { tokens: 150, estimated: false });
 });
 
+test('an upstream refusal whose counts cannot be read keeps the cost it named, and why there are no counts', async (t) => {
+  const refusing = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(502, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: REFUSAL.error, usage: { prompt_tokens: -1, completion_tokens: -1, cost: 0.02 } }));
+  });
+  await new Promise((r) => refusing.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => refusing.close(r)));
+  const refusal = (cfg) => {
+    const a = new HttpAdapter('refuses', { baseUrl: `http://127.0.0.1:${refusing.address().port}`, apiKey: false, ...cfg });
+    return all(a.complete({ model: 'm', messages: [{ role: 'user', content: 'x' }] })).then(() => null, (e) => e);
+  };
+  const paid = (await refusal({ reportsCost: true })).usage;
+  assert.equal(paid?.costUsd, 0.02);
+  assert.ok(paid.reason, 'the counts are unknown, with the reason');
+  const free = (await refusal({})).usage;
+  assert.ok(free?.reason);
+  assert.equal(free.costUsd, undefined, 'a source that is not trusted with its cost names none');
+});
+
 /** A gateway of its own with one metered source that reports only a total, `total` tokens a run. */
 async function meteredOnTotal(t, { adapter, spend, usdPerMonth }) {
   const home = fs.mkdtempSync(path.join(dir, 'spend-'));

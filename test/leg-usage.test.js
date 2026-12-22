@@ -304,7 +304,10 @@ test('costOf: every line of the rule', () => {
   assert.deepEqual(m(c(20, 5, { costUsdMin: 0.02 })), { usd: 0.0225, basis: 'metered' }, 'the table says more');
   assert.deepEqual(m(c(20, 5, { costUsdMin: 0.02 }), null), { usd: 0.02, basis: 'metered', partial: true });
   assert.deepEqual(m(c(20, 5, { costUsdMin: 0 }), null), { usd: 0, basis: 'metered', partial: true });
-  assert.deepEqual(m(c(0, 0, { unsplit: 40, costUsdMin: 0.02 })), { usd: 0.02, basis: 'metered', partial: true, reason: ONLY, limitUsd: 0.04 });
+  assert.deepEqual(m(c(0, 0, { unsplit: 40, costUsdMin: 0.02 })), { usd: 0.02, basis: 'metered', partial: true, reason: ONLY, limitUsd: 0.06 }, 'a limit counts the named cost and the total nobody priced');
+  assert.deepEqual(m(c(6, 2, { unsplit: 3, costUsdMin: 0.02 })), { usd: 0.02, basis: 'metered', partial: true, reason: PART, limitUsd: 0.023 }, 'the named cost is above the table: the limit starts from it');
+  assert.deepEqual(m(c(6, 2, { unsplit: 3, costUsdMin: 0.001 })), { usd: 0.007, basis: 'metered', partial: true, reason: PART, limitUsd: 0.01 }, 'below the table: from the table');
+  assert.deepEqual(m(c(0, 0, { unsplit: 40, costUsdMin: 0.02 }), null), { usd: 0.02, basis: 'metered', partial: true, reason: ONLY }, 'no price: the named cost is all a limit can count');
   assert.deepEqual(s(c(6, 2, { costUsdMin: 9 })), { usd: 0, basis: 'subscription', listUsd: 0.007 });
   assert.deepEqual(costOf(c(6, 2, { costUsdMin: 9 }), {}), { usd: 0, basis: 'unpriced' });
   assert.deepEqual(m(null), { usd: null, basis: 'unpriced' });

@@ -404,11 +404,11 @@ export function costOf(u, opts) {
   }, { ...UNPRICED });
 }
 
-/** What a value with tokens known only as a total costs at most by these rates; 0 when it has none, or no rate. */
+/** What a value with tokens known only as a total costs at most by these rates, from the cost some of its runs named when that is above the table's; 0 when it has no such tokens, or no rate. */
 function limitCost(v, rates) {
   if (!(v?.unsplit > 0) || !isObject(rates)) return 0;
   const { rate } = priceParts(v, rates);
-  return roundUsd(tokensToUsd(v, rates) + (v.unsplit * Math.max(rate.input, rate.output)) / 1_000_000);
+  return roundUsd(Math.max(tokensToUsd(v, rates), v.costUsdMin || 0) + (v.unsplit * Math.max(rate.input, rate.output)) / 1_000_000);
 }
 
 /** The dollars a spend limit counts for a leg's stored `cost`. */

@@ -947,7 +947,7 @@ export class HttpAdapter {
         if (!res.ok) {
           const text = await res.text().catch(() => '');
           cleanup();
-          throw upstreamError(this.id, res, text, { catalogue: this.limiter?.catalogue, withUsage: true });
+          throw upstreamError(this.id, res, text, { catalogue: this.limiter?.catalogue, withUsage: true, reportsCost: this.reportsCost });
         }
         // Reset the idle clock on every upstream chunk too, so a comment or a keepalive is
         // traffic, not silence (a chunk can carry no complete event).
@@ -1666,8 +1666,9 @@ async function* iterate(body) {
  * the tool-call relay (`keepStatus`), which answers with whatever status the provider did.
  * `withUsage`: the usage the refusal's body reported rides on the error, as on the UHP refusal
  * that ignored the tools field (parseUhpStream): those tokens were spent, and the row says so.
+ * Counts nobody can read ride along too, with the reason and the cost the body named (`reportsCost`).
  */
-export function upstreamError(id, res, text, { keepStatus = false, catalogue = null, withUsage = false } = {}) {
+export function upstreamError(id, res, text, { keepStatus = false, catalogue = null, withUsage = false, reportsCost = false } = {}) {
   const status = res.status;
   const kept = keepStatus || status === 401 || status === 403 || status === 429 || status === 503;
   const err = new LlmError(`${id} ${status}: ${describeErrorBody(text)}`, {
@@ -1693,8 +1694,8 @@ export function upstreamError(id, res, text, { keepStatus = false, catalogue = n
   if (retryAfter) err.retryAfter = retryAfter;
   const upstreamId = upstreamIdFromHeaders(res.headers);
   if (upstreamId) err.upstreamId = upstreamId;
-  const uEvt = withUsage ? usageEvent(bodyJson(text)?.usage, { dialect: 'openai' }) : null;
-  if (uEvt?.usage) err.usage = uEvt.usage;
+  const usage = withUsage ? fromProvider(bodyJson(text)?.usage, { dialect: 'openai', reportsCost }) : null;
+  if (usage) err.usage = usage;
   return err;
 }
 

@@ -41,7 +41,7 @@ const EV = {
 export function usageEvent(usage, extra = {}) {
   if (kindOf(usage) !== 'unknown') return { type: 'usage', usage, ...extra };
   const { reason, costUsd, costUsdMin } = usage;
-  return { type: 'usage_unknown', reason, ...(costUsd === undefined ? {} : { costUsd }), ...(costUsdMin === undefined ? {} : { costUsdMin }) };
+  return { type: 'usage_unknown', reason, ...(costUsd === undefined ? {} : { costUsd }), ...(costUsdMin === undefined ? {} : { costUsdMin }), ...extra };
 }
 
 const harness = (raw) => fromProvider(raw, { dialect: 'harness' });
