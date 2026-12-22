@@ -1200,7 +1200,7 @@ export class Gateway {
           err = new LlmError(
             why
               ? `adapter "${adapterId}" is configured but did not load: ${why}`
-              : `no adapter named "${adapterId}" — try one of: ${live.join(', ')}`,
+              : `no adapter named "${adapterId}"${live.length ? ` — try one of: ${live.join(', ')}` : ''}`,
             { status: why ? 503 : 404, provider: why ? adapterId : null },
           );
         } else if (adapter.disabled) {
@@ -1311,7 +1311,7 @@ export class Gateway {
         }
         const why = this.loadError(adapterId);
         const live = [...this.adapters.values()].filter((a) => a.kind !== 'decision' && this.adapterVisible(a.id, scope)).map((a) => a.id);
-        err = new LlmError(why ? `adapter "${adapterId}" is configured but did not load: ${why}` : `no adapter named "${adapterId}" — try one of: ${live.join(', ')}`, { status: why ? 503 : 404, provider: why ? adapterId : null });
+        err = new LlmError(why ? `adapter "${adapterId}" is configured but did not load: ${why}` : `no adapter named "${adapterId}"${live.length ? ` — try one of: ${live.join(', ')}` : ''}`, { status: why ? 503 : 404, provider: why ? adapterId : null });
       } else if (adapter.disabled) {
         err = new LlmError(`adapter "${adapterId}" is disabled`, { status: 503, provider: adapterId });
       } else if (closed) {
@@ -1496,7 +1496,7 @@ export class Gateway {
           ms: r.ms,
           usage,
           ...(r.error ? { error: String(r.error).slice(0, 300) } : {}),
-          _leg: { upstreamModel: upstream, costBasis: adapter.costBasis || null },
+          _leg: { adapter: adapter.id, upstreamModel: upstream, costBasis: adapter.costBasis || null },
         };
         // A classifier call counts toward its source's catalogue limits by the same rule as any
         // other row (noteSourceTokens): a call refused before it answered counts nothing.

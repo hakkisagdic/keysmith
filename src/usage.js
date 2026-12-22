@@ -97,6 +97,43 @@ function histPercentile(hist, q) {
   return LATENCY_BOUNDS[LATENCY_BOUNDS.length - 1];
 }
 
+const MAX_PRICE_NAMES = 5;
+
+/** The name a price entry matches for this row: its source and the model it sent. None for an old alias row, which does not say. */
+function priceName(row) {
+  if (row.adapter && row.upstreamModel) return capDim(`${row.adapter}/${row.upstreamModel}`);
+  return row.model && splitTargetModel(row.model).adapter === row.adapter ? capDim(row.model) : null;
+}
+
+/** `{ upstreamModel }` for the row of a source that was asked under another name (an alias), so that the row still finds its price; else nothing. */
+export function sentModel(row, leg) {
+  const sent = leg?.upstreamModel || leg?.model;
+  if (!sent || !leg.adapter || leg.adapter === 'virtual' || leg.adapter !== row?.adapter) return {};
+  if (row.upstreamModel !== undefined || ['limited', 'denied', 'blocked'].includes(row.status)) return {};
+  const asked = splitTargetModel(row.model);
+  return asked.adapter === row.adapter && asked.model === sent ? {} : { upstreamModel: sent };
+}
+
+/** Adds price names to a bucket; the first few are enough to act on. */
+function addNames(b, names) {
+  for (const name of names) {
+    if (!name) continue;
+    b.unpricedAs ??= new Set();
+    if (b.unpricedAs.size < MAX_PRICE_NAMES) b.unpricedAs.add(name);
+  }
+}
+
+/** The unpriced requests of a report's model that a price still has to be set for. */
+export function needsPrice(m) {
+  return (m.unpricedRequests || 0) - (m.pricedLater || 0);
+}
+
+/** ` as source/model` for a model asked for under another name (an alias), else nothing. */
+export function unpricedNames(m) {
+  const names = (m.unpricedAs || []).filter((n) => n !== m.model);
+  return names.length ? ` as ${names.join(', ')}` : '';
+}
+
 function capDim(val) {
   if (typeof val !== 'string') return val ?? null;
   if (val.length <= MAX_DIM_CHARS) return val;
@@ -2281,6 +2318,7 @@ export class UsageLog {
    */
   _settled(entry) {
     const { _leg, ...row } = entry ?? {};
+    Object.assign(row, sentModel(row, _leg));
     const failed = row._legs?.failed;
     const isFailed = (leg) => Array.isArray(failed) && failed.some((f) => f === leg || (f && f === leg.usage)); // a leg, or its bare usage
     const meta = (leg) => (isFailed(leg) ? null : _leg); // `_leg` describes the final leg alone
@@ -3419,6 +3457,11 @@ export class UsageLog {
     return 0;
   }
 
+  /** Whether the price table has an entry for this row today. */
+  _hasPrice(row, cost) {
+    return Boolean(matchPrice(this.pricing, row.adapter, row.model, { upstreamModel: row.upstreamModel || null, anyAdapter: cost?.basis === 'subscription' }));
+  }
+
   /** One part of a row (rowParts) into a cell or a bucket. Only the final leg is a request; a failed one adds what it spent. */
   _addPartToBucket(b, e, count = 1) {
     const n = Math.max(1, Number(count) || 1);
@@ -3451,7 +3494,12 @@ export class UsageLog {
       if (typeof cost?.listUsd === 'number') b.listUsd = roundUsd(b.listUsd + cost.listUsd * n);
     };
     const cost = this._rowCost(e);
-    b[e.failedLeg ? 'unpricedLegs' : 'unpricedRequests'] += this._rowUnpriced(e, cost) * n;
+    if (this._rowUnpriced(e, cost)) {
+      b[e.failedLeg ? 'unpricedLegs' : 'unpricedRequests'] += n;
+      // A row that stays unpriced though its price is there by now (a CLI's old row) needs no advice to set one.
+      if (!e.failedLeg && this._hasPrice(e, cost)) b.pricedLater = (b.pricedLater || 0) + n;
+      else if (!e.failedLeg) addNames(b, [priceName(e)]);
+    }
     if (cost?.partial) b.lowerBoundCosts += n; // its dollars are in the sum, so the sum is a lower bound too
     if (known || partial) {
       b.knownUsage += n;
@@ -3576,6 +3624,8 @@ export class UsageLog {
     dst.cacheWrite += src.cacheWrite;
     dst.savingsUsd = roundUsd((dst.savingsUsd || 0) + (src.savingsUsd || 0));
     dst.unpricedRequests = (dst.unpricedRequests || 0) + (src.unpricedRequests || 0);
+    if (src.pricedLater) dst.pricedLater = (dst.pricedLater || 0) + src.pricedLater;
+    if (src.unpricedAs) addNames(dst, src.unpricedAs);
     dst.planRequests = (dst.planRequests || 0) + (src.planRequests || 0);
     dst.planTokens = (dst.planTokens || 0) + (src.planTokens || 0);
     dst.planSavingsUsd = roundUsd((dst.planSavingsUsd || 0) + (src.planSavingsUsd || 0));
@@ -3799,7 +3849,10 @@ export class UsageLog {
       .sort((a, b) => isOtherGroup(a) - isOtherGroup(b) || b.requests - a.requests || (b.meteredUsd + b.listUsd) - (a.meteredUsd + a.listUsd) || b.refused - a.refused || String(a.group).localeCompare(String(b.group)));
 
     const models = [...agg.modelMap.values()]
-      .map((b) => finalizeBucket(b, { model: b.dimValues[0] }))
+      .map((b) => {
+        const m = finalizeBucket(b, { model: b.dimValues[0] });
+        return { ...m, ...(b.pricedLater ? { pricedLater: b.pricedLater } : {}), ...(b.unpricedAs ? { unpricedAs: [...b.unpricedAs].sort() } : {}) };
+      })
       .sort((a, b) => (a.model === '(other)' ? 1 : 0) - (b.model === '(other)' ? 1 : 0) || b.requests - a.requests || (b.meteredUsd + b.listUsd) - (a.meteredUsd + a.listUsd));
 
     const keys = [...agg.keyMap.values()].sort((a, b) => b.requests - a.requests || (b.refused || 0) - (a.refused || 0));
@@ -4083,9 +4136,9 @@ export function formatUsageTable(report, { spend = [], daily = [], sourceDaily =
   if (t.cachePlanRequests) {
     lines.push(`cache dry-run (ESTIMATE, not spent or saved): ${t.cachePlanRequests} request(s) would have cached ~${t.cachePlanTokens} tokens; estimated saving at list price if each request were reused once, write premium not subtracted ${fmtUsd(t.cachePlanSavingsUsd)}`);
   }
-  const unpricedModels = (report.models || []).filter((m) => m.unpricedRequests > 0);
+  const unpricedModels = (report.models || []).filter((m) => needsPrice(m) > 0);
   if (unpricedModels.length) {
-    lines.push(`unpriced (no entry in the price table: tokens are counted, no dollars; add one with \`keysmith price set\`): ${unpricedModels.map((m) => `${m.model} (${m.unpricedRequests})`).join(', ')}`);
+    lines.push(`unpriced (no entry in the price table: tokens are counted, no dollars; add one with \`keysmith price set\`): ${unpricedModels.map((m) => `${m.model} (${needsPrice(m)})${unpricedNames(m)}`).join(', ')}`);
   }
   const allGroups = report.groups || [];
   const groups = allGroups.length > MAX_TABLE_GROUPS ? allGroups.slice(0, MAX_TABLE_GROUPS) : allGroups;

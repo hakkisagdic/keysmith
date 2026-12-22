@@ -70,13 +70,15 @@ export function sourceOf(row) {
 }
 
 export function modelOf(row) {
-  return row?.resolvedModel || row?.model || splitModel(row).model || null;
+  const sent = row?.upstreamModel && !String(row.model || '').includes('/') ? row.upstreamModel : null;
+  return row?.resolvedModel || sent || row?.model || splitModel(row).model || null;
 }
 
 export function aliasOf(row, cfg = null) {
   if (typeof row?.alias === 'string' && row.alias) return row.alias;
   if (typeof row?.virtual === 'string' && row.virtual && row.virtual !== row.model) return row.virtual;
   if (typeof row?.resolvedModel === 'string' && row.resolvedModel && row.model && row.resolvedModel !== row.model) return row.model;
+  if (row?.upstreamModel && row.model && modelOf(row) !== row.model) return row.model; // the name it was asked under, also once the alias is gone
   if (cfg?.aliases && typeof row?.model === 'string' && Object.hasOwn(cfg.aliases, row.model)) return row.model;
   return null;
 }
