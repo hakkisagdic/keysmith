@@ -695,12 +695,14 @@ test('K11: an empty listing never replaces the last good list, and an empty cach
         adapter._modelCache = null;
         assert.deepEqual((await adapter.models()).map((m) => m.id), ['m-1']);
         fs.writeFileSync(pauseFile, 'paused\n');
+        adapter._modelCache = null;   // reach the paused branch of the listing, not the warm cache
         assert.deepEqual((await adapter.models()).map((m) => m.id), ['m-1']);
         assert.equal(started(fake).length, 2);
       } else {
         assert.deepEqual(await adapter.models(), []);
         fs.writeFileSync(pauseFile, 'paused\n');
         await assert.rejects(adapter.models(), /paused/);
+        await assert.rejects(adapter.effortCatalogue(), /paused/);
         assert.equal(started(fake).length, 1);
       }
     }

@@ -242,7 +242,7 @@ export class CliAdapter {
    */
   async _staleOk(field, read) {
     const c = this[field];
-    if (!c) return read();
+    if (!c || (!c.list.length && adapterPaused(this))) return read();   // an empty catalogue does not answer for a paused adapter
     if (Date.now() - c.at >= 600_000 && !this[`${field}Refresh`]) {
       this[`${field}Refresh`] = Promise.resolve()
         .then(read)
