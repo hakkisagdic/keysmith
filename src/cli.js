@@ -130,6 +130,7 @@ export function helpFor(cmd) {
     else if (!/^ {20,}\S/.test(line)) on = false;
     if (on) keep.push(line);
   }
+  if (name === 'add') return `${keep.join('\n')}\n\n${ADD_USAGE}`;
   return keep.length ? `usage:\n${keep.join('\n')}` : help;
 }
 
@@ -278,11 +279,19 @@ async function loadOrFail(opts = {}) {
   return loadConfig(opts);
 }
 
+/** What `keysmith add` prints under its profile list, and `keysmith add --help` under its help line. */
+const ADD_USAGE = `usage: keysmith add <profile> [--as <id>] [--key <ref|literal>] [--base-url <url>]
+
+  a CLI nobody ships a profile for:
+  keysmith add custom --as myagent --bin myagent --args '["-p","{prompt}"]' --parser raw
+  an HTTP endpoint nobody ships a profile for:
+  keysmith add http --as mygateway --base-url https://llm.internal/v1 --key '{env:MY_KEY}'`;
+
 async function cmdAdd(flags) {
   const name = flags._[0];
   const { CLI_PROFILES, DECISION_PROFILES, HTTP_PROFILES, getProfile, profileNames } = await import('./profiles.js');
   if (!name) {
-    return out(`profiles:\n\n  cli     : ${Object.keys(CLI_PROFILES).join(', ')}\n  http    : ${Object.keys(HTTP_PROFILES).join(', ')}\n  decision: ${Object.keys(DECISION_PROFILES).join(', ')}\n\nusage: keysmith add <profile> [--as <id>] [--key <ref|literal>] [--base-url <url>]\n\n  a CLI nobody ships a profile for:\n  keysmith add custom --as myagent --bin myagent --args '["-p","{prompt}"]' --parser raw\n  an HTTP endpoint nobody ships a profile for:\n  keysmith add http --as mygateway --base-url https://llm.internal/v1 --key '{env:MY_KEY}'`);
+    return out(`profiles:\n\n  cli     : ${Object.keys(CLI_PROFILES).join(', ')}\n  http    : ${Object.keys(HTTP_PROFILES).join(', ')}\n  decision: ${Object.keys(DECISION_PROFILES).join(', ')}\n\n${ADD_USAGE}`);
   }
   const [{ aliasAllowsExplicitOnly, aliasLegs, configExists, loadConfig, resolveSecret, saveConfig }, { checkAdapter }] = await Promise.all([
     import('./config.js'),
@@ -410,15 +419,24 @@ function looksLikeRef(v) {
   return /^\{\w+:/.test(v);
 }
 
+const legAdapterId = (leg) => String(leg).split('/')[0];
+
 async function cmdRemove(flags) {
   const id = flags._[0];
   if (!id) fail('usage: keysmith remove <adapter>');
   const cfg = await loadOrFail();
   if (!own(cfg.adapters, id)) fail(`no adapter named "${id}"`);
   delete cfg.adapters[id];
-  const { saveConfig } = await import('./config.js');
+  const { aliasLegs, saveConfig } = await import('./config.js');
   saveConfig(cfg);
   out(`removed "${id}"`);
+  for (const name of Object.keys(cfg.aliases || {})) {
+    const legs = aliasLegs(cfg, name);
+    const dead = legs.filter((leg) => legAdapterId(leg) === id);
+    if (!dead.length) continue;
+    const fix = dead.length === legs.length ? `keysmith alias ${name} --delete` : dead.map((leg) => `keysmith alias ${name} --drop ${leg}`).join(' && ');
+    out(`! alias "${name}" still names ${dead.join(', ')}: ${fix}`);
+  }
   noteLiveReload(`the removal of "${id}"`);
 }
 
@@ -867,9 +885,13 @@ async function cmdAlias(flags) {
   if (!name) {
     const names = Object.keys(cfg.aliases);
     if (!names.length) return out('no aliases — keysmith alias <name> <adapter/model> [<adapter/model>…]');
+    const missing = (a) => {
+      const ids = [...new Set(aliasLegs(cfg, a).map(legAdapterId))].filter((id) => !own(cfg.adapters, id));
+      return ids.length ? `   ! no adapter named ${ids.map((id) => `"${id}"`).join(', ')}` : '';
+    };
     return out(
       names
-        .map((a) => `${a.padEnd(12)} ${aliasLegs(cfg, a).join('  →  ')}${aliasBadges({ localOnly: isLocalOnlyAlias(cfg, a), allowExplicit: aliasAllowsExplicitOnly(cfg, a) })}`)
+        .map((a) => `${a.padEnd(12)} ${aliasLegs(cfg, a).join('  →  ')}${aliasBadges({ localOnly: isLocalOnlyAlias(cfg, a), allowExplicit: aliasAllowsExplicitOnly(cfg, a) })}${missing(a)}`)
         .join('\n'),
     );
   }
@@ -1913,7 +1935,7 @@ async function cmdDoctor(flags) {
   }
   try {
     for (const m of usage.query({ by: ['model'] }).models || []) {
-      if (m.unpricedRequests > 0) rows.push([`price ${m.model}`, 'price warning', truncate(`${m.unpricedRequests} request(s) used it and the price table has no entry: tokens counted, no dollars (keysmith price set)`, 90)]);
+      if (m.unpricedRequests > 0) rows.push([`price ${m.model}`, 'price warning', `${m.unpricedRequests} request(s) have no price: tokens counted, no dollars (keysmith price set ${(m.unpricedAs || []).join(', ') || m.model})`]);
     }
   } catch { /* the usage log's own row says why */ }
 
@@ -1923,6 +1945,8 @@ async function cmdDoctor(flags) {
     // up. What is broken is the ordering you asked for, and the money you think you are saving.
     out(`  ${state === 'ok' ? '✓' : state.endsWith(' warning') ? '!' : state === 'disabled' || state === 'closed' || state === 'dataPolicy' ? '·' : '✗'} ${id.padEnd(w)}  ${state.padEnd(16)} ${detail}`);
   }
+
+  if (!Object.keys(cfg.adapters || {}).length) out('  · no adapter attached: keysmith add <profile> attaches one (keysmith adapters lists them)');
 
   for (const line of await legLatencyLines(cfg, readPid())) out(`  ${line}`);
 
