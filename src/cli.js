@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { fingerprint, knownSecrets, redactKey, redactSecrets, registerSecrets, streamRedactor } from './redact.js';
 import { closedSourcesPath, configPath, dataDir, workspaceDir } from './paths.js';
 import { kindOf, own, rel, truncate } from './util.js';
+import { noteCli, routeCounter } from './feature-use.js';
 
 const PKG = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
@@ -59,6 +60,8 @@ function helpText() {
                                      the price table (USD per million tokens, with the page and date it was read);
                                      set writes one entry to the config after a dated backup, 0600; the running
                                      gateway keeps its table until it restarts
+  keysmith usage --features [--format table|csv|json]  what was used in the last 7 and 30 days: commands,
+                                                       MCP tools, gateway routes, what model requests used
   keysmith usage record --source S [--model M --tag T --requests N --credits C --input N --output N --ms N --accepted B --id ID | --from FILE.jsonl]
                                      log a run made outside keysmith (counted as face "external")
   keysmith quota [--json] [--hours N] keyflip's provider usage panel (keyflipd's /v1/usage, read-only) next to
@@ -142,6 +145,7 @@ export async function main(argv) {
     return out(helpFor(cmd));
   }
   const flags = parseFlags(rest);
+  noteCli(cmd, flags._[0]);
   // `return await`, not `return`: a promise returned from inside `try` settles after the
   // `catch` is gone, so its rejection skipped fail() and Node printed it raw — message,
   // stack and fields, key and all — to stderr, which under launchd is a log file.
@@ -220,6 +224,7 @@ export async function main(argv) {
         return await cmdSource(flags);
       case 'usage':
         if (flags._[0] === 'record') return await cmdUsageRecord(flags);
+        if (flags.features) return await cmdFeatureUse(flags);
         return await cmdUsage(flags);
       case 'quota':
         return await cmdQuota(flags);
@@ -1048,7 +1053,8 @@ async function cmdServe(flags) {
     fail(e.message);
   }
   const { gateway, usage, log } = await buildGateway(cfg, { deferAdapterChecks: true });
-  const server = createServer(gateway, cfg, { usage, log, logRoutingReload: warn, tunnelActive: !!flags.tunnel });
+  const routeUse = cfg?.log?.usage === false ? null : routeCounter();
+  const server = createServer(gateway, cfg, { usage, log, logRoutingReload: warn, tunnelActive: !!flags.tunnel, routeUse });
 
   await new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -1117,6 +1123,7 @@ async function cmdServe(flags) {
 
   const shutdown = (sig) => {
     out(`\n${sig} — closing`);
+    routeUse?.flush();
     tn?.stop();
     // The bridge's waiting CLIs are stopped (their process groups), and their files removed once
     // they are gone, before the process ends.
@@ -2430,6 +2437,19 @@ async function cmdQuota(flags) {
   if (flags.json || flags.format === 'json') return out(JSON.stringify(report, null, 2));
   out(formatQuota(report));
   for (const e of report.usageErrors || []) out(`usage log unreadable: ${e}`);
+}
+
+/** `keysmith usage --features`: what was used in the last 7 and 30 days, and what was not. */
+async function cmdFeatureUse(flags) {
+  const format = String(flags.format || 'table').toLowerCase();
+  if (!['table', 'csv', 'json'].includes(format)) fail(`unknown --format "${flags.format}" — table | csv | json`);
+  const other = Object.keys(flags).find((k) => k !== '_' && k !== 'features' && k !== 'format');
+  if (other || flags.features !== true || flags._.length) fail('usage: keysmith usage --features [--format table|csv|json]   (always the last 7 and 30 days)');
+  const [{ featureUse, featureUseCsv, formatFeatureUse }, { createToolRegistry, loadBuiltInTools }] = await Promise.all([import('./feature-use.js'), import('./mcp.js')]);
+  const tools = createToolRegistry();
+  await loadBuiltInTools(tools);
+  const report = await featureUse({ mcpTools: tools.list().map((t) => t.name) });
+  out(format === 'json' ? JSON.stringify(report, null, 2) : format === 'csv' ? featureUseCsv(report) : formatFeatureUse(report));
 }
 
 async function cmdUsage(flags) {

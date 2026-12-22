@@ -43,6 +43,8 @@ before(async () => {
       agy: { ...p('agy'), bin: AGY, cwd: path.join(dir, 'ws-agy'), toolMode: 'mcp', bridge: { ...p('agy').bridge, mcpCacheDir: path.join(dir, 'mcp-cache'), readyTimeoutMs: HANG_GUARD_MS }, env: { AGY_BRIDGE_LOG: path.join(dir, 'agy.jsonl'), STUB_MCP_CACHE: path.join(dir, 'mcp-cache') }, timeoutMs: HANG_GUARD_MS, maxConcurrent: 4 },
       // The bridge on opencode: a step's calls in one answer.
       oc: { ...p('opencode'), bin: OC, cwd: path.join(dir, 'ws-oc'), toolMode: 'mcp', bridge: { ...p('opencode').bridge, readyTimeoutMs: HANG_GUARD_MS }, env: { STUB_CLI: 'opencode', CLI_BRIDGE_LOG: path.join(dir, 'oc.jsonl') }, timeoutMs: HANG_GUARD_MS, maxConcurrent: 4 },
+      // The same with its data folder elsewhere: opencode allows its own tool-output directory there by full path.
+      ocxdg: { ...p('opencode'), bin: OC, cwd: path.join(dir, 'ws-ocxdg'), toolMode: 'mcp', bridge: { ...p('opencode').bridge, readyTimeoutMs: HANG_GUARD_MS }, env: { STUB_CLI: 'opencode', CLI_BRIDGE_LOG: path.join(dir, 'ocxdg.jsonl'), XDG_DATA_HOME: path.join(dir, 'xdg-data') }, timeoutMs: HANG_GUARD_MS, maxConcurrent: 4 },
     },
   };
   gateway = new Gateway(cfg, { log: (m) => log.push(m) });
@@ -320,6 +322,14 @@ test('the MCP bridge through /v1/responses (opencode, streamed): a step\'s two c
   const a2 = await c.ask();
   assert.equal(a2.text, 'Ankara RESULT for Ankara; Izmir RESULT for Izmir', 'the whole answer after the results, not cut by the text before the calls');
   assert.equal(lines(path.join(dir, 'oc.jsonl')).filter((e) => e.event === 'start' && e.argv.at(-1).includes(t)).length, 1);
+});
+
+test('the MCP bridge on opencode with XDG_DATA_HOME set: the tool-output directory under it is denied too, so the request runs', async () => {
+  const c = conversation('ocxdg/m', `Two cities ${tag()} SCENARIO=two-calls`);
+  const a1 = await c.ask();
+  assert.equal(a1.r.status, 200, a1.r.text);
+  c.results(a1.output);
+  assert.equal((await c.ask()).text, 'Ankara RESULT for Ankara; Izmir RESULT for Izmir');
 });
 
 for (const stream of [false, true]) {

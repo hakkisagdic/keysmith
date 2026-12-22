@@ -335,9 +335,10 @@ The history is read from `input`: `function_call` items are their assistant turn
 `function_call_output` items their results by `call_id` — a step's calls with their outputs after
 all of them, or each call followed by its output, read alike, as one assistant turn and its
 results; reasoning items are left out.
-keysmith stores no response, so send the whole input, as Codex's `store: false` requests do: a
-request that names `previous_response_id`, a `conversation` or an `item_reference`, or holds a
-`function_call_output` with no `function_call` before it, is a 400 (with tools or without), as
+A turn that was stored (`store` not `false`) can be continued by its id (`previous_response_id`),
+by the same key, while the gateway keeps it. Otherwise send the whole input, as Codex's
+`store: false` requests do: a request that names a `previous_response_id` keysmith does not hold,
+a `conversation` or an `item_reference`, or holds a `function_call_output` with no `function_call` before it, is a 400 (with tools or without), as
 OpenAI answers an id it does not have — never an answer built from what the request carries
 alone. A call goes out as a `function_call` item (an `fc_` item id,
 keysmith's `call_` call id) after the message item that holds the text before it; streamed,
@@ -1548,6 +1549,15 @@ keysmith usage --by adapter,model --since 7d               # two dimensions, las
 keysmith usage --by label,tag --since 2026-10-01 --until 2026-10-31 --format csv
 keysmith usage --by account --format json
 ```
+
+**Which features are used (`keysmith usage --features`).** Counts for the last 7 and 30 days, and the
+names nothing used: what model requests used (route, streaming, tools, cache, guards, fallback, from
+the usage log), CLI commands, MCP tools, and the gateway's pages and routes that ask no model. The
+last three are counted in `~/.local/share/keysmith/feature-use/<UTC day>.log`, one name from a fixed
+list per line, never an argument, a key, a label or a model; `log.usage: false` turns it off, and
+files older than 40 days are removed. A command that ran counts even when it then failed; a route
+counts when it answered below 400. `/healthz` is not counted. `--format csv|json` gives every
+feature; a source with no record yet is empty there, not 0.
 
 Each group and the grand total report: `requests`, `failures`, `refused`, `unknownUsage` (rows
 whose token counts were unknown, counted apart so no token or USD total treats an unknown count as

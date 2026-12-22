@@ -16,6 +16,7 @@ import { INJECTED_ARGS, LATEST_PROTOCOL, PROTOCOL_VERSIONS } from './bridge/mcp.
 import { backupFile, readRaw, writeJsonAtomic } from './config-edit.js';
 import { configPath, dataDir, jsonErrorWithoutText } from './config.js';
 import { redactKey, redactSecrets, registerSecrets } from './redact.js';
+import { noteMcp } from './feature-use.js';
 import { stablePath } from './service.js';
 import { isPlainObject } from './tools/model.js';
 
@@ -732,6 +733,7 @@ export function createMcpServer({
       writeConfigWithBackup: (mutate, opts) => writeConfigWithBackup(resolvedConfigFile, mutate, opts),
     };
 
+    noteMcp(tool.name, { dir: resolvedDataDir, configFile: resolvedConfigFile });
     try {
       const raw = await tool.handler(args, toolCtx);
       const afterSecrets = collectConfigSecrets(resolvedConfigFile);
