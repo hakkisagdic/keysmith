@@ -170,6 +170,7 @@ export class CliAdapter {
     this.costBasis = cfg.costBasis || 'subscription';
     this._sem = new Semaphore(cfg.maxConcurrent ?? 1);
     this._modelCache = null;
+    this._lastListedModels = null;
     this._sessionDirs = new Map();
     this._activeScratchRuns = new Map();
     this._preflightRuns = 0;
@@ -252,6 +253,13 @@ export class CliAdapter {
 
   /** The CLI's own model listing (`modelsFrom`), read now. */
   async _listModels() {
+    if (adapterPaused(this)) {
+      if (this._lastListedModels !== null) return this._lastListedModels.slice();
+      throw new LlmError(
+        `adapter "${this.id}": this source is paused by its pauseFile — its CLI is not started to list models; remove that file once it is renewed`,
+        { status: 503, provider: this.id, retriable: false },
+      );
+    }
     if (!which(this.bin)) throw new LlmError(`${this.bin} is not on PATH`, { status: 503, provider: this.id });
     const spec = this.modelsFrom;
     const out = await this._spawn({ args: spec.args || ['--list-models'], stdin: typeof spec.stdin === 'string' ? spec.stdin : null, timeoutMs: spec.timeoutMs ?? 30_000 });
@@ -265,7 +273,11 @@ export class CliAdapter {
     // Some CLIs list their models as JSON (`kiro-cli chat --list-models --format json`,
     // `oz model list --output-format json`, `codex debug models`): read that as JSON.
     const fromJson = jsonModelList(out.stdout || out.stderr);
-    if (fromJson) return fromJson.filter((m) => !spec.drop?.some((d) => m.id.startsWith(d)));
+    if (fromJson) {
+      const list = fromJson.filter((m) => !spec.drop?.some((d) => m.id.startsWith(d)));
+      this._lastListedModels = list;
+      return list.slice();
+    }
     const list = [];
     for (const line of (out.stdout || out.stderr).split('\n')) {
       const m = line.trim().match(/^(\S+)(?:(?:\t|\s{2,})\s*(.+))?$/);
@@ -275,7 +287,8 @@ export class CliAdapter {
       if (spec.drop?.some((d) => id.startsWith(d))) continue;
       list.push({ id, ...(m[2] ? { name: m[2].trim() } : {}) });
     }
-    return list;
+    this._lastListedModels = list;
+    return list.slice();
   }
 
   /** Throws the 503 a request to this adapter gets when it cannot run at all: disabled, or its binary is not on PATH. */
@@ -320,6 +333,7 @@ export class CliAdapter {
       const hit = readVersionCache(binPath);
       if (hit) return hit.installed;
     }
+    if (adapterPaused(this)) return null;
     const preStatKey = getBinStatKey(binPath);
     const flightKey = `${binPath}|${preStatKey || 'nostat'}|${force ? 'force' : 'cached'}`;
     if (_versionInFlight.has(flightKey)) {
