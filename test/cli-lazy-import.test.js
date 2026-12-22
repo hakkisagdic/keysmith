@@ -54,7 +54,7 @@ function makeSandbox(t) {
 }
 
 // The modules src/cli.js may load at start-up: each imports only node:* builtins and this list.
-const LIGHT_MODULES = ['./redact.js', './paths.js', './util.js'];
+const LIGHT_MODULES = ['./redact.js', './paths.js', './util.js', './feature-use.js'];
 
 function staticImports(file) {
   const src = fs.readFileSync(file, 'utf8');

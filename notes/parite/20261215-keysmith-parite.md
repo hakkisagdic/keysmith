@@ -6,7 +6,9 @@ Taban: `68e6178e`. Envanter, komut dağıtıcısını, MCP araç kayıtlarını,
 - **Broken**: Depodaki kanıt, özelliğin beklenen davranışı yerine getirmediğini gösterir. **Present but unused**: Özellik mevcut ancak bu denetimin kapsamında bağlı bir tüketici yok veya önceki denetim işi kapalı olarak kaydetti. Kullanım kanıtı bulunmaması tek başına bu durumu göstermez.
 - **Unknown**: Hem son 7 gün hem son 30 gün için depodan gerçek kullanım doğrulanamıyor. Test çağrıları gerçek kullanım sayılmaz. `—` öneri gerekmediğini gösterir.
 
-Gemma yönlendirici karşılaştırması bu turun kapsamı dışındadır; canlı yönlendirme çalıştırılmadı ve değiştirilmedi.
+Kullanım sütunundaki `Unknown`, depodan okunamadığı içindir. Çalışan kurulumda gerçek sayıyı `keysmith usage --features` verir: son 7 ve 30 gün, kullanılmayanlar ayrı satırda. Komutlar, MCP araçları ve model istemeyen yollar bu komutun geldiği günden itibaren sayılır; model istekleri eski kayıttan da sayılır.
+
+Yönlendirici (`auto/*`) için 15 Aralık'taki ölçüm, 62 örnek istemde, elle yazılmış etiketlerle uyum: basit kurallar 35 (%56,5), küçük yerel model (qwen2.5:0.5b) 15 (%24,2), her şeye "simple" demek 27 (%43,5). Gemma ve RouteLLM ölçülmedi. Bu yüzden yerel sınıflandırıcı yerine `virtualModels` içindeki `rules` alanı önerilir; ekran kartı gerektirmez.
 
 ## CLI
 

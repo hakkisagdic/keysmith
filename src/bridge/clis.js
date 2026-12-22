@@ -160,6 +160,19 @@ function fileDriver({ id, parser, parserOpts = {}, usageAtEnd = false, prefix, h
 }
 
 /**
+ * No directory outside the session's own. opencode itself allows its `tool-output` directory by the
+ * full path, which only the same path denied takes back: the default one, and the one under the
+ * child's `XDG_DATA_HOME` when it has one (as the text path does, `_childEnv` in src/cli-adapter.js).
+ */
+function opencodeOutside(dataHome) {
+  return {
+    '*': 'deny',
+    '~/.local/share/opencode/tool-output/*': 'deny',
+    ...(dataHome ? { [path.join(dataHome, 'opencode', 'tool-output', '*')]: 'deny' } : {}),
+  };
+}
+
+/**
  * The tools allowed in the session: `<server>_*` (opencode's names for an MCP server's tools),
  * with `read` kept only as a denied schema placeholder (`{'*': 'deny', '': 'deny'}`) and
  * `external_directory` explicitly denied (`{'*': 'deny', '~/.local/share/opencode/tool-output/*': 'deny'}`)
@@ -167,18 +180,18 @@ function fileDriver({ id, parser, parserOpts = {}, usageAtEnd = false, prefix, h
  * tool denial; this bridge ruleset is carried over from the 1.19.3 verification; not re-measured
  * on 1.19.5. A call is caught by the bridge tripwire if it is ever made.
  */
-function opencodePermission(session) {
+function opencodePermission(session, dataHome) {
   const allow = `${session.server}_*`;
   return {
     '*': 'deny',
-    external_directory: { '*': 'deny', '~/.local/share/opencode/tool-output/*': 'deny' },
+    external_directory: opencodeOutside(dataHome),
     read: { '*': 'deny', '': 'deny' },
     [allow]: 'allow',
   };
 }
 
-function opencodeConfig(session, agent, timeout) {
-  const permission = opencodePermission(session);
+function opencodeConfig(session, agent, timeout, dataHome) {
+  const permission = opencodePermission(session, dataHome);
   return {
     $schema: 'https://opencode.ai/config.json',
     permission,
@@ -199,11 +212,12 @@ export const opencodeDriver = fileDriver({
   settleMs: 600,
   files(adapter, session, base) {
     const timeout = session.limits.toolResultTimeoutMs + CALL_TIMEOUT_MARGIN_MS;
-    return [{ file: `${base}.json`, content: JSON.stringify(opencodeConfig(session, this.agentName(session), timeout), null, 2) + '\n' }];
+    return [{ file: `${base}.json`, content: JSON.stringify(opencodeConfig(session, this.agentName(session), timeout, bridgeEnv(adapter).XDG_DATA_HOME), null, 2) + '\n' }];
   },
   env(adapter, session, written) {
     const agent = this.agentName(session);
-    const permission = opencodePermission(session);
+    const dataHome = bridgeEnv(adapter).XDG_DATA_HOME;
+    const permission = opencodePermission(session, dataHome);
     return bridgeEnv(adapter, {
       drop: /^OPENCODE_/,
       set: {
@@ -211,7 +225,7 @@ export const opencodeDriver = fileDriver({
         OPENCODE_CONFIG_CONTENT: JSON.stringify({
           $schema: 'https://opencode.ai/config.json',
           permission,
-          agent: { [agent]: { permission } },
+          agent: { [agent]: { permission }, ...(dataHome ? { 'keysmith-text': { permission: { '*': 'deny', external_directory: opencodeOutside(dataHome) } } } : {}) },
           plugin: [],
         }),
         OPENCODE_DISABLE_PROJECT_CONFIG: '1',

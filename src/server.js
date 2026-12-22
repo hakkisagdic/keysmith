@@ -155,7 +155,7 @@ const METERED = new Set(['/v1/chat/completions', '/v1/messages', '/v1/messages/c
 export const LEGACY_MAX_CONCURRENT_WARNING =
   'limits.maxConcurrent is 4 (the legacy value written by older keysmith init and examples/config.json): treating it as 32; set any other integer in config.json (e.g. 5 or 32) to enforce an explicit limit';
 
-export function createServer(gateway, cfg, { usage, log: write = () => {}, logRoutingReload = write, now: customNow = null, tunnelActive = false } = {}) {
+export function createServer(gateway, cfg, { usage, log: write = () => {}, logRoutingReload = write, now: customNow = null, tunnelActive = false, routeUse = null } = {}) {
   if (!authEnabled(cfg)) {
     if (tunnelActive || hasTunnelConfigured(cfg)) {
       throw new Error('refusing to start with auth.enabled=false while a tunnel is configured');
@@ -491,6 +491,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
   const onHup = () => reloadKeys(true);
   server.on('listening', () => process.on('SIGHUP', onHup));
   server.on('close', () => process.off('SIGHUP', onHup));
+  if (routeUse) server.on('close', () => routeUse.flush());
   const origClose = server.close.bind(server);
   server.close = (callback) => {
     process.off('SIGHUP', onHup);
@@ -514,6 +515,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
       return json(res, 400, errorBody('malformed request target', 'invalid_request_error', 400));
     }
     const route = url.pathname.replace(/\/+$/, '') || '/';
+    if (routeUse) res.once('finish', () => { if (res.statusCode < 400) routeUse.note(req.method, route); });
     const faceName = faceFromRoute(route);
     const batchRoute = isBatchRoute(route);
     if (batchRoute && !batchEnabled(cfg)) return json(res, 404, errorBody('not found', 'not_found_error', 404));
