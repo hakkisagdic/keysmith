@@ -355,7 +355,7 @@ test('the config breaks while the gateway runs: the shutoff file still acts, and
   }
   write([]);
   // A refused config must not count as read: the good one that follows can have the same size and mtime.
-  for (const [i, broken] of ['null', '[]', '7'].entries()) {
+  for (const [i, broken] of ['null', '[]', '7', '"text"', '{"adapters": {'].entries()) {
     const next = JSON.stringify({ ...good, aliases: { ...good.aliases, [`fresh${i}`]: ['paid/m'] } });
     const at = new Date(Date.UTC(2026, 0, 1 + i));
     const put = (text) => {
@@ -364,7 +364,7 @@ test('the config breaks while the gateway runs: the shutoff file still acts, and
       const { size, mtimeMs, ino } = fs.statSync(config);
       return { size, mtimeMs, ino };
     };
-    const stamp = put(broken.padEnd(next.length));
+    const stamp = put(broken + ' '.repeat(Buffer.byteLength(next) - Buffer.byteLength(broken))); // the same size in bytes
     const before = logs.length;
     assert.equal((await chat('paid/m')).status, 200, 'the last good config stays in use');
     assert.equal(logs.slice(before).filter((l) => l.startsWith('auth.keys reload failed')).length, 1, `${broken}: ${logs.slice(before)}`);
