@@ -188,7 +188,7 @@ test('resolveCacheConfig: absent is off with the defaults; a bad value is an err
   for (const semantic of [{ enabled: false, threshold: 0.92, maxProbe: 200 }, { enabled: true, threshold: 7 }, 'on']) {
     const got = resolveCacheConfig({ enabled: true, semantic });
     assert.deepEqual([got.enabled, got.error, 'semantic' in got], [true, null, false], JSON.stringify(semantic));
-    assert.equal(/removed/.test(got.warning || ''), semantic.enabled === true, 'a warning only when it was turned on');
+    assert.equal(/removed/.test(got.warning || ''), semantic.enabled !== false, 'a warning unless it was turned off');
   }
   const off = resolveCacheConfig({ enabled: false });
   assert.equal(off.enabled, false);
@@ -199,6 +199,23 @@ test('resolveCacheConfig: absent is off with the defaults; a bad value is an err
     assert.equal(got.ttlSeconds, CACHE_DEFAULTS.ttlSeconds);
     assert.equal(got.maxEntries, CACHE_DEFAULTS.maxEntries);
     assert.match(got.error, /response cache stays off/);
+  }
+});
+
+test('doctor on a config of an older version: the removed similar-answer block is named unless it was off', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-old-cache-'));
+  try {
+    const file = path.join(root, 'config.json');
+    const env = { ...process.env, HOME: root, KEYSMITH_CONFIG: file, KEYSMITH_DATA: path.join(root, 'data') };
+    for (const k of ['XDG_CONFIG_HOME', 'XDG_DATA_HOME']) delete env[k];
+    const doctor = async (semantic) => {
+      fs.writeFileSync(file, JSON.stringify({ adapters: {}, cache: { enabled: true, semantic } }), { mode: 0o600 });
+      return (await runKeysmith(['doctor'], { env })).stdout;
+    };
+    assert.match(await doctor({ enabled: true, threshold: 0.92, maxProbe: 200 }), /cache: cache\.semantic was removed.*config\.json by hand/);
+    assert.doesNotMatch(await doctor({ enabled: false, threshold: 0.92, maxProbe: 200 }), /semantic/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

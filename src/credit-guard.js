@@ -307,10 +307,11 @@ export function runKiroUsage(
         if (settled || stallMsg) return;
         timedOut = true;
         stopGroup(child, { killGraceMs: killAfterMs });
+        // A child that outlives SIGKILL (or a grandchild holding its pipes) never pins a reading. Counted from the
+        // SIGTERM, as SIGKILL is: from the spawn, a late SIGTERM on a loaded machine would end the reading before SIGKILL.
+        addTimer(setTimeout(() => settle(reject, hungError(`${runTimeoutMsg}, and kiro-cli did not exit when stopped`)), killAfterMs + settleAfterMs));
       }, timeoutMs),
     );
-    // A child that outlives SIGKILL (or a grandchild holding its pipes) never pins a reading.
-    addTimer(setTimeout(() => settle(reject, hungError(stallMsg || `${runTimeoutMsg}, and kiro-cli did not exit when stopped`)), timeoutMs + killAfterMs + settleAfterMs));
     child.on('error', (e) => settle(reject, e?.code === 'ENOENT' ? notFoundErr() : new Error(scrubGuardText(e?.message || String(e), adapter, lookedAt))));
     child.on('close', (code, signal) => {
       if (stallMsg) return settle(reject, hungError(stallMsg));
