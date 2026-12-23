@@ -638,7 +638,7 @@ export class HttpAdapter {
     // The client's own fields win over `modelParams`: a request that set its reasoning effort
     // meant it — in whichever spelling it chose (see withoutEffortIfSet).
     const payload = { ...withoutEffortIfSet(this.paramsFor(upstream), outgoing), ...outgoing, model: upstream };
-    const admitted = this.ollama ? await this.ollama.admit(upstream, payload, { signal }) : null;
+    const admitted = this.ollama ? await this.ollama.admit(upstream, payload, { signal, waitMs: this.timeoutMs }) : null;
     const res = await this._relayFetch(this.route('/chat/completions'), {
       headers: { 'content-type': 'application/json', ...this.authHeaders(), ...this.headers },
       body: JSON.stringify(payload),
@@ -898,7 +898,7 @@ export class HttpAdapter {
       ...this.headers,
       ...(withMedia ? this.mediaHeaders : {}),
     };
-    const admitted = this.ollama ? await this.ollama.admit(effectiveModel, payload, { signal }) : null;
+    const admitted = this.ollama ? await this.ollama.admit(effectiveModel, payload, { signal, waitMs: timeoutMs || this.timeoutMs }) : null;
     // The same request on every attempt: the body is built once, before retry can happen.
     const requestBody = JSON.stringify(isAnthropic && !isTraycer ? this._cached(payload, effectiveModel) : payload);
 
@@ -998,7 +998,7 @@ export class HttpAdapter {
             yield { type: 'upstream', upstreamId };
           }
           if (evt.type === 'usage' || evt.type === 'usage_unknown') sawUsage = true;
-          if (admitted && evt.type === 'usage') cut ||= this.ollama.cut(effectiveModel, admitted, evt.usage);
+          if (admitted && evt.type === 'usage') cut ||= await this.ollama.cut(effectiveModel, admitted, evt.usage);
           if (cut && evt.type === 'done') {
             yield { type: 'error', message: cut, status: 400, code: 'context_length_exceeded', discard: true };
             return;
@@ -1055,28 +1055,28 @@ async function refuseCutRelay(id, res, cutBy) {
   if (!/text\/event-stream/i.test(res.headers.get('content-type') || '')) {
     const text = await res.text();
     const usage = usageIn(bodyJson(text));
-    const why = usage && cutBy(usage);
+    const why = usage && (await cutBy(usage));
     if (!why) return new Response(text, kept);
     throw Object.assign(new LlmError(why, { ...refusal, status: 400, provider: id }), { usage, legTooSmall: true });
   }
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   let buf = '';
-  const event = (block, tail) => {
+  const event = async (block, tail) => {
     const data = block.includes('"usage"') ? block.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5)).join('\n') : '';
     const json = data ? bodyJson(data) : null;
     const usage = usageIn(json);
-    const why = usage && cutBy(usage);
+    const why = usage && (await cutBy(usage));
     return encoder.encode((why ? `data: ${JSON.stringify({ error: { message: why, param: null, ...refusal }, usage: json.usage })}` : block) + tail);
   };
   const body = res.body.pipeThrough(new TransformStream({
-    transform(chunk, out) {
+    async transform(chunk, out) {
       buf += decoder.decode(chunk, { stream: true });
-      for (let m; (m = /\r?\n\r?\n/.exec(buf)); buf = buf.slice(m.index + m[0].length)) out.enqueue(event(buf.slice(0, m.index), m[0]));
+      for (let m; (m = /\r?\n\r?\n/.exec(buf)); buf = buf.slice(m.index + m[0].length)) out.enqueue(await event(buf.slice(0, m.index), m[0]));
     },
-    flush(out) {
+    async flush(out) {
       buf += decoder.decode();
-      if (buf) out.enqueue(event(buf, ''));
+      if (buf) out.enqueue(await event(buf, ''));
     },
   }));
   return new Response(body, kept);

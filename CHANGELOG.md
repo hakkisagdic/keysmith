@@ -35,7 +35,7 @@
 
 ### Fixed
 
-- A request longer than an Ollama model's context is refused with a `400` `context_length_exceeded` instead of being cut without a word (`src/ollama-context.js`): its size is checked against the model's `num_ctx` before it is sent, and an answer whose `prompt_tokens` show a cut prompt is an error. New adapter fields `modelCheck` (a command asked before Ollama loads a model; a no is a `503`) and `ollama` (`true`/`false` when the name or port does not tell). Other sources are unchanged (FAB-4896).
+- A request longer than an Ollama model's context is refused with a `400` `context_length_exceeded` instead of being cut without a word (`src/ollama-context.js`): its estimated size is checked against the model's `num_ctx` before it is sent, and an answer whose `prompt_tokens` show a cut prompt is an error. New adapter fields `modelCheck` (a command asked before Ollama loads a model; a no is a `503`) and `ollama` (`true`/`false` when the name or port does not tell). Other sources are unchanged (FAB-4896).
 - A Kiro `/usage` reading stopped at its timeout on a loaded machine now ends only after SIGKILL was due: its last wait counts from the SIGTERM, not from the start.
 - Two test files wrote made-up rows into the default data folder (`usage.jsonl`, `admin.jsonl`); they now use their own (`test/own-data.js`), and CI fails when any test does it again.
 - `keysmith usage record` exits 1 when the usage log cannot be written (`src/usage.js`, `src/cli.js`); it said nothing was wrong and the run was lost.

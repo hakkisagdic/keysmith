@@ -2322,7 +2322,7 @@ export class Gateway {
             yield { ...shown, message };
             return;
           }
-          throw new LlmError(message, { status: evt.status || (evt.requestFault ? 400 : 502), provider: adapter.id });
+          throw discarded(evt, new LlmError(message, { status: evt.status || (evt.requestFault ? 400 : 502), provider: adapter.id }));
         }
         if (evt.type === 'session') {
           if (!sessions) continue;
@@ -2765,8 +2765,8 @@ export class Gateway {
       const e = new LlmError(err.message, {
         status: cliFailure || err.discard ? err.status || 502 : 502,
         provider: leg?.adapter || null,
-        ...(err.discard ? { type: 'invalid_request_error', code: err.code } : {}),
       });
+      discarded(err, e);
       if (usage) e.usage = usage;
       if (leg) e.leg = leg;
       if (upstreamId) e.upstreamId = upstreamId;
@@ -2836,6 +2836,14 @@ async function* withEffort(events, planned) {
 }
 
 /**
+ * The error of an answer that is there and is no answer to this request (`discard`: a prompt Ollama
+ * cut, src/ollama-context.js): a leg with a longer context may still give one.
+ */
+function discarded(evt, err) {
+  return evt.discard ? Object.assign(err, { type: 'invalid_request_error', code: evt.code, legTooSmall: true }) : err;
+}
+
+/**
  * Buffer one plain non-streamed leg's text and validate/heal it against `spec` before any delta
  * is emitted, so a 502 `invalid_output` keeps `state.emitted` false and lets `_failover` try the
  * next leg (recording this leg's usage without tripping the circuit breaker).
@@ -2852,7 +2860,7 @@ async function* withStructuredOutput(events, spec, adapterId) {
       seen = mergeReports(seen, usageOfEvent(evt));
       if (evt.type === 'upstream' && evt.upstreamId) seenUpstreamId = evt.upstreamId;
       if (evt.type === 'error') {
-        throw new LlmError(redactSecrets(evt.message), { status: evt.status || 502, provider: adapterId });
+        throw discarded(evt, new LlmError(redactSecrets(evt.message), { status: evt.status || 502, provider: adapterId }));
       }
       if (evt.type === 'delta') {
         const chunk = typeof evt.text === 'string' ? evt.text : String(evt.text ?? '');

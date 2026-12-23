@@ -934,20 +934,23 @@ its errors in a one-element array; the message the client sees is `<adapter> <st
 Ollama answers a prompt longer than the model's context with a `200`: it drops a part of the prompt and
 says so in its own log only. On an Ollama source keysmith checks three things, tool requests included:
 
-- **Before sending, the size.** The model's `num_ctx` (Ollama's `/api/show`, kept for ten minutes) against
-  an estimate of the request plus its `max_tokens`. Over it, the answer is a `400`
-  `context_length_exceeded` that names both, and Ollama is not asked; an alias or a virtual model moves on
-  to its next leg. The estimate is on the safe side: a Turkish text counts about right, an English one
-  about a third more than it is, so an English prompt is refused from roughly three quarters of the
-  context. A model whose definition names no `num_ctx` is sent the request unchecked.
-- **After the answer, `prompt_tokens`.** Far fewer tokens than the text can have, or, near the limit, exactly
-  the half window a cut leaves, means that Ollama cut the prompt. A whole answer becomes the same `400`; a
-  stream, whose text is already with the client, ends with an error instead of a success.
+- **Before sending, the size.** The model's `num_ctx` (Ollama's `/api/show`, kept for ten minutes, read
+  again before a refusal) against an estimate of the request plus its `max_tokens`. Over it, the answer is
+  a `400` `context_length_exceeded` that names both, and Ollama is not asked; an alias or a virtual model
+  moves on to its next leg. It is an estimate: 0.9 to 1.5 times the real count on Turkish, English, code and
+  JSON, so code can be refused from about two thirds of the context, and a request just over it can still
+  go out. A model whose definition names no `num_ctx` is sent the request unchecked.
+- **After the answer, `prompt_tokens`.** When it is less than half of the estimate of the messages' text, the
+  context the model is loaded with is read from `/api/ps`: a text that does not fit in it was cut. Near the
+  limit, exactly the half window that a cut leaves says the same. The answer becomes the same `400`, and a
+  virtual model moves on when nothing of it was sent yet; a stream, whose text is already with the client,
+  ends with an error instead of a success. A cut that leaves more than half of the text is not seen here.
 - **Before loading, `modelCheck`** (when set). Asked only when `/api/ps` does not list the model with the
   context it needs. Exit `0`: the request goes out, and the yes holds for a minute while the model loads.
-  Exit `1`: a `503` with the command's own line as the reason. Any other exit, or no answer in 60 s: asked
-  once more after 2 s, then a `503`. A command that is not there is said once on stderr and the model is
-  loaded as before.
+  Exit `1`: a `503` with the command's own line as the reason. Any other exit, or no answer in 60 s (the
+  command is then stopped with what it started): asked once more after 2 s, then a `503`. A request waits
+  for it no longer than the adapter's `timeoutMs`. A command that is not there is said once on stderr and
+  the model is loaded as before.
 
 None of the three counts against the source's circuit breaker, and no request or answer text is logged.
 Embeddings are not checked.

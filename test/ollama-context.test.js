@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Gateway } from '../src/gateway.js';
 import { HttpAdapter } from '../src/http-adapter.js';
-import { OllamaContext, checkModelCheck, contextOf, isOllama, looksCut, requestSize } from '../src/ollama-context.js';
+import { OllamaContext, checkModelCheck, contextOf, estimateTokens, isOllama, looksCut, requestSize } from '../src/ollama-context.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
 import { waitFor } from './wait-for.js';
@@ -38,6 +38,9 @@ function script(name, body) {
   return { argv: [file], asked: () => (fs.existsSync(`${file}.asked`) ? fs.readFileSync(`${file}.asked`, 'utf8').trim().split('\n') : []) };
 }
 
+/** A model as `/api/ps` lists it. */
+const loadedWith = (context_length) => [{ name: 'm:latest', context_length }];
+
 before(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-ollama-'));
   usageFile = path.join(dir, 'usage.jsonl');
@@ -52,10 +55,10 @@ before(async () => {
       if (route === '/api/show') return state.show ? json(200, state.show) : json(404, { error: 'model not found' });
       if (route === '/api/ps') return json(200, { models: state.loaded });
       const usage = { prompt_tokens: state.promptTokens, completion_tokens: 3, total_tokens: state.promptTokens + 3 };
-      if (!JSON.parse(raw).stream) return json(200, { id: 'x', choices: [{ index: 0, message: { role: 'assistant', content: 'ANSWER' }, finish_reason: 'stop' }], usage });
+      if (!JSON.parse(raw).stream) return json(200, { id: 'x', choices: [{ index: 0, message: { role: 'assistant', content: state.answer }, finish_reason: 'stop' }], usage });
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       const chunk = (extra) => `data: ${JSON.stringify({ id: 'x', object: 'chat.completion.chunk', ...extra })}\n\n`;
-      const all = chunk({ choices: [{ index: 0, delta: { content: 'ANSWER' }, finish_reason: null }] }) + chunk({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) + chunk({ choices: [], usage }) + 'data: [DONE]\n\n';
+      const all = chunk({ choices: [{ index: 0, delta: { content: state.answer }, finish_reason: null }] }) + chunk({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) + chunk({ choices: [], usage }) + 'data: [DONE]\n\n';
       // Cut in the middle of an event: the relay must put it together again.
       res.write(all.slice(0, -60));
       setImmediate(() => res.end(all.slice(-60)));
@@ -65,6 +68,7 @@ before(async () => {
   const at = (id) => ({ kind: 'http', wire: 'openai', baseUrl: `http://127.0.0.1:${ollama.address().port}/${id}/v1`, apiKey: false });
   const cfg = {
     auth: { enabled: false },
+    structuredOutput: { mode: 'heal' },
     adapters: { ollama: at('ollama'), other: at('other') },
     aliases: { pair: ['ollama/m', 'other/m'] },
     virtualModels: { 'auto/x': { classifier: 'other/m', tiers: { simple: ['ollama/m', 'other/m'], medium: ['ollama/m', 'other/m'], complex: ['ollama/m', 'other/m'] } } },
@@ -86,7 +90,7 @@ after(async () => {
 
 beforeEach(() => {
   asked.length = 0;
-  state = { show: { parameters: `num_ctx                        ${LIMIT}\nstop "<|im_end|>"`, model_info: { 'general.architecture': 'qwen35', 'qwen35.context_length': 262144 } }, loaded: [], promptTokens: 12 };
+  state = { show: { parameters: `num_ctx                        ${LIMIT}\nstop "<|im_end|>"`, model_info: { 'general.architecture': 'qwen35', 'qwen35.context_length': 262144 } }, loaded: [], promptTokens: 12, answer: 'ANSWER' };
   gateway.adapters.get('ollama').ollama.contexts.clear();
 });
 
@@ -162,6 +166,26 @@ test('K1: the next leg of an alias or a virtual model answers what this one cann
   assert.equal(gateway.breakers.snapshot?.().ollama?.failures || 0, 0);
 });
 
+test('K2: a cut answer nobody has seen yet sends a virtual model to its next leg', async () => {
+  state.show = null;
+  state.promptTokens = 1538;
+  state.answer = '{"ok":true}';
+  const r = await chat({ model: 'auto/x', messages: user(LONG), response_format: { type: 'json_object' } });
+  assert.equal(r.status, 200, r.text);
+  assert.deepEqual([chats('ollama'), JSON.parse(r.text).choices[0].message.content], [1, '{"ok":true}']);
+  const alone = await chat({ messages: user(LONG), response_format: { type: 'json_object' } });
+  assert.deepEqual([alone.status, JSON.parse(alone.text).error.code], [400, 'context_length_exceeded']);
+});
+
+test('K1: a refusal reads the context again first, so a model made longer is not refused for ten minutes', async () => {
+  await chat({ messages: user('a') });
+  state.show = { parameters: `num_ctx ${LIMIT * 8}` };
+  state.promptTokens = 9000;
+  const r = await chat({ messages: user(LONG) });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(asked.filter((x) => x.endsWith('/api/show')).length, 2);
+});
+
 test('K4: a source that is not Ollama is sent the same request, and asked nothing else', async () => {
   state.promptTokens = 1538;
   const r = await chat({ model: 'other/m', messages: user(LONG) });
@@ -204,10 +228,10 @@ test('K3: no check, a check that is not there, or a model already loaded: as bef
   assert.ok(await guard(null).admit('m', small));
   assert.ok(await guard([path.join(dir, 'missing')]).admit('m', small));
   const no = script('no-loaded', 'exit 1');
-  state.loaded = [{ name: 'm:latest', context_length: LIMIT }];
+  state.loaded = loadedWith(LIMIT);
   assert.ok(await guard(no.argv).admit('m', small));
   assert.deepEqual(no.asked(), []);
-  state.loaded = [{ name: 'm:latest', context_length: 2048 }]; // loaded shorter: Ollama loads it again
+  state.loaded = loadedWith(2048); // loaded shorter: Ollama loads it again
   await assert.rejects(guard(no.argv).admit('m', small), { status: 503 });
 });
 
@@ -233,24 +257,96 @@ test('contextOf reads num_ctx, never over what the model has', () => {
   for (const none of [null, {}, { parameters: 'num_ctx_x 5' }, { parameters: '' }]) assert.equal(contextOf(none), null);
 });
 
-test('requestSize: Turkish, digits, base64 and tools on the safe side; an image is no text', () => {
-  const at = (content, more) => requestSize({ messages: user(content), ...more }).atMost;
-  // Counted with cl100k_base: 6,820 characters of Turkish are 2,602 tokens, 2,500 of base64 1,660.
-  const law = 'Davacı vekili dava dilekçesinde özetle; müvekkilinin davalı işyerinde çalıştığını, iş sözleşmesinin haksız olarak feshedildiğini, kıdem ve ihbar tazminatları ile ödenmeyen fazla çalışma ücretlerinin tahsilini talep etmiştir. Mahkemece yapılan yargılama sonucunda bilirkişi raporuna itibar edilerek davanın kısmen kabulüne karar verilmiştir. ';
-  assert.ok(at(law.repeat(20)) >= 2602 && at(law.repeat(20)) < 2602 * 1.4);
-  assert.ok(at(Buffer.from(law).toString('base64').repeat(5)) >= 1660);
-  assert.ok(at('1234567890'.repeat(10)) >= 100);
-  assert.ok(at('a', { tools }) > at('a') + 10);
+const law = 'Davacı vekili dava dilekçesinde özetle; müvekkilinin davalı işyerinde çalıştığını, iş sözleşmesinin haksız olarak feshedildiğini, kıdem ve ihbar tazminatları ile ödenmeyen fazla çalışma ücretlerinin tahsilini talep etmiştir. Mahkemece yapılan yargılama sonucunda bilirkişi raporuna itibar edilerek davanın kısmen kabulüne karar verilmiştir. ';
+
+test('estimateTokens: between nine tenths and one and a half times the real count', () => {
+  const samples = [
+    // [text, its tokens with cl100k_base, a digit counted as one]
+    [law, 132],
+    [law.toLocaleUpperCase('tr'), 212],
+    ['Ollama answers a prompt longer than the context of the model with a success, and says so only in its own log. '.repeat(5), 131],
+    [JSON.stringify(Array.from({ length: 50 }, (_, i) => ({ id: i, name: `item ${i}`, ok: true }))), 782],
+    [Buffer.from(law).toString('base64'), 336],
+    [Buffer.from(law).toString('hex'), 734],
+    ['1234567890'.repeat(10), 100],
+    ['重要な情報は必ず冒頭に置いてください。'.repeat(5), 95],
+    ['Истец обратился в суд с иском о взыскании задолженности. '.repeat(5), 136],
+    [`${'─'.repeat(80)}\n`.repeat(20), 220],
+    ['a b c d e f g h '.repeat(20), 161],
+    ['    if (ready) {\n      return next(value);\n    }\n'.repeat(20), 260],
+  ];
+  for (const [text, real] of samples) {
+    const share = estimateTokens(text) / real;
+    assert.ok(share >= 0.9 && share <= 1.5, `${share.toFixed(2)} for ${text.slice(0, 40)}`);
+  }
+});
+
+test('requestSize: tools count, an image is no text, and thinking is not sure to be read', () => {
+  const at = (content, more) => requestSize({ messages: user(content), ...more }).needs;
+  assert.ok(at('a', { tools }) > at('a') + 5);
   const image = at([{ type: 'text', text: 'a' }, { type: 'image_url', image_url: { url: `data:image/png;base64,${'A'.repeat(100_000)}` } }]);
   assert.ok(image > 1000 && image < 1200, String(image));
+  const said = (content) => requestSize({ messages: [{ role: 'assistant', content }] });
+  assert.deepEqual([said(`<think>${LONG}</think>merhaba`).text, said(`<think>${LONG}</think>merhaba`).atLeast], [said('merhaba').text, said('merhaba').atLeast]);
+  assert.ok(said(`<think>${LONG}</think>merhaba`).needs > said(LONG).needs - 100);
 });
 
 test('looksCut: an ordinary count is never one', () => {
   const size = requestSize({ messages: user(NEAR) });
-  for (const n of [HALF - 40, HALF + 40, 3000, size.atMost]) assert.equal(looksCut(n, size, LIMIT), false, String(n));
+  for (const n of [HALF - 40, HALF + 40, 3000, size.needs]) assert.equal(looksCut(n, size, LIMIT), false, String(n));
   assert.equal(looksCut(HALF, size, LIMIT), true);
   assert.equal(looksCut(HALF, requestSize(small), LIMIT), false, 'far from the limit');
-  for (const n of [0, undefined, NaN]) assert.equal(looksCut(n, requestSize({ messages: user(LONG) })), false);
+  const long = requestSize({ messages: user(LONG) });
+  for (const n of [0, undefined, NaN]) assert.equal(looksCut(n, long), false);
+  assert.deepEqual([looksCut(1538, long, 3072), looksCut(1538, long, 32768)], [true, false], 'a text that fits was not cut, however few tokens it is');
+});
+
+test('K2: the context the model is loaded with decides, and rows of dashes are few tokens', async () => {
+  state.show = null;
+  const g = guard(null);
+  const cut = async (content, tokens) => Boolean(await g.cut('m', await g.admit('m', { messages: user(content) }), { input: tokens }));
+  const middle = TR.repeat(100);
+  state.loaded = loadedWith(3072);
+  assert.equal(await cut(middle, 1538), true);
+  state.loaded = loadedWith(32768);
+  assert.equal(await cut(middle, 1538), false);
+  state.loaded = [];
+  assert.equal(await cut(middle, 1300), true, 'not known: fewer than any tokenizer finds');
+  assert.equal(await cut(`${'-'.repeat(120)}\n`.repeat(300), 1200), false);
+});
+
+test('K3: a check cannot hold a request for longer than its source may take', async () => {
+  const slow = script('holds', 'sleep 1; exit 0');
+  const t0 = Date.now();
+  await assert.rejects(guard(slow.argv).admit('m', small, { waitMs: 100 }), (e) => e.status === 503 && e.localFailure && /did not end in 0.1 s/.test(e.message));
+  assert.ok(Date.now() - t0 < 900);
+});
+
+test('K3: at its time limit the check ends with what it started, and its reason is not lost', async () => {
+  const pidFile = path.join(dir, 'child.pid');
+  const parent = script('parent', `sleep 30 & echo $! > "${pidFile}"; wait`);
+  await assert.rejects(guard(parent.argv, { checkTimeoutMs: 300 }).admit('m', small), { status: 503 });
+  const alive = () => {
+    try {
+      process.kill(Number(fs.readFileSync(pidFile, 'utf8')), 0);
+      return !/^\S+ \(.*\) Z/.test(fs.existsSync('/proc/self/stat') ? fs.readFileSync(`/proc/${fs.readFileSync(pidFile, 'utf8').trim()}/stat`, 'utf8') : '');
+    } catch {
+      return false;
+    }
+  };
+  await waitFor(() => !alive(), { message: 'the child of the check to end' });
+  const leaves = script('leaves', 'sleep 5 & echo "swap would grow"; exit 1');
+  const t0 = Date.now();
+  await assert.rejects(guard(leaves.argv).admit('m', small), /swap would grow/);
+  assert.ok(Date.now() - t0 < 4000, 'a process it left behind does not hold the request');
+});
+
+test('K3: a check that could not be started is a 503 here, never a crash or a failure of the source', async () => {
+  // An argument longer than the system takes: spawn fails for a reason other than a missing command.
+  await assert.rejects(guard(['/bin/sh', '-c', 'exit 0', 'x'.repeat(4_000_000)]).admit('m', small), (e) => e.status === 503 && e.localFailure);
+  const never = script('never-asked', 'exit 1');
+  assert.equal(await guard(never.argv).admit('m'.repeat(300), small), null, 'no model has such a name');
+  assert.deepEqual(never.asked(), []);
 });
 
 test('which sources are Ollama, and what modelCheck may be', () => {
