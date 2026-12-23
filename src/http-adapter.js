@@ -10,6 +10,7 @@ import { dataDir } from './config.js';
 import { cachePlanScope, checkPromptCache, planCache } from './prompt-cache.js';
 import { getProfile, isLoopbackUrl, resolveHttpHealthTarget } from './profiles.js';
 import { noteRateLimits } from './ratelimits.js';
+import { OllamaContext, checkModelCheck, isOllama } from './ollama-context.js';
 
 export const DEFAULT_HEALTH_TIMEOUT_MS = 15_000;
 
@@ -276,6 +277,13 @@ export class HttpAdapter {
       this.live = { url, path: cfg.live.path.trim() };
     }
     this.liveUrl = cfg.liveUrl == null ? null : validateLiveUrl(cfg.liveUrl, id, 'liveUrl');
+    // Ollama cuts a prompt longer than the model's context and answers 200 (src/ollama-context.js): a
+    // request that does not fit is refused here, and an answer to a cut prompt is an error (FAB-4896).
+    const modelCheck = checkModelCheck(id, cfg.modelCheck);
+    this.ollama = this.wire === 'openai' && isOllama(id, cfg)
+      ? new OllamaContext(id, { root: this.route('').replace(/\/v1$/, ''), headers: () => ({ ...this.authHeaders(), ...this.headers }), modelCheck })
+      : null;
+    if (modelCheck && !this.ollama) throw new Error(`adapter "${id}": modelCheck is asked before Ollama loads a model, and this source is not Ollama (set ollama true when it is one under another name)`);
   }
 
   /** The body with cache breakpoints (when `promptCache` is on); counts what was planned. */
@@ -627,13 +635,16 @@ export class HttpAdapter {
     this.assertModelAllowed(body.model, upstream);
     const allowed = pickChatRelayFields(body);
     const outgoing = this.thoughtSignatures ? this.thoughtSignatures.attach(allowed, { caller }).body : allowed;
+    // The client's own fields win over `modelParams`: a request that set its reasoning effort
+    // meant it — in whichever spelling it chose (see withoutEffortIfSet).
+    const payload = { ...withoutEffortIfSet(this.paramsFor(upstream), outgoing), ...outgoing, model: upstream };
+    const admitted = this.ollama ? await this.ollama.admit(upstream, payload, { signal }) : null;
     const res = await this._relayFetch(this.route('/chat/completions'), {
       headers: { 'content-type': 'application/json', ...this.authHeaders(), ...this.headers },
-      // The client's own fields win over `modelParams`: a request that set its reasoning effort
-      // meant it — in whichever spelling it chose (see withoutEffortIfSet).
-      body: JSON.stringify({ ...withoutEffortIfSet(this.paramsFor(upstream), outgoing), ...outgoing, model: upstream }),
+      body: JSON.stringify(payload),
     }, { signal, stream: body.stream === true });
     noteRateLimits(this.id, upstream, res.headers, { status: res.status });
+    if (admitted && res.ok && res.body) return refuseCutRelay(this.id, res, (usage) => this.ollama.cut(upstream, admitted, usage));
     if (!this.thoughtSignatures || !res.ok || !res.body) return res;
     const seen = this.thoughtSignatures.observe(res.headers.get('content-type'), { caller, messages: outgoing.messages });
     return watchBody(res, {
@@ -887,6 +898,7 @@ export class HttpAdapter {
       ...this.headers,
       ...(withMedia ? this.mediaHeaders : {}),
     };
+    const admitted = this.ollama ? await this.ollama.admit(effectiveModel, payload, { signal }) : null;
     // The same request on every attempt: the body is built once, before retry can happen.
     const requestBody = JSON.stringify(isAnthropic && !isTraycer ? this._cached(payload, effectiveModel) : payload);
 
@@ -970,6 +982,7 @@ export class HttpAdapter {
             ? parseAnthropicStream(bodyStream, { reportsCost: this.reportsCost })
             : parseOpenaiStream(bodyStream, { reportsCost: this.reportsCost });
         let sawUsage = false;
+        let cut = null; // why this answer is not one to the whole prompt (Ollama)
         let firstEvent = true;
         for await (const evt of events) {
           if (firstEvent) {
@@ -985,6 +998,11 @@ export class HttpAdapter {
             yield { type: 'upstream', upstreamId };
           }
           if (evt.type === 'usage' || evt.type === 'usage_unknown') sawUsage = true;
+          if (admitted && evt.type === 'usage') cut ||= this.ollama.cut(effectiveModel, admitted, evt.usage);
+          if (cut && evt.type === 'done') {
+            yield { type: 'error', message: cut, status: 400, code: 'context_length_exceeded', discard: true };
+            return;
+          }
           clock.note();
           if (evt.type === 'reasoning' && !includeReasoning) continue;
           if (evt.type === 'done' && !this.streamUsage && !isUhp && !isAnthropic && !sawUsage) {
@@ -1023,6 +1041,45 @@ export class HttpAdapter {
       }
     }
   }
+}
+
+/**
+ * An Ollama relay's answer, passed on unless `cutBy(usage)` says that it answers a cut prompt. A
+ * JSON body is a 400 before anything went out, so the route can move on; a stream, whose text
+ * is already with the client, gets an error in place of the event that names its usage.
+ */
+async function refuseCutRelay(id, res, cutBy) {
+  const refusal = { type: 'invalid_request_error', code: 'context_length_exceeded' };
+  const usageIn = (json) => (json?.usage ? fromProvider(json.usage, { dialect: 'openai' }) : null);
+  const kept = { status: res.status, statusText: res.statusText, headers: res.headers };
+  if (!/text\/event-stream/i.test(res.headers.get('content-type') || '')) {
+    const text = await res.text();
+    const usage = usageIn(bodyJson(text));
+    const why = usage && cutBy(usage);
+    if (!why) return new Response(text, kept);
+    throw Object.assign(new LlmError(why, { ...refusal, status: 400, provider: id }), { usage, legTooSmall: true });
+  }
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let buf = '';
+  const event = (block, tail) => {
+    const data = block.includes('"usage"') ? block.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5)).join('\n') : '';
+    const json = data ? bodyJson(data) : null;
+    const usage = usageIn(json);
+    const why = usage && cutBy(usage);
+    return encoder.encode((why ? `data: ${JSON.stringify({ error: { message: why, param: null, ...refusal }, usage: json.usage })}` : block) + tail);
+  };
+  const body = res.body.pipeThrough(new TransformStream({
+    transform(chunk, out) {
+      buf += decoder.decode(chunk, { stream: true });
+      for (let m; (m = /\r?\n\r?\n/.exec(buf)); buf = buf.slice(m.index + m[0].length)) out.enqueue(event(buf.slice(0, m.index), m[0]));
+    },
+    flush(out) {
+      buf += decoder.decode();
+      if (buf) out.enqueue(event(buf, ''));
+    },
+  }));
+  return new Response(body, kept);
 }
 
 /**

@@ -675,6 +675,7 @@ const NETWORK_CALL_SPECS = [
   { file: 'src/mcp-reload.js', call: 'fetchFn(', anchor: 'await fetchFn(target', free: 'reload POST' },
   { file: 'src/media.js', call: 'fetch(', anchor: 'byCap.has(cap)', free: 'local limiter callback' },
   { file: 'src/media.js', call: '.request(', anchor: 'lib.request', free: 'media fetch' },
+  { file: 'src/ollama-context.js', call: 'fetch(', anchor: 'this.root + path', free: 'model definition and loaded model reads' },
   { file: 'src/quota-view.js', call: 'fetchImpl(', anchor: 'fetchImpl(url', free: 'quota GET' },
   { file: 'src/server.js', call: '._meteredFetch(', anchor: '/embeddings', model: true, by: 'K12' },
   { file: 'src/source.js', call: 'fetch(', anchor: 'await fetch(url', free: 'price source GET' },

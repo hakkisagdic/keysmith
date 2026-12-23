@@ -1044,6 +1044,8 @@ export function isFallthroughError(err) {
   if (err.code === 'cli_sign_in_required') return true;
   // A capped source that cannot price this model: this leg is closed, the next one may answer.
   if (err.spendUnpriced) return true;
+  // The request is longer than this leg's context (src/ollama-context.js): another leg's may hold it.
+  if (err.legTooSmall) return true;
   const status = Number(err.status || err.statusCode || 0);
   if (status === 429 || status === 408 || status === 500 || status === 502 || status === 503 || status === 504) {
     return true;

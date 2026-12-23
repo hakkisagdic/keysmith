@@ -2760,8 +2760,13 @@ export class Gateway {
       else if (evt.type === 'done') finishReason ??= evt.finishReason || null;
     }
     const cliFailure = leg?.kind === 'cli';
-    if (err?.message && (cliFailure || !(text || toolCalls.length))) {
-      const e = new LlmError(err.message, { status: cliFailure ? err.status || 502 : 502, provider: leg?.adapter || null });
+    // `discard`: the text is there, and is no answer to this request (a prompt Ollama cut, src/ollama-context.js).
+    if (err?.message && (cliFailure || err.discard || !(text || toolCalls.length))) {
+      const e = new LlmError(err.message, {
+        status: cliFailure || err.discard ? err.status || 502 : 502,
+        provider: leg?.adapter || null,
+        ...(err.discard ? { type: 'invalid_request_error', code: err.code } : {}),
+      });
       if (usage) e.usage = usage;
       if (leg) e.leg = leg;
       if (upstreamId) e.upstreamId = upstreamId;

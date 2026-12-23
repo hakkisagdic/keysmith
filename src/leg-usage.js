@@ -331,6 +331,11 @@ export function tokensOf(u) {
   return v ? finite(v.input + v.output + (v.unsplit || 0)) : 0;
 }
 
+/** The whole prompt as the provider counted it, cached part included; 0 when it named only a total or nothing. */
+export function promptTokensOf(u) {
+  return usageOf(u)?.input ?? 0;
+}
+
 export function roundUsd(n) {
   return safely(() => Math.round((Number(n) || 0) * 1e9) / 1e9, 0);
 }

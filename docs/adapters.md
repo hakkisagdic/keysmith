@@ -910,6 +910,8 @@ right before the prompt — it would take the prompt as a tool name.
 | `stripModelPrefix` | — | dropped from ids `/models` returns: `"models/"` for Google, whose listing says `models/gemini-3.8-flash` and whose requests take `gemini-3.8-flash`. A key's deny glob holds for both spellings: `google/gemini-4-*` keeps `google/models/gemini-4-argon` out too |
 | `modelParams` | — | request fields sent with one upstream model: `{ "gemini-4-argon": { "reasoning_effort": "high" } }`, `"*"` for every model of the adapter. Under the fields keysmith builds (model, messages, stream… always win). On a plain completion keysmith builds the body, so this is what decides; on the tool relay the client's body goes verbatim and a field it set itself wins. A client that chose its effort in any spelling — `reasoning_effort`, `reasoning`, or Google's `thinking_config` under `extra_body.google` or `google` — gets no effort field from here at all (Google refuses `reasoning_effort` beside a thinking budget). A value that is not an object of fields is a load error, and `keysmith set` refuses it |
 | `freeOnly` | `false` | only models on the list `keysmith discover <adapter>` wrote (`<data>/discovered/<adapter>.json`, re-read when it changes) are answered; any other id is a 400. Needs `discovery.enabled` in the config to run `discover` |
+| `ollama` | by name or port | whether this source is Ollama itself: `true` for one under another name, `false` for one that only looks like it. By default an adapter called `ollama` or `ollama-…`, or one on a loopback port `11434`, on the `openai` wire. See [Ollama and long prompts](#ollama-and-long-prompts) |
+| `modelCheck` | — | Ollama only: a command as a list, asked before a model that is not loaded is loaded, e.g. `["/path/to/machine-resources.sh", "model-check"]`; the model id is added as its last argument. See [Ollama and long prompts](#ollama-and-long-prompts) |
 | `tokenrouter` profile | — | `baseUrl` `https://api.tokenrouter.com/v1`, `wire: "openai"`, `apiKey` `{env:TOKENROUTER_API_KEY}`; checked against a stub only |
 | `mistral` profile | — | `baseUrl` `https://api.mistral.ai/v1`, `wire: "openai"`, `apiKey` `{env:MISTRAL_API_KEY}`; checked against a stub only |
 | `kilo-gateway` profile | — | `baseUrl` `https://api.kilo.ai/api/gateway`, `wire: "openai"`, paid and metered, explicit-only (`kilo-gateway/<model>`, in no alias); `reportsCost` takes the response's `usage.cost` (USD) as the request's cost; the organization header `X-KiloCode-OrganizationId` is a reference (`{env:KILOCODE_ORG_ID}`; `keysmith source enable kilo-gateway --key-ref <service> --model <id> --header-ref '{file:…}'` writes a local one), never a value in this repo, and a header whose reference resolves to nothing is left off; `source enable` also sets a 25 USD monthly cap (`limits.spend.adapters.kilo-gateway`) |
@@ -926,6 +928,29 @@ refused for another reason, the 429/503 is what the client gets. A route with CL
 not ask a leg that refused the tools again; its CLI legs answer without them. Google wraps
 its errors in a one-element array; the message the client sees is `<adapter> <status>: <STATUS>: <provider message>`, e.g.
 `google 429: RESOURCE_EXHAUSTED: You exceeded your current quota…`.
+
+### Ollama and long prompts
+
+Ollama answers a prompt longer than the model's context with a `200`: it drops a part of the prompt and
+says so in its own log only. On an Ollama source keysmith checks three things, tool requests included:
+
+- **Before sending, the size.** The model's `num_ctx` (Ollama's `/api/show`, kept for ten minutes) against
+  an estimate of the request plus its `max_tokens`. Over it, the answer is a `400`
+  `context_length_exceeded` that names both, and Ollama is not asked; an alias or a virtual model moves on
+  to its next leg. The estimate is on the safe side: a Turkish text counts about right, an English one
+  about a third more than it is, so an English prompt is refused from roughly three quarters of the
+  context. A model whose definition names no `num_ctx` is sent the request unchecked.
+- **After the answer, `prompt_tokens`.** Far fewer tokens than the text can have, or, near the limit, exactly
+  the half window a cut leaves, means that Ollama cut the prompt. A whole answer becomes the same `400`; a
+  stream, whose text is already with the client, ends with an error instead of a success.
+- **Before loading, `modelCheck`** (when set). Asked only when `/api/ps` does not list the model with the
+  context it needs. Exit `0`: the request goes out, and the yes holds for a minute while the model loads.
+  Exit `1`: a `503` with the command's own line as the reason. Any other exit, or no answer in 60 s: asked
+  once more after 2 s, then a `503`. A command that is not there is said once on stderr and the model is
+  loaded as before.
+
+None of the three counts against the source's circuit breaker, and no request or answer text is logged.
+Embeddings are not checked.
 
 ## Secret references
 
