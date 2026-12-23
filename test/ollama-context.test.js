@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Gateway } from '../src/gateway.js';
 import { HttpAdapter } from '../src/http-adapter.js';
-import { OllamaContext, checkModelCheck, contextOf, estimateTokens, isOllama, looksCut, requestSize } from '../src/ollama-context.js';
+import { OllamaContext, checkModelCheck, contextOf, digitsPerToken, estimateTokens, isOllama, looksCut, requestSize } from '../src/ollama-context.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
 import { waitFor } from './wait-for.js';
@@ -146,11 +146,38 @@ for (const [face, extra] of [['plain', {}], ['with tools', { tools }]]) {
   }
 }
 
-test('K1: max_tokens counts towards the context', async () => {
-  const r = await chat({ messages: user('merhaba'), max_tokens: LIMIT });
-  assert.equal(r.status, 400);
-  assert.match(r.text, /up to 4096 for the answer/);
-  assert.equal(chats('ollama'), 0);
+test('K1: max_tokens is no part of the prompt: a short request with a high cap is answered here', async () => {
+  for (const extra of [{}, { tools }]) {
+    for (const model of ['ollama/m', 'pair']) {
+      asked.length = 0;
+      const r = await chat({ model, messages: user('merhaba'), max_tokens: LIMIT, ...extra });
+      assert.equal(r.status, 200, r.text);
+      assert.deepEqual([chats('ollama'), chats('other')], [1, 0], 'no other source is asked');
+    }
+  }
+  const r = await chat({ messages: user('merhaba'), max_tokens: LIMIT * 2 }, '/v1/messages');
+  assert.equal(r.status, 200, r.text);
+});
+
+test('K1: a context that cannot be read again is still the one known', async () => {
+  await chat({ messages: user('a') });
+  state.show = null;
+  for (let i = 0; i < 2; i++) {
+    const r = await chat({ messages: user(LONG) });
+    assert.equal(r.status, 400, r.text);
+    assert.match(r.text, /context of 4096 tokens/);
+  }
+  assert.equal(chats('ollama'), 1);
+});
+
+test('K1: thinking in earlier answers and digits a tokenizer takes in threes do not refuse a request', async () => {
+  state.promptTokens = 1000;
+  const think = [...user('a'), { role: 'assistant', content: `<think>${LONG}</think>b`, reasoning_content: LONG }, ...user('c')];
+  assert.equal((await chat({ messages: think, tools })).status, 200);
+  const numbers = { messages: user('1234567890\n'.repeat(500)) }; // about 5,000 tokens for Qwen, 2,250 for Llama 3
+  assert.equal((await chat(numbers)).status, 400);
+  state.show.model_info['tokenizer.ggml.pre'] = 'llama-bpe';
+  assert.equal((await chat(numbers)).status, 200, 'read again before the refusal');
 });
 
 test('K1: the next leg of an alias or a virtual model answers what this one cannot hold', async () => {
@@ -285,10 +312,17 @@ test('requestSize: tools count, an image is no text, and thinking is not sure to
   const at = (content, more) => requestSize({ messages: user(content), ...more }).needs;
   assert.ok(at('a', { tools }) > at('a') + 5);
   const image = at([{ type: 'text', text: 'a' }, { type: 'image_url', image_url: { url: `data:image/png;base64,${'A'.repeat(100_000)}` } }]);
-  assert.ok(image > 1000 && image < 1200, String(image));
+  assert.ok(image > 256 && image < 300, String(image));
   const said = (content) => requestSize({ messages: [{ role: 'assistant', content }] });
   assert.deepEqual([said(`<think>${LONG}</think>merhaba`).text, said(`<think>${LONG}</think>merhaba`).atLeast], [said('merhaba').text, said('merhaba').atLeast]);
-  assert.ok(said(`<think>${LONG}</think>merhaba`).needs > said(LONG).needs - 100);
+  assert.equal(said(`<think>${LONG}</think>merhaba`).needs, said('merhaba').needs);
+  assert.ok(said(`<think>${LONG}</think>merhaba`).most > said(LONG).needs - 100);
+});
+
+test('digitsPerToken: one, unless the tokenizer is known to take three', () => {
+  const of = (pre) => digitsPerToken({ model_info: { 'tokenizer.ggml.pre': pre } });
+  assert.deepEqual([of('llama-bpe'), of('gpt-4o'), of('qwen2'), of(undefined), digitsPerToken(null)], [3, 3, 1, 1, 1]);
+  assert.deepEqual([estimateTokens('1234567890', 3), estimateTokens('1234567890')], [4, 10]);
 });
 
 test('looksCut: an ordinary count is never one', () => {

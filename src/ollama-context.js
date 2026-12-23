@@ -67,15 +67,16 @@ const isLetter = (ch, c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c 
 const DENSE_RUN = /[A-Za-z0-9+/=_-]{40,}/g;
 
 /**
- * About how many tokens `text` is. Checked with cl100k_base (a token for every digit, as Qwen's
- * tokenizer counts) on 340 pieces of Turkish prose, tables, English, code and JSON: 0.9 to 1.5 times
- * the real count, 0.92 the lowest.
+ * About how many tokens `text` is; `digits`, how many digits the model's tokenizer puts in one.
+ * Checked with cl100k_base on 340 pieces of Turkish prose, tables, English, code and JSON, its digits
+ * in threes (as Llama 3 has them) and one by one (as Qwen): 0.9 to 1.5 times the real count.
  */
-export function estimateTokens(text) {
+export function estimateTokens(text, digits = 1) {
   let n = 0;
   let word = 0;
   let before = -1;
   let repeats = 0; // how many times in a row the character has come again
+  let number = 0; // the digits of the number so far
   const endWord = () => {
     if (word) n += Math.max(1, word);
     word = 0;
@@ -84,9 +85,11 @@ export function estimateTokens(text) {
     const c = ch.codePointAt(0);
     repeats = c === before ? repeats + 1 : 0;
     before = c;
-    if (c >= 48 && c <= 57) {
+    const digit = c >= 48 && c <= 57;
+    if (!digit) number = 0;
+    if (digit) {
       endWord();
-      n += 1; // Qwen's tokenizer spends a token on every digit
+      if (number++ % digits === 0) n += 1;
     } else if (repeats >= 3) {
       n += isLetter(ch, c) ? 0.12 : c < 128 ? 0.04 : 0.12; // a line of dashes, an indent
     } else if (isLetter(ch, c)) {
@@ -119,14 +122,18 @@ function* strings(value) {
 
 /** A model's thinking in an earlier answer: most chat templates leave it out of the next prompt. */
 const THINKING = /<think>[\s\S]*?(<\/think>|$)/g;
+const THINKING_FIELDS = new Set(['reasoning', 'reasoning_content', 'thinking']);
+const IMAGE_TOKENS = 256; // Gemma 3's; many models take more, and none can be told from here
 
 /**
- * The size of a chat request in tokens, estimated: `needs`, everything that may go into the prompt;
- * `text`, the messages' own text, which no template leaves out; and `atLeast`, what any tokenizer
- * would find in that text.
+ * The size of a chat request in tokens, estimated: `needs`, what goes into the prompt, and what a
+ * refusal goes by; `most`, the thinking of earlier answers too; `text`, the messages' own text alone;
+ * and `atLeast`, what any tokenizer would find in that text.
  */
-export function requestSize(body) {
+export function requestSize(body, digits = 1) {
+  const tokensOf = (s) => estimateTokens(s, digits);
   let needs = 8;
+  let thinking = 0;
   let text = 0;
   let plain = 0;
   for (const m of Array.isArray(body?.messages) ? body.messages : []) {
@@ -134,20 +141,26 @@ export function requestSize(body) {
     const { role, content, ...rest } = m && typeof m === 'object' ? m : {};
     for (const part of Array.isArray(content) ? content : [content]) {
       if (isMedia(part)) {
-        needs += 1024;
+        needs += IMAGE_TOKENS;
         continue;
       }
       const said = typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : '';
-      const tokens = estimateTokens(said);
-      needs += tokens;
       const kept = role === 'assistant' ? said.replace(THINKING, '') : said;
-      text += kept === said ? tokens : estimateTokens(kept);
+      const tokens = tokensOf(kept);
+      needs += tokens;
+      text += tokens;
+      if (kept !== said) thinking += tokensOf(said) - tokens;
       plain += kept.replace(/\s+/g, ' ').replace(/(.)\1{3,}/gu, '$1').length;
     }
-    for (const s of strings(rest)) needs += estimateTokens(s) + 1;
+    for (const [k, v] of Object.entries(rest)) {
+      let tokens = 0;
+      for (const s of strings(v)) tokens += tokensOf(s) + 1;
+      if (THINKING_FIELDS.has(k)) thinking += tokens;
+      else needs += tokens;
+    }
   }
-  for (const s of strings([body?.tools, body?.functions, body?.response_format].filter(Boolean))) needs += estimateTokens(s) + 1;
-  return { needs: Math.ceil(needs), text: Math.floor(text), atLeast: Math.floor(plain / 8) };
+  for (const s of strings([body?.tools, body?.functions, body?.response_format].filter(Boolean))) needs += tokensOf(s) + 1;
+  return { needs: Math.ceil(needs), most: Math.ceil(needs + Math.max(0, thinking)), text: Math.floor(text), atLeast: Math.floor(plain / 8) };
 }
 
 /** What is left of a prompt Ollama cut: `num_keep` (4, 5 with a start token) and the newer half of the rest. */
@@ -169,7 +182,7 @@ export function looksCut(tokens, size, limit = null) {
   if (!Number.isFinite(tokens) || tokens <= 0) return false;
   if (!limit) return size.atLeast >= 1024 && tokens < size.atLeast;
   if (size.text > limit && looksShort(tokens, size)) return true;
-  return size.needs >= limit * 0.8 && isHalfWindow(tokens, limit);
+  return size.most >= limit * 0.8 && isHalfWindow(tokens, limit);
 }
 
 /* ------------------------------------------------------------------------------- the two calls */
@@ -189,6 +202,11 @@ export function contextOf(show) {
 const NOT_THERE = new Set(['ENOENT', 'EACCES', 'ENOTDIR']);
 /** After the command has ended, how long a process it left behind may hold its output. */
 const OUTPUT_GRACE_MS = 200;
+
+/** How many digits the model's tokenizer puts in one token: Llama 3's, GPT's and DeepSeek 3's put three, the others one. */
+export function digitsPerToken(show) {
+  return /^(llama-?bpe|llama3|llama4|gpt-4o|deepseek-v3)$/i.test(String(show?.model_info?.['tokenizer.ggml.pre'] || '')) ? 3 : 1;
+}
 
 /** Run the owner's check: `{ code, why }`, `code` null when the command is not there to run, 3 when it gave no answer. */
 function runCheck(argv, model, timeoutMs) {
@@ -246,7 +264,7 @@ export class OllamaContext {
   /** `root`: Ollama's own address (no `/v1`). `headers`: what the adapter sends with every call. */
   constructor(id, { root, headers = () => ({}), modelCheck = null, checkTimeoutMs = CHECK_TIMEOUT_MS, checkRetryMs = CHECK_RETRY_MS, now = Date.now } = {}) {
     Object.assign(this, { id, root, headers, modelCheck, checkTimeoutMs, checkRetryMs, now });
-    this.contexts = new Map(); // model -> { until, limit: Promise<number|null> }
+    this.contexts = new Map(); // model -> { until, about: Promise<{ limit: number|null, digits }> }
     this.yes = new Map(); // model -> the time until which modelCheck's yes holds
     this.checking = new Map(); // model -> the check under way, shared by the requests that wait for it
     this.saidMissing = false;
@@ -265,35 +283,39 @@ export class OllamaContext {
     return res.json();
   }
 
-  /** The model's context in tokens, or null when Ollama does not say: such a request goes out as it always did. */
-  limitOf(model) {
+  /** The model's context in tokens (`limit`, null when Ollama does not say: such a request goes out as it always did) and its `digits`. */
+  about(model) {
     const known = this.contexts.get(model);
-    return known && known.until > this.now() ? known.limit : this._readLimit(model);
+    return known && known.until > this.now() ? known.about : this._read(model);
   }
 
-  _readLimit(model) {
-    const entry = { until: this.now() + UNKNOWN_FOR_MS, limit: null };
-    entry.limit = this._ask('/api/show', { model }).then(contextOf).catch(() => null).then((limit) => {
+  _read(model) {
+    const before = this.contexts.get(model);
+    const entry = { until: this.now() + UNKNOWN_FOR_MS, about: null };
+    entry.about = this._ask('/api/show', { model }).then((show) => {
+      const limit = contextOf(show);
       if (limit) entry.until = this.now() + KNOWN_FOR_MS;
-      return limit;
-    });
+      return { limit, digits: digitsPerToken(show) };
+    }).catch(() => before?.about || { limit: null, digits: 1 }); // no answer now: what it said last still holds
     remember(this.contexts, model, entry);
-    return entry.limit;
+    return entry.about;
   }
 
   /** Refuse a request that cannot be answered whole; else what `cut` needs to read its answer. `waitMs`: the most the check may hold it. */
   async admit(model, body, { signal = null, waitMs = null } = {}) {
     if (typeof model !== 'string' || !model || model.length > MODEL_ID_MAX) return null;
-    const size = requestSize(body);
-    const out = Math.max(1, Number(body.max_completion_tokens ?? body.max_tokens) || 0);
-    const over = (tokens) => tokens && size.needs + out > tokens;
     const kept = this.contexts.has(model);
-    let limit = await this.limitOf(model);
-    // The model may have been made again with a longer context since it was read.
-    if (kept && over(limit)) limit = await this._readLimit(model);
-    if (over(limit)) {
-      const asked = out > 1 ? ` and up to ${out} for the answer` : '';
-      throw this._refusal(`${this.id}/${model} has a context of ${limit} tokens, and this request needs about ${size.needs}${asked}: Ollama would cut the prompt without a word. Shorten it, ask for a shorter answer, or raise the model's num_ctx`, 400);
+    let { limit, digits } = await this.about(model);
+    let size = requestSize(body, digits);
+    // `max_tokens` is no part of it: it caps the answer, and Ollama cuts a prompt only for its own size.
+    const over = () => Boolean(limit) && size.needs > limit;
+    if (kept && over()) {
+      // The model may have been made again with a longer context since it was read.
+      ({ limit, digits } = await this._read(model));
+      size = requestSize(body, digits);
+    }
+    if (over()) {
+      throw this._refusal(`${this.id}/${model} has a context of ${limit} tokens, and this request needs about ${size.needs}: Ollama would cut the prompt without a word. Shorten it, or raise the model's num_ctx`, 400);
     }
     if (this.modelCheck) await this._mayLoad(model, limit, { signal, waitMs });
     return { size, limit };

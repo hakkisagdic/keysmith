@@ -935,11 +935,15 @@ Ollama answers a prompt longer than the model's context with a `200`: it drops a
 says so in its own log only. On an Ollama source keysmith checks three things, tool requests included:
 
 - **Before sending, the size.** The model's `num_ctx` (Ollama's `/api/show`, kept for ten minutes, read
-  again before a refusal) against an estimate of the request plus its `max_tokens`. Over it, the answer is
-  a `400` `context_length_exceeded` that names both, and Ollama is not asked; an alias or a virtual model
-  moves on to its next leg. It is an estimate: 0.9 to 1.5 times the real count on Turkish, English, code and
-  JSON, so code can be refused from about two thirds of the context, and a request just over it can still
-  go out. A model whose definition names no `num_ctx` is sent the request unchecked.
+  again before a refusal) against an estimate of the prompt. Over it, the answer is a `400`
+  `context_length_exceeded` that names both, and Ollama is not asked; an alias or a virtual model moves on
+  to its next leg. `max_tokens` does not count: it caps the answer and cuts no prompt. Neither does the
+  thinking in earlier answers, which most chat templates leave out, and an image counts as 256 tokens. The
+  estimate is 0.9 to 1.5 times what `cl100k_base` counts on Turkish, English, code and JSON, with digits in
+  threes for a tokenizer known to take them so. So code can be refused from about two thirds of the
+  context, a language that a newer tokenizer packs tighter (Russian, Arabic, Hindi on gpt-oss) from less,
+  and a request just over the context can still go out. A model whose definition names no `num_ctx` is
+  sent the request unchecked.
 - **After the answer, `prompt_tokens`.** When it is less than half of the estimate of the messages' text, the
   context the model is loaded with is read from `/api/ps`: a text that does not fit in it was cut. Near the
   limit, exactly the half window that a cut leaves says the same. The answer becomes the same `400`, and a
