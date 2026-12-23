@@ -171,6 +171,12 @@ test('runKiroUsage: the adapter\'s binary, workspace and agent; a run past its t
     assert.deepEqual(f.signals.map((s) => s.sig), ['SIGTERM', 'SIGKILL']);
     // settled, never pinned: a pinned run never returns, so any finite bound catches it; 10 s leaves room for a loaded machine
     assert.ok(Date.now() - tPin < 10_000);
+    // The machine stalls past all three waits: SIGTERM is late, and SIGKILL still comes before the reading ends.
+    f = fake({ diesOn: null });
+    const late = runKiroUsage({ id: 'kiro', bin: 'kiro-cli', cwd: ws }, { timeoutMs: 50, killAfterMs: 50, settleAfterMs: 50, spawnImpl: f.spawnImpl });
+    for (const until = Date.now() + 170; Date.now() < until; );
+    await assert.rejects(late, /did not exit when stopped$/);
+    assert.deepEqual(f.signals.map((s) => s.sig), ['SIGTERM', 'SIGKILL']);
     // A child that exits on SIGTERM gets no SIGKILL.
     f = fake({ diesOn: 'SIGTERM' });
     await assert.rejects(runKiroUsage({ id: 'kiro', bin: 'kiro-cli', cwd: ws }, { timeoutMs: 30, killAfterMs: 200, spawnImpl: f.spawnImpl }), /run timeout after 30 ms/);

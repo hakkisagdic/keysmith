@@ -8,7 +8,7 @@
 
 ### Removed
 
-- Remove the similar-answer (`cache.semantic`) cache: no request used it in 30 days, and it could return the answer of a slightly different question. A `cache.semantic` block left in a config is ignored, with a `keysmith doctor` warning when it was turned on. The exact response cache is unchanged.
+- Remove the similar-answer (`cache.semantic`) cache: no request used it in 30 days, and it could return the answer of a slightly different question. A `cache.semantic` block left in a config is ignored, with a `keysmith doctor` warning unless it was turned off; a wrong value in it no longer turns the whole cache off. Gone with it: `responseCache.semanticHits` in the status answer, the `hit-semantic` cache header value, `similarity` in new usage rows, the similar-answer count on the status page and the `similar-answer cache` row of `usage --features`. The exact response cache is unchanged.
 
 ### Added
 
@@ -35,6 +35,7 @@
 
 ### Fixed
 
+- A Kiro `/usage` reading stopped at its timeout on a loaded machine now ends only after SIGKILL was due: its last wait counts from the SIGTERM, not from the start.
 - Two test files wrote made-up rows into the default data folder (`usage.jsonl`, `admin.jsonl`); they now use their own (`test/own-data.js`), and CI fails when any test does it again.
 - `keysmith usage record` exits 1 when the usage log cannot be written (`src/usage.js`, `src/cli.js`); it said nothing was wrong and the run was lost.
 - `keysmith batch status`, `results` and `cancel` answer for a job already sent while `batch.enabled` is off (`src/cli.js`); only `submit` needs the flag.

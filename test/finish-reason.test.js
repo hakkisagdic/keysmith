@@ -2,7 +2,7 @@
  * An answer the provider cut (at its output limit, or by a content filter) is said to be cut on
  * every translated face, streamed or not: chat `length` / `content_filter`, Messages `max_tokens`
  * / `refusal`, Responses `status: "incomplete"` with `incomplete_details.reason`. Its usage row
- * says why, and neither response cache stores it. A normal end and a tool-call end are as before.
+ * says why, and the response cache does not store it. A normal end and a tool-call end are as before.
  *
  * And the relays' usage row: an error event inside a 200 stream is an `error` row with the
  * provider's message (redacted), while the client gets the upstream's bytes unchanged.

@@ -57,7 +57,7 @@ function offConfig() {
  * `cache` from config. Absent is the default, off, and not an error. A bad value
  * is `{ enabled: false, error }` — the cache stays off and doctor prints `error`. `semantic` is the
  * block of the removed similar-answer cache: older versions wrote it into config files, so it is
- * ignored, with a warning when it was turned on.
+ * ignored, with a warning unless it was turned off.
  */
 export function resolveCacheConfig(raw) {
   const off = offConfig();
@@ -80,7 +80,7 @@ export function resolveCacheConfig(raw) {
     maxEntries: Object.hasOwn(raw, 'maxEntries') ? raw.maxEntries : CACHE_DEFAULTS.maxEntries,
     error: null,
   };
-  if (raw.semantic?.enabled === true) out.warning = 'cache.semantic was removed and has no effect: delete it from the config';
+  if (raw.semantic && raw.semantic.enabled !== false) out.warning = 'cache.semantic was removed and has no effect: delete the block from config.json by hand';
   return out;
 }
 
