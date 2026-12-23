@@ -155,10 +155,9 @@ function legLatencySection({ windowSize, legs }) {
  */
 function responseCacheLine(stats) {
   if (!stats || typeof stats !== 'object') return '';
-  const { hits, misses, entries, semanticHits } = stats;
+  const { hits, misses, entries } = stats;
   if (![hits, misses, entries].every((n) => Number.isInteger(n) && n >= 0)) return '';
-  const semantic = Number.isInteger(semanticHits) && semanticHits >= 0 ? `, ${semanticHits} semantic hits` : '';
-  return `\n<div class="sub">response cache: ${hits} hits / ${misses} misses, ${entries} entries${semantic}</div>`;
+  return `\n<div class="sub">response cache: ${hits} hits / ${misses} misses, ${entries} entries</div>`;
 }
 
 /** A viewer key's own daily cap, per-minute limit, expiry and disabled state. */

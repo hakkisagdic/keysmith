@@ -6,6 +6,10 @@
 
 - **Breaking:** drop Node 20 (end of life since April 2026): `engines.node` is now `>=22` in `package.json` and its `package-lock.json` root mirror, CI runs Node 22 and 24, and the README names Node 22+.
 
+### Removed
+
+- Remove the similar-answer (`cache.semantic`) cache: no request used it in 30 days, and it could return the answer of a slightly different question. A `cache.semantic` block left in a config is ignored, with a `keysmith doctor` warning when it was turned on. The exact response cache is unchanged.
+
 ### Added
 
 - Add a logo, an icon and a brand page (`docs/brand`). The panel and the status page show the icon in the browser tab and use brass as their accent color.

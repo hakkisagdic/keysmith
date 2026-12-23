@@ -146,9 +146,9 @@ export const DEFAULTS = {
   // `fastRefusalSeconds`: a per-key daily-cap refusal that would ask the client to wait longer
   // (until local midnight) omits `retry-after`, so a retrying client fails now instead of idling.
   limits: { maxConcurrent: 32, timeoutMs: 300_000, fastRefusalSeconds: 300, spend: {} },
-  // Exact and optional semantic response cache for non-streaming chat. Off. A bad value is
+  // Exact response cache for non-streaming chat. Off. A bad value is
   // a doctor error and the cache stays off (src/response-cache.js).
-  cache: { ...CACHE_DEFAULTS, semantic: { ...CACHE_DEFAULTS.semantic } },
+  cache: { ...CACHE_DEFAULTS },
   // Non-streaming JSON healing and schema validation. Off by default.
   structuredOutput: { ...STRUCTURED_DEFAULTS },
   pricing: structuredClone(CLAUDE_PRICING),

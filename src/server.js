@@ -37,8 +37,7 @@ import { formatPrometheus, PROMETHEUS_CONTENT_TYPE } from './metrics.js';
 import { cachePlanScope } from './prompt-cache.js';
 import { applySecretGuard, findSecrets, guardConfig } from './secret-guard.js';
 import { applyPiiGuard, hasPii, scanInjection } from './pii-guard.js';
-import { ResponseCache, keyFor, resolveCacheConfig, shapeFor } from './response-cache.js';
-import { MAX_INPUT_BYTES, buildVector, cosine, lastUserText } from './semantic-vector.js';
+import { ResponseCache, keyFor, resolveCacheConfig } from './response-cache.js';
 import { extractResponseFormatSpec, resolveStructuredConfig } from './structured-output.js';
 import { noteRateLimits, readRateLimits } from './ratelimits.js';
 import { quotaReport } from './quota-view.js';
@@ -379,14 +378,13 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
     }
   }
   if (authOn && usage && keys.some((k) => k.usdPerMonth != null)) usage.seedSpend?.({ log });
-  // Exact and optional semantic response cache (src/response-cache.js). Off unless cache.enabled is true.
+  // Exact response cache (src/response-cache.js). Off unless cache.enabled is true.
   // A bad value is logged and the cache stays off — same answer doctor prints.
   const cacheResolved = resolveCacheConfig(cfg?.cache);
   if (cacheResolved.error) log(`cache: ${cacheResolved.error}`);
   else if (cacheResolved.warning) log(`cache: ${cacheResolved.warning}`);
-  const semanticCache = cacheResolved.enabled && cacheResolved.semantic.enabled ? cacheResolved.semantic : null;
   const responseCache = cacheResolved.enabled
-    ? new ResponseCache({ maxEntries: cacheResolved.maxEntries, ttlMs: cacheResolved.ttlSeconds * 1000, now, semantic: !!semanticCache })
+    ? new ResponseCache({ maxEntries: cacheResolved.maxEntries, ttlMs: cacheResolved.ttlSeconds * 1000, now })
     : null;
   let structuredResolved = resolveStructuredConfig(cfg?.structuredOutput);
   if (structuredResolved.error) log(`structuredOutput: ${structuredResolved.error}`);
@@ -889,7 +887,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
         ? (opts) => reserveKeySpend({ who, route, req, res, stamped, scope, holdSpend, ...opts })
         : null;
       const modelRequest = { usage: stamped, scope, keyPolicy: who.requireDataPolicy, guard: secretGuardMode };
-      if (route === '/v1/chat/completions' && req.method === 'POST') return await handleChat(req, res, gateway, { ...modelRequest, log, caller, holdMs, keepaliveMs, holdSpend, reserveBudget, responseCache, semanticCache, structuredOutput: structuredResolved, now });
+      if (route === '/v1/chat/completions' && req.method === 'POST') return await handleChat(req, res, gateway, { ...modelRequest, log, caller, holdMs, keepaliveMs, holdSpend, reserveBudget, responseCache, structuredOutput: structuredResolved, now });
       if (route === '/v1/messages' && req.method === 'POST') return await handleAnthropic(req, res, gateway, { ...modelRequest, log, caller, holdMs, keepaliveMs, holdSpend, reserveBudget });
       if (route === '/v1/messages/count_tokens' && req.method === 'POST') return await handleCountTokens(req, res, gateway, modelRequest);
       if (route === '/v1/responses' && req.method === 'POST') return await handleResponses(req, res, gateway, { ...modelRequest, log, caller, holdMs, keepaliveMs, responseStore, idempotencyStore, holdSpend, reserveBudget, structuredOutput: structuredResolved });
@@ -1606,7 +1604,7 @@ async function readModelBody(req, res, { route, gateway, guard, scope, usage, ke
   return { body: guardRequestBody(body, { guard, req, res, route, gateway, scope, usage }), dataPolicies };
 }
 
-async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs = STREAM_HOLD_MS, keepaliveMs = KEEPALIVE_MS, scope = null, keyPolicy = null, holdSpend = null, reserveBudget = null, guard = 'off', responseCache = null, semanticCache = null, structuredOutput = null, now = null }) {
+async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs = STREAM_HOLD_MS, keepaliveMs = KEEPALIVE_MS, scope = null, keyPolicy = null, holdSpend = null, reserveBudget = null, guard = 'off', responseCache = null, structuredOutput = null, now = null }) {
   const { body, dataPolicies } = await readModelBody(req, res, { guard, route: '/v1/chat/completions', gateway, scope, usage, keyPolicy });
   const messages = openaiMessages(body);
   if (!messages.length) throw new LlmError('messages is empty', { status: 400 });
@@ -1667,7 +1665,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
 
   const structuredSpec = structuredOutput?.enabled && !tools ? extractResponseFormatSpec(body, 'chat') : null;
   if (!stream) {
-    // Exact cache (and optional semantic cache on miss), this branch only. Cacheable:
+    // Exact cache, this branch only. Cacheable:
     // no tools and no tool history, no session, and either temperature 0 or
     // `x-keysmith-cache: use`. A hit returns before collect, so the upstream is not
     // called and holdSpend reserves nothing. meter() already counted the request.
@@ -1677,39 +1675,14 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
     const cacheBody = cacheable && cacheModel !== body.model ? { ...body, model: cacheModel } : body;
     const cacheKey = cacheable ? keyFor({ callerHash: caller, body: cacheBody }) : null;
     const cacheGeneration = responseCache?.generation;
-    let semanticMeta = null;
-    if (cacheKey && semanticCache) {
-      const text = lastUserText(cacheBody);
-      if (text !== null && Buffer.byteLength(text, 'utf8') <= MAX_INPUT_BYTES) {
-        const vector = buildVector(text);
-        if (vector.norm > 0) {
-          const shape = shapeFor({ callerHash: caller, body: cacheBody });
-          if (shape) semanticMeta = { shape, vector };
-        }
-      }
-    }
     if (cacheKey) {
-      let hit = responseCache.get(cacheKey, { countMiss: !semanticMeta });
-      let hitHeader = 'hit';
-      let similarity = null;
-      if (!hit && semanticMeta) {
-        const sem = responseCache.getSemantic(semanticMeta.shape, semanticMeta.vector, {
-          threshold: semanticCache.threshold,
-          maxProbe: semanticCache.maxProbe,
-          similarity: cosine,
-        });
-        if (sem) {
-          hit = sem.payload;
-          hitHeader = 'hit-semantic';
-          similarity = Math.round(sem.similarity * 1000) / 1000;
-        }
-      }
+      const hit = responseCache.get(cacheKey);
       if (hit) {
         hit.id = chatId();
         hit.created = Math.floor((typeof now === 'function' ? now() : Date.now()) / 1000);
         if (meta.virtual?.chosen) res.setHeader('x-keysmith-route', meta.virtual.chosen);
         meta.done = true;
-        json(res, 200, hit, hit.keysmith?.session || null, { 'x-keysmith-cache': hitHeader });
+        json(res, 200, hit, hit.keysmith?.session || null, { 'x-keysmith-cache': 'hit' });
         record(usage, {
           model: requested,
           status: 'ok',
@@ -1717,7 +1690,6 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
           usage: fromFrame(hit, { dialect: 'openai' }),
           cost: { usd: 0, basis: 'metered' },
           cache: 'hit',
-          ...(similarity !== null ? { similarity } : {}),
           stream: false,
           client: req.headers['user-agent'],
         });
@@ -1744,9 +1716,8 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
     if (toolMode) res.setHeader('x-keysmith-mode', toolMode);
     if (meta.virtual?.chosen) res.setHeader('x-keysmith-route', meta.virtual.chosen);
     // Store only a finished answer: no tool calls, not a cut-off (a call that ended the run, or the
-    // provider's limit or filter), and under the size cap. set() clones; the semantic entry is the
-    // same one. The header is miss only when this answer is now in the cache.
-    const cacheHeader = cacheKey && cacheGeneration === responseCache.generation && calls.length === 0 && !cutAt && !cut && responseCache.set(cacheKey, payload, semanticMeta) ? 'miss' : null;
+    // provider's limit or filter), and under the size cap. set() clones. The header is miss only when this answer is now in the cache.
+    const cacheHeader = cacheKey && cacheGeneration === responseCache.generation && calls.length === 0 && !cutAt && !cut && responseCache.set(cacheKey, payload) ? 'miss' : null;
     meta.done = true;
     json(res, 200, payload, sid, cacheHeader ? { 'x-keysmith-cache': cacheHeader } : null);
     const soState = structured ? (structured.healed ? 'healed' : 'valid') : null;

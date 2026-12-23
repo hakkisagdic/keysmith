@@ -182,8 +182,14 @@ test('resolveCacheConfig: absent is off with the defaults; a bad value is an err
   assert.deepEqual(resolveCacheConfig(undefined), { ...CACHE_DEFAULTS, error: null });
   assert.deepEqual(resolveCacheConfig(null), { ...CACHE_DEFAULTS, error: null });
   assert.deepEqual(resolveCacheConfig({ enabled: true, ttlSeconds: 30, maxEntries: 2 }), {
-    enabled: true, ttlSeconds: 30, maxEntries: 2, semantic: { ...CACHE_DEFAULTS.semantic }, error: null,
+    enabled: true, ttlSeconds: 30, maxEntries: 2, error: null,
   });
+  // The block of the removed similar-answer cache is in older config files: it must not turn the cache off.
+  for (const semantic of [{ enabled: false, threshold: 0.92, maxProbe: 200 }, { enabled: true, threshold: 7 }, 'on']) {
+    const got = resolveCacheConfig({ enabled: true, semantic });
+    assert.deepEqual([got.enabled, got.error, 'semantic' in got], [true, null, false], JSON.stringify(semantic));
+    assert.equal(/removed/.test(got.warning || ''), semantic.enabled === true, 'a warning only when it was turned on');
+  }
   const off = resolveCacheConfig({ enabled: false });
   assert.equal(off.enabled, false);
   assert.equal(off.error, null);

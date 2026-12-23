@@ -28,7 +28,7 @@ export function statusJson({ gateway, cfg, usage, startedAt, responseCache, now 
       trips: b.trips,
     })),
     responseCache: stats
-      ? { hits: stats.hits ?? 0, misses: stats.misses ?? 0, entries: stats.entries ?? 0, semanticHits: stats.semanticHits ?? null }
+      ? { hits: stats.hits ?? 0, misses: stats.misses ?? 0, entries: stats.entries ?? 0 }
       : null,
     loadErrors: Object.entries(gateway?.loadErrors || {}).map(([adapter, why]) => ({ adapter, why: String(why) })),
     usageErrors: (usage?.readErrors?.() || []).map(String),

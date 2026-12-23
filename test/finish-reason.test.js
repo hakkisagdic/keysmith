@@ -148,7 +148,7 @@ before(async () => {
   const root = `http://127.0.0.1:${upstream.address().port}`;
   const cfg = {
     auth: { enabled: true, keys: [KEY] },
-    cache: { enabled: true, ttlSeconds: 3600, maxEntries: 50, semantic: { enabled: true } },
+    cache: { enabled: true, ttlSeconds: 3600, maxEntries: 50 },
     adapters: {
       oai: { kind: 'http', wire: 'openai', baseUrl: `${root}/oai/v1`, apiKey: UPSTREAM_KEY, models: ['m'] },
       ant: { kind: 'http', wire: 'anthropic', baseUrl: `${root}/ant/v1`, apiKey: UPSTREAM_KEY, models: ['m'] },
@@ -287,21 +287,19 @@ test('K2c: a stop reason keysmith does not know is a normal end, and the row has
   await cutMatrix('ant/m', ['odd-reason'], 'stop');
 });
 
-test('K3: a cut answer is stored in neither cache; a finished one is', async () => {
+test('K3: a cut answer is not stored; a finished one is', async () => {
   for (const model of ['oai/m', 'ant/m']) {
     for (const c of ['cut-half', 'cut-empty', 'filter']) {
       const body = { model, temperature: 0, messages: [{ role: 'user', content: `case:${c} ${model}` }] };
       const n = hits.n;
       const a = await post('/v1/chat/completions', body);
       const b = await post('/v1/chat/completions', body);
-      // A near-identical prompt: the semantic cache would answer it if the cut answer were stored.
-      const s = await post('/v1/chat/completions', { ...body, messages: [{ role: 'user', content: `case:${c} ${model}!` }] });
-      for (const r of [a, b, s]) {
+      for (const r of [a, b]) {
         assert.equal(r.status, 200, r.text.slice(0, 300));
         assert.equal(r.cache, null, `${model} ${c}: no cache header`);
         assert.notEqual(r.json.choices[0].finish_reason, 'stop');
       }
-      assert.equal(hits.n, n + 3, `${model} ${c}: every request reached the upstream`);
+      assert.equal(hits.n, n + 2, `${model} ${c}: every request reached the upstream`);
     }
   }
   const body = { model: 'oai/m', temperature: 0, messages: [{ role: 'user', content: 'case:normal cache-check' }] };
