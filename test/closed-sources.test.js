@@ -340,7 +340,8 @@ test('a name closed before the file broke stays closed, a CLI too', async (t) =>
 
 test('the config breaks while the gateway runs: the shutoff file still acts, and the breakage is logged', async (t) => {
   const { up, chat, config, write, logs, dir } = await setup(t);
-  for (const broken of ['{"adapters": {', 'null', '[]', '"text"']) {
+  const good = JSON.parse(fs.readFileSync(config, 'utf8'));
+  for (const broken of ['{"adapters": {', 'null', '[]', '"text"', '7']) {
     fs.writeFileSync(config, broken);
     write([]);
     const before = logs.length;
@@ -351,6 +352,25 @@ test('the config breaks while the gateway runs: the shutoff file still acts, and
     write(['paid']);
     assertClosed(await chat('paid/m'), 'paid', dir);
     assert.equal(up.paid.hits.length, hits);
+  }
+  write([]);
+  // A refused config must not count as read: the good one that follows can have the same size and mtime.
+  for (const [i, broken] of ['null', '[]', '7'].entries()) {
+    const next = JSON.stringify({ ...good, aliases: { ...good.aliases, [`fresh${i}`]: ['paid/m'] } });
+    const at = new Date(Date.UTC(2026, 0, 1 + i));
+    const put = (text) => {
+      fs.writeFileSync(config, text);
+      fs.utimesSync(config, at, at);
+      const { size, mtimeMs, ino } = fs.statSync(config);
+      return { size, mtimeMs, ino };
+    };
+    const stamp = put(broken.padEnd(next.length));
+    const before = logs.length;
+    assert.equal((await chat('paid/m')).status, 200, 'the last good config stays in use');
+    assert.equal(logs.slice(before).filter((l) => l.startsWith('auth.keys reload failed')).length, 1, `${broken}: ${logs.slice(before)}`);
+    assert.deepEqual(put(next), stamp, 'the two files cannot be told apart by their stamp');
+    const r = await chat(`fresh${i}`);
+    assert.equal(r.status, 200, `after ${broken}: ${r.text}`);
   }
   assert.ok(logs.some((l) => l.includes('not a JSON object')));
 });
