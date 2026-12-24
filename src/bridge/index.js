@@ -242,8 +242,9 @@ export class McpBridge {
     if (m.kind === 'tripped') {
       // The run that made this call reached for a tool of its own while the client ran it (the
       // tripwire stopped it then): the result goes nowhere, and no other engine or leg carries the
-      // conversation on in its place — for as long as the call's tombstone lives.
-      throw bridgeError(adapter, 'foreign_tool', 502, `bridge: the session this tool result belongs to was stopped when ${adapter.id} reached for a tool of its own (the tripwire); the conversation is not carried on`, { noFallback: true, routeEnd: true });
+      // conversation on in its place — for as long as the call's tombstone lives. No CLI is started
+      // (`notAsked`), so a client that sends it again and again is no failure of the CLI's.
+      throw Object.assign(bridgeError(adapter, 'foreign_tool', 502, `bridge: the session this tool result belongs to was stopped when ${adapter.id} reached for a tool of its own (the tripwire); the conversation is not carried on`, { noFallback: true, routeEnd: true }), { notAsked: true });
     }
     const o = { model, spec, messages, signal, caller, target, face, effort };
     if (m.kind === 'attach') {
@@ -538,7 +539,8 @@ export class McpBridge {
         } else if (type === 'invalid') {
           s.taken = (s.taken || 0) + 1;
           this.log(`bridge ${s.server}: a call ${evt.name ? `to ${truncate(evt.name, 64)}` : 'to a tool the request does not offer'} did not fit the client's schema (${evt.count} of ${MAX_INVALID_CALLS} this turn): ${truncate(evt.reason, 160)}`);
-          if (evt.count >= MAX_INVALID_CALLS) throw fail('invalid_calls', 502, `the model made ${evt.count} calls in one turn that the client's schemas refuse`);
+          // The CLI works: a schema nobody can fill is the caller's, so no circuit-breaker count.
+          if (evt.count >= MAX_INVALID_CALLS) throw Object.assign(fail('invalid_calls', 502, `the model made ${evt.count} calls in one turn that the client's schemas refuse`), { invalidOutput: true });
         } else if (type === 'error') {
           errors.push(evt);
         } else if (type === 'exit') {
@@ -561,14 +563,16 @@ export class McpBridge {
         } else if (type === 'gen_timeout') {
           throw fail('timeout', 504, `no answer or call within timeoutMs (${adapter.timeoutMs} ms)`, { retriable: true });
         } else if (type === 'session_max') {
-          throw fail('session_max', 504, `the session reached sessionMaxMs (${s.limits.sessionMaxMs} ms)`);
+          // The time the client took over its tools is in it (the CLI's own is timeoutMs): no circuit-breaker count.
+          throw Object.assign(fail('session_max', 504, `the session reached sessionMaxMs (${s.limits.sessionMaxMs} ms)`), { localFailure: true });
         } else if (type === 'broken') {
           throw fail(evt.reason || 'broken', 502, evt.reason === 'cancelled' ? `${adapter.id} cancelled the call it was waiting on` : `${adapter.id}'s MCP connection dropped`);
         } else if (type === 'abort') {
           // What the turn spent before the client left is spent all the same: it rides on the error.
           throw bridgeError(adapter, 'client_left', 499, `adapter "${adapter.id}": client disconnected`, { usage });
         } else if (type === 'closed' || type === 'expired') {
-          throw fail(evt.reason || 'closed', evt.reason === 'shutdown' ? 503 : 502, `the session was closed (${evt.reason || 'closed'})`);
+          // Closed by keysmith, whatever the reason: how a CLI ends is `exit` or `broken`.
+          throw Object.assign(fail(evt.reason || 'closed', evt.reason === 'shutdown' ? 503 : 502, `the session was closed (${evt.reason || 'closed'})`), { localFailure: true });
         }
         // `session` and `done` are the CLI's own: how the run ended is its exit.
       }

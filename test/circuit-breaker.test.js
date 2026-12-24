@@ -124,9 +124,9 @@ test('K8: a bad value names its field and leaves the breaker off', () => {
   assert.ok(bad.error.includes('adapters.a.circuitBreaker.cooldownMs'));
 });
 
-test('what counts: network errors, timeouts, 5xx, 408, 429; not other 4xx', () => {
-  for (const s of [null, 500, 502, 503, 504, 408, 429]) assert.equal(countsAsFailure(s), true, String(s));
-  for (const s of [400, 401, 403, 404, 409, 422]) assert.equal(countsAsFailure(s), false, String(s));
+test('what counts: network errors, timeouts, 5xx, 408, 429, a refused key (401) or account (402); not other 4xx', () => {
+  for (const s of [null, 500, 502, 503, 504, 401, 402, 408, 429]) assert.equal(countsAsFailure(s), true, String(s));
+  for (const s of [400, 403, 404, 409, 422]) assert.equal(countsAsFailure(s), false, String(s));
   assert.equal(retryAfterMs('7'), 7000);
   assert.equal(retryAfterMs(undefined), 0);
   assert.equal(retryAfterMs(new Date(1_005_000).toUTCString(), 1_000_000), 5000);

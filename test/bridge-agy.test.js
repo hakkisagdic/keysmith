@@ -20,6 +20,7 @@ import { CLI_PROFILES } from '../src/profiles.js';
 import { CliAdapter } from '../src/cli-adapter.js';
 import { McpBridge } from '../src/bridge/index.js';
 import { agyDriver } from '../src/bridge/agy.js';
+import { resolveBreakerConfig } from '../src/circuit-breaker.js';
 import { agyStreamJson } from '../src/parsers.js';
 import { holdTimer, waitFor } from './wait-for.js';
 import { HANG_GUARD_MS } from './run-cli.js';
@@ -667,7 +668,48 @@ test('a foreign tool while a call waits for the client: agy is stopped then and 
   assert.ok(await waitFor(() => clean([runsOf(t)[1]?.pid])));
 });
 
-test('a foreign tool while the result waits for a process slot: the session is closed then, and the result is never written to it', async () => {
+/** `fn` with the circuit breaker on for the shared gateway, stopping a source after two failures in a row. */
+async function withStop(fn) {
+  const { breakers } = gateway;
+  const off = breakers.config;
+  breakers.configure(resolveBreakerConfig({ enabled: true, failureThreshold: 100, stopAfter: 2 }));
+  try {
+    await fn((id) => breakers.snapshot().find((x) => x.adapter === id)?.consecutiveFailures ?? 0);
+  } finally {
+    breakers.reset();
+    breakers.configure(off);
+  }
+}
+
+test('the circuit breaker: the tripwire counts once, and a client that sends the result again and again does not stop agy', () => withStop(async (failures) => {
+  const t = tag();
+  const c = conversation('openai', { user: `Weather? SCENARIO=foreign-while-waiting FOREIGN_AFTER=300 ${t}` });
+  assert.equal((await c.ask()).r.status, 200);
+  const [run] = runsOf(t);
+  assert.ok(await waitFor(() => clean(groupOf(run.pid))));
+  c.result();
+  for (let i = 0; i < 4; i++) {
+    const again = await c.ask();
+    assert.equal(again.r.status, 502, again.r.text);
+    assert.match(json(again.r).error.message, /stopped when agy reached for a tool of its own/);
+  }
+  assert.equal(failures('agy'), 0, 'agy was not asked');
+  assert.equal(runsOf(t).length, 1);
+  await post('/v1/chat/completions', { model: 'agy/m', tools: TOOLS, messages: [{ role: 'user', content: `Weather? SCENARIO=foreign ${tag()}` }] });
+  assert.equal(failures('agy'), 1, 'a run that reached for it is agy\'s own failure');
+}));
+
+test('the circuit breaker: calls the client\'s schema refuses are no failure of agy', () => withStop(async (failures) => {
+  for (let i = 0; i < 3; i++) {
+    const r = await post('/v1/chat/completions', { model: 'agym/m', tools: TOOLS, messages: [{ role: 'user', content: `Weather? SCENARIO=invalid ${tag()}` }] });
+    assert.equal(r.status, 502, r.text);
+    assert.match(json(r).error.message, /calls in one turn that the client's schemas refuse/);
+    assert.ok(await waitFor(() => clean()));
+  }
+  assert.equal(failures('agym'), 0);
+}));
+
+test('a foreign tool while the result waits for a process slot:the session is closed then, and the result is never written to it', async () => {
   // agys has one process slot. Another key's turn holds it, generating, while this conversation's
   // result waits for it; agy shows a tool of its own in that wait — once the test has seen the
   // result attached (FOREIGN_ON), never on a clock the holder's start-up could outrun.

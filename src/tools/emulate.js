@@ -1,7 +1,7 @@
 import { mergeReports, sumUsage, unknownUsage, usageOf, usageOfEvent } from '../leg-usage.js';
 import { usageEvent } from '../parsers.js';
 import { randomBytes } from 'node:crypto';
-import { LlmError, truncate } from '../util.js';
+import { LlmError, eventError, truncate } from '../util.js';
 import { validateCall } from './jsonschema.js';
 import { isPlainObject } from './model.js';
 
@@ -360,7 +360,7 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
         throw err;
       }
       const parserFailure = errors.find((e) => e.code !== 'tool_denied');
-      if (parserFailure) throw new LlmError(parserFailure.message, { status: 502, provider: adapter.id });
+      if (parserFailure) throw eventError(parserFailure, adapter.id);
       if (outcome.code !== 0 && !(endedAtToolCall && outcome.killed)) {
         throw new LlmError(`${adapter.id} exited ${outcome.code}: ${truncate(outcome.stderr || 'no output', 300)}`, {
           status: outcome.killed ? 504 : 502, provider: adapter.id, retriable: !!outcome.killed,
@@ -382,11 +382,14 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
         yield { type: 'retry', reason: 'invalid_reply', message: reason };
         continue;
       }
-      throw new LlmError(`adapter "${adapter.id}": ${attempt ? 'the reply could not be used, twice' : 'the reply could not be used, and too little of timeoutMs was left to ask again'}: ${reason}`, {
+      const err = new LlmError(`adapter "${adapter.id}": ${attempt ? 'the reply could not be used, twice' : 'the reply could not be used, and too little of timeoutMs was left to ask again'}: ${reason}`, {
         status: 502,
         type: 'tool_emulation_error',
         provider: adapter.id,
       });
+      // It did answer: a tool schema nobody can fill is the caller's, so no circuit-breaker count.
+      if (reply.trim()) err.invalidOutput = true;
+      throw err;
     }
   } finally {
     release();

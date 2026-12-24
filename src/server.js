@@ -18,7 +18,7 @@ import { fromFrame, mergeReports, settleRow, unknownUsage, usageOf, usageOfEvent
 import { loginPage, statusPage } from './status-page.js';
 import { createUiHandler } from './ui/shell.js';
 import { redactSecrets, registerSecrets } from './redact.js';
-import { pickChatRelayFields, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
+import { pickChatRelayFields, streamError, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
 import { toolPath } from './tools/router.js';
 import { isLocalOnlyAlias } from './config.js';
 import { dataPolicyAllows, dataPolicyRefusal, readDataPolicy } from './data-policy.js';
@@ -897,6 +897,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
       return json(res, 404, errorBody(`no route for ${req.method}`, faceName === 'messages' ? 'not_found_error' : 'invalid_request_error', 404, null, faceName));
     } catch (thrown) {
       if (thrown?.stoppedAdapter) gateway.breakers.noteRefused(thrown.stoppedAdapter, { caller: who.label || who.fp || '', label: who.label });
+      if (route !== '/v1/messages/count_tokens') gateway.noteUnloaded?.(thrown?.unloaded);
       const e = finalizeRefusal(thrown, scope);
       const status = e instanceof LlmError ? e.status : 500;
       if (status >= 500) log(`${route} crashed: ${e.stack || e.message}`);
@@ -2339,7 +2340,8 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
   reserveBudget?.({ adapter, upstreamModel, tokens });
   const releaseSpend = gateway.reserveSpend(adapter, upstreamModel, scope, tokens);
   if (typeof holdSpend === 'function') holdSpend(releaseSpend);
-  const probed = gateway.probeStopped(adapter);
+  // The body goes up as it came: an `api_key` in it is the caller's own (a proxy such as LiteLLM takes one).
+  const probed = gateway.probeStopped(adapter, { callersKey: !!body.api_key });
   let r;
   let text;
   try {
@@ -2360,7 +2362,7 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
     if (!e?.localLimit && !e?.accountClosed) meta.leg = legMetaOf(adapter, upstreamModel);
     throw e;
   }
-  probed(r.ok ? null : { status: r.status, retryAfter: r.headers?.get?.('retry-after') });
+  probed(r.ok ? null : { upstreamStatus: r.status, retryAfter: r.headers?.get?.('retry-after') });
   const upstreamId = upstreamIdFromHeaders(r.headers);
   if (!r.ok) {
     gateway._noteAccountRefusal(adapter, {
@@ -2447,8 +2449,9 @@ function clientGone(res) {
 
 /**
  * One HTTP leg of a tool request's route: the client's body to the upstream, byte for byte both
- * ways (gateway._toolRoute calls it, in the route's order). `true` once the upstream's answer —
- * or a broken one — went out; a refusal before that is thrown, and the route moves on.
+ * ways (gateway._toolRoute calls it, in the route's order). `true` once the upstream's answer went
+ * out, or the `error` event of one that broke or is an error; a refusal before that is thrown, and
+ * the route moves on.
  *
  * A streamed request's headers may already be out when the walk gets here (held(): an earlier
  * leg, a CLI working on its answer, took longer than limits.streamHoldMs). As long as the client
@@ -2563,7 +2566,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
       ...marks({ retries }),
     };
     record(usage, { ...row, status: 'error', ...(answered ? { answered: true } : {}), error: redactSecrets(e.message || String(e)) });
-    return 'broken';
+    return { type: 'error', message: e.message || String(e) };
   }
   res.end();
   const row = {
@@ -2578,8 +2581,8 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
   };
   // A provider can answer 200 and then put its error inside the stream: the row says so.
   const relayedError = extractRelayedError(rawText);
-  record(usage, relayedError ? { ...row, status: 'error', answered: true, error: relayedError } : { ...row, status: 'ok' });
-  return relayedError ? 'broken' : true;
+  record(usage, relayedError ? { ...row, status: 'error', answered: true, error: relayedError.message } : { ...row, status: 'ok' });
+  return relayedError || true;
 }
 
 /**
@@ -2645,14 +2648,14 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
     log(`passthrough via ${adapter.id} failed after it had started answering: ${e.message}`);
     endBrokenRelay(res, e, { sse, anthropic: true });
     row('error', { ...(answered ? { answered: true } : {}), error: redactSecrets(e.message || String(e)) });
-    return 'broken';
+    return { type: 'error', message: e.message || String(e) };
   }
   res.end();
   // A provider can answer 200 and then send an `error` event inside the stream: the row says so.
   const relayedError = extractRelayedError(rawText);
-  if (relayedError) row('error', { answered: true, error: relayedError });
+  if (relayedError) row('error', { answered: true, error: relayedError.message });
   else row('ok');
-  return relayedError ? 'broken' : true;
+  return relayedError || true;
 }
 
 /**
@@ -2758,7 +2761,8 @@ const RELAYED_ERROR_MAX = 500;
  * openai-wire chunk `data: {"error": …}`, an anthropic-wire `event: error` (`{"type":"error"}`),
  * or a JSON body that is one of the two. Only the parsed shape counts: a text that says "error"
  * is an answer. Null when there is none. The message goes through redactSecrets (a provider may
- * quote the key it rejected), then is capped; the client's bytes are not touched.
+ * quote the key it rejected), then is capped; the client's bytes are not touched. It is an adapter's
+ * `error` event (streamError), so whose fault it is reads the same as on a translated answer.
  */
 function extractRelayedError(rawText) {
   if (!rawText) return null;
@@ -2766,11 +2770,10 @@ function extractRelayedError(rawText) {
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
     const e = obj.type === 'error' ? (obj.error ?? obj) : obj.error;
     if (!e) return null;
-    if (typeof e === 'string') return e;
-    if (typeof e !== 'object') return String(e);
+    if (typeof e !== 'object') return streamError(String(e), e);
     const message = typeof e.message === 'string' && e.message ? e.message : JSON.stringify(e);
     const code = typeof e.code === 'string' && e.code ? e.code : typeof e.type === 'string' && e.type !== 'error' && e.type ? e.type : null;
-    return code && !message.includes(code) ? `${code}: ${message}` : message;
+    return streamError(code && !message.includes(code) ? `${code}: ${message}` : message, e);
   };
   const parse = (data) => {
     try {
@@ -2799,13 +2802,12 @@ function extractRelayedError(rawText) {
       if (!data || data === '[DONE]') continue;
       if (event !== 'error' && !data.includes('"error"')) continue; // a stream can have hundreds of thousands of these
       const obj = parse(data);
-      found = pick(obj) || (event === 'error' ? (obj === undefined ? data : JSON.stringify(obj)) : null);
+      found = pick(obj) || (event === 'error' ? streamError(obj === undefined ? data : JSON.stringify(obj), obj) : null);
       if (found) break;
     }
   }
   if (!found) return null;
-  const safe = redactSecrets(found);
-  return safe.length > RELAYED_ERROR_MAX ? `${safe.slice(0, RELAYED_ERROR_MAX)}…` : safe;
+  return found.message.length > RELAYED_ERROR_MAX ? { ...found, message: `${found.message.slice(0, RELAYED_ERROR_MAX)}…` } : found;
 }
 
 function cannotRelay(id, why) {

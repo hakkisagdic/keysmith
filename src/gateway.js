@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { HttpAdapter, checkHttpAdapterPolicy } from './http-adapter.js';
 import { CliAdapter, adapterPaused, which } from './cli-adapter.js';
 import { HTTP_PROFILES, SOURCE_FACTS, isLoopbackUrl, relayProfileFor } from './profiles.js';
-import { LlmError, REQUEST_FAULTS, routeError, truncate } from './util.js';
+import { LlmError, REQUEST_FAULTS, eventError, routeError, truncate } from './util.js';
 import { aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, dataPolicyError, isLocalOnlyAlias, resolveSecret } from './config.js';
 import { dataPolicyAllows, dataPolicyRefusal } from './data-policy.js';
 import { headerSecrets, redactSecrets, registerSecrets } from './redact.js';
@@ -15,7 +15,7 @@ import { CatalogueLimiter, accountClosedError, catalogueSettings, loadCatalogue,
 import { ClosedSources, closedSourceError } from './closed-sources.js';
 import { CreditGuard, creditGuardError } from './credit-guard.js';
 import { QuotaHint, sourceVerdict } from './quota-view.js';
-import { CircuitBreakerRegistry, countsAsFailure, isCliRequestFault, resolveBreakerConfig, retryAfterMs, stoppedSourceError } from './circuit-breaker.js';
+import { CircuitBreakerRegistry, failureStatus, isSourceFailure, resolveBreakerConfig, retryAfterMs, stoppedSourceError } from './circuit-breaker.js';
 import { StoppedSources, stoppedSourcesFile } from './stopped-sources.js';
 import { Notifier, resolveNotifyConfig } from './notify.js';
 import { LegLatency, latencyOrder, orderText, resolveRoutingOrder } from './leg-latency.js';
@@ -208,6 +208,7 @@ export class Gateway {
     };
     this.adapters = rawAdaptersMap;
     this.loadErrors = Object.create(null); // adapter id -> why it never constructed; doctor and /status must say so
+    this._brokenKeys = new Set(); // the ones of loadErrors whose key could not be read
     this._failedReloadBlocks = new Map();
     this.sessions = new Map(); // x-keysmith-session id -> {adapter instance, upstream session}
     this.inFlight = 0;
@@ -246,6 +247,7 @@ export class Gateway {
       } catch (e) {
         // Shown on /status, /v1/models, /v1/keysmith/routes and by doctor: redacted at the source.
         this.loadErrors[id] = redactSecrets(e.message);
+        this._noteBrokenKey(id, raw, e);
         this.log(`adapter "${id}" failed to load: ${e.message}`);
       }
     }
@@ -386,6 +388,7 @@ export class Gateway {
       const cacheOnly = configObject(prior) && live instanceof HttpAdapter && fields.length === 1 && fields[0] === 'promptCache';
       let adapter;
       let error;
+      let thrown = null;
       try {
         if (!configObject(raw)) error = 'adapter config must be an object';
         else if (cacheOnly) {
@@ -394,10 +397,14 @@ export class Gateway {
         } else if (resolveBreakerConfig(null, { [id]: raw }).error) error = 'invalid circuitBreaker';
         else adapter = this._buildAdapter(id, raw, { reloading: true });
       } catch (e) {
+        thrown = e;
         error = reloadBuildError(id, e, [...fields, ...Object.keys(raw)]);
       }
       if (!adapter) {
-        if (!live) this.loadErrors[id] = error;
+        if (!live) {
+          this.loadErrors[id] = error;
+          this._noteBrokenKey(id, raw, thrown);
+        }
         if (!this._failedReloadBlocks.has(id) || !isDeepStrictEqual(this._failedReloadBlocks.get(id), raw)) {
           log(`adapter ${name} reload refused${live ? ', keeping the previous instance' : ''}: ${error}`);
         }
@@ -533,11 +540,13 @@ export class Gateway {
   /**
    * The same for one that can be the probe (embeddings): throws, or returns how the request reports its
    * end. Only a probe's end is noted: these requests are not counted while the source is not stopped.
+   * One that carries the caller's own credential for the provider (`callersKey`) is no probe: how it
+   * ends says nothing of the source's.
    */
-  probeStopped(adapter) {
+  probeStopped(adapter, { callersKey = false } = {}) {
     const refused = this.stoppedError(adapter);
     if (refused) throw refused;
-    if (!this.breakers.active || !this.breakers.peek(adapter.id).stopped) return () => {};
+    if (callersKey || !this.breakers.active || !this.breakers.peek(adapter.id).stopped) return () => {};
     const { ticket } = this.breakers.check(adapter.id);
     return (err) => {
       if (err) this._breakerNote({ tickets: new Map([[adapter.id, ticket]]) }, adapter, err, null);
@@ -914,6 +923,20 @@ export class Gateway {
     return own(this.loadErrors, id) ? this.loadErrors[id] : undefined;
   }
 
+  /** Remember whether `id` did not load over a key of its own (`sourceBroken`, prepareAdapter). A decision runtime has no breaker. */
+  _noteBrokenKey(id, raw, e) {
+    this._brokenKeys[e?.sourceBroken && kindOf(raw) !== 'decision' ? 'add' : 'delete'](id);
+  }
+
+  /**
+   * One request asked for these adapters (`unloaded`, on what resolve() returned or threw), which did not
+   * load because their key could not be read. No leg is walked for them, so the failure is counted here.
+   */
+  noteUnloaded(ids) {
+    if (!this.breakers.active) return;
+    for (const id of ids || []) this.breakers.recordFailure(id, { status: 503, ticket: this.breakers.check(id).ticket });
+  }
+
   _signatureStore(cfg) {
     const url = String(cfg.baseUrl || '')
       .replace(/\/+$/, '')
@@ -1219,10 +1242,14 @@ export class Gateway {
    * `scope` is the requesting key's (keys.js): a target outside it is a 403 that names the
    * adapter; inside an alias such a leg is skipped — never run — and the alias is a 403 only
    * when no leg is left. The legs skipped that way ride on the result as `skipped`.
+   *
+   * `unloaded`, on the result or on the error, names the adapters that did not load because their key
+   * could not be read, for noteUnloaded: resolve() runs more than once for a request, and counts nothing.
    */
   resolve(requested, { exclude = null, scope = null, label = null, congested = null, dataPolicies = null } = {}) {
     if (!requested) throw new LlmError('missing "model"', { status: 400 });
     if (typeof requested !== 'string') throw new LlmError('"model" must be a string', { status: 400 });
+    const unloaded = new Set();
     if (this.isVirtualModel(requested)) {
       if (scope) {
         const d = virtualDecision(scope, requested);
@@ -1264,6 +1291,10 @@ export class Gateway {
               : `no adapter named "${adapterId}"${live.length ? ` — try one of: ${live.join(', ')}` : ''}`,
             { status: why ? 503 : 404, provider: why ? adapterId : null },
           );
+          if (why && this._brokenKeys.has(adapterId)) {
+            unloaded.add(adapterId);
+            err = this.stoppedError({ id: adapterId }) || err;
+          }
         } else if (adapter.disabled) {
           err = new LlmError(`adapter "${adapterId}" is disabled`, { status: 503, provider: adapterId });
         } else if (closed) {
@@ -1274,6 +1305,7 @@ export class Gateway {
           err = new LlmError(`virtual model "${requested}": ${keptOutOfAliases(adapterId, adapter)}`, { status: 403, provider: null });
         }
         if (err) {
+          err.unloaded = unloaded;
           firstError ??= err;
           if (candidates.length > 1) {
             this.log(`virtual model "${requested}" skipped a dead leg: ${err.message}`);
@@ -1302,6 +1334,7 @@ export class Gateway {
       out = this.filterDataPolicy(out, dataPolicies);
       out.skipped = skipped;
       out.skippedLegs = disabledLegs;
+      out.unloaded = unloaded;
       out.virtual = true;
       return out;
     }
@@ -1373,6 +1406,10 @@ export class Gateway {
         const why = this.loadError(adapterId);
         const live = [...this.adapters.values()].filter((a) => a.kind !== 'decision' && this.adapterVisible(a.id, scope)).map((a) => a.id);
         err = new LlmError(why ? `adapter "${adapterId}" is configured but did not load: ${why}` : `no adapter named "${adapterId}"${live.length ? ` — try one of: ${live.join(', ')}` : ''}`, { status: why ? 503 : 404, provider: why ? adapterId : null });
+        if (why && this._brokenKeys.has(adapterId)) {
+          unloaded.add(adapterId);
+          err = this.stoppedError({ id: adapterId }) || err;
+        }
       } else if (adapter.disabled) {
         err = new LlmError(`adapter "${adapterId}" is disabled`, { status: 503, provider: adapterId });
       } else if (closed) {
@@ -1389,6 +1426,7 @@ export class Gateway {
         err = new LlmError(`alias "${requested}": ${keptOutOfAliases(adapterId, adapter)}`, { status: 403, provider: null });
       }
       if (err) {
+        err.unloaded = unloaded;
         firstError ??= err;
         if (isLocalOnly) {
           localOnlySkipped.push({ target: entry, reason: err.message });
@@ -1421,6 +1459,7 @@ export class Gateway {
     // be tried first. `priority` only orders the flat model listing.
     out = this.filterDataPolicy(out, dataPolicies);
     out.skipped = skipped;
+    out.unloaded = unloaded;
     if (isLocalOnly) {
       out.localOnly = true;
       out.localOnlySkipped = localOnlySkipped;
@@ -1773,6 +1812,7 @@ export class Gateway {
         hasTools: !!tools && tools.spec !== null,
       });
       chain = routed.chain;
+      this.noteUnloaded(chain.unloaded);
       disabledSkips = routed.skippedLegs;
       ({ chain, skips: quotaSkips } = await this._quotaPass(model, chain, true));
       this.#orderPass(chain, { known, hasTools: !!tools, asked: true });
@@ -1801,6 +1841,7 @@ export class Gateway {
       yield { type: 'virtual', virtual: snapshotVirtual(virtualState) };
     } else {
       chain = this.resolve(model, { exclude, scope, dataPolicies });
+      this.noteUnloaded(chain.unloaded);
       ({ chain, skips: quotaSkips } = await this._quotaPass(model, chain, false));
       this.#orderPass(chain, { known, hasTools: !!tools, asked: true });
     }
@@ -2254,27 +2295,23 @@ export class Gateway {
 
   /**
    * What a failed leg means for its adapter's breaker: a failure to count (the upstream could not
-   * answer: network, timeout, 5xx, 429 with its retry-after), or nothing (a client abort, a 4xx
-   * that is the request's own, or its like in a CLI's text; a refusal made here: spend cap, scope,
-   * the catalogue's limits, a full MCP bridge). Frees a half-open probe either way.
+   * answer: network, timeout, 5xx, 429 with its retry-after; or its key or account was refused), or
+   * nothing (isSourceFailure says which; and a refusal of an account that the catalogue has closed
+   * already, which is no second failure). Frees a half-open probe either way.
    */
   _breakerNote(run, adapter, err, signal, state = null) {
     if (!this.breakers?.active || !adapter) return;
     if (state) state.breakerNoted = true;
-    const status = typeof err?.upstreamStatus === 'number' ? err.upstreamStatus : typeof err?.status === 'number' ? err.status : null;
-    const local = ['spendCap', 'spendUnpriced', 'scopeDenied', 'clientError', 'toolsNotCarried', 'localFailure', 'invalidOutput', 'localLimit', 'accountClosed', 'notAsked'].some((k) => err?.[k])
-      || ['bridge_full', 'bridge_unavailable', 'no_bridge'].includes(err?.fallbackReason);
-    const ownFault = adapter.kind === 'cli' && status === 502 && isCliRequestFault(err?.message);
-    if (signal?.aborted || local || ownFault || !countsAsFailure(status)) {
+    if (!isSourceFailure(err, signal?.aborted) || (err?.accountRefusal && this.catalogue?.groupClosedUntil(adapter.id))) {
       this.breakers.release(adapter.id, run.tickets.get(adapter.id));
       return;
     }
-    this.breakers.recordFailure(adapter.id, { status, retryAfterMs: retryAfterMs(err?.retryAfter, this.now()), ticket: run.tickets.get(adapter.id) });
+    this.breakers.recordFailure(adapter.id, { status: failureStatus(err), retryAfterMs: retryAfterMs(err?.retryAfter, this.now()), ticket: run.tickets.get(adapter.id) });
   }
 
-  /** How a relayed answer ended: `broken` is one whose source failed after it had started answering. */
+  /** How a relayed answer ended: `true`, or the `error` event of one that failed after it had started. */
   _relayNoted(run, adapter, relayed, signal) {
-    if (relayed === 'broken') this._breakerNote(run, adapter, { status: 502 }, signal);
+    if (relayed.type === 'error') this._breakerNote(run, adapter, eventError(relayed, adapter.id), signal);
     else this.breakers.recordSuccess(adapter.id, run.tickets.get(adapter.id));
   }
 
@@ -2296,7 +2333,7 @@ export class Gateway {
     const finishLatency = this.#startLegLatency(leg, signal);
     try {
       const relayed = await relay(leg);
-      if (relayed) finishLatency(null, relayed !== 'broken');
+      if (relayed) finishLatency(null, relayed.type !== 'error' || (relayed.requestFault ? null : false));
       return relayed;
     } catch (err) {
       finishLatency(err);
@@ -2394,7 +2431,7 @@ export class Gateway {
           const message = redactSecrets(evt.message);
           if (state.emitted) {
             // The upstream started answering and then failed: it counts against the adapter.
-            this._breakerNote(run, adapter, { status: evt.status || (evt.requestFault ? 400 : 502), message }, null, state);
+            this._breakerNote(run, adapter, eventError(evt, adapter.id), run.signal, state);
             yield* waiting.splice(0);
             if (run.virtualState) {
               Object.assign(run.virtualState, { status: 'error', error: message, latency: Math.max(0, Date.now() - run.virtualState.t0) });
@@ -2402,11 +2439,11 @@ export class Gateway {
               run.onVirtual?.(snap);
               yield { type: 'virtual', virtual: snap };
             }
-            const { requestFault, ...shown } = evt;
+            const { requestFault, upstreamStatus, ...shown } = evt;
             yield { ...shown, message };
             return;
           }
-          throw discarded(evt, new LlmError(message, { status: evt.status || (evt.requestFault ? 400 : 502), provider: adapter.id }));
+          throw eventError(evt, adapter.id);
         }
         if (evt.type === 'session') {
           if (!sessions) continue;
@@ -2484,8 +2521,8 @@ export class Gateway {
   _legFailed(leg, e, state, signal, next, run) {
     const { adapter, model: upstreamModel } = leg;
     const err = legError(leg, e);
+    this._breakerNote(run, adapter, err, signal, state); // before this refusal closes the account: it counts once
     this._noteAccountRefusal(adapter, err);
-    this._breakerNote(run, adapter, err, signal, state);
     if (signal?.aborted) throw err;
     if (state.emitted) {
       this.log(`${adapter.id}/${truncate(upstreamModel, 60)} failed after it had started answering, so no other leg is tried: ${truncate(err.message, 160)}`);
@@ -2850,11 +2887,7 @@ export class Gateway {
     const cliFailure = leg?.kind === 'cli';
     // `discard`: the text is there, and is no answer to this request (a prompt Ollama cut, src/ollama-context.js).
     if (err?.message && (cliFailure || err.discard || !(text || toolCalls.length))) {
-      const e = new LlmError(err.message, {
-        status: cliFailure || err.discard ? err.status || 502 : 502,
-        provider: leg?.adapter || null,
-      });
-      discarded(err, e);
+      const e = eventError({ ...err, status: cliFailure || err.discard ? err.status || 502 : 502 }, leg?.adapter || null);
       if (usage) e.usage = usage;
       if (leg) e.leg = leg;
       if (upstreamId) e.upstreamId = upstreamId;
@@ -2924,14 +2957,6 @@ async function* withEffort(events, planned) {
 }
 
 /**
- * The error of an answer that is there and is no answer to this request (`discard`: a prompt Ollama
- * cut, src/ollama-context.js): a leg with a longer context may still give one.
- */
-function discarded(evt, err) {
-  return evt.discard ? Object.assign(err, { type: 'invalid_request_error', code: evt.code, legTooSmall: true }) : err;
-}
-
-/**
  * Buffer one plain non-streamed leg's text and validate/heal it against `spec` before any delta
  * is emitted, so a 502 `invalid_output` keeps `state.emitted` false and lets `_failover` try the
  * next leg (recording this leg's usage without tripping the circuit breaker).
@@ -2948,7 +2973,7 @@ async function* withStructuredOutput(events, spec, adapterId) {
       seen = mergeReports(seen, usageOfEvent(evt));
       if (evt.type === 'upstream' && evt.upstreamId) seenUpstreamId = evt.upstreamId;
       if (evt.type === 'error') {
-        throw discarded(evt, new LlmError(redactSecrets(evt.message), { status: evt.status || 502, provider: adapterId }));
+        throw eventError(evt, adapterId);
       }
       if (evt.type === 'delta') {
         const chunk = typeof evt.text === 'string' ? evt.text : String(evt.text ?? '');
@@ -3374,8 +3399,10 @@ function adapterConfig(id, raw) {
  * Turn a config entry into adapter constructor args:
  *  - resolves the `apiKey` secret reference onto `_apiKey` (never logged)
  *  - accepts `key: "..."` as a shorter alias for `apiKey`
+ * An error over a reference that cannot be read is marked `sourceBroken` (src/circuit-breaker.js).
  */
 export function prepareAdapter(id, raw) {
+  const unreadable = (message) => Object.assign(new Error(message), { sourceBroken: true });
   const cfg = adapterConfig(id, raw);
   const ref = cfg.apiKey ?? cfg.key ?? null;
   cfg._rawKeyRef = ref;
@@ -3392,14 +3419,14 @@ export function prepareAdapter(id, raw) {
     try {
       resolved = resolveSecret(ref);
     } catch (e) {
-      throw new Error(`apiKey reference: ${e.message}`);
+      throw unreadable(`apiKey reference: ${e.message}`);
     }
     if (!resolved && cfg.apiKeyEnv) {
       resolved = process.env[cfg.apiKeyEnv] || null;
     }
     if (!resolved) {
       const hint = typeof ref === 'string' && ref.startsWith('{env:') ? ` (env ${ref.slice(5, -1)} is unset)` : ` (${ref})`;
-      throw new Error(`no credentials${hint}`);
+      throw unreadable(`no credentials${hint}`);
     }
     cfg._apiKey = resolved;
   }
@@ -3411,7 +3438,7 @@ export function prepareAdapter(id, raw) {
     for (const [name, value] of Object.entries(cfg.headers)) {
       if (typeof value === 'string' && /^\{\w+:[\s\S]*\}$/.test(value)) {
         let r = null;
-        try { r = resolveSecret(value); } catch (e) { throw new Error(`header ${name}: ${e.message}`); }
+        try { r = resolveSecret(value); } catch (e) { throw unreadable(`header ${name}: ${e.message}`); }
         if (r) headers[name] = r;
       } else headers[name] = value;
     }

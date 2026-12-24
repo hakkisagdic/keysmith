@@ -162,7 +162,7 @@ test('a CLI that fails over the request (a wrong model, a prompt too long) does 
   for (const m of [
     'codex: The \'gpt-nonexistent\' model is not supported when using Codex with a ChatGPT account.', 'opencode: Model not found: nope/none',
     'There\'s an issue with the selected model (nope). It may not exist or you may not have access to it.', 'cli exited 1: error: unknown model "x"',
-    'claude: Prompt is too long', '{"type":"error","status":400,"error":{"message":"bad"}}',
+    'claude: Prompt is too long', 'cli exited 126: /bin/sh: Argument list too long', '{"type":"error","status":400,"error":{"message":"bad"}}',
   ]) assert.equal(isCliRequestFault(m), true, m);
   for (const m of ['kiro: internal error', 'agy: ERROR — RESOURCE_EXHAUSTED: quota reached', 'You have exhausted your quota on this model.', 'cli exited 1: no output', 'model x is not available right now', '', null]) {
     assert.equal(isCliRequestFault(m), false, String(m));
@@ -229,6 +229,51 @@ test('opened from outside, reset, or switched off: the stop is gone at once, in 
   assert.ok(events.every((e) => e.event === 'source_stopped'), 'opened by hand is no recovery');
 });
 
+test('an opening that could not be written holds all the same, and is written with the next change', (t) => {
+  const file = path.join(tmp(t), 'stopped-sources.json');
+  const { reg, fail, send, logs } = registry(STOP, { file });
+  const entries = () => Object.keys(JSON.parse(fs.readFileSync(file)).stopped);
+  for (let i = 0; i < 3; i++) fail('a');
+  const full = t.mock.method(fs, 'renameSync', () => { throw Object.assign(new Error('made up'), { code: 'ENOSPC' }); });
+  assert.equal(reg.reset('a'), 1);
+  full.mock.restore();
+  assert.ok(logs.some((m) => /cannot be written \(ENOSPC\)/.test(m)));
+  assert.deepEqual(entries(), ['a']);
+  // Another process changes the file, which still has the old stop in it.
+  const doc = JSON.parse(fs.readFileSync(file));
+  fs.writeFileSync(file, JSON.stringify({ stopped: { ...doc.stopped, c: doc.stopped.a } }));
+  assert.equal(send('c').allow, false);
+  assert.equal(send('a').allow, true, 'opened stays opened');
+  for (let i = 0; i < 3; i++) fail('b');
+  assert.deepEqual(entries().sort(), ['b', 'c']);
+  assert.equal(send('a').allow, true);
+});
+
+test('a stop in the file holds from the reload that switches the stop on for its source', (t) => {
+  const file = path.join(tmp(t), 'stopped-sources.json');
+  const one = registry(STOP, { file });
+  for (let i = 0; i < 3; i++) one.fail('a');
+  const two = registry(STOP, { file, adapters: { a: { circuitBreaker: { stopAfter: 0 } } } });
+  assert.equal(two.send('a').allow, true);
+  two.reg.configure(resolveBreakerConfig(STOP));
+  assert.equal(two.send('a').allow, false, 'as `keysmith closed` says');
+});
+
+test('a stop file another writer holds keeps no request waiting, and is written once it is free', async (t) => {
+  const file = path.join(tmp(t), 'stopped-sources.json');
+  const { reg, fail, send, logs } = registry(STOP, { file });
+  fs.writeFileSync(`${file}.lock`, '');
+  const t0 = Date.now();
+  for (const id of ['a', 'b']) for (let i = 0; i < 3; i++) fail(id);
+  reg.reset('b');
+  assert.ok(Date.now() - t0 < 1500, `${Date.now() - t0} ms: a lock is waited for up to 3 s, three times here`);
+  assert.deepEqual([send('a').allow, send('b').allow, fs.existsSync(file)], [false, true, false]);
+  assert.equal(logs.filter((m) => m.includes('another writer holds it')).length, 1);
+  fs.unlinkSync(`${file}.lock`);
+  const doc = await waitFor(() => fs.existsSync(file) && JSON.parse(fs.readFileSync(file)));
+  assert.deepEqual(Object.keys(doc.stopped), ['a']);
+});
+
 test('a caller that keeps asking is told once a day for each caller and source, after 20 within an hour', () => {
   const { reg, clock, events, fail } = registry({ ...STOP, stopMs: 100 * HOUR, stopMaxMs: 100 * HOUR });
   const night = { caller: 'night-job', label: 'night-job' };
@@ -265,11 +310,12 @@ test('the refusal is one no SDK and not opencode asks again on, whatever the sou
 
 /* ---- through the gateway */
 
-/** A server for `ids`: `mode[id]` is a status to fail with, 'ok', 'cut' (an error inside the stream) or a promise of one of them. */
+/** A server for `ids`: `mode[id]` is a status to fail with, 'ok', 'cut' (an error inside the stream), `{ error }` (that error inside a 200, on the route's own wire) or a promise of one of them. */
 async function upstream(t) {
   const hits = {};
   const looks = {};
   const left = {};
+  const sent = {};
   const mode = {};
   const srv = http.createServer(async (req, res) => {
     const id = req.url.split('/')[1];
@@ -281,8 +327,14 @@ async function upstream(t) {
     }
     res.on('close', () => { if (!res.writableEnded) left[id] = (left[id] || 0) + 1; });
     hits[id] = (hits[id] || 0) + 1;
+    sent[id] = { auth: req.headers.authorization, raw };
     const m = (await mode[id]) ?? 'ok';
     if (typeof m === 'number') return res.writeHead(m, { 'content-type': 'application/json' }).end(JSON.stringify({ error: { message: CANARY } }));
+    if (m.error) {
+      if (!JSON.parse(raw).stream) return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(m));
+      const data = req.url.endsWith('/responses') ? { type: 'response.failed', response: m } : req.url.endsWith('/messages') ? { type: 'error', ...m } : m;
+      return res.writeHead(200, { 'content-type': 'text/event-stream' }).end(`${data.type === 'error' ? 'event: error\n' : ''}data: ${JSON.stringify(data)}\n\n`);
+    }
     if (req.url.endsWith('/embeddings')) return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [{ embedding: [1] }], usage: { prompt_tokens: 1 } }));
     if (!JSON.parse(raw).stream) {
       return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 'c', object: 'chat.completion', model: 'm', choices: [{ index: 0, message: { role: 'assistant', content: `from ${id}` }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } }));
@@ -293,7 +345,7 @@ async function upstream(t) {
   });
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   t.after(() => new Promise((r) => { srv.closeAllConnections(); srv.close(r); }));
-  return { root: `http://127.0.0.1:${srv.address().port}`, hits, looks, left, mode };
+  return { root: `http://127.0.0.1:${srv.address().port}`, hits, looks, left, sent, mode };
 }
 
 /** A gateway on a config file: sources `a` and `b`, the alias `route` over both, two keys, a notify command that appends its stdin to a file. */
@@ -452,7 +504,7 @@ test('what does not count: a 4xx, a client that leaves, what keysmith refuses it
       return { catalogue };
     },
   });
-  for (const code of [400, 401, 404, 422]) {
+  for (const code of [400, 403, 404, 422]) {
     r.up.mode.a = code;
     for (let i = 0; i < 4; i++) await r.ask();
   }
@@ -489,6 +541,248 @@ test('a CLI: internal error and quota stop it, a model it does not have does not
   await r.ask('cli/m');
   assert.equal((await r.ask('cli/m')).status, 424);
   assert.equal(runs(), 8, 'no process is started for a stopped CLI');
+});
+
+/** How many failures in a row `id` has now. */
+const failuresOf = (r, id) => r.gateway.breakers.snapshot().find((x) => x.adapter === id)?.consecutiveFailures ?? 0;
+const TOOLS = [{ type: 'function', function: { name: 'look', parameters: { type: 'object', properties: {} } } }];
+
+test('an error inside a 200 answer counts as the same one with a status would, on every way to a source', async (t) => {
+  const r = await rig(t, {
+    more: (dir, source) => ({
+      structuredOutput: { mode: 'heal' },
+      adapters: { a: source('a'), b: source('b'), ant: { ...source('ant'), wire: 'anthropic' }, uhp: { ...source('uhp'), wire: 'uhp', toolMode: 'uhp' }, emu: { ...source('emu'), wire: 'uhp', toolMode: 'emulate' } },
+    }),
+  });
+  const messages = [{ role: 'user', content: 'hi' }];
+  const ways = {
+    'a relay': ['a', () => r.ask('a/m', { body: { tools: TOOLS } })],
+    'a streamed relay': ['a', () => r.ask('a/m', { body: { tools: TOOLS, stream: true } })],
+    'a Messages relay': ['ant', () => r.call('/v1/messages', { body: { model: 'ant/m', max_tokens: 5, stream: true, messages, tools: [{ name: 'look', input_schema: { type: 'object' } }] } })],
+    'a plain answer': ['a', () => r.ask()],
+    'structured output': ['a', () => r.ask('a/m', { body: { response_format: { type: 'json_object' } } })],
+    'native UHP tools': ['uhp', () => r.ask('uhp/m', { body: { tools: TOOLS } })],
+    'emulated tools': ['emu', () => r.ask('emu/m', { body: { tools: TOOLS } })],
+  };
+  for (const [way, [id, send]] of Object.entries(ways)) {
+    for (const [error, counts] of [
+      [{ type: 'invalid_request_error', code: 'context_length_exceeded', message: 'this prompt is longer than the context' }, false],
+      [{ code: 404, message: 'no endpoint has it' }, false],
+      [{ code: 403, message: 'not for this model' }, false],
+      [{ code: 401, message: 'this key was refused' }, true],
+      [{ type: 'invalid_request_error', code: 'model_not_found', message: 'The model `nope` does not exist' }, false],
+      [{ code: 503, message: 'no worker is free' }, true],
+      [{ type: 'overloaded_error', message: 'busy' }, true],
+    ]) {
+      r.gateway.breakers.reset();
+      r.up.mode[id] = { error };
+      const before = r.up.hits[id] || 0;
+      for (let i = 0; i < 2; i++) await send();
+      assert.equal(r.up.hits[id], before + 2, way);
+      assert.equal(failuresOf(r, id), counts ? 2 : 0, `${way}: ${JSON.stringify(error)}`);
+    }
+  }
+});
+
+test('a request longer than a command line is a 400 of its own and no failure of the CLI, nor of its probe', async (t) => {
+  const r = await rig(t, {
+    more: (dir, source) => {
+      const bin = path.join(dir, 'fake-cli');
+      fs.writeFileSync(bin, '#!/bin/sh\necho run >> "$(dirname "$0")/runs"\n[ -e "$(dirname "$0")/bad" ] && exit 1\necho fine\n', { mode: 0o700 });
+      return { adapters: { a: source('a'), b: source('b'), cli: { kind: 'cli', bin, args: ['{prompt}'], parser: 'raw', cwd: dir, models: ['m'] } }, aliases: { long: ['cli/m', 'b/m'] } };
+    },
+  });
+  // Only the prompt is held to maxPromptChars; the system text goes to the command line unmeasured.
+  const messages = [{ role: 'system', content: 'x'.repeat(4_000_000) }, { role: 'user', content: 'hi' }];
+  for (let i = 0; i < 5; i++) {
+    const x = await r.ask('cli/m', { body: { messages } });
+    assert.equal(x.status, 400, x.text.slice(0, 300));
+    assert.match(x.json.error.message, /longer than a command line can carry \(E2BIG\)/);
+  }
+  assert.equal((await r.ask('long', { body: { messages } })).json.choices[0].message.content, 'from b');
+  assert.equal(failuresOf(r, 'cli'), 0);
+  assert.equal(fs.existsSync(path.join(r.dir, 'runs')), false);
+
+  fs.writeFileSync(path.join(r.dir, 'bad'), '');
+  for (let i = 0; i < 3; i++) await r.ask('cli/m');
+  r.clock.t += 2 * HOUR;
+  assert.equal((await r.ask('cli/m', { body: { messages } })).status, 400, 'it was the probe');
+  fs.rmSync(path.join(r.dir, 'bad'));
+  assert.equal((await r.ask('cli/m')).status, 200, 'and neither made the pause longer nor kept the probe\'s place');
+});
+
+test('a client that leaves in the middle of an answer is no failure, whatever the stopped CLI says last', async (t) => {
+  const r = await rig(t, {
+    more: (dir, source) => {
+      const bin = path.join(dir, 'fake-codex');
+      const say = (o) => `echo '${JSON.stringify(o)}'\n`;
+      fs.writeFileSync(bin, `#!/bin/sh\n${say({ type: 'item.completed', item: { type: 'agent_message', text: 'half an answer' } })}${say({ type: 'error', message: 'Reconnecting... 1/5' })}[ "$1" = drop ] && exit 1\nexec sleep 60\n`, { mode: 0o700 });
+      return { adapters: { a: source('a'), b: source('b'), cli: { kind: 'cli', bin, args: ['{model}'], parser: 'codex-json', cwd: dir, models: ['m', 'drop'] } } };
+    },
+  });
+  // Told when the leg is over: the breaker has heard of it by then, or never will.
+  let over = 0;
+  const leg = r.gateway._leg.bind(r.gateway);
+  r.gateway._leg = async function* (...args) {
+    try { yield* leg(...args); } finally { over++; }
+  };
+  for (let i = 1; i <= 4; i++) {
+    const c = new AbortController();
+    const res = await fetch(`${r.base}/v1/chat/completions`, { method: 'POST', signal: c.signal, headers: { authorization: `Bearer ${KEYS.owner}`, 'content-type': 'application/json' }, body: JSON.stringify({ model: 'cli/m', stream: true, messages: [{ role: 'user', content: 'hi' }] }) });
+    assert.equal(res.status, 200, 'not stopped');
+    let text = '';
+    const reader = res.body.getReader();
+    while (!text.includes('half an answer')) text += new TextDecoder().decode((await reader.read()).value);
+    c.abort();
+    await waitFor(() => over === i);
+  }
+  assert.equal(failuresOf(r, 'cli'), 0);
+  await r.ask('cli/drop', { body: { stream: true } });
+  assert.equal(failuresOf(r, 'cli'), 1, 'the same words with the client still there are the CLI\'s');
+});
+
+test('a reply that fits no tool does not count, and no reply at all does', async (t) => {
+  const r = await rig(t, {
+    more: (dir, source) => {
+      const bin = path.join(dir, 'fake-cli');
+      fs.writeFileSync(bin, '#!/bin/sh\n[ "$1" = mute ] || echo "no JSON at all"\n', { mode: 0o700 });
+      return { adapters: { a: source('a'), b: source('b'), emu: { kind: 'cli', bin, args: ['{model}'], parser: 'raw', cwd: dir, models: ['m', 'mute'], toolMode: 'emulate' } } };
+    },
+  });
+  for (let i = 0; i < 4; i++) assert.equal((await r.ask('emu/m', { body: { tools: TOOLS } })).status, 502);
+  assert.equal(failuresOf(r, 'emu'), 0);
+  await r.ask('emu/mute', { body: { tools: TOOLS } });
+  assert.equal(failuresOf(r, 'emu'), 1, 'a CLI that says nothing at all did not answer');
+});
+
+/** The `source_stopped` notice of `id`, once it came. */
+const stopNotice = (r, id) => waitFor(() => r.notices().map((n) => JSON.parse(n.line)).find((e) => e.event === 'source_stopped' && e.adapter === id));
+
+/** Sources whose own setup cannot work: a CLI that is not there, a CLI and an HTTP source whose key cannot be read. */
+const brokenSetup = (dir, source) => {
+  const cli = { kind: 'cli', bin: process.execPath, args: ['--version'], parser: 'raw', cwd: dir, models: ['m'], toolMode: 'emulate' };
+  const unread = '{env:KEYSMITH_TEST_EXAMPLE_NOT_SET}';
+  return {
+    adapters: { a: source('a'), b: source('b'), gone: { ...cli, bin: path.join(dir, 'gone') }, secret: { ...cli, env: { EXAMPLE_KEY: unread } }, nokey: { ...source('nokey'), apiKey: unread } },
+    aliases: { spare: ['nokey/m', 'nokey/m2', 'b/m'] },
+    virtualModels: { 'auto/x': { classifier: 'b/m', tiers: { simple: ['nokey/m', 'b/m'], medium: ['nokey/m', 'b/m'], complex: ['nokey/m', 'b/m'] } } },
+  };
+};
+
+for (const [what, id, status] of [['a CLI that is not on PATH', 'gone', 503], ['a CLI whose secret does not resolve', 'secret', 500], ['an HTTP source whose key does not resolve', 'nokey', 503]]) {
+  test(`${what} stops and is told, although keysmith notices it before asking`, async (t) => {
+    const r = await rig(t, { more: brokenSetup });
+    for (const body of [{}, { stream: true }, { tools: TOOLS }]) assert.notEqual((await r.ask(`${id}/m`, { body })).status, 424);
+    const x = await r.ask(`${id}/m`);
+    assert.deepEqual([x.status, x.json.error.code], [424, 'source_stopped'], x.text);
+    assert.deepEqual(await stopNotice(r, id), { event: 'source_stopped', adapter: id, failures: 3, lastStatus: status, until: '2027-01-31T12:00:00Z' });
+    r.clock.t += 2 * HOUR;
+    const probe = await r.ask(`${id}/m`);
+    assert.equal(probe.status, status, probe.text);
+    assert.equal((await r.ask(`${id}/m`)).headers.get('retry-after'), String(4 * 3600), 'it was the probe');
+  });
+}
+
+test('an HTTP source whose key does not resolve: once for each request, on every face and route; it recovers with its key', async (t) => {
+  const r = await rig(t, { circuitBreaker: { ...STOP, stopAfter: 7 }, more: brokenSetup });
+  const messages = [{ role: 'user', content: 'hi' }];
+  assert.equal((await r.call('/v1/messages/count_tokens', { body: { model: 'nokey/m', messages } })).status, 503);
+  assert.equal(failuresOf(r, 'nokey'), 0, 'count_tokens is not counted');
+  await r.call('/v1/messages', { body: { model: 'nokey/m', max_tokens: 5, messages } });
+  await r.call('/v1/responses', { body: { model: 'nokey/m', input: 'hi' } });
+  assert.equal(failuresOf(r, 'nokey'), 2);
+  for (const [model, body] of [['spare', {}], ['spare', { stream: true }], ['auto/x', {}]]) {
+    const before = failuresOf(r, 'nokey');
+    assert.match((await r.ask(model, { body })).text, /from b/);
+    assert.equal(failuresOf(r, 'nokey'), before + 1, model);
+  }
+  await r.ask('nokey/m');
+  await r.ask('nokey/m');
+  assert.equal((await r.ask('nokey/m')).status, 424);
+  assert.match((await r.ask('spare')).text, /from b/);
+
+  r.write({ ...r.doc, adapters: { ...r.doc.adapters, nokey: { ...r.doc.adapters.nokey, apiKey: 'made-up-upstream-key-new' } } });
+  assert.equal((await r.ask('nokey/m')).status, 424, 'stopped until its probe, as any other');
+  r.clock.t += 2 * HOUR;
+  assert.equal((await r.ask('nokey/m')).status, 200);
+  assert.equal(failuresOf(r, 'nokey'), 0);
+});
+
+for (const code of [401, 402]) {
+  test(`a provider that answers ${code} ten times in a row is stopped and told, whichever way it is asked`, async (t) => {
+    const r = await rig(t, { circuitBreaker: { ...STOP, stopAfter: 10 } });
+    r.up.mode.a = code;
+    // A 401 or 402 to the caller's own words: what the caller sent as a key goes nowhere.
+    const ways = [{}, { stream: true }, { tools: TOOLS }, { tools: TOOLS, stream: true }, { api_key: 'made-up-key-of-the-caller' }];
+    for (let i = 0; i < 10; i++) {
+      assert.notEqual((await r.ask('a/m', { body: ways[i % ways.length] })).status, 424);
+      assert.equal(r.up.sent.a.auth, 'Bearer made-up-upstream-key-a');
+      assert.ok(!r.up.sent.a.raw.includes('made-up-key-of-the-caller'));
+    }
+    assert.equal((await r.ask()).status, 424);
+    assert.equal(r.up.hits.a, 10);
+    assert.deepEqual(await stopNotice(r, 'a'), { event: 'source_stopped', adapter: 'a', failures: 10, lastStatus: code, until: '2027-01-31T12:00:00Z' });
+  });
+}
+
+test('a 401 opens the breaker at failureThreshold too, and a route goes on to its next leg', async (t) => {
+  const r = await rig(t, { circuitBreaker: { enabled: true, failureThreshold: 2 } });
+  r.up.mode.a = 401;
+  for (let i = 0; i < 4; i++) assert.equal((await r.ask('route')).json.choices[0].message.content, 'from b');
+  assert.equal(r.up.hits.a, 2);
+});
+
+test('a 402 that closes the account in the catalogue counts once, not again for each request that was out', async (t) => {
+  const r = await rig(t, {
+    more: (dir) => {
+      const catalogue = path.join(dir, 'catalogue.json');
+      const entry = (id) => ({ id: `${id}-src`, reach: { keysmith: id }, group: `${id}-account`, models: [{ id: 'm', tier: 'free' }] });
+      fs.writeFileSync(catalogue, JSON.stringify({ version: 1, sources: [entry('a'), entry('b')] }));
+      return { catalogue };
+    },
+  });
+  for (const [id, body] of [['a', {}], ['b', { tools: TOOLS }]]) {
+    const held = Promise.withResolvers();
+    r.up.mode[id] = held.promise;
+    const all = Array.from({ length: 5 }, () => r.ask(`${id}/m`, { body }));
+    await waitFor(() => r.up.hits[id] === 5);
+    held.resolve(402);
+    await Promise.all(all);
+    for (let i = 0; i < 4; i++) assert.equal((await r.ask(`${id}/m`, { body })).status, 402, 'refused by the catalogue');
+    assert.deepEqual([r.up.hits[id], failuresOf(r, id)], [5, 1]);
+  }
+});
+
+test('a CLI that asks for a sign-in counts; one that renews its own sign-in and answers does not', async (t) => {
+  const r = await rig(t, {
+    more: (dir, source) => {
+      const bin = path.join(dir, 'agy');
+      fs.writeFileSync(bin, '#!/bin/sh\nif [ "$1" = out ]; then echo "Please sign in to continue" >&2; exit 1; fi\necho "HTTP 401 Unauthorized: token expired, renewing it" >&2\necho fine\n', { mode: 0o700 });
+      return { adapters: { a: source('a'), b: source('b'), cli: { kind: 'cli', bin, args: ['{model}'], parser: 'raw', cwd: dir, models: ['m', 'out'] } } };
+    },
+  });
+  for (let i = 0; i < 4; i++) assert.equal((await r.ask('cli/m')).status, 200);
+  assert.equal(failuresOf(r, 'cli'), 0);
+  for (let i = 0; i < 3; i++) assert.equal((await r.ask('cli/out')).status, 401);
+  assert.equal((await r.ask('cli/out')).status, 424);
+});
+
+test('an embedding with the caller\'s own key for the provider is no probe: neither its 401 nor its answer counts', async (t) => {
+  const r = await rig(t);
+  await r.stop();
+  r.clock.t += 2 * HOUR;
+  const embed = (more) => r.call('/v1/embeddings', { body: { model: 'a/m', input: 'x', ...more } });
+  const own = { api_key: 'made-up-key-of-the-caller' };
+  r.up.mode.a = 401;
+  assert.equal((await embed(own)).status, 401);
+  assert.ok(r.up.sent.a.raw.includes(own.api_key), 'this one does go up');
+  assert.equal(failuresOf(r, 'a'), 3);
+  r.up.mode.a = 'ok';
+  assert.equal((await embed(own)).status, 200);
+  assert.equal(r.gateway.breakers.peek('a').state, 'stopped', 'nor does it open the source');
+  r.up.mode.a = 401;
+  assert.equal((await embed()).status, 401);
+  assert.equal((await embed()).status, 424, 'the source\'s own key was refused: the probe failed');
 });
 
 test('embeddings can be the probe', async (t) => {
@@ -533,7 +827,7 @@ test('count_tokens, a batch, a live session and a classifier call do not reach a
   assert.equal(cli.status, 1);
   assert.match(cli.stderr, /adapter "a" is stopped after 3 failures in a row/);
   const live = await new Promise((resolve, reject) => {
-    const req = http.request(`${r.base}/v1/live/gemini?model=m`, { headers: { authorization: `Bearer ${KEYS.owner}`, connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': '13', 'sec-websocket-key': 'bWFkZS11cC13cy1rZXktMQ==' } });
+    const req = http.request(`${r.base}/v1/live/gemini?model=m`, { headers: { authorization: `Bearer ${KEYS.owner}`, connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': '13', 'sec-websocket-key': Buffer.from('EXAMPLE-ws-key-1').toString('base64') } });
     req.on('response', (res) => { res.resume(); resolve(res.statusCode); });
     req.on('upgrade', (res, socket) => { socket.destroy(); resolve(101); });
     req.on('error', reject);

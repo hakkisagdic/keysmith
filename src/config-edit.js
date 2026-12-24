@@ -267,8 +267,11 @@ function removeStaleLock(lock) {
   }
 }
 
-/** Create `lock` exclusively, waiting for another writer for a moment; one left behind by a crash is taken over. */
-export function takeLock(lock, Err = Error) {
+/**
+ * Create `lock` exclusively, waiting for another writer for a moment; one left behind by a crash is taken over.
+ * The wait stops the whole process: `waitMs` 0 throws at once, for a caller on a request's path.
+ */
+export function takeLock(lock, Err = Error, waitMs = LOCK_WAIT_MS) {
   const t0 = Date.now();
   for (;;) {
     try {
@@ -277,7 +280,7 @@ export function takeLock(lock, Err = Error) {
     } catch (e) {
       if (e.code !== 'EEXIST') throw e;
       removeStaleLock(lock);
-      if (Date.now() - t0 > LOCK_WAIT_MS) throw new Err(`${path.basename(lock)} is held by another writer — try again`);
+      if (Date.now() - t0 >= waitMs) throw Object.assign(new Err(`${path.basename(lock)} is held by another writer — try again`), { lockHeld: true });
       sleepSync(25);
     }
   }

@@ -1368,14 +1368,15 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
  * An error the upstream put in its answer. `requestFault`: it is about the request (what an HTTP 400,
  * 413 or 422 says), so it is no failure of the leg. A number the error carries decides; without one,
  * only a type or code that names the request does, never one that names the key or the account.
+ * That number goes along as `upstreamStatus`: a 404 here is what a 404 answer is.
  */
-function streamError(message, err) {
+export function streamError(message, err) {
   const number = [err?.status, err?.status_code, err?.code].map(Number).find((n) => n >= 100 && n < 600);
   const code = String(err?.code ?? '');
   const about = number ? REQUEST_FAULTS.has(number)
     : ['request_too_large', 'context_length_exceeded'].some((x) => x === err?.type || x === code)
       || (err?.type === 'invalid_request_error' && !/key|auth|permission|quota|billing|limit|model/i.test(code));
-  return { type: 'error', message: redactSecrets(message), ...(about ? { requestFault: true } : {}) };
+  return { type: 'error', message: redactSecrets(message), ...(about ? { requestFault: true } : {}), ...(number >= 400 ? { upstreamStatus: number } : {}) };
 }
 
 function* eventsFromUhpResponse(resp, { expectTools = false, adapter = null } = {}) {

@@ -123,12 +123,13 @@ export function closedSourceError(kind, name, why) {
  * Change the file under a lock, through a temp file and a rename, 0600. A file that cannot be used
  * is refused, because writing over it would drop entries nobody can read; `force` replaces it, after
  * a dated copy when it can be copied. Returns `{ result, replaced, backup }`. The stop file
- * (src/stopped-sources.js) is written by it too, its entries under another `key`.
+ * (src/stopped-sources.js) is written by it too, its entries under another `key`. `waitMs`: how long
+ * another writer is waited for (takeLock).
  */
-export function editDoc(file, force, change, key = 'closed') {
+export function editDoc(file, force, change, key = 'closed', waitMs = undefined) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const lock = `${file}.lock`;
-  takeLock(lock);
+  takeLock(lock, Error, waitMs);
   try {
     let doc;
     let replaced = false;

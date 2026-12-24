@@ -117,9 +117,9 @@ test('K2: after the threshold the dead adapter is not asked; the row says circui
   assert.match(z.body.choices[0].message.content, /from a/);
 });
 
-test('K3: 400 and 401 never open the breaker', async (t) => {
+test('K3: 400 and 403 never open the breaker', async (t) => {
   const r = await rig(t, { circuitBreaker: { enabled: true, failureThreshold: 2 } });
-  for (const code of [400, 401]) {
+  for (const code of [400, 403]) {
     r.up.mode.a = code;
     for (let i = 0; i < 5; i++) await r.ask();
   }

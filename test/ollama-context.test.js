@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { resolveBreakerConfig } from '../src/circuit-breaker.js';
 import { Gateway } from '../src/gateway.js';
 import { HttpAdapter } from '../src/http-adapter.js';
 import { OllamaContext, checkModelCheck, contextOf, digitsPerToken, estimateTokens, isOllama, looksCut, requestSize } from '../src/ollama-context.js';
@@ -146,7 +147,25 @@ for (const [face, extra] of [['plain', {}], ['with tools', { tools }]]) {
   }
 }
 
-test('K1: max_tokens is no part of the prompt: a short request with a high cap is answered here', async () => {
+test('K2: prompts Ollama cut do not stop it for everyone, whichever way they came', async () => {
+  const { breakers } = gateway;
+  const off = breakers.config;
+  breakers.configure(resolveBreakerConfig({ enabled: true, failureThreshold: 100, stopAfter: 2 }));
+  try {
+    state.show = null;
+    state.promptTokens = 1538;
+    for (const extra of [{ tools, stream: true }, { tools }, { stream: true }, { response_format: { type: 'json_object' } }]) {
+      for (let i = 0; i < 3; i++) assert.match((await chat({ messages: user(LONG), ...extra })).text, /read only 1538 tokens of a longer prompt/);
+    }
+    assert.equal(chats('ollama'), 12);
+    assert.deepEqual(breakers.snapshot().filter((x) => x.consecutiveFailures), []);
+  } finally {
+    breakers.reset();
+    breakers.configure(off);
+  }
+});
+
+test('K1: max_tokens is no part of the prompt:a short request with a high cap is answered here', async () => {
   for (const extra of [{}, { tools }]) {
     for (const model of ['ollama/m', 'pair']) {
       asked.length = 0;

@@ -273,7 +273,7 @@ export class CliAdapter {
         { status: 503, provider: this.id, retriable: false },
       );
     }
-    if (!which(this.bin)) throw new LlmError(`${this.bin} is not on PATH`, { status: 503, provider: this.id });
+    if (!which(this.bin)) throw Object.assign(new LlmError(`${this.bin} is not on PATH`, { status: 503, provider: this.id }), { sourceBroken: true });
     const spec = this.modelsFrom;
     const out = await this._spawn({ args: spec.args || ['--list-models'], stdin: typeof spec.stdin === 'string' ? spec.stdin : null, timeoutMs: spec.timeoutMs ?? 30_000 });
     if (out.code !== 0) throw new LlmError(`${this.bin} ${spec.args?.join(' ')} exited ${out.code}: ${truncate(out.stderr, 160)}`, { status: 502, provider: this.id });
@@ -302,10 +302,13 @@ export class CliAdapter {
     return this._keepListing(list);
   }
 
-  /** Throws the 503 a request to this adapter gets when it cannot run at all: disabled, or its binary is not on PATH. */
+  /**
+   * Throws the 503 a request to this adapter gets when it cannot run at all: disabled, or its binary is
+   * not on PATH (`sourceBroken`: a failure of the source, src/circuit-breaker.js).
+   */
   ready() {
     if (this.disabled) throw new LlmError(`adapter "${this.id}" is disabled`, { status: 503, provider: this.id });
-    if (!which(this.bin)) throw new LlmError(`adapter "${this.id}": "${this.bin}" is not on PATH`, { status: 503, provider: this.id });
+    if (!which(this.bin)) throw Object.assign(new LlmError(`adapter "${this.id}": "${this.bin}" is not on PATH`, { status: 503, provider: this.id }), { sourceBroken: true });
   }
 
   /**
@@ -750,7 +753,7 @@ export class CliAdapter {
    * at the moment a child is spawned: never at config load, never kept on the adapter (this.env
    * stays as written, so /status, `keysmith get` and the saved config show the reference). A value
    * read here is registered with the redactor before it goes anywhere. A reference that reads as
-   * nothing fails the run, naming the variable and nothing else: not the reference, not the output.
+   * nothing fails the run (`sourceBroken`), naming the variable and nothing else: not the reference, not the output.
    */
   _resolvedEnv() {
     const out = {};
@@ -764,7 +767,7 @@ export class CliAdapter {
         resolved = resolveSecret(value);
       } catch {}
       if (typeof resolved !== 'string' || !resolved) {
-        throw new LlmError(`adapter "${this.id}": env ${name} is a secret reference that did not resolve (nothing to pass to ${this.bin}); check the reference with the command that reads it`, { status: 500, provider: this.id });
+        throw Object.assign(new LlmError(`adapter "${this.id}": env ${name} is a secret reference that did not resolve (nothing to pass to ${this.bin}); check the reference with the command that reads it`, { status: 500, provider: this.id }), { sourceBroken: true });
       }
       registerSecrets([resolved]);
       out[name] = resolved;
@@ -1202,12 +1205,21 @@ export function createExclusiveScratchDir(adapterId, workspaceCwd, prefix = 'req
  * it — and that message would reach the client, the gateway log and the usage row, none of which
  * may hold a prompt (design §5). So a NUL in the argv is a 400 here, before anything starts, and
  * any other error spawn() throws at once is reported by its code (startFailure), never its text.
+ * E2BIG is the request's size and not the CLI's fault: a 400 as well, and a leg that takes its prompt
+ * another way may still answer (`legTooSmall`).
  */
 export function spawnCli(adapterId, bin, argv, opts) {
   refuseNul(adapterId, argv);
   try {
     return spawn(bin, argv, opts);
   } catch (e) {
+    if (e?.code === 'E2BIG') {
+      throw Object.assign(new LlmError(`adapter "${adapterId}": the request is longer than a command line can carry (E2BIG) — shorten it, or send it to an HTTP upstream`, {
+        status: 400,
+        type: 'invalid_request_error',
+        provider: adapterId,
+      }), { legTooSmall: true });
+    }
     throw new LlmError(`adapter "${adapterId}": could not start ${path.basename(String(bin))} (${startFailure(e)})`, { status: 502, provider: adapterId });
   }
 }
@@ -3471,6 +3483,7 @@ function createOpencodePreflightError(adapterId, violations, agentName = 'keysmi
   );
   err.preflightViolations = violations;
   err.noFallback = true;
+  err.localFailure = true; // keysmith's own refusal, before opencode was asked: no circuit-breaker count
   return err;
 }
 

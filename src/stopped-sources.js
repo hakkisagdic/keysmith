@@ -68,7 +68,10 @@ export class StoppedSources {
     return this.state;
   }
 
-  /** Write (an entry) or remove (null) the sources of `changes`, id -> entry. Throws when the file cannot be written. */
+  /**
+   * Write (an entry) or remove (null) the sources of `changes`, id -> entry. Throws when the file cannot
+   * be written, and at once (`lockHeld`) while another writer has it: the gateway calls this while it serves.
+   */
   put(changes) {
     if (!this.file) return;
     // force: a broken file holds nothing anyone can read, so it is replaced (a dated copy is kept).
@@ -80,7 +83,7 @@ export class StoppedSources {
         changed = e ? true : all.delete(id) || changed;
       }
       return changed;
-    }, KEY);
+    }, KEY, 0);
   }
 }
 

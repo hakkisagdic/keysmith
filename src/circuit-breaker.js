@@ -35,6 +35,8 @@ const MAX_STOP_MS = 30 * 24 * HOUR_MS;
 const STOP_PROBE_MS = HOUR_MS;
 /** `caller_keeps_asking`: this many refused requests within an hour, told at most once a day. */
 const ASKING = { count: 20, withinMs: HOUR_MS, everyMs: 24 * HOUR_MS };
+/** How soon a change of the stop file is tried again while another writer holds it. */
+const SAVE_AGAIN_MS = 500;
 
 function whole(n) {
   return Number.isInteger(n) && n >= 1 && n <= Number.MAX_SAFE_INTEGER;
@@ -95,29 +97,61 @@ export function stopSettings(config, id) {
   return s.enabled === true && s.stopAfter > 0 ? s : null;
 }
 
-/** Whether a failed leg counts against its adapter: the upstream could not answer. */
+/**
+ * Whether a status the source answered with is a failure of its own: it could not answer, or it refused
+ * the source's own key (401) or account (402), which fails for every caller. Not a 403: providers also
+ * use it for one model or one text.
+ */
 export function countsAsFailure(status) {
   if (typeof status !== 'number') return true; // no status: a network error or a timeout
-  return status >= 500 || status === 429 || status === 408;
+  return status >= 500 || [401, 402, 408, 429].includes(status);
 }
 
 /**
- * Whether a CLI failed over the request and not over itself, read off its text. A CLI has no HTTP
- * status: whatever its output or its exit code says ("internal error", "quota reached", a model it
- * does not have) becomes a 502, or a 504 when keysmith's clock stopped it. An HTTP source answers a
- * wrong model name or a prompt too long with a 4xx, which never counts; a CLI's must not either, or
- * one misconfigured caller would stop the source for everyone. What is not known counts.
+ * Whether a source failed over the request and not over itself, read off its text. A CLI, and an error
+ * without a number inside a 200 answer, has no HTTP status: whatever it says ("internal error", "quota
+ * reached", a model it does not have) becomes a 502, or a 504 when keysmith's clock stopped it. An HTTP
+ * source answers a wrong model name or a prompt too long with a 4xx, which never counts; these must not
+ * either, or one misconfigured caller would stop the source for everyone. What is not known counts.
  */
-const CLI_REQUEST_FAULTS = [
+const REQUEST_FAULT_TEXTS = [
   /\b(?:unknown|invalid|unsupported|unrecogni[sz]ed|nonexistent|no such) model\b/i,
   /model[_\s]?not[_\s]?found/i,
   /\bmodel\b(?! metadata)[^\n]{0,80}\b(?:does not exist|may not exist|not found|is not supported|is not available|is not recogni[sz]ed)\b/i,
   /prompt is too long|context_length_exceeded|maximum context length/i,
+  /argument list too long|\bE2BIG\b/i,
   /"status"\s*:\s*(?:400|413|422)\b/,
 ];
 export function isCliRequestFault(message) {
   const text = String(message ?? '');
-  return !/temporar|currently|right now|at the moment|capacity|overload/i.test(text) && CLI_REQUEST_FAULTS.some((p) => p.test(text));
+  return !/temporar|currently|right now|at the moment|capacity|overload/i.test(text) && REQUEST_FAULT_TEXTS.some((p) => p.test(text));
+}
+
+/** What marks an error as keysmith's own refusal, or as an answer that came and could not be used. */
+const NOT_THE_SOURCE = ['spendCap', 'spendUnpriced', 'scopeDenied', 'clientError', 'toolsNotCarried', 'localFailure', 'invalidOutput', 'localLimit', 'accountClosed', 'notAsked'];
+
+/** The status a failed leg counts with: the provider's own when it gave one, else the error's, else null. */
+export function failureStatus(err) {
+  return [err?.upstreamStatus, err?.status].find((n) => typeof n === 'number') ?? null;
+}
+
+/**
+ * Whether a leg failed because of its SOURCE: the one place that says what counts. Not when the client
+ * had left (`clientLeft`: what a source says while it is being stopped is not its own), not when
+ * keysmith refused before the source was asked, not when the request is at fault. A 500 or a 503 that no
+ * provider answered with is keysmith's: a workspace file it cannot write, a bridge that is full. The
+ * exception is marked where it is thrown (`sourceBroken`): a source whose own setup cannot work, a CLI
+ * not on PATH or a key or secret that cannot be read. A failed CLI run is a 502 or a 504, or a 401 when
+ * the CLI asks for a sign-in.
+ */
+export function isSourceFailure(err, clientLeft = false) {
+  if (clientLeft) return false;
+  if (err?.sourceBroken) return true;
+  if (NOT_THE_SOURCE.some((k) => err?.[k])) return false;
+  const status = failureStatus(err);
+  const told = typeof err?.upstreamStatus === 'number';
+  if (!told && (status === 500 || status === 503 || (status === 502 && isCliRequestFault(err.message)))) return false;
+  return countsAsFailure(status);
 }
 
 /** `retry-after` (seconds, or an HTTP date) as milliseconds from `nowMs`, or 0. */
@@ -178,6 +212,8 @@ export class CircuitBreakerRegistry {
     this.epochs = new Map();
     this.probes = 0;
     this.asking = new Map();
+    // The adapters whose stop, or its end, is not in the file yet: for these the file is out of date.
+    this.unsaved = new Set();
     this._sync();
   }
 
@@ -190,7 +226,8 @@ export class CircuitBreakerRegistry {
       this._lift(id);
       this.warn(`circuit breaker: ${id} is not stopped any more: stopAfter is off`);
     }
-    this._sync();
+    // The same file says more now when an adapter's stop was switched on.
+    this._sync(true);
   }
 
   /** The settings in force for `id`, or null when its breaker is off. */
@@ -227,12 +264,12 @@ export class CircuitBreakerRegistry {
   /**
    * Bring the states in line with the file when it changed: a stop in it that is not known here (a
    * restart, another process) holds, and one that was written and is gone was opened (`keysmith
-   * open`). A file that cannot be read changes nothing.
+   * open`). A file that cannot be read changes nothing. `again`: look at an unchanged one too.
    */
-  _sync() {
+  _sync(again = false) {
     if (!this.file || !(this.config.stopAfter > 0 || Object.values(this.config.adapters || {}).some((s) => s.stopAfter > 0))) return;
     const read = this.file.read();
-    if (read === this._read) return;
+    if (read === this._read && !again) return;
     const was = this._read;
     this._read = read;
     if (read.problem) {
@@ -240,7 +277,7 @@ export class CircuitBreakerRegistry {
       return;
     }
     for (const [id, e] of read.stopped) {
-      if (!stopSettings(this.config, id)) continue;
+      if (!stopSettings(this.config, id) || this.unsaved.has(id)) continue;
       const s = this._state(id);
       if (!s.stop) {
         this._bump(id);
@@ -256,20 +293,34 @@ export class CircuitBreakerRegistry {
     }
   }
 
-  /** Write `id`'s stop, or its end. A file that cannot be written leaves the stop in memory, and is logged. */
-  _save(id) {
+  /**
+   * Write `id`'s stop, or its end, and whatever an earlier write could not. Until a write succeeds what
+   * is known here holds over what the file says. A file another writer holds is not waited for, since
+   * every request would wait too: it is tried again soon. One that cannot be written is logged, and
+   * tried again at the next change.
+   */
+  _save(id = null) {
     if (!this.file) return;
+    if (id !== null) this.unsaved.add(id);
     const entry = (s) => (s?.stop ? { failures: s.failures, lastStatus: s.lastStatus, at: s.stop.at, until: s.stop.until, pauseMs: s.stop.pauseMs } : null);
-    const changes = new Map([[id, entry(this.states.get(id))]]);
+    const changes = new Map([...this.unsaved].map((k) => [k, entry(this.states.get(k))]));
     // A broken file is replaced by this write: every stop known here goes into the new one.
     if (this.file.read().problem) for (const [k, s] of this.states) if (s.stop) changes.set(k, entry(s));
     try {
       this.file.put(changes);
       for (const [k, e] of changes) if (e) this.states.get(k).stop.persisted = true;
+      this.unsaved.clear();
       this._saveFailed = false;
     } catch (e) {
-      if (!this._saveFailed) this.warn(`! stop file: it cannot be written (${e.code || 'it is held by another writer'}); a restart forgets what changed`);
+      if (!this._saveFailed) this.warn(`! stop file: ${e.lockHeld ? 'another writer holds it; what changed is written as soon as it is free' : `it cannot be written (${e.code || 'unknown error'}); a restart forgets what changed`}`);
       this._saveFailed = true;
+      if (e.lockHeld && !this._saveAgain) {
+        this._saveAgain = setTimeout(() => {
+          this._saveAgain = null;
+          if (this.unsaved.size) this._save();
+        }, SAVE_AGAIN_MS);
+        this._saveAgain.unref();
+      }
     }
   }
 
