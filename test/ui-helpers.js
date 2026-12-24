@@ -16,7 +16,7 @@ export async function startPanel(t, { keys, adapters = {}, configFile = null, al
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   t.after(() => {
     server.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    return fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {});
   });
   const port = server.address().port;
   const req = (method, p, { headers = {}, body = null } = {}) => new Promise((resolve, reject) => {

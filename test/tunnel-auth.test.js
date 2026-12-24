@@ -21,7 +21,7 @@ const SERVE_REFUSAL = 'keysmith: refusing to start with auth.enabled === false w
 
 function tempHome(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-tunnel-auth-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   return home;
 }
 

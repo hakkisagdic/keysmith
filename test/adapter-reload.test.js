@@ -27,7 +27,7 @@ function chunk(content) {
 
 async function fixture(t, configure = () => ({})) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-adapter-reload-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   let held;
   const pending = Promise.withResolvers();
   const finishPending = Promise.withResolvers();

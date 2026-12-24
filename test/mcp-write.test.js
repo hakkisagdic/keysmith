@@ -38,17 +38,17 @@ function toolError(res) {
 }
 
 const cleanups = [];
-after(() => {
+after(async () => {
   for (const fn of cleanups.reverse()) {
     try {
-      fn();
+      await fn();
     } catch {}
   }
 });
 
 function makeSandbox() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-mcp-write-'));
-  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const configFile = path.join(root, 'config.json');
   const dataDir = path.join(root, 'data');
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });

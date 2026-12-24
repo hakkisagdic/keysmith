@@ -110,7 +110,7 @@ const httpAdapter = (port, bucket, extra = {}) => ({
 
 async function rig(doc, { pricing = null } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-spend-unpriced-'));
-  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const usageFile = path.join(dir, 'usage.jsonl');
   const cfg = { auth: { enabled: false }, ...doc, ...(pricing ? { pricing } : {}) };
   const usage = new UsageLog(usageFile, { now: () => NOW, ...(pricing ? { pricing } : {}) });
@@ -134,7 +134,7 @@ const rowsOf = (r) =>
 
 async function cliSandbox(doc, { lines = [] } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-spend-unpriced-cli-'));
-  cleanups.push(() => fs.rmSync(home, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const config = path.join(home, 'config.json');
   const data = path.join(home, 'data');
   const save = (next) => fs.writeFileSync(config, JSON.stringify({ host: '127.0.0.1', port: 0, ...next }), { mode: 0o600 });
@@ -895,7 +895,7 @@ test('K15: three concurrent submits with room for one send exactly one, five rou
   const cap = Number((estimate * 1.5).toFixed(6));
 
   const workerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-batch-worker-'));
-  cleanups.push(() => fs.rmSync(workerDir, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(workerDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const worker = path.join(workerDir, 'worker.mjs');
   fs.writeFileSync(worker, BATCH_WORKER);
 
@@ -1054,7 +1054,7 @@ test('K18: a submit never deletes a lock another submit took over from a dead ho
   const box = await cliSandbox(batchDocFor(up.port, Number((estimate * 1.5).toFixed(6)), minLine), { lines: [minLine] });
 
   const workerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-batch-lock-hold-'));
-  cleanups.push(() => fs.rmSync(workerDir, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(workerDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const preload = path.join(workerDir, 'hold-batch-readdir.mjs');
   fs.writeFileSync(preload, `
 import fs from 'node:fs';
@@ -1140,7 +1140,7 @@ test('K20: a monthly cap still counts an old job when the same source also has a
   // The clock is fixed mid-month and the window opens on the third day: the old job's 24 hours end
   // on the second, inside the month and before the window, so only the monthly cap may hold it.
   const clockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-batch-clock-'));
-  cleanups.push(() => fs.rmSync(clockDir, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(clockDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const clock = path.join(clockDir, 'clock.mjs');
   fs.writeFileSync(clock, `
 const D = Date;
@@ -1229,7 +1229,7 @@ test('K22 (round 6): a dead lock and two submits send one, and the job file is d
   fs.writeFileSync(path.join(dir, '.submit.lock'), JSON.stringify({ pid: 999999, token: 'DEAD-,0', at: new Date().toISOString() }));
 
   const workerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-batch-race-'));
-  cleanups.push(() => fs.rmSync(workerDir, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(workerDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const preload = path.join(workerDir, 'race.mjs');
   fs.writeFileSync(preload, `
 import fs from 'node:fs';
@@ -1341,7 +1341,7 @@ test('K24 (round 7): a job with no clear answer holds its estimate for 24 hours,
 test('K24b (round 7): a job sent in the last seconds of a month is still held in the first second of the next', async () => {
   const up = await fakeUpstream();
   const clockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-batch-clock-'));
-  cleanups.push(() => fs.rmSync(clockDir, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(clockDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const clock = path.join(clockDir, 'clock.mjs');
   fs.writeFileSync(clock, `
 const D = Date;

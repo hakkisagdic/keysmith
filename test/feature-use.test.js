@@ -17,7 +17,7 @@ const DAY = 86_400_000;
 const at = (days) => new Date(NOW - days * DAY).toISOString();
 function tmp(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-feature-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   return dir;
 }
 const today = (dir, now = NOW) => fs.readFileSync(path.join(dir, 'feature-use', `${new Date(now).toISOString().slice(0, 10)}.log`), 'utf8');

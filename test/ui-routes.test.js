@@ -57,7 +57,7 @@ const config = (baseUrl) => ({
 async function panel(t) {
   const upstream = await provider(t);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-ui-routes-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const file = path.join(dir, 'config.json');
   const usageFile = path.join(dir, 'usage.jsonl');
   fs.writeFileSync(file, JSON.stringify(config(upstream.baseUrl)), { mode: 0o600 });

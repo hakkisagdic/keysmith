@@ -34,7 +34,7 @@ function platformPreload(platform = 'linux') {
 
 function makeTempRoot(t, prefix = 'keysmith-systemd-') {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   return root;
 }
 

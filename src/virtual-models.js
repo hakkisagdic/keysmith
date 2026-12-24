@@ -25,6 +25,7 @@ import { execFileSync } from 'node:child_process';
 import { flattenMessages } from './util.js';
 import { RESERVED_MCP_REASON, isReservedMcpName } from './keys.js';
 import { orderText } from './leg-latency.js';
+import { mergeReports, usageOfEvent } from './leg-usage.js';
 
 export const TIER_ORDER = Object.freeze(['simple', 'medium', 'complex']);
 export const ALL_TIERS = Object.freeze(['simple', 'medium', 'complex', 'congested']);
@@ -706,18 +707,6 @@ export function parseClassifierLabel(rawText) {
   return word ? word[1] : null;
 }
 
-/** Token counts from several `usage` events of one call: the largest of each. */
-function mergeClassifierUsage(a, b) {
-  if (!b || typeof b !== 'object') return a;
-  if (!a) return { input: b.input ?? 0, output: b.output ?? 0, cacheRead: b.cacheRead ?? 0, cacheWrite: b.cacheWrite ?? 0 };
-  return {
-    input: Math.max(a.input || 0, b.input || 0),
-    output: Math.max(a.output || 0, b.output || 0),
-    cacheRead: Math.max(a.cacheRead || 0, b.cacheRead || 0),
-    cacheWrite: Math.max(a.cacheWrite || 0, b.cacheWrite || 0),
-  };
-}
-
 const SETTLED = Promise.resolve();
 
 /**
@@ -851,6 +840,8 @@ export async function classifyPrompt({
           label: failed || result.reason === 'classifier_invalid' ? null : result.label,
           error: failed ? result.error : call.error && !timedOut ? call.error?.message || String(call.error) : null,
           usage: call.usage,
+          // Refused here, before the source heard of it (a catalogue limit, a closed account).
+          ...(['localLimit', 'accountClosed', 'notAsked'].some((k) => call.error?.[k]) ? { notAsked: true } : {}),
           classifyMs: result.classifyMs,
           ms: Math.max(0, Date.now() - t0),
           ...(result.refusal ? { refusal: result.refusal } : {}),
@@ -889,8 +880,8 @@ export async function classifyPrompt({
           if (ev.type === 'delta' && typeof ev.text === 'string') {
             call.out += ev.text;
             if (parseClassifierLabel(call.out)) decide(resolve, call.out);
-          } else if (ev.type === 'usage') {
-            call.usage = mergeClassifierUsage(call.usage, ev.usage);
+          } else if (ev.type === 'usage' || ev.type === 'usage_unknown') {
+            call.usage = mergeReports(call.usage, usageOfEvent(ev));
           } else if (ev.type === 'error') {
             throw new Error(ev.message || 'classifier error');
           } else if (ev.type === 'done') {
@@ -900,6 +891,7 @@ export async function classifyPrompt({
         decide(resolve, call.out);
       } catch (err) {
         call.error = err;
+        call.usage = mergeReports(call.usage, err?.usage); // what a refusal's body said was used
         decide(reject, err);
       } finally {
         ended = true;

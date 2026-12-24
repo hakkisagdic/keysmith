@@ -38,10 +38,10 @@ try {
 } catch {}
 
 const cleanups = [];
-after(() => {
+after(async () => {
   for (const fn of cleanups.reverse()) {
     try {
-      fn();
+      await fn();
     } catch {}
   }
 });
@@ -55,7 +55,7 @@ const OPENCODE = { ...CLI_PROFILES.opencode, versionProbeTimeoutMs: HANG_GUARD_M
 
 function tmp(prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `keysmith-${prefix}-`));
-  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   return dir;
 }
 

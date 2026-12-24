@@ -12,7 +12,7 @@ const policy = { trainsOnData: false, retentionDays: 0, region: 'eu' };
 
 function sandbox(t, adapters) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-data-policy-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const config = path.join(home, 'config.json');
   fs.writeFileSync(config, JSON.stringify({ auth: { enabled: false }, adapters }));
   return (...args) => spawnSync(process.execPath, [CLI, ...args], {

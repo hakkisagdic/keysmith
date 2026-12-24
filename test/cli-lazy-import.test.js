@@ -15,7 +15,7 @@ const PKG = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.ur
 
 function makeSandbox(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-lazy-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const cfgPath = path.join(dir, 'config.json');
   const dataDir = path.join(dir, 'data');
   const homeDir = path.join(dir, 'home');

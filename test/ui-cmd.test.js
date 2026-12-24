@@ -35,7 +35,7 @@ function makeSandbox(prefix = 'ks-ui-cmd-') {
     config,
     data,
     env,
-    cleanup: () => fs.rmSync(home, { recursive: true, force: true }),
+    cleanup: () => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}),
   };
 }
 
@@ -125,7 +125,7 @@ test('K1: keysmith ui and keysmith ui --json report running gateway URL', async 
     assert.equal(textRes.stdout.trim(), expectedUrl);
   } finally {
     await stub.close();
-    sb.cleanup();
+    await sb.cleanup();
   }
 });
 
@@ -183,7 +183,7 @@ test('K1: keysmith ui --json works against a real running keysmith serve process
         });
       });
     }
-    sb.cleanup();
+    await sb.cleanup();
   }
 });
 
@@ -232,7 +232,7 @@ test('keysmith ui --open launches the browser opener with the panel URL', async 
     assert.equal(openedJson, expectedUrl);
   } finally {
     await stub.close();
-    sb.cleanup();
+    await sb.cleanup();
   }
 });
 
@@ -281,7 +281,7 @@ test('K2: keysmith ui exits 3 with keysmith start hint when gateway is stopped',
     assert.equal(closedJsonRes.status, 3, closedJsonRes.all);
     assert.equal(closedJsonRes.stdout.trim(), `{"url":"http://127.0.0.1:${closedPort}/ui","running":false}`);
   } finally {
-    sb.cleanup();
+    await sb.cleanup();
   }
 });
 
@@ -299,7 +299,7 @@ test('keysmith ui --help/-h and unexpected positional arguments', async () => {
     assert.equal(bad.status, 1, bad.all);
     assert.match(bad.stderr, /usage: keysmith ui/);
   } finally {
-    sb.cleanup();
+    await sb.cleanup();
   }
 });
 
@@ -336,7 +336,7 @@ test('keysmith ui uses [::1] when the gateway listens on ::1 (FAB-196)', async (
     assert.deepEqual(JSON.parse(res.stdout), { url: `http://[::1]:${stub.port}/ui`, running: true });
   } finally {
     await stub.close();
-    sb.cleanup();
+    await sb.cleanup();
   }
 });
 
@@ -361,7 +361,7 @@ test('keysmith ui exits 2 and opens nothing for a non-loopback host (FAB-196)', 
     assert.equal(fs.existsSync(openerOut), false);
   } finally {
     await stub.close();
-    sb.cleanup();
+    await sb.cleanup();
   }
 });
 
@@ -373,7 +373,7 @@ test('keysmith ui rejects an unknown flag with the usage line (FAB-196)', async 
     assert.equal(res.stdout, '');
     assert.equal(res.stderr.trim(), 'usage: keysmith ui [--open] [--json]');
   } finally {
-    sb.cleanup();
+    await sb.cleanup();
   }
 });
 
@@ -393,7 +393,7 @@ test('keysmith ui --open warns and exits 1 when the launcher fails (FAB-196)', a
     assert.ok(res.stderr.includes(url), res.stderr);
   } finally {
     await stub.close();
-    sb.cleanup();
+    await sb.cleanup();
   }
 });
 
@@ -413,7 +413,7 @@ test('keysmith ui maps a localhost gateway to a localhost URL (FAB-3973)', async
     assert.deepEqual(JSON.parse(res.stdout), { url: `http://localhost:${stub.port}/ui`, running: true });
   } finally {
     await stub.close();
-    sb.cleanup();
+    await sb.cleanup();
   }
 });
 
@@ -444,6 +444,6 @@ test('keysmith ui --open exits 0 when the launcher is still running after 5 s (F
     assert.ok(elapsed < scaleMs(6000), `should not hang waiting for the launcher, exited after ${elapsed} ms`);
   } finally {
     await stub.close();
-    sb.cleanup();
+    await sb.cleanup();
   }
 });

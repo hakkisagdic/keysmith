@@ -31,7 +31,7 @@ before(async () => {
   });
   await new Promise((r) => up.listen(0, '127.0.0.1', r));
 });
-after(() => { up.close(); delete process.env.KEYSMITH_DATA; fs.rmSync(dir, { recursive: true, force: true }); });
+after(() => { up.close(); delete process.env.KEYSMITH_DATA; return fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}); });
 
 async function boot(profile, extraCfg = {}, adapterExtra = {}, daily = {}) {
   hits = []; mode = 'ok';
@@ -109,7 +109,7 @@ test('K6: freeOnly rejects a non-free id; accepts after the discovered file chan
   } finally { await s.close(); }
 });
 
-test('source request warnings persist across restart without restoring the admission count', async () => {
+test('source request warnings and the admission count persist across restart', async () => {
   const data = fs.mkdtempSync(path.join(dir, 'daily-'));
   const catalogue = cat({ requestsPerDay: 10, tokensPerDay: 120 });
   const daily = { file: path.join(data, 'usage.jsonl'), clock: { t: new Date().setHours(12, 0, 0, 0) } };
@@ -122,13 +122,13 @@ test('source request warnings persist across restart without restoring the admis
 
   const restarted = await boot('tokenrouter', { catalogue }, {}, daily);
   try {
-    for (let i = 0; i < 10; i++) assert.equal((await restarted.post('a/m1')).status, 200);
+    for (let i = 0; i < 2; i++) assert.equal((await restarted.post('a/m1')).status, 200);
     for (let i = 0; i < 2; i++) {
       const r = await restarted.post('a/m1');
       assert.equal(r.status, 402);
       assert.equal(r.headers.get('x-keysmith-limit'), '10 requests/day');
     }
-    assert.equal(hits.length, 10);
+    assert.equal(hits.length, 2);
   } finally { await restarted.close(); }
   assert.deepEqual(restarted.warnings, [`source "s" is at its daily cap: 10 of 10 requests used (resets ${reset})`]);
 
@@ -139,15 +139,41 @@ test('source request warnings persist across restart without restoring the admis
     env: { ...process.env, KEYSMITH_DATA: data, KEYSMITH_CONFIG: config }, encoding: 'utf8',
   });
   const report = JSON.parse(usage('--format', 'json'));
-  assert.equal(report.groups.find((g) => g.model === 'a/m1').requests, 20);
+  assert.equal(report.groups.find((g) => g.model === 'a/m1').requests, 12, '10 answers and 2 refusals');
   assert.equal(report.sourceDaily.length, 1);
   assert.deepEqual(report.sourceDaily[0].requests, { used: 10, limit: 10, percent: 100 });
-  assert.deepEqual(report.sourceDaily[0].tokens, { used: 90, limit: 120, percent: 75 });
+  assert.deepEqual(report.sourceDaily[0].tokens, { used: 50, limit: 120, percent: 5000 / 120 });
   assert.equal(report.sourceDaily[0].resetsAt, reset);
   assert.match(usage(), /s \(a\) +10 \/ 10 requests \(100\.0%\)/);
   const csv = usage('--format', 'csv');
   fs.writeFileSync(config, JSON.stringify({ auth: { enabled: false } }));
   assert.equal(usage('--format', 'csv'), csv);
+});
+
+test('after a restart the day\'s requests are counted from the log, failures too, until the day changes', async () => {
+  const daily = { file: path.join(fs.mkdtempSync(path.join(dir, 'daily-')), 'usage.jsonl'), clock: { t: new Date().setHours(12, 0, 0, 0) } };
+  const cfg = { catalogue: cat({ requestsPerDay: 3 }) };
+  const first = await boot('tokenrouter', cfg, {}, daily);
+  try {
+    mode = '429';
+    assert.equal((await first.post('a/m1')).status, 429, 'the source was asked: one of the day');
+    assert.equal((await first.post('a/m1')).status, 429, 'refused here in the cooldown: none of the day');
+    assert.equal(hits.length, 1);
+  } finally { await first.close(); }
+
+  const second = await boot('tokenrouter', cfg, {}, daily);
+  try {
+    assert.deepEqual([(await second.post('a/m1')).status, (await second.post('a/m1')).status, (await second.post('a/m1')).status], [200, 200, 402]);
+    daily.clock.t = nextMidnight(daily.clock.t);
+    assert.equal((await second.post('a/m1')).status, 200, 'a new day');
+  } finally { await second.close(); }
+
+  daily.clock.t = nextMidnight(daily.clock.t);
+  const third = await boot('tokenrouter', cfg, {}, daily);
+  try {
+    for (let i = 0; i < 3; i++) assert.equal((await third.post('a/m1')).status, 200, 'the rows of an earlier day count nothing');
+    assert.equal((await third.post('a/m1')).status, 402);
+  } finally { await third.close(); }
 });
 
 test('source token warnings use counted usage and repeat after local midnight', async () => {

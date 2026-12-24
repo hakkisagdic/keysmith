@@ -4,7 +4,8 @@ import { redactSecrets } from './redact.js';
 import { checkMedia, hasMedia, upstreamMessages } from './media.js';
 import { checkMaxTools } from './tools/router.js';
 import { credentialAccount, hostOf } from './usage.js';
-import { fromProvider, kindOf } from './leg-usage.js';
+import { fromFrame, fromProvider, mergeReports } from './leg-usage.js';
+import { usageEvent as eventOfUsage } from './parsers.js';
 import { accountClosedError, catalogueLimitError, discoveredPath, isAccountRefusal, readDiscovered } from './catalogue.js';
 import { dataDir } from './config.js';
 import { cachePlanScope, checkPromptCache, planCache } from './prompt-cache.js';
@@ -1331,7 +1332,7 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
         } catch {}
         yield { type: 'tool_call', id: cid, name: fc.name, arguments: rawArgs, args };
       }
-      const uEvt = usageEvent(resp.usage || d.usage, { dialect: 'openai', reportsCost });
+      const uEvt = usageEvent(resp, { dialect: 'openai', reportsCost }) ?? usageEvent(d, { dialect: 'openai', reportsCost });
       if (uEvt) {
         usageSent = true;
         yield uEvt;
@@ -1341,7 +1342,7 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
     } else if (type === 'response.failed' || type === 'error') {
       const errObj = d.response?.error || d.error;
       const msg = typeof errObj === 'string' ? errObj : errObj?.message || 'uhp stream error';
-      const uEvt = usageEvent(d.response?.usage || d.usage, { dialect: 'openai', reportsCost });
+      const uEvt = usageEvent(d.response, { dialect: 'openai', reportsCost }) ?? usageEvent(d, { dialect: 'openai', reportsCost });
       if (uEvt && !usageSent) {
         usageSent = true;
         yield uEvt;
@@ -1397,7 +1398,7 @@ function* eventsFromUhpResponse(resp, { expectTools = false, adapter = null } = 
   if (resp.status === 'failed' || resp.error) {
     const errObj = resp.error;
     const msg = typeof errObj === 'string' ? errObj : errObj?.message || 'uhp response failed';
-    const uEvt = usageEvent(resp.usage, { dialect: 'openai', reportsCost });
+    const uEvt = usageEvent(resp, { dialect: 'openai', reportsCost });
     if (uEvt) yield uEvt;
     yield streamError(msg, errObj);
     yield { type: 'done', finishReason: 'stop' };
@@ -1432,7 +1433,7 @@ function* eventsFromUhpResponse(resp, { expectTools = false, adapter = null } = 
     } catch {}
     yield { type: 'tool_call', id: cid, name: fc.name, arguments: rawArgs, args };
   }
-  const uEvt = usageEvent(resp.usage, { dialect: 'openai', reportsCost });
+  const uEvt = usageEvent(resp, { dialect: 'openai', reportsCost });
   if (uEvt) yield uEvt;
   yield { type: 'done', finishReason: clientCalls.length ? 'tool_calls' : uhpFinish(resp) };
 }
@@ -1448,14 +1449,12 @@ function uhpFinish(resp) {
 }
 
 /**
- * A provider's usage object as the event to pass on, read by the usage contract (src/leg-usage.js); null when it says nothing.
- * Counts nobody can read are `usage_unknown`, so the log never holds a 0 for them.
+ * The usage a provider's frame holds, its error's too, as the event to pass on, read by the usage contract
+ * (src/leg-usage.js); null when it says nothing. Counts nobody can read are `usage_unknown`, so the log never holds a 0 for them.
  */
-function usageEvent(raw, opts) {
-  const usage = fromProvider(raw, opts);
-  if (!usage) return null;
-  if (kindOf(usage) !== 'unknown') return { type: 'usage', usage };
-  return { type: 'usage_unknown', reason: usage.reason, ...(usage.costUsd !== undefined ? { costUsd: usage.costUsd } : {}) };
+function usageEvent(frame, opts) {
+  const usage = fromFrame(frame, opts);
+  return usage && eventOfUsage(usage);
 }
 
 /**
@@ -1613,7 +1612,7 @@ async function* parseOpenaiStream(body, { reportsCost = false } = {}) {
     const text = choice?.delta?.content ?? choice?.message?.content;
     if (typeof text === 'string' && text) yield { type: 'delta', text };
     if (choice?.delta?.reasoning_content) yield { type: 'reasoning', text: choice.delta.reasoning_content };
-    const said = usageEvent(d.usage, { dialect: 'openai', reportsCost });
+    const said = usageEvent(d, { dialect: 'openai', reportsCost });
     if (said) yield said;
     if (choice?.finish_reason) finishReason = choice.finish_reason;
     // Redacted here, at the source: a provider that rejects its key mid-stream quotes it, and
@@ -1649,13 +1648,13 @@ async function* parseAnthropicStream(body, { reportsCost = false } = {}) {
         break;
       case 'message_start': {
         // Anthropic's input_tokens is the uncached input alone: the contract adds the cache read and written.
-        const said = usageEvent(d.message?.usage, { dialect: 'anthropic', reportsCost });
+        const said = usageEvent(d, { dialect: 'anthropic', reportsCost });
         if (said) yield said;
         break;
       }
       case 'message_delta': {
         if (d.delta?.stop_reason) finishReason = anthropicFinish(d.delta.stop_reason);
-        const said = usageEvent(d.usage, { dialect: 'anthropic', reportsCost });
+        const said = usageEvent(d, { dialect: 'anthropic', reportsCost });
         if (said) yield said;
         break;
       }
@@ -1663,14 +1662,17 @@ async function* parseAnthropicStream(body, { reportsCost = false } = {}) {
         for (const b of d.content || []) {
           if (b?.type === 'text' && b.text) yield { type: 'delta', text: b.text };
         }
-        const said = usageEvent(d.usage, { dialect: 'anthropic', reportsCost });
+        const said = usageEvent(d, { dialect: 'anthropic', reportsCost });
         if (said) yield said;
         yield { type: 'done', finishReason: anthropicFinish(d.stop_reason) };
         return;
       }
-      case 'error':
+      case 'error': {
+        const said = usageEvent(d, { dialect: 'anthropic', reportsCost });
+        if (said) yield said;
         yield streamError(d.error?.message || 'anthropic stream error', d.error);
         break;
+      }
       case 'message_stop':
         yield { type: 'done', finishReason };
         return;
@@ -1768,9 +1770,16 @@ export function upstreamError(id, res, text, { keepStatus = false, catalogue = n
   if (retryAfter) err.retryAfter = retryAfter;
   const upstreamId = upstreamIdFromHeaders(res.headers);
   if (upstreamId) err.upstreamId = upstreamId;
-  const usage = withUsage ? fromProvider(bodyJson(text)?.usage, { dialect: 'openai', reportsCost }) : null;
+  const usage = withUsage ? refusalUsage(text, reportsCost) : null;
   if (usage) err.usage = usage;
   return err;
+}
+
+/** The usage a refusal's body reported, beside its error or in it: a JSON body (Google's is a one-element array) or an event stream. */
+function refusalUsage(text, reportsCost) {
+  const json = bodyJson(text);
+  const frames = json ? [json].flat() : text.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => bodyJson(l.slice(5)));
+  return frames.reduce((usage, frame) => mergeReports(usage, fromFrame(frame, { dialect: 'openai', reportsCost })), null);
 }
 
 /** An error body as JSON, or null when it is none. */

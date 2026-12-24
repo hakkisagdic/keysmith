@@ -20,6 +20,7 @@ const SILENT = 'no token counts were reported';
 const NULLS = 'the token counts were null';
 const MALFORMED = 'a token count was malformed';
 const UNREADABLE = 'the usage report could not be read';
+const ONE_SIDE = 'only a part of the token counts was reported';
 const ONLY_TOTAL = 'only a total was reported';
 const PART_TOTAL = 'some tokens were reported only as a total';
 const LATE_COST = 'a cost was named for tokens that were reported before';
@@ -132,6 +133,7 @@ function first(raw, keys = [], skipZero = false) {
 /**
  * A provider's own usage object (for `gemini-stats` one model's `tokens`, for `gemini-live` the
  * `usageMetadata`) as a value, or null when it says nothing. The only reader of provider field names.
+ * `whole`: the report is a finished answer's, so an input or output count that is not in it is missing, not still to come.
  */
 export function fromProvider(raw, opts) {
   return safely(() => read(raw, opts), unknownUsage(UNREADABLE));
@@ -180,7 +182,7 @@ function read(raw, opts) {
   } else if (d.cli && inTokens + outTokens + unsplit === 0) {
     if (costUsd === undefined) return null;
     reason = SILENT;
-  }
+  } else if (opts.whole && total === undefined && !(valid(input.n) && valid(output.n))) reason = ONE_SIDE;
   const cacheInclusive = d === DIALECTS.openai && valid(input.n) && !exclusive;
   return make({ input: inTokens, output: outTokens, cacheRead: cacheRead.n, cacheWrite: written, cacheWrite1h: write1h.n, reasoning: reasoning.n, unsplit, costUsd, reason, cacheInclusive });
 }
@@ -188,12 +190,12 @@ function read(raw, opts) {
 const IN_FRAME = { 'gemini-live': ['usageMetadata'] };
 
 /**
- * The report a provider's frame (or whole body) holds, read by `fromProvider` with the same options; null when it holds
- * none. A frame that could not be parsed is given as its text: when that names a report, there is one nobody can read.
+ * The report a provider's frame (or whole body) holds, its error's too, read by `fromProvider` with the same options; null
+ * when it holds none. A frame that could not be parsed is given as its text: when that names a report, there is one nobody can read.
  */
 export function fromFrame(frame, opts) {
   return safely(() => {
-    const places = Object.hasOwn(IN_FRAME, opts?.dialect) ? IN_FRAME[opts.dialect] : ['usage', 'message.usage'];
+    const places = Object.hasOwn(IN_FRAME, opts?.dialect) ? IN_FRAME[opts.dialect] : ['usage', 'message.usage', 'error.usage'];
     if (typeof frame === 'string') return frame.includes(`"${places[0]}"`) ? unknownUsage(UNREADABLE) : null;
     if (!isObject(frame)) return null;
     return places.reduce((u, place) => mergeReports(u, fromProvider(at(frame, place), opts)), null);
@@ -212,17 +214,15 @@ export function zeroUsage() {
 /** The door for a canonical object (an adapter event's, `e.usage`): a value as it is, a plain one checked; null stays null. */
 export function usageOf(x) {
   if (x == null || made.has(x)) return x ?? null;
-  return isObject(x) ? safely(() => checked(x, true), unknownUsage(UNREADABLE)) : unknownUsage(UNREADABLE);
+  return isObject(x) ? safely(() => checked(x), unknownUsage(UNREADABLE)) : unknownUsage(UNREADABLE);
 }
 
-function checked(x, withTotal) {
+function checked(x) {
   const v = {};
   for (const k of COUNTS) v[k] = count(x[k]);
-  const nan = COUNTS.some((k) => x[k] === null || Number.isNaN(v[k]));
-  if (withTotal && !v.input && !v.output) v.unsplit = v.unsplit || (count(x.total) ?? v.unsplit); // removed in slice 6
+  const malformed = COUNTS.some((k) => x[k] === null || Number.isNaN(v[k]));
   const costUsd = costNumber(x.costUsd);
   const costUsdMin = costNumber(x.costUsdMin);
-  const malformed = nan || Number.isNaN(v.unsplit);
   const said = costUsd !== undefined || costUsdMin !== undefined || Object.values(v).some((n) => n !== undefined);
   if (!said && !malformed && !x.reason) return null;
   const silent = !Object.values(v).some((n) => n !== undefined);
@@ -340,9 +340,9 @@ export function roundUsd(n) {
   return safely(() => Math.round((Number(n) || 0) * 1e9) / 1e9, 0);
 }
 
-/** The 1-hour cache write rate: the table's `cacheWrite1h`, else 2x the input rate (Anthropic's list). */
+/** The 1-hour cache write rate: the table's `cacheWrite1h` (0 is a price), else 2x the input rate (Anthropic's list). */
 export function cacheWrite1hRate(rates) {
-  return safely(() => Number(rates.cacheWrite1h) || 2 * (Number(rates.input) || 0), 0);
+  return safely(() => costNumber(rates.cacheWrite1h) ?? 2 * (Number(rates.input) || 0), 0);
 }
 
 function priceParts(usage, rates) {
@@ -471,7 +471,7 @@ const stored = (u) => Object.fromEntries(COUNTS.filter((k) => u[k] !== undefined
 const marks = (u) => (u.reason ? { usageReason: u.reason } : {});
 
 const unreadRow = () => ({ usage: null, usageReason: UNREADABLE, cost: { ...UNPRICED } });
-const USAGE_KEYS = [...COUNTS, 'total', 'costUsd', 'costUsdMin'];
+const USAGE_KEYS = [...COUNTS, 'costUsd', 'costUsdMin'];
 
 /** A leg as a record. A bare usage is taken for a leg that has only that, so it is never read as silence. */
 function asLeg(x) {
@@ -561,7 +561,7 @@ const failedOf = (row) => (Array.isArray(row.failedLegs) ? row.failedLegs : []);
 
 /** The usage a stored leg or row holds; an old row's `total` is not read, as before. */
 function storedUsage(leg) {
-  const u = isObject(leg?.usage) ? checked({ ...leg.usage, reason: leg.usageReason || leg.usage.reason }, false) : null;
+  const u = isObject(leg?.usage) ? checked({ ...leg.usage, reason: leg.usageReason || leg.usage.reason }) : null;
   return u ?? unknownUsage(leg?.usageReason);
 }
 

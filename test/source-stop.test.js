@@ -33,9 +33,9 @@ const CANARY = 'canary-text-that-must-stay-here';
 
 function tmp(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-stop-'));
-  // Retried: a child or a late log line may still write here, and an `after` that throws keeps the later
-  // ones (the server's close) from running, so the file would never end.
-  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }));
+  // Retried, and never thrown: a child or a late log line may still write here, and an `after` that throws keeps
+  // the later ones (the server's close) from running, so the file would never end. A folder left behind is harmless.
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   return dir;
 }
 

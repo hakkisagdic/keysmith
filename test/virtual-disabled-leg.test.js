@@ -54,7 +54,7 @@ const httpAdapter = (up, models) => ({ kind: 'http', baseUrl: up.baseUrl, wire: 
  */
 async function setup(t, { classifies = 'medium', tiers, aliases = {}, withD = false } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-vdis-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const up = {
     a: await upstream(t, (m) => `a:${m}`),
     b: await upstream(t, (m) => `b:${m}`),

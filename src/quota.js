@@ -164,7 +164,7 @@ export class SourceDailyQuota {
     this.sources = usage?.sourceQuotaSnapshot?.() ?? new Map();
     this._dropPast(now());
     this.lines = [];
-    // Only warnings survive a restart. The limiter resets request counts and seeds tokens lazily.
+    // Only warnings are taken from here after a restart. The limiter seeds both counts from the usage rows, lazily.
     for (const row of this.sources.values()) {
       delete row.requests;
       delete row.tokens;

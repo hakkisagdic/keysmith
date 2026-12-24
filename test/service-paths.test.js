@@ -20,7 +20,7 @@ const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 function layout(t) {
   // Real path of the temp dir: on macOS /var/folders is /private/var/folders.
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-paths-')));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const file = (p) => {
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, '#!/bin/sh\n', { mode: 0o755 });
@@ -107,7 +107,7 @@ test('the agents are written with stable paths: no keg, no multishell link', (t)
 
 test('keysmith install-service --dry-run prints the agents and writes nothing', (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-dryrun-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const config = path.join(home, '.config', 'keysmith', 'config.json');
   fs.mkdirSync(path.dirname(config), { recursive: true, mode: 0o700 });
   fs.writeFileSync(config, JSON.stringify({ host: '127.0.0.1', port: 8799, auth: { enabled: true, keys: [KEY] }, adapters: {}, aliases: {} }), { mode: 0o600 });

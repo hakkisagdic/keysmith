@@ -33,7 +33,7 @@ after(async () => {
 
 function tmpDir(prefix) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  cleanups.push(() => fs.rmSync(d, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   return d;
 }
 

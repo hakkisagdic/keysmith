@@ -22,7 +22,7 @@ fs.mkdirSync(dataDir, { recursive: true });
 process.env.KEYSMITH_DATA = dataDir;
 process.env.KEYSMITH_CONFIG = configFile;
 delete process.env.KEYSMITH_MCP_HTTP;
-after(() => fs.rmSync(root, { recursive: true, force: true }));
+after(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
 
 function makeCfg(extra = {}) {
   return {

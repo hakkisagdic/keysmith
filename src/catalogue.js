@@ -167,11 +167,12 @@ function retryAfterUntil(value, t) {
 }
 
 export class CatalogueLimiter {
-  constructor({ catalogue, now = () => Date.now(), seedMonthTokens = () => 0, seedDayTokens = () => 0, log = () => {} } = {}) {
+  constructor({ catalogue, now = () => Date.now(), seedMonthTokens = () => 0, seedDayTokens = () => 0, seedDayRequests = () => 0, log = () => {} } = {}) {
     this.catalogue = catalogue;
     this.now = now;
     this.seedMonthTokens = seedMonthTokens;
     this.seedDayTokens = seedDayTokens;
+    this.seedDayRequests = seedDayRequests;
     this.log = log;
     this.state = new Map();
   }
@@ -217,7 +218,16 @@ export class CatalogueLimiter {
     }
     const boundary = entry.dayBoundary;
     const day = dayOf(t, boundary);
-    if (s.day !== day) { s.day = day; s.dayCount = 0; }
+    if (s.day !== day) {
+      // Asked for the first time since a start: today's requests before it are in the usage log's rows. A later
+      // day starts at 0, since this process counted every request of it.
+      let seed = 0;
+      if (s.day === null) {
+        try { seed = Number(this.seedDayRequests(adapterId, boundary)) || 0; } catch { seed = 0; }
+      }
+      s.day = day;
+      s.dayCount = seed;
+    }
     if (rpd && s.dayCount >= rpd) {
       return { ok: false, retryAfter: Math.max(1, Math.ceil((nextMidnight(t, boundary) - t) / 1000)), why: 'requests per day', limit: `${rpd} requests/day` };
     }

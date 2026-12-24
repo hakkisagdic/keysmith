@@ -89,7 +89,7 @@ async function setup(t, { extra = () => ({}) } = {}) {
   t.after(() => {
     if (data === undefined) delete process.env.KEYSMITH_DATA;
     else process.env.KEYSMITH_DATA = data;
-    fs.rmSync(dir, { recursive: true, force: true });
+    return fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {});
   });
   const up = {};
   for (const n of ['paid', 'spare', 'claude', 'local', 'judge']) up[n] = await upstream(t, n);
@@ -526,7 +526,7 @@ test('a broken file closes a keyless loopback relay the config marks as paid', a
 
 test('the writer: atomic, 0600, keeps other entries, refuses a broken file unless forced', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-closed-w-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const file = path.join(dir, 'conf', 'closed-sources.json');
   const names = () => [...new ClosedSources({ file }).read().closed.keys()];
   closeSource(file, 'a', { reason: 'first', now: 0 });

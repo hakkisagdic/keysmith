@@ -50,7 +50,7 @@ async function stub(t) {
 async function rig(t, { circuitBreaker, ids = ['a', 'b'], alias = ['a/m', 'b/m'], scoped = false } = {}) {
   const up = await stub(t);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-breaker-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const key = mint();
   const scopedKey = mint();
   const clock = { t: Date.UTC(2026, 10, 22, 12, 0, 0) };

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -38,7 +39,7 @@ test('agy completes when an authentication success line spans chunks or the star
 
 test('a raw agy adapter does not return its sign-in prompt as completion text', async (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'ks-agy-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const bin = path.join(dir, 'agy');
   symlinkSync(process.execPath, bin);
   for (const mode of ['prompt', 'prompt-at-eof', 'late-prompt-after-text']) {
@@ -82,7 +83,7 @@ test('agy EMULATE keeps the 401 and does not retry after receiving reply text', 
 
 test('agy reports a sign-in failure instead of ending a partial answer successfully', async (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'ks-agy-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const marker = path.join(dir, 'received');
   const gateway = new Gateway({
     adapters: {
@@ -183,7 +184,7 @@ test('a sign-in diagnostic beyond the first 4 KB counts on failure, not on succe
 
 test('agy defaults to 45 seconds and a shorter first-event timeout stops the silent process group', async (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'ks-agy-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const marker = path.join(dir, 'child-status');
   assert.equal(new CliAdapter('agy', agyConfig('silent')).firstEventTimeoutMs, 45_000);
   const gateway = new Gateway({

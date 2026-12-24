@@ -29,7 +29,7 @@ function sandbox(t) {
   }, null, 2), { mode: 0o600 });
   const env = { ...process.env, HOME: home, KEYSMITH_CONFIG: config, KEYSMITH_DATA: data };
   for (const k of ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'KEYSMITH_VERBOSE']) delete env[k];
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   return {
     config,
     env,

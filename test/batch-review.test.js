@@ -26,7 +26,7 @@ async function stub(t) {
 
 function box(t, port, { keys = [], auth = false, tz } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-review-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const config = path.join(home, 'config.json');
   fs.writeFileSync(config, JSON.stringify({
     host: '127.0.0.1', port: 0, auth: { enabled: auth, keys }, batch: { enabled: true },

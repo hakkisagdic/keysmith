@@ -15,7 +15,7 @@ import { usageCsv } from '../src/ui/screens-usage.js';
 
 function sandbox(t, cfg) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-first-use-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const file = path.join(dir, 'config.json');
   fs.writeFileSync(file, JSON.stringify({ auth: { enabled: false }, ...cfg }), { mode: 0o600 });
   const env = { ...process.env, HOME: dir, KEYSMITH_CONFIG: file, KEYSMITH_DATA: path.join(dir, 'data') };
@@ -25,7 +25,7 @@ const source = (models) => ({ kind: 'http', baseUrl: 'http://127.0.0.1:9/v1', wi
 
 test('an unpriced alias is reported under the name a price can be set for', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-first-use-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const log = new UsageLog(path.join(dir, 'usage.jsonl'));
   const row = { status: 'ok', kind: 'http', model: 'fast', usage: { input: 10, output: 5 }, ms: 5, cost: { basis: 'unpriced' } };
   log.record({ ...row, adapter: 'acme', upstreamModel: 'big-1' });
@@ -112,7 +112,7 @@ test('`chat` on an alias logs the source that answered, the model it was sent an
 
 test('a served alias row carries the model it was sent, so its cache use is priced', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-first-use-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const usageFile = path.join(dir, 'usage.jsonl');
   const panel = await startPanel(t, { keys: ['ks_first-use-test-key'], ...(await upstream(t)), usageFile });
   for (const model of ['fast', 'second/m2']) {

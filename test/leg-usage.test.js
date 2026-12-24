@@ -172,9 +172,9 @@ test('a value is frozen, apart from its source, and passes the door as itself', 
   assert.equal(usageOf(null), null);
   assert.deepEqual(usageOf({ input: 3, output: -4, cacheRead: 1 }), c(3, 0, { cacheRead: 1, reason: BAD }));
   assert.deepEqual(usageOf({ input: 3, output: null }), c(3, 0, { reason: BAD }), 'a canonical count is never null');
-  assert.deepEqual(usageOf({ input: 0, output: 0, total: 40 }), c(0, 0, { unsplit: 40 }));
+  assert.deepEqual(usageOf({ input: 0, output: 0, total: 40 }), Z, 'a total is a name of the providers, not a canonical count');
   assert.deepEqual(usageOf({ input: 0, output: 0, unsplit: -5 }), c(0, 0, { reason: BAD }), 'a malformed count is not a zero');
-  assert.deepEqual(usageOf({ unsplit: -5, total: 40 }), c(0, 0, { unsplit: 40, reason: BAD }), 'nor does it hide a total');
+  assert.deepEqual(usageOf({ unsplit: -5, total: 40 }), c(0, 0, { reason: BAD }));
   assert.deepEqual(usageOf({ unsplit: 0 }), Z);
   assert.deepEqual(usageOf({ input: 3, output: 1, cacheRead: null }), c(3, 1, { reason: BAD }));
   assert.deepEqual(usageOf({ input: 3, output: 4, total: 40 }), c(3, 4));
@@ -323,6 +323,40 @@ test('a negative count never lowers a price', () => {
   assert.equal(L.tokensToUsd({ input: -8, output: 4 }, RATES), 0.002);
 });
 
+test('a 1-hour cache write rate of 0 is a price; without a number it is twice the input rate', () => {
+  const u = c(1000, 0, { cacheWrite: 1000, cacheWrite1h: 1000 });
+  for (const [rate, want] of [[undefined, 6], [null, 6], ['', 6], ['FAKE', 6], [NaN, 6], [-1, 6], [0, 0], ['0', 0], [7, 7], ['7', 7]]) {
+    const rates = { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75, ...(rate === undefined ? {} : { cacheWrite1h: rate }) };
+    assert.deepEqual([L.cacheWrite1hRate(rates), L.tokensToUsd(u, rates)], [want, want / 1000], String(rate));
+  }
+  for (const k of ['input', 'output', 'cacheRead', 'cacheWrite']) {
+    const rates = { input: 1000, output: 1000, cacheRead: 1000, cacheWrite: 1000, [k]: 0 };
+    assert.equal(L.tokensToUsd(c(30, 10, { cacheRead: 10, cacheWrite: 10 }), rates), 0.03, `${k}: 0 is a price here too`);
+  }
+});
+
+test("a finished answer's report that lacks one of its two counts is not whole", () => {
+  const missing = { reason: 'only a part of the token counts was reported' };
+  for (const [raw, whole, streamed] of [
+    [{ input_tokens: 9 }, c(9, 0, missing), c(9, 0)],
+    [{ output_tokens: 9 }, c(0, 9, missing), c(0, 9)],
+    [{ input_tokens: 9, output_tokens: 0 }, c(9, 0), c(9, 0)],
+    [{ total_tokens: 9 }, c(0, 0, { unsplit: 9 }), c(0, 0, { unsplit: 9 })],
+  ]) {
+    assert.deepEqual(fromProvider(raw, { dialect: 'anthropic', whole: true }), whole);
+    assert.deepEqual(fromProvider(raw, { dialect: 'anthropic' }), streamed);
+  }
+});
+
+test("a frame's report is read beside its error and in it", () => {
+  const usage = { prompt_tokens: 20, completion_tokens: 5, cost: 0.02 };
+  for (const frame of [{ usage }, { error: { message: 'FAKE', usage } }, { error: 'FAKE', usage }]) {
+    assert.deepEqual(L.fromFrame(frame, { dialect: 'openai' }), c(20, 5, INC));
+    assert.deepEqual(L.fromFrame(frame, { dialect: 'openai', reportsCost: true }), c(20, 5, { ...INC, costUsd: 0.02 }));
+  }
+  assert.equal(L.fromFrame({ error: { message: 'FAKE' } }, { dialect: 'openai' }), null);
+});
+
 test('the price arithmetic is the one src/usage.js has', () => {
   const rates = { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 };
   const u = c(1000, 50, { cacheRead: 400, cacheWrite: 300, cacheWrite1h: 100 });
@@ -370,7 +404,6 @@ const ROWS = [
   ['a silent final leg', null, [A(c(20, 5))], {}, { usage: c(20, 5), usageReason: SILENT, cost: unpriced(SILENT), own: { usage: Z, usageReason: SILENT, cost: unpriced(SILENT) }, failedLegs: [failedA(c(20, 5), metered(0.0225))] }, { a: 25, b: 200 }, 225, true],
   ['a failed leg that names no source', c(6, 2), [{ status: 502, usage: c(20, 5) }], {}, { usage: c(26, 7), cost: metered(0.0295), own: { usage: c(6, 2), cost: metered(0.007) }, failedLegs: [{ status: 502, adapter: null, usage: c(20, 5), cost: metered(0.0225) }] }, { b: 8 }, 33, false],
   ['a plain usage with only unsplit', { unsplit: 40 }, [{ unsplit: 3 }], {}, { usage: c(0, 0, { unsplit: 43 }), cost: bareTotal(40), own: { usage: c(0, 0, { unsplit: 40 }), cost: bareTotal(40) }, failedLegs: [{ adapter: null, usage: c(0, 0, { unsplit: 3 }), cost: bareTotal(3) }] }, { b: 40 }, 43, false],
-  ['a plain usage with only a total', { total: 40 }, [], {}, { usage: c(0, 0, { unsplit: 40 }), cost: bareTotal(40) }, { b: 40 }, 40, false],
   ['C23, nothing said', null, [], {}, { usage: null, cost: { usd: null, basis: 'unpriced' } }, { b: 200 }, 200, true],
   ['C15 after a failed leg', c(0, 0), [A(c(20, 5))], { ...ERR, answered: true }, { usage: c(20, 5), cost: metered(0.0225), own: { usage: Z, cost: metered(0) }, failedLegs: [failedA(c(20, 5), metered(0.0225))] }, { a: 25, b: 200 }, 225, true],
 ];

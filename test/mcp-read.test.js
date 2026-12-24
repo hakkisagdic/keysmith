@@ -16,17 +16,17 @@ import { UsageLog } from '../src/usage.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const cleanups = [];
-after(() => {
+after(async () => {
   for (const fn of cleanups.reverse()) {
     try {
-      fn();
+      await fn();
     } catch {}
   }
 });
 
 function makeSandbox() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-mcp-read-'));
-  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const configFile = path.join(root, 'config.json');
   const dataDir = path.join(root, 'data');
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -1367,7 +1367,7 @@ function installFakeSecurity(t, readBody) {
   t.after(() => {
     if (prev === undefined) delete process.env.KEYSMITH_SECURITY_BIN;
     else process.env.KEYSMITH_SECURITY_BIN = prev;
-    fs.rmSync(dir, { recursive: true, force: true });
+    return fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {});
   });
   return { dir, bin };
 }

@@ -1,8 +1,7 @@
 /**
  * The source check of the usage contract (FAB-5758): only src/leg-usage.js may read a provider's field names,
- * read a count from a usage, build one by hand or combine two. Every other file has the exact number of places
- * it still holds, so a new one fails and a removed one forces its number down. There is no exemption by
- * function. The table is empty when the last slice has landed.
+ * read a count from a usage, build one by hand or combine two. No other file holds such a place, so a new one
+ * fails. There is no exemption by function.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,13 +22,8 @@ const RULES = [
   /\bfunction\*?\s+(?:(?:merge|add|max|sum|less|extract|normali[sz]e)\w*Usage|usageGrowth|cacheExclusive)\b|\b(?:(?:merge|add|max|sum|less|extract|normali[sz]e)\w*Usage|usageGrowth|cacheExclusive)\s*=\s*(?:async\s*)?(?:function\b|\w+\s*=>|\([^()]*\)\s*=>)/g,
 ];
 
-/** What each file still holds: S1, S2, S3, S4. A slice lowers the numbers of its own files, never another's. */
-const LEFT = {
-  'batch.js': [13, 0, 1, 0],
-  'cli.js': [0, 2, 0, 0],
-  'http-adapter.js': [0, 2, 0, 0],
-  'virtual-models.js': [0, 0, 0, 1],
-};
+/** What each file holds: S1, S2, S3, S4. The last slice has landed: none holds any. */
+const LEFT = {};
 
 /** Text that only names a provider's field. The exact words are taken out before the count, so a read beside them still fails. */
 const PROSE = { 'profiles.js': 'emits message and total_tokens stream events' }; // where the Goose profile comes from, for a reader

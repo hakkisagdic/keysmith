@@ -35,7 +35,7 @@ after(async () => {
 
 function sandbox() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-quota-'));
-  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const dataDir = path.join(root, 'data');
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   return { root, configFile: path.join(root, 'config.json'), dataDir };

@@ -29,7 +29,7 @@ after(async () => {
 
 function makeSandbox() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-mcp-reload-'));
-  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const configFile = path.join(root, 'config.json');
   const dataDir = path.join(root, 'data');
   const launchDir = path.join(root, 'Library', 'LaunchAgents');

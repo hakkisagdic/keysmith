@@ -28,7 +28,7 @@ const base = () => ({
 
 async function panel(t, doc = base()) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-sources-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const file = path.join(dir, 'config.json');
   fs.writeFileSync(file, JSON.stringify(doc), { mode: 0o600 });
   const p = await startPanel(t, { keys: doc.auth.keys, adapters: doc.adapters, aliases: doc.aliases, configFile: file });

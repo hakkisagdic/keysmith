@@ -13,7 +13,7 @@ import { isEntrypoint } from '../src/cli.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-entrypoint-'));
-after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+after(() => fs.promises.rm(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
 
 const home = path.join(tmp, 'home');
 const spaced = path.join(tmp, 'dir with space');

@@ -3,7 +3,7 @@
  * `set` validates every number, copies the file to a dated backup, then writes it through a temp
  * file and a rename, mode 0600 (the helpers `config` uses). Nothing else is touched.
  */
-import { mergedPriceEntries, DEFAULT_PRICING, PRICE_SOURCE } from './usage.js';
+import { cacheWrite1hRate, mergedPriceEntries, DEFAULT_PRICING, PRICE_SOURCE } from './usage.js';
 import { readRaw, backupFile, writeJsonAtomic } from './config-edit.js';
 
 const FIELDS = [
@@ -34,7 +34,8 @@ export function priceList(pricing, filter = null) {
   for (const { pattern, rates } of entries) {
     if (want && !pattern.includes(want)) continue;
     if (!rates) { lines.push(`${pattern.padEnd(32)} (no price on purpose: set to null in the config)`); continue; }
-    const w1h = rates.cacheWrite1h != null ? num(rates.cacheWrite1h) : `${num(2 * (Number(rates.input) || 0))} (2x input)`;
+    const write1h = cacheWrite1hRate(rates); // the rate a cost is computed with
+    const w1h = rates.cacheWrite1h != null && Number(rates.cacheWrite1h) === write1h ? num(write1h) : `${num(write1h)} (2x input)`;
     lines.push(
       `${pattern.padEnd(32)} ${num(rates.input).padStart(6)} ${num(rates.output).padStart(7)} ${num(rates.cacheRead).padStart(11)} ${num(rates.cacheWrite).padStart(15)} ${w1h.padStart(15)} ${num(rates.batchFactor ?? 0.5).padStart(6)}  ${sourceOf(pattern, rates)}`,
     );

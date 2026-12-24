@@ -54,7 +54,7 @@ function stubSecurity(home) {
 
 function setup(t, { known = 'keysmith-litellm-master custom-svc', secret = '' } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-litellm-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const dir = path.join(home, 'cfg');
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const data = path.join(home, 'data');

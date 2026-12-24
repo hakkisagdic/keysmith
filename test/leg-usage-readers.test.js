@@ -219,7 +219,6 @@ test('record() keeps a partial report, and a bare total, of an entry that has on
     ['the reason beside it', { usage: c(8, 0), usageReason: WHY }, partial, 8],
     ['a negative count', { usage: c(8, -1) }, { usage: c(8, 0), usageReason: bad, cost: { ...metered(0.008), partial: true, reason: bad } }, 8],
     ['a bare total', { usage: c(0, 0, { unsplit: 40 }) }, total, 40],
-    ['a bare total under its old name', { usage: c(0, 0, { total: 40 }) }, total, 40],
     ['no count, its own cost', { usage: { ...Z, reason: WHY, costUsd: 0.02 } }, { usage: null, ...mark, cost: { ...metered(0.02), reported: true } }, 200],
     ['its own cost, the reason beside it', { usage: { ...Z, costUsd: 0.02 }, usageReason: WHY }, { usage: null, ...mark, cost: { ...metered(0.02), reported: true } }, 200],
     ['no count', { usage: { ...Z, reason: WHY } }, { usage: null, ...mark, cost: unpriced(WHY) }, 200],
@@ -241,7 +240,7 @@ test('record() keeps a partial report and a bare total of the final leg beside f
   const { kind: _kind, ...silent } = failed(Z, unpriced(said), { usageReason: said });
   for (const [usage, more, own, tokens] of [
     [c(8, 0), mark, { usage: c(8, 0), ...mark, cost: { ...metered(0.008), partial: true, reason: WHY } }, 8],
-    [c(0, 0, { total: 40 }), {}, { usage: c(0, 0, { unsplit: 40 }), cost: ONLY }, 40],
+    [c(0, 0, { unsplit: 40 }), {}, { usage: c(0, 0, { unsplit: 40 }), cost: ONLY }, 40],
   ]) {
     const legs = { own: { usage: { ...usage, reason: more.usageReason } }, failed: [{ target: 'a/m', adapter: 'a', account: 'ACC_A', status: 502 }] };
     const [stored] = live([{ ...END, _legs: legs }]).readAll();

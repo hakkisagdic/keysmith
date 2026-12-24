@@ -39,7 +39,7 @@ for (const stream of [false, true]) {
       });
     });
     await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
-    t.after(() => { upstream.close(); fs.rmSync(home, { recursive: true, force: true }); });
+    t.after(() => { upstream.close(); return fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}); });
     const config = path.join(home, 'config.json');
     const cfg = { port: 8787, auth: { enabled: false, keys: [] }, adapters: { paid: { kind: 'http', wire: 'openai', baseUrl: `http://127.0.0.1:${upstream.address().port}/v1`, apiKey: 'FAKE-test-key-0123456789', costBasis: 'metered', reportsCost: true, explicitOnly: true } } };
     fs.writeFileSync(config, JSON.stringify(cfg), { mode: 0o600 });

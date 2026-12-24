@@ -22,7 +22,7 @@ const LEGS = [
 
 function makeSandbox(t, extra = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-exp-alias-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const config = path.join(root, 'config.json');
   const data = path.join(root, 'data');
   fs.mkdirSync(data, { recursive: true, mode: 0o700 });

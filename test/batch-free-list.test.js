@@ -35,7 +35,7 @@ function env0(t, cfgObj) {
   const stops = [];
   t.after(async () => {
     for (const stop of stops) await stop();
-    fs.rmSync(home, { recursive: true, force: true });
+    await fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {});
   });
   const config = path.join(home, 'config.json');
   fs.writeFileSync(config, JSON.stringify(cfgObj ?? { port: 8787, auth: { enabled: false, keys: [] }, adapters: {}, aliases: {} }), { mode: 0o600 });
@@ -127,7 +127,7 @@ test('K2+K3: through a running gateway, a model off the free list is refused (40
   const { writeDiscovered, discoveredPath } = await import('../src/catalogue.js');
   const { dataDir } = await import('../src/config.js');
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-tst-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const prev = process.env.KEYSMITH_DATA;
   process.env.KEYSMITH_DATA = path.join(home, 'data');
   t.after(() => { if (prev === undefined) delete process.env.KEYSMITH_DATA; else process.env.KEYSMITH_DATA = prev; });

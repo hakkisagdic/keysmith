@@ -25,7 +25,7 @@ function stubSecurity(home) {
 
 function setup(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-src-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const dir = path.join(home, 'cfg');
   fs.mkdirSync(dir);
   const config = path.join(dir, 'config.json');

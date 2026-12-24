@@ -8,7 +8,7 @@ import { runCli } from './run-cli.js';
 
 function createSandbox(t, config) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-doctor-parallel-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const home = path.join(root, 'home');
   const dataDir = path.join(root, 'data');
   const configFile = path.join(root, 'config', 'config.json');

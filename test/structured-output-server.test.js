@@ -17,7 +17,7 @@ const mint = () => 'k' + 's_' + crypto.randomBytes(24).toString('base64url');
 
 function tmp(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-so-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   return dir;
 }
 

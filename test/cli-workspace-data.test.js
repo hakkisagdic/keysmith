@@ -18,7 +18,7 @@ function isInside(root, target) {
 
 function makeSandbox(t, { withKeysmithData = true, xdgDataHome = null } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-ws-data-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const home = path.join(root, 'home');
   const dataDir = path.join(root, 'data');
   const config = path.join(root, 'config', 'config.json');
@@ -108,7 +108,7 @@ process.stdout.write('opencode/deepseek-v4.1-flash-free\\n');
 
 test('with XDG_DATA_HOME set (and KEYSMITH_DATA unset), add writes workspaces under $XDG_DATA_HOME/keysmith/workspaces', (t) => {
   const xdg = path.join(os.tmpdir(), `keysmith-xdg-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-  t.after(() => fs.rmSync(xdg, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(xdg, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const { root, run, read } = makeSandbox(t, { withKeysmithData: false, xdgDataHome: xdg });
 
   for (const args of [

@@ -56,7 +56,7 @@ function sandbox(keys, { configName = 'config.json' } = {}) {
     change(cfg);
     fs.writeFileSync(config, JSON.stringify(cfg), { mode: 0o600 });
   };
-  return { home, config, env, run, read, edit, outputs, cleanup: () => fs.rmSync(home, { recursive: true, force: true }) };
+  return { home, config, env, run, read, edit, outputs, cleanup: () => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}) };
 }
 
 function assertNoKey(text, key, where) {
@@ -86,7 +86,7 @@ function useSandbox(t, opts = {}) {
 
 function outFile(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-key-out-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   return path.join(dir, 'ada.key');
 }
 

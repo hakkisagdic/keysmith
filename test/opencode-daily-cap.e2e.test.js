@@ -69,7 +69,7 @@ for (let attempt = 1; ; attempt++) {
 
 function tmpRoot(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-oc-e2e-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const client = path.join(root, 'opencode-like.mjs');
   fs.writeFileSync(client, CLIENT);
   return { root, client };

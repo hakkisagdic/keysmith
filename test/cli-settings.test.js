@@ -17,7 +17,7 @@ const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 
 function sandbox(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-settings-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const config = path.join(home, '.config', 'keysmith', 'config.json');
   fs.mkdirSync(path.dirname(config), { recursive: true, mode: 0o700 });
   fs.writeFileSync(config, JSON.stringify({ host: '127.0.0.1', port: 0, auth: { enabled: true, keys: [KEY] }, adapters: {}, aliases: {} }), { mode: 0o600 });
@@ -142,7 +142,7 @@ test('keysmith upgrade: a codex entry attached when its text runs were plain `ex
 test('keysmith upgrade: a codex entry of parser raw takes `exec --json` only with its parser — a part refused, with the one command that brings the rest — and then answers with text', async (t) => {
   const { run, read, edit } = sandbox(t);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-codex-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   // A codex that prints what the real one does: the JSONL event stream with --json, the last message without.
   const bin = path.join(dir, 'codex');
   fs.writeFileSync(bin, `#!/usr/bin/env node
@@ -363,7 +363,7 @@ test('enable, disable, vision and tools are set by another name, with its checks
 test('keysmith upgrade: an opencode entry left over from 1.18.27 keeps old provenance while stale workspaceFiles stay; doctor and startup warn with keysmith upgrade oc --take workspaceFiles', async (t) => {
   const { run, read, edit } = sandbox(t);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-oc-118-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const bin = path.join(dir, 'opencode');
   fs.writeFileSync(
     bin,
@@ -439,7 +439,7 @@ process.stdout.write('opencode/deepseek-v4.1-flash-free\\n');
 test('opencode: workspaceFilesCustom acknowledges customised workspaceFiles, silences the stale-workspace warning in startup and doctor, and lets upgrade refresh provenance', async (t) => {
   const { run, read, edit } = sandbox(t);
   const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-oc-custom-'));
-  t.after(() => fs.rmSync(binDir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(binDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const bin = path.join(binDir, 'opencode');
   fs.writeFileSync(
     bin,

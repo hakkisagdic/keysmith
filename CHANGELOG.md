@@ -42,6 +42,13 @@
 
 ### Fixed
 
+- Every source a request asked is counted once, on its own source, with one reader for all token counts (`src/leg-usage.js`, FAB-5758). A usage row with failed legs has `own` (`{usage, usageReason, cost}` of its last leg) beside the request's `usage` and `cost`; each of `failedLegs` has its `adapter`, `usage`, `usageReason` and `cost`; `usage.unsplit` holds tokens named only as a total; unknown counts are never a 0. Going back to an older version needs no conversion: it ignores these fields, and counts tokens in `unsplit` as 0 until the day or month of those rows is over.
+- `requestsPerDay` of a catalogue source survives a restart: the day's requests are counted from the usage log's rows, as its tokens already were, so a restart no longer gives a source its whole day again. `keysmith usage` shows the same count.
+- A `cacheWrite1h` price of 0 is a price: it was read as missing and replaced by twice the input price. `keysmith price list` and the cost of a row use the same rate, also when the config's value is not a number.
+- Counts in `error.usage`, of a refusal's body or an error frame in a stream, are read (the cost only with `reportsCost`).
+- A classifier call whose provider names only a total, a cost or a reason keeps it in its row; one that a limit refused here is no longer written as a call with unknown counts.
+- Batch results are read and priced like any answer: a malformed or partial count is marked in its row, a bare total is kept, a result without counts is unknown, and one whose model has no price keeps its counts and is `unpriced`. The cost of a valid result is unchanged.
+- `keysmith usage --tail` shows tokens known only as a total (`+40 unsplit`).
 - A request longer than an Ollama model's context is refused with a `400` `context_length_exceeded` instead of being cut without a word (`src/ollama-context.js`): its estimated size is checked against the model's `num_ctx` before it is sent, and an answer whose `prompt_tokens` show a cut prompt is an error. New adapter fields `modelCheck` (a command asked before Ollama loads a model; a no is a `503`) and `ollama` (`true`/`false` when the name or port does not tell). Other sources are unchanged (FAB-4896).
 - A Kiro `/usage` reading stopped at its timeout on a loaded machine now ends only after SIGKILL was due: its last wait counts from the SIGTERM, not from the start.
 - Two test files wrote made-up rows into the default data folder (`usage.jsonl`, `admin.jsonl`); they now use their own (`test/own-data.js`), and CI fails when any test does it again.

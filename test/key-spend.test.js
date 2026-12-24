@@ -62,7 +62,7 @@ function sandbox(keys, { adapters = null, pricing = null, rows = [] } = {}) {
     return r;
   };
   const read = () => JSON.parse(fs.readFileSync(config, 'utf8'));
-  return { home, config, data, env, run, read, outputs, cleanup: () => fs.rmSync(home, { recursive: true, force: true }) };
+  return { home, config, data, env, run, read, outputs, cleanup: () => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}) };
 }
 
 function waitBounded(promise, ms, label) {

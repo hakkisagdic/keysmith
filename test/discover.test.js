@@ -22,7 +22,7 @@ async function setup(t, { enabled, status = 200, body }) {
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   t.after(() => srv.close());
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-disc-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const config = path.join(home, 'config.json');
   const cfg = {
     host: '127.0.0.1', port: 0, auth: { enabled: false, keys: [] }, aliases: {},
@@ -95,7 +95,7 @@ async function priceSetup(t, body) {
   });
   t.after(() => srv.close());
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-disc-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const config = path.join(home, 'config.json');
   fs.writeFileSync(config, JSON.stringify({
     host: '127.0.0.1', port: 0, auth: { enabled: false, keys: [] }, aliases: {},

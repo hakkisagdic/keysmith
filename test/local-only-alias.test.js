@@ -22,7 +22,7 @@ const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 
 function makeCliSandbox(t, extra = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-local-only-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const config = path.join(root, 'config.json');
   const data = path.join(root, 'data');
   fs.mkdirSync(data, { recursive: true, mode: 0o700 });
@@ -295,7 +295,7 @@ test('K2: local-only alias fails over across local servers, returns local_only_n
 
 test('K3: local-only alias requests write tag "local-only" and cost 0, readable via keysmith usage --tag local-only', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-local-usage-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const dataDir = path.join(root, 'data');
   const configPath = path.join(root, 'config.json');
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });

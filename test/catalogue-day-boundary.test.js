@@ -166,6 +166,37 @@ for (const [tz, now, rows, want] of [
   });
 }
 
+test('after a restart the day\'s requests are counted from the legs the log says were asked, and an unreadable log counts none', () => {
+  process.env.TZ = EAST;
+  const log = file('usage.jsonl');
+  const clock = { t: ms('2026-12-21T20:59:00Z') }; // 23:59 local on the 21st
+  const writer = new UsageLog(log, { now: () => clock.t });
+  const row = (more) => writer.record({ adapter: 'l', model: 'l/m', kind: 'http', status: 'ok', usage: { input: 1, output: 1 }, ...more });
+  row(); // yesterday's here, today's in UTC
+  clock.t = ms('2026-12-21T21:00:00Z');
+  row();
+  row({ status: 'error', usage: null }); // asked, and named no counts
+  row({ status: 'error', usage: undefined }); // refused here
+  row({ status: 'limited', usage: null });
+  row({ cache: 'hit' });
+  row({ face: 'batch', batch: true });
+  row({ face: 'external' });
+  row({ kind: 'cli' });
+  row({ retries: 1 }); // two requests
+  row({ usage: undefined, _legs: { own: { usage: { input: 1, output: 1 } }, failed: [{ target: 'u/m', adapter: 'u', kind: 'http', status: 502 }] } });
+  row({ status: 'error', usage: undefined, _legs: { own: undefined, failed: [{ target: 'u/m', adapter: 'u', kind: 'http', status: 502 }] } }); // its last leg was refused here
+  const want = { u: 2, l: 5 };
+  assert.deepEqual(writer.dayRequestsByAdapter(), want);
+  assert.deepEqual(writer.dayRequestsByAdapter('utc'), { u: 2, l: 6 });
+  const f = catalogue(source('u', { requestsPerDay: 3 }), source('l', { requestsPerDay: 6 }));
+  const usage = new UsageLog(log, { now: () => clock.t });
+  const gw = new Gateway({ adapters: {}, catalogue: f }, { log: () => {}, usage, now: () => clock.t });
+  assert.deepEqual(Object.fromEntries(usage.sourceDailySummary(gw.catalogue.catalogue.get()).map((r) => [r.adapter, r.requests.used])), want);
+  for (const id of ['u', 'l']) assert.deepEqual([gw.catalogue.admit(id).ok, gw.catalogue.admit(id).ok], [true, false], id);
+  const { l } = limiter('2026-12-22T10:00:00Z', f, { seedDayRequests: () => { throw new Error('FAKE unreadable log'); } });
+  assert.deepEqual([1, 2, 3, 4].map(() => l.admit('u').ok), [true, true, true, false]);
+});
+
 test('a dayBoundary edited while the gateway runs counts the tokens again from the log', () => {
   process.env.TZ = EAST;
   const f = catalogue(source('s', { tokensPerDay: 60 }));

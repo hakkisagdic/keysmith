@@ -46,7 +46,7 @@ function assertNoSecret(text, secret, where) {
 
 function tmp(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-secret-guard-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   return dir;
 }
 

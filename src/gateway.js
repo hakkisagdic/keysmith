@@ -280,6 +280,7 @@ export class Gateway {
       now: this.now,
       seedMonthTokens: (id) => this.usage?.monthTokensByAdapter?.()?.[id] ?? 0,
       seedDayTokens: (id, boundary) => this.usage?.dayTokensByAdapter?.(boundary)?.[id] ?? 0,
+      seedDayRequests: (id, boundary) => this.usage?.dayRequestsByAdapter?.(boundary)?.[id] ?? 0,
       log: this.log,
     }) : null;
   }
@@ -1578,7 +1579,8 @@ export class Gateway {
       reserve: (est) => this.reserveSpend(adapter, leg.model, scope, est),
       record: (r) => {
         const upstream = typeof adapter.upstreamModel === 'function' ? adapter.upstreamModel(leg.model) : leg.model;
-        const usage = usageOf(r.usage) ?? (r.status === 'limited' ? null : unknownUsage('the classifier reported no token counts'));
+        // Like any other row, one of a call that was refused here says nothing of a usage.
+        const usage = r.notAsked ? undefined : usageOf(r.usage) ?? (r.status === 'limited' ? null : unknownUsage('the classifier reported no token counts'));
         const row = {
           ts: new Date(this.now()).toISOString(),
           purpose: 'classifier',

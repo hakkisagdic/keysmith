@@ -19,7 +19,7 @@ const sha = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest
 
 function setup(t, extra = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-cfg-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const config = path.join(home, 'config.json');
   fs.writeFileSync(config, JSON.stringify({ port: 8787, auth: { enabled: true, keys: [GWKEY] }, adapters: { a: { kind: 'http', baseUrl: 'http://x/v1', apiKey: '{env:X}' } }, aliases: {}, ...extra }, null, 2) + '\n', { mode: 0o600 });
   const env = { ...process.env, HOME: home, KEYSMITH_CONFIG: config, KEYSMITH_DATA: path.join(home, 'data') };
@@ -157,7 +157,7 @@ test('backupFile: a 0644 config gives a 0600 backup from the first moment', () =
 
 test('backupFile: a backup whose write fails throws and leaves no part of a backup', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-bak-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const file = path.join(dir, 'config.json');
   fs.writeFileSync(file, '{"a":1}\n');
   const write = t.mock.method(fs, 'writeFileSync', (fd) => {
@@ -270,7 +270,7 @@ test('knownKeys and unknownKeyError list discovery.<adapter>.pricingUrl', (t) =>
 
 test('a stale lock is taken over by one writer at a time, and a new one is never removed for it', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-stale-lock-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const lock = path.join(dir, 'c.json.lock');
   const takeover = `${lock}.takeover`;
   const old = new Date(Date.now() - 60_000);

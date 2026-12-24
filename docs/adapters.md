@@ -297,8 +297,11 @@ it back in each API's own reading: `prompt_tokens` / `input_tokens` with
 `cached_tokens` on the OpenAI faces, and on `/v1/messages` the uncached `input_tokens` with
 `cache_read_input_tokens` and `cache_creation_input_tokens` beside it.
 
-When an upstream reports only a total, keysmith keeps the total and **invents no split** —
-the split is exactly what people use to reason about quota. When a CLI run reports nothing at
+When an upstream reports only a total, keysmith keeps the total (`usage.unsplit` in the usage
+row, in addition to `input` + `output`) and **invents no split** — the split is exactly what
+people use to reason about quota. What a refusal says was used counts too, whether its body or
+its error frame names `usage` beside the error or inside it (`error.usage`); its cost only with
+`reportsCost`. When a CLI run reports nothing at
 all (`raw`, `warp-ndjson`, a run stopped before its usage line), the answer says so, on every
 face: its usage carries `"keysmith_usage": "unknown"` and a `reason`, a count is null where the
 clients' parsers take null and 0 only where they require a number (face by face:
@@ -468,7 +471,8 @@ write it into. Do not hand-write `emulateArgs` naming `keysmith-tools` without t
   opened); its usage row has both runs' `usage`, `toolMode: "emulate"` and `retries: 1`. A run
   that agy itself fails (an unknown agent, a quota error, a non-zero exit) is the leg failing
   too. Either way an alias moves on, and the row of the leg that answers names the failed one
-  in `failedLegs`, with what it spent added to the row's `usage`.
+  in `failedLegs`, with what it spent added to the row's `usage`; the row's `own` has the
+  answering leg's counts and cost alone.
 - A tool call of agy's own refused by headless mode, with no reply, is an invalid reply like
   any other; `toolDenialRetry` is for the text path and does not run here. A `manage_task` call
   after the JSON ends the run (`stopAtToolCall`): the JSON stands, the usage row says `cutAt`.

@@ -46,11 +46,11 @@ before(() => {
   fs.writeFileSync(path.join(items, `${SVC}@keysmith`), 'qa-dummy-value-not-a-key\n', { mode: 0o600 });
   kc = { dir, bin };
 });
-after(() => { if (kc) fs.rmSync(kc.dir, { recursive: true, force: true }); });
+after(() => kc && fs.promises.rm(kc.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
 
 function env0(t, base) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-qa-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const config = path.join(home, 'config.json');
   fs.writeFileSync(config, JSON.stringify(base || { port: 8787, auth: { enabled: false, keys: [] }, adapters: { keep: { kind: 'http', baseUrl: 'http://x/v1', apiKey: '{env:X}' } }, aliases: { fast: ['keep/m'] } }, null, 2) + '\n', { mode: 0o600 });
   const env = {

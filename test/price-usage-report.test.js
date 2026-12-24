@@ -19,7 +19,7 @@ const MODELS = [
 
 function box(t, cfg = {}, extraEnv = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-ptester-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const config = path.join(home, 'config.json');
   fs.writeFileSync(config, JSON.stringify({ host: '127.0.0.1', port: 0, auth: { enabled: false, keys: [] }, adapters: {}, aliases: {}, ...cfg }, null, 2) + '\n', { mode: 0o600 });
   const data = path.join(home, 'data');

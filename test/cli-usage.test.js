@@ -508,6 +508,23 @@ describe('keysmith usage recent-row filters', () => {
     assert.match(bareTail.stderr, /need --tail/);
   });
 
+  test('--tail shows the tokens known only as a total beside the split, and the counts a row has whatever it says of them', () => {
+    const home = fs.mkdtempSync(path.join(dir, 'tail-'));
+    const at = (s, more) => ({ ts: `2026-11-20T12:00:0${s}.000Z`, model: 'b/m', adapter: 'b', status: 'ok', ms: 10, cost: { usd: 0, basis: 'metered' }, ...more });
+    const usage = (input, output, more) => ({ input, output, cacheRead: 0, cacheWrite: 0, ...more });
+    const rows = [
+      [at(1, { usage: usage(0, 0, { unsplit: 40 }) }), '0→0 +40 unsplit'],
+      [at(2, { usage: usage(6, 2, { unsplit: 40 }), own: { usage: usage(6, 2) }, failedLegs: [{ target: 'a/m', adapter: 'a', status: 502, usage: usage(0, 0, { unsplit: 40 }) }] }), '6→2 +40 unsplit'],
+      [at(3, { usage: usage(20, 5), usageReason: 'FAKE reason', failedLegs: [{ target: 'a/m', status: 502, usage: { input: 20, output: 5 } }] }), '20→5'], // written before rows had `own`
+      [at(4, { usage: usage(8, 0), usageReason: 'FAKE reason' }), '8→0'],
+    ];
+    fs.writeFileSync(path.join(home, 'usage.jsonl'), rows.map(([r]) => JSON.stringify(r)).join('\n') + '\n', { mode: 0o600 });
+    const table = spawnSync(process.execPath, [CLI, 'usage', '--tail', '9'], { env: { ...env, HOME: home, KEYSMITH_DATA: home }, encoding: 'utf8' });
+    assert.equal(table.status, 0, table.stderr);
+    const recent = table.stdout.split('\nrecent:\n')[1].trimEnd().split('\n').map((l) => l.split('ms  ')[1].trimEnd());
+    assert.deepEqual(recent, rows.map(([, shown]) => shown).reverse());
+  });
+
   test('--tail without a new flag matches the unfiltered log, json and the recent lines', () => {
     const json = run(['usage', '--tail', '5', '--format', 'json']);
     assert.equal(json.status, 0, json.stderr);

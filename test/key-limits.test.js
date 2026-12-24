@@ -62,7 +62,7 @@ async function upstreamServer(t) {
 
 function tmp(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-key-limits-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   return dir;
 }
 
@@ -130,7 +130,7 @@ function sandbox(keys) {
     return r;
   };
   const read = () => JSON.parse(fs.readFileSync(config, 'utf8'));
-  return { home, config, data, env, run, read, outputs, cleanup: () => fs.rmSync(home, { recursive: true, force: true }) };
+  return { home, config, data, env, run, read, outputs, cleanup: () => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}) };
 }
 
 const say = (content = 'hi') => ({ model: 'up/m', messages: [{ role: 'user', content }] });

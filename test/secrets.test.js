@@ -31,17 +31,17 @@ const mint = () => 'ks_' + crypto.randomBytes(24).toString('base64url');
 const KEY = mint();
 
 const cleanups = [];
-after(() => {
+after(async () => {
   for (const fn of cleanups.reverse()) {
     try {
-      fn();
+      await fn();
     } catch {}
   }
 });
 
 function sandbox({ keys = [KEY], extra = {}, rawConfig = null } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-secrets-'));
-  cleanups.push(() => fs.rmSync(home, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const config = path.join(home, '.config', 'keysmith', 'config.json');
   const data = path.join(home, '.local', 'share', 'keysmith');
   fs.mkdirSync(path.dirname(config), { recursive: true, mode: 0o700 });
@@ -200,7 +200,7 @@ let echoRun = null;
 function failedRequestQuotingTheKey() {
   echoRun ??= (async () => {
     const stubDir = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-echo-'));
-    cleanups.push(() => fs.rmSync(stubDir, { recursive: true, force: true }));
+    cleanups.push(() => fs.promises.rm(stubDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
     const bin = path.join(stubDir, 'echoer');
     fs.writeFileSync(bin, `#!/usr/bin/env node\nconst a = process.argv.slice(2);\nprocess.stderr.write('auth rejected for key ' + a[a.indexOf('--api-key') + 1] + '\\n');\nprocess.exit(3);\n`, { mode: 0o755 });
     const sb = sandbox({ extra: { adapters: { echo: { kind: 'cli', bin, args: ['--api-key', KEY, '{prompt}'], parser: 'raw', models: ['m'], timeoutMs: 10_000 } } } });
@@ -386,7 +386,7 @@ test('key list --reveal still prints nothing in full when piped', () => {
 
 test('the usage log is created 0600 in a 0700 directory', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-modes-'));
-  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const file = path.join(root, 'data', 'usage.jsonl');
   new UsageLog(file).record({ model: 'm', status: 'ok', ms: 1 });
   assert.equal(modeOf(file), 0o600);
@@ -395,7 +395,7 @@ test('the usage log is created 0600 in a 0700 directory', () => {
 
 test('install-service pre-creates launchd\'s logs 0600, so launchd never makes them 0644', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-modes-'));
-  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const dir = path.join(root, 'logs');
   const files = launchdLogFiles(dir);
   fs.mkdirSync(dir, { mode: 0o755 });
@@ -414,7 +414,7 @@ test('install-service pre-creates launchd\'s logs 0600, so launchd never makes t
 
 test('secureLogFiles drops group/other bits, never widens, and skips what is absent', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-modes-'));
-  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const wide = path.join(root, 'wide.log');
   const narrow = path.join(root, 'narrow.log');
   fs.writeFileSync(wide, '', { mode: 0o664 });
@@ -432,7 +432,7 @@ test('secureLogFiles drops group/other bits, never widens, and skips what is abs
 
 test('openPrivateLog creates a log 0600, and narrows one that was 0644', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-modes-'));
-  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const fresh = path.join(root, 'sub', 'fresh.log');
   const old = path.join(root, 'old.log');
   fs.writeFileSync(old, 'kept\n', { mode: 0o644 });
@@ -536,7 +536,7 @@ test('a configured key JSON has to escape is redacted in usage.jsonl too, and th
   registerSecrets([odd]);
   const escaped = JSON.stringify(odd).slice(1, -1);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-usage-'));
-  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const file = path.join(root, 'usage.jsonl');
   new UsageLog(file).record({ model: 'm', status: 'error', ms: 1, error: `upstream refused ${odd}` });
   const text = fs.readFileSync(file, 'utf8');
@@ -577,7 +577,7 @@ test('streamRedactor: a key split anywhere across pieces never comes out whole o
 
 function stubBin(name, source) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-stub-'));
-  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const bin = path.join(dir, name);
   fs.writeFileSync(bin, `#!/usr/bin/env node\n${source}\n`, { mode: 0o755 });
   return { dir, bin };
@@ -701,7 +701,7 @@ test('an adapter error cut at 300 characters through the key: neither usage.json
 
 test('scrubbing a log in place keeps a line launchd appended while it ran', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-race-'));
-  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const file = path.join(root, 'launchd-gateway.log');
   fs.writeFileSync(file, `keysmith listening\n  key     : ${KEY}\n`);
   const appender = fs.openSync(file, 'a'); // launchd's O_APPEND fd
@@ -773,7 +773,7 @@ test('both launchd plists set Umask 077, so a log launchd re-creates is 0600', (
 
 test('a {json:} secret file that is not valid JSON: the load error never quotes the secret', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-store-'));
-  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const store = path.join(dir, 'auth.json');
   const secret = `sk-${crypto.randomBytes(16).toString('hex')}`;
   fs.writeFileSync(store, `{"evren": {"key": ${secret}}}`); // the value lost its quotes

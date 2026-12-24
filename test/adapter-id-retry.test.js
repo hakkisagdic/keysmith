@@ -25,7 +25,7 @@ test('shipped profiles and the example configuration use non-retryable adapter I
 
 test('doctor prints one warning for a configured adapter ID that clients retry', (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-adapter-id-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const config = path.join(home, 'config.json');
   const adapter = { kind: 'http', baseUrl: 'http://127.0.0.1:1/v1', apiKey: false, disabled: true };
   fs.writeFileSync(config, JSON.stringify({

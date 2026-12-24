@@ -127,7 +127,7 @@ function tmp(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-quota-'));
   // The gateway stores its source counters without waiting (writeSourceQuotaSnapshot), so a file can still land
   // here. A removal that throws keeps the next hook, the server's close, from running, and the file never ends.
-  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   return dir;
 }
 
@@ -493,7 +493,7 @@ function sandbox(keys) {
     return r;
   };
   const read = () => JSON.parse(fs.readFileSync(config, 'utf8'));
-  return { run, read, outputs, cleanup: () => fs.rmSync(home, { recursive: true, force: true }) };
+  return { run, read, outputs, cleanup: () => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}) };
 }
 
 test('keysmith key scope fp:<hex> --per-day N caps a key, key list shows it, --no-per-day lifts it, --clear keeps it', (t) => {

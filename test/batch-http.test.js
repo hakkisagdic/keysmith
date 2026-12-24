@@ -44,7 +44,7 @@ async function fixture(t, { enabled = true, auth = true, budget = 1 } = {}) {
   t.after(() => {
     if (original === undefined) delete process.env.KEYSMITH_DATA;
     else process.env.KEYSMITH_DATA = original;
-    fs.rmSync(dir, { recursive: true, force: true });
+    return fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {});
   });
   const calls = [];
   const jobs = new Map();

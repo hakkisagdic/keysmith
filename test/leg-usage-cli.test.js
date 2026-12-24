@@ -269,7 +269,7 @@ const KEY = 'ks_FAKE_leg_usage_cli';
 /** A CLI that prints `first` on its first run and `second` when it is asked again, which then ends with the code `exit`. */
 function cli(first, second = first, extra = {}, exit = 0) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'keysmith-legcli-'));
-  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+  cleanups.push(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const bin = path.join(dir, 'fake-cli');
   const print = (lines) => JSON.stringify(lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
   fs.writeFileSync(bin, `#!/usr/bin/env node\nconst again = process.argv.at(-1).startsWith('RETRY:');\nprocess.exitCode = again ? ${exit} : 0;\nprocess.stdout.write(again ? ${print(second)} : ${print(first)});\n`, { mode: 0o755 });
@@ -316,7 +316,7 @@ async function through(adapter) {
   const log = new UsageLog(path.join(dir, 'usage.jsonl'));
   const server = createServer(gateway, cfg, { usage: log });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }), () => new Promise((r) => server.close(r)));
+  cleanups.push(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}), () => new Promise((r) => server.close(r)));
   const res = await fetch(`http://127.0.0.1:${server.address().port}/v1/chat/completions`, {
     method: 'POST',
     headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' },

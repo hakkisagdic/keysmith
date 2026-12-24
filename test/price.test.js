@@ -14,7 +14,7 @@ import { matchPrice, tokensToUsd, UsageLog, formatUsageTable, DEFAULT_PRICING, P
 import { estimateUsd } from '../src/batch.js';
 import { modelsRequest } from '../src/source.js';
 import { DEFAULTS } from '../src/config.js';
-import { priceEntry } from '../src/price-cmd.js';
+import { priceEntry, priceList } from '../src/price-cmd.js';
 import { parseValue, schemaFor } from '../src/config-edit.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
@@ -65,7 +65,7 @@ test('a user entry still beats the built-in one', () => {
 
 function usageLog(t, pricing = null) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-price-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   return new UsageLog(path.join(dir, 'usage.jsonl'), { pricing });
 }
 const row = (model, usage) => ({ adapter: 'claude-api', kind: 'http', model, status: 'ok', ms: 5, usage });
@@ -123,7 +123,7 @@ test('K4 a batch of Haiku 4.5 gets a cap estimate, not a price error; the entry\
 
 function sandbox(t, cfg = { port: 0, auth: { enabled: false, keys: [] }, adapters: {}, aliases: {} }) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-price-cli-'));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   const config = path.join(home, 'config.json');
   fs.writeFileSync(config, JSON.stringify(cfg, null, 2) + '\n', { mode: 0o600 });
   const env = { ...process.env, HOME: home, KEYSMITH_CONFIG: config, KEYSMITH_DATA: path.join(home, 'data') };
@@ -140,6 +140,16 @@ test('K2 `price list` shows every model with its rates, the page and the date', 
   assert.match(r.stdout, /platform\.claude\.com\/docs\/en\/about-claude\/pricing read 2026-12-22/);
   const haiku = r.stdout.split('\n').find((l) => l.startsWith('*/claude-haiku-4-5*'));
   assert.match(haiku, /\s1\s+5\s+0\.1\s+1\.25\s+2\s+0\.5\s+https:\/\//);
+});
+
+test('`price list` shows the 1-hour write rate a cost is computed with: 0 is a price, no number is twice the input', () => {
+  const usage = { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 1_000_000, cacheWrite1h: 1_000_000 };
+  for (const [rate, shown, usd] of [[undefined, '6 (2x input)', 6], [null, '6 (2x input)', 6], ['FAKE', '6 (2x input)', 6], [0, '0', 0], [7, '7', 7]]) {
+    const rates = { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75, ...(rate === undefined ? {} : { cacheWrite1h: rate }) };
+    const line = priceList({ 'FAKE/m': rates }, 'FAKE/m').at(-1);
+    assert.ok(line.includes(` 3.75 ${shown.padStart(15)} `), `${rate}: ${line}`);
+    assert.equal(tokensToUsd(usage, rates), usd, String(rate));
+  }
 });
 
 test('K5 `price set` writes one entry after a dated backup; bad numbers change nothing', (t) => {

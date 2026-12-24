@@ -554,7 +554,7 @@ function sandbox(keys) {
     change(cfg);
     fs.writeFileSync(config, JSON.stringify(cfg), { mode: 0o600 });
   };
-  return { home, config, env, run, read, edit, outputs, cleanup: () => fs.rmSync(home, { recursive: true, force: true }) };
+  return { home, config, env, run, read, edit, outputs, cleanup: () => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}) };
 }
 
 test('keysmith key add <label> --deny claude-api --out <file>: the key goes to a new 0600 file and the config, and is printed nowhere', (t) => {

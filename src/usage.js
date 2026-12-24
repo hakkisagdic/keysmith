@@ -852,6 +852,17 @@ function isEntryUnknown(e) {
   return Boolean(e.usageReason) || e.cost?.usd === null || e.usage === null || Boolean(usageOf(e.usage)?.reason);
 }
 
+/**
+ * Whether a row's leg (`rowParts`) is a request that its source's catalogue limits let through. Only an HTTP source's
+ * requests are held to them; a cached answer, a batch, a live session and a run outside keysmith are not. A leg that
+ * keysmith refused before its source was asked has no usage, or known zeros behind a failed leg.
+ */
+function passedLimits(leg) {
+  if ((leg.kind && leg.kind !== 'http') || leg.batch || ['external', 'ws'].includes(leg.face) || /^hit/.test(leg.cache || '')) return false;
+  if (['limited', 'denied', 'blocked'].includes(leg.status)) return false;
+  return leg.failedLeg === true || leg.status === 'ok' || leg.answered === true || leg.usage === null || Boolean(leg.usageReason) || tokensOf(leg.usage) > 0;
+}
+
 /** What a group counts of failed legs, and of tokens known only as a total; `reportedCosts` is for its own use. */
 const NO_LEGS = { failedLegs: 0, failedLegsUnknown: 0, unpricedLegs: 0, lowerBoundCosts: 0, unsplit: 0, reportedCosts: 0 };
 
@@ -1900,17 +1911,20 @@ export class UsageLog {
     const now = this._nowDate().getTime();
     const snapshot = this.sourceQuotaSnapshot();
     const meter = (used, limit) => limit > 0 ? { used, limit, percent: used * 100 / limit } : null;
-    const tokenSeeds = {}; // by day boundary
+    const requestSeeds = {}; // by day boundary, as the next
+    const tokenSeeds = {};
     const rows = [];
     for (const [adapter, { source, limits, limitsSource, dayBoundary }] of catalogue) {
       const { requestsPerDay, tokensPerDay } = limits;
       if (!requestsPerDay && !tokensPerDay) continue;
       const stored = snapshot.get(adapter);
       const counts = stored?.day === dayKey(now, dayBoundary) ? stored : null;
-      const requests = meter(counts?.requests ?? 0, requestsPerDay);
-      // Before its first use, the limiter would seed the token counter from today's usage rows.
+      // Before its first use, the limiter would seed both counters from today's usage rows.
+      const requestSeed = requestsPerDay && counts?.requests == null ? (requestSeeds[dayBoundary] ??= this.dayRequestsByAdapter(dayBoundary)) : null;
       const tokenSeed = tokensPerDay && counts?.tokens == null ? (tokenSeeds[dayBoundary] ??= this.dayTokensByAdapter(dayBoundary)) : null;
-      const tokens = meter(counts?.tokens ?? (Object.hasOwn(tokenSeed ?? {}, adapter) ? tokenSeed[adapter] : 0), tokensPerDay);
+      const seeded = (seed) => (Object.hasOwn(seed ?? {}, adapter) ? seed[adapter] : 0);
+      const requests = meter(counts?.requests ?? seeded(requestSeed), requestsPerDay);
+      const tokens = meter(counts?.tokens ?? seeded(tokenSeed), tokensPerDay);
       const day = dayOf(now, dayBoundary);
       const resetsAt = new Date(nextMidnight(now, dayBoundary)).toISOString();
       rows.push({ source, adapter, day, ...(dayBoundary === 'utc' ? { dayBoundary } : {}), resetsAt, ...(limitsSource ? { limitsSource } : {}), ...(requests ? { requests } : {}), ...(tokens ? { tokens } : {}) });
@@ -2290,6 +2304,22 @@ export class UsageLog {
         if (!id || !(n > 0)) continue;
         out[id] = (out[id] || 0) + n;
       }
+    }
+    return out;
+  }
+
+  /** Today's requests per source that its catalogue limits let through: each leg that was asked (`passedLimits`), with its retries. */
+  dayRequestsByAdapter(boundary = 'local') {
+    const since = startOfDay(this._nowDate().getTime(), boundary);
+    const out = {};
+    const retries = (x) => (x?.retries > 0 ? x.retries : 0);
+    for (const row of this.rowsSince(since)) {
+      const legs = rowParts(row);
+      const failed = legs.length > 1 ? row.failedLegs.map(retries) : [];
+      failed.push(Math.max(0, retries(row) - failed.reduce((n, x) => n + x, 0))); // a row's `retries` are those of all its legs
+      legs.forEach((leg, i) => {
+        if (leg?.adapter && passedLimits(leg)) out[leg.adapter] = (out[leg.adapter] || 0) + 1 + failed[i];
+      });
     }
     return out;
   }

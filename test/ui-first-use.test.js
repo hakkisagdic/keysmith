@@ -18,7 +18,7 @@ test('`keysmith ui` says when no key can sign in, and how to make one', async (t
   await new Promise((r) => stub.listen(0, '127.0.0.1', r));
   t.after(() => {
     stub.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    return fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {});
   });
   const file = path.join(dir, 'config.json');
   const env = { ...process.env, HOME: dir, KEYSMITH_CONFIG: file, KEYSMITH_DATA: dir };

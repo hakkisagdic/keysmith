@@ -57,7 +57,7 @@ function sandbox(keys, upBaseUrl = 'http://127.0.0.1:1/v1') {
     return r;
   };
   const read = () => JSON.parse(fs.readFileSync(config, 'utf8'));
-  return { home, config, data, env, run, read, outputs, cleanup: () => fs.rmSync(home, { recursive: true, force: true }) };
+  return { home, config, data, env, run, read, outputs, cleanup: () => fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}) };
 }
 
 /**
@@ -267,7 +267,7 @@ test('parallelOf and parseKeys validate 1..256 and fail closed on invalid or dup
 
 /* ----------------------------------------------------- CLI add / scope / list */
 
-test('key add and key scope manage --parallel and --no-parallel, and key list prints parallel N', () => {
+test('key add and key scope manage --parallel and --no-parallel, and key list prints parallel N', async () => {
   const MAIN = mint();
   const sb = sandbox([MAIN]);
   try {
@@ -308,7 +308,7 @@ test('key add and key scope manage --parallel and --no-parallel, and key list pr
 
     for (const k of [MAIN, entry.key]) assertNoKey(sb.outputs.join('\n'), k, 'CLI output');
   } finally {
-    sb.cleanup();
+    await sb.cleanup();
   }
 });
 

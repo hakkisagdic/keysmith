@@ -2020,7 +2020,7 @@ async function cmdDoctor(flags) {
   for (const [id, state, detail] of rows) {
     // '!' rather than '✗': the route still answers, because the next leg in the chain picks it
     // up. What is broken is the ordering you asked for, and the money you think you are saving.
-    out(`  ${state === 'ok' ? '✓' : state.endsWith(' warning') ? '!' : state === 'disabled' || state === 'closed' || state === 'dataPolicy' ? '·' : '✗'} ${id.padEnd(w)}  ${state.padEnd(16)} ${detail}`);
+    out(`  ${state === 'ok' ? '✓' : state.endsWith(' warning') ? '!' : ['disabled', 'closed', 'dataPolicy', 'circuit breaker'].includes(state) ? '·' : '✗'} ${id.padEnd(w)}  ${state.padEnd(16)} ${detail}`);
   }
 
   if (!Object.keys(cfg.adapters || {}).length) out('  · no adapter attached: keysmith add <profile> attaches one (keysmith adapters lists them)');
@@ -2610,10 +2610,12 @@ async function cmdUsage(flags) {
   }
   out(formatUsageTable(stats, { spend, daily, sourceDaily, limits }));
   if (flags.tail) {
+    const { rowCounts } = await import('./leg-usage.js');
     out('\nrecent:');
     for (const e of tailEntries()) {
+      const { input, output, unsplit } = rowCounts({ usage: e.usage }); // the counts the row has, whatever it says of them
       const st = e.status === 'ok' ? 'ok  ' : e.status === 'blocked' ? 'BLK ' : 'ERR ';
-      out(`  ${e.ts}  ${st}  ${(e.model || '?').padEnd(40)} ${String(e.ms).padStart(6)}ms  ${e.usage?.input || 0}→${e.usage?.output || 0}  ${truncate(e.error || '', 60)}`);
+      out(`  ${e.ts}  ${st}  ${(e.model || '?').padEnd(40)} ${String(e.ms).padStart(6)}ms  ${input}→${output}${unsplit > 0 ? ` +${unsplit} unsplit` : ''}  ${truncate(e.error || '', 60)}`);
     }
     if (recent && Object.hasOwn(recent, 'minCostUsd')) {
       out(`  unpriced: ${entriesFilter.unpriced} left out`);

@@ -17,7 +17,7 @@ const base = () => ({
 
 function tmpDir(t) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-uikeys-'));
-  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  t.after(() => fs.promises.rm(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 }).catch(() => {}));
   return d;
 }
 

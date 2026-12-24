@@ -584,8 +584,8 @@ never an argument or a result. What a tool engine spent is in the row even when 
 model step and then failed before any call (`auto` answering the same request with EMULATE) is
 counted in that answer's `usage`, the client's included; when a tool leg failed and a later leg
 answered (or failed too), `usage` and `retries` count every leg, and `failedLegs` names each
-tool leg that failed before — target, engine, status, `failure`, its own `retries` and `usage`,
-or `usageReason` when it ran and named no counts.
+tool leg that failed before — target, engine, status, `failure`, its own `retries`, `usage` and `cost`,
+and a `usageReason` when it ran and named no counts.
 `GET /v1/keysmith/routes` lists each adapter's `tool_mode`, and the status page marks it.
 
 `keysmith set <adapter> toolMode auto` (or `emulate`) on an adapter attached before toolMode
@@ -1525,6 +1525,22 @@ records:
     with `usageReason`), or `usd: 0` when no price entry matches (`keysmith usage` prints such a
     row as `unpriced`, with its tokens, not as $0.00).
 
+  `reported: true`: the provider named the cost itself. `partial: true`: `usd` is a lower bound,
+  because some counts are missing. `limitUsd`: what the spend limits count when that is more than `usd`.
+- **`usage.unsplit`** — tokens the provider named only as a total, in addition to `input` + `output`.
+  They count toward the token limits. They have no price in `usd`; `limitUsd` counts them at the
+  dearer of the input and output rates.
+- **`usageReason`** — why a count is missing. Unknown is never a 0: such a row has `usage: null`.
+- **`failedLegs`** — the sources that were asked before the one the row ends on. Each has its `adapter`
+  (`account` when it has one), `usage`, `usageReason` when a count is missing, and `cost`.
+- **`own`** — only beside `failedLegs`: `{usage, usageReason, cost}` of the row's own `adapter`, the last
+  leg. The row's `usage` and `cost` are then the whole request's. Inside `own` and `failedLegs`, unknown
+  counts are zeros with a `usageReason`. Limits, caps and reports count every leg on its own source.
+
+An older keysmith reads these rows without a change: it ignores the fields it does not know, and nothing
+has to be converted. Tokens in `unsplit` count 0 there, and a failed leg counts by the rules it had, until
+the day or the month of those rows is over.
+
 **One file per UTC calendar month.** The active month is always written to
 `~/.local/share/keysmith/usage.jsonl`, so `tail -F ~/.local/share/keysmith/usage.jsonl` keeps
 working across requests, rollovers and restarts. When the first line of a new UTC month is
@@ -1534,8 +1550,8 @@ its `usage.jsonl.YYYY-MM`). Nothing is ever deleted.
 
 **Price table (`pricing`).** Keyed by `adapter/model` glob in `config.json`, in USD per million
 tokens for `input`, `output`, `cacheRead`, `cacheWrite` (5-minute) and, optionally, `cacheWrite1h`
-(1-hour; 2x `input` when absent) and `batchFactor` (the Batch API's share of the price; 0.5 when
-absent). keysmith ships defaults for the 17 Claude models from 4.5 to 5.6, read from
+(1-hour; 0 is a price, 2x `input` when absent or not a number) and `batchFactor` (the Batch API's
+share of the price; 0.5 when absent). keysmith ships defaults for the 17 Claude models from 4.5 to 5.6, read from
 Anthropic's official pricing page, https://platform.claude.com/docs/en/about-claude/pricing, on
 2026-12-22 (the batch discount is 50% on every model there). `keysmith price list` prints the table with
 that page and date beside each entry.
@@ -1821,8 +1837,10 @@ an upstream `429` the translated path cools the adapter down for that response's
 or 60 s without one; a relayed or embeddings `429` does so only when the source has limits, and a
 source without limits passes it through and is asked again. Requests inside a cooldown get a
 local `429` with `retry-after` (the seconds left, rounded up) on every face, also when a tool
-engine runs the request on an HTTP source. Counters live in memory (the month's tokens
-are seeded from the usage file at start). A usage row gets `source` and `tier` when the
+engine runs the request on an HTTP source. Counters live in memory; after a restart the day's
+requests and tokens and the month's tokens are counted from the usage log's rows (each source that
+was asked counts, a failed one too, a refusal made here does not), and start at 0 when the log cannot
+be read. A usage row gets `source` and `tier` when the
 catalogue knows the model; without a catalogue the rows are unchanged.
 
 For `requestsPerDay` and `tokensPerDay`, the gateway log warns once per source and limit at
@@ -1833,8 +1851,8 @@ sidecar remembers today's warnings across restarts.
 
 `keysmith usage` shows the day's quota counters in **source daily caps**, with used
 amounts, limits and percentages; a source on UTC days carries its own day and reset time. `keysmith usage --format json` reports them in `sourceDaily`.
-The counters are published in the background. As in the limiter, a restart resets source
-request counts and re-seeds token counts from the usage log's rows since the source's midnight. Historical totals and CSV do
+The counters are published in the background. As in the limiter, a restart counts the source's
+requests and tokens again from the usage log's rows since its midnight. Historical totals and CSV do
 not include these quota records.
 
 ### Recording external usage
