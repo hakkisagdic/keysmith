@@ -70,6 +70,14 @@ test('doctor --probe-models: each request it sends has a usage row, answered or 
   assert.deepEqual([good.usage.input, good.usage.output], [6, 1]);
 });
 
+test('help says that a running gateway has the probes in its limits only after a restart', async (t) => {
+  const r = await setup(t, () => ({}));
+  const about = (await r.run('help')).stdout.match(/doctor \[--probe-models\][^\n]*\n((?: {20,}[^\n]*\n)+)/)[1].replace(/\s+/g, ' ');
+  assert.match(about, /in the usage log/);
+  assert.match(about, /a running gateway counts them in its limits only after a restart/);
+  assert.doesNotMatch(about, /like any other/);
+});
+
 test('help says that --probe-models sends requests', async (t) => {
   const r = await setup(t, () => ({}));
   const x = await r.run('help');

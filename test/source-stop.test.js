@@ -1135,6 +1135,44 @@ test('CLI: open while the stop file cannot be written: the running gateway asks 
   }
 });
 
+test('CLI: open while no new file can be made in the folder: it says what the running gateway did', async (t) => {
+  for (const [gatewayWrites, closed] of [[true, false], [false, false], [true, true], [false, true]]) {
+    const r = await rig(t);
+    r.clock.t = Date.now(); // the CLI reads the real clock
+    await r.stop();
+    r.up.mode.a = 'ok';
+    if (closed) fs.writeFileSync(path.join(r.dir, 'closed-sources.json'), JSON.stringify({ closed: { a: { at: new Date().toISOString() } } }));
+    fs.mkdirSync(r.env.KEYSMITH_DATA, { recursive: true });
+    fs.writeFileSync(path.join(r.env.KEYSMITH_DATA, 'keysmith.pid'), JSON.stringify({ pid: process.pid, port: Number(new URL(r.base).port), config: r.config }));
+    const noNewFile = path.join(r.dir, 'no-new-file.cjs');
+    fs.writeFileSync(noNewFile, "const fs = require('node:fs'); const { openSync } = fs; fs.openSync = (file, ...rest) => { if (String(file).endsWith('.json.lock')) throw Object.assign(new Error('made up: ' + file), { code: 'EROFS' }); return openSync(file, ...rest); };");
+    const { openSync } = fs;
+    const mocked = gatewayWrites ? null : t.mock.method(fs, 'openSync', (file, ...rest) => {
+      if (file === `${r.file}.lock`) throw Object.assign(new Error('made up'), { code: 'EROFS' });
+      return openSync(file, ...rest);
+    });
+    const x = await runCli(['open', 'a'], { env: { ...r.env, NODE_OPTIONS: `--require=${noNewFile}` } });
+    mocked?.mock.restore();
+    const name = `the gateway ${gatewayWrites ? 'can' : 'cannot'} write, ${closed ? 'closed too' : 'only stopped'}`;
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(r.file, 'utf8')).stopped), gatewayWrites ? [] : ['a'], name);
+    if (closed) {
+      assert.deepEqual([x.status, x.stdout], [1, ''], name);
+      assert.match(x.stderr, gatewayWrites ? /the stop of a has ended/ : /the running gateway ended the stop of a, but a restart stops it again: .*stopped-sources\.json could not be written \(EROFS\)/, name);
+      assert.doesNotMatch(x.stderr, /still stopped/, name);
+      assert.match(x.stderr, /a is still closed: .*closed-sources\.json could not be written \(EROFS\)/, name);
+      continue;
+    }
+    if (gatewayWrites) {
+      assert.deepEqual([x.status, x.stderr], [0, ''], 'the shutoff file does not hold it: nothing is left to do');
+      assert.match(x.stdout, /^a is not stopped any more/);
+    } else {
+      assert.deepEqual([x.status, x.stdout], [1, ''], name);
+      assert.match(x.stderr, /the running gateway asks a again, but a restart stops it again: .*stopped-sources\.json could not be written \(EROFS\)/);
+    }
+    assert.equal((await r.ask()).status, 200, name);
+  }
+});
+
 test('CLI: closed, status and doctor show a stop apart from a close; open reaches the running gateway; config set', async (t) => {
   const r = await rig(t);
   r.clock.t = Date.now(); // the CLI reads the real clock

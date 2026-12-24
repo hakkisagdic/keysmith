@@ -1031,6 +1031,7 @@ export class HttpAdapter {
     // `timeoutRetries` extra attempts, and only while nothing has reached the caller yet. The `retry` event of
     // one, for the usage row, comes with its first event: before that this source's limits can still refuse it.
     const again = [];
+    let timedOut = null; // the last attempt that was sent and stayed silent
     for (let attemptNo = 0; ; attemptNo++) {
       try {
         for await (const evt of attempt.call(this)) {
@@ -1044,12 +1045,13 @@ export class HttpAdapter {
         if (e?.silentBudget && !clientAborted && !signal?.aborted && attemptNo < this.timeoutRetries) {
           process.stderr.write(`keysmith: adapter "${this.id}": upstream silent on attempt ${attemptNo + 1}, retrying (${e.message})\n`);
           again.push({ type: 'retry', reason: 'timeout', message: e.message });
+          timedOut = e;
           continue;
         }
         if (attemptNo > 0 && e && typeof e === 'object') {
           // An attempt that the limits refused was not sent; those before it were, and what they spent is not known.
           const refused = Boolean(e.localLimit || e.accountClosed);
-          if (refused) e.usage = unknownUsage(`${this.id} did not answer within its time limit`);
+          if (refused) Object.assign(e, { usage: unknownUsage(`${this.id} did not answer within its time limit`), timedOut });
           const retries = attemptNo - (refused ? 1 : 0);
           if (retries) e.retries = retries;
         }

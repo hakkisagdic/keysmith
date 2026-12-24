@@ -15,7 +15,7 @@ import { CatalogueLimiter, accountClosedError, catalogueSettings, loadCatalogue,
 import { ClosedSources, closedSourceError } from './closed-sources.js';
 import { CreditGuard, creditGuardError } from './credit-guard.js';
 import { QuotaHint, sourceVerdict } from './quota-view.js';
-import { CircuitBreakerRegistry, failedHere, failureStatus, isOddModelName, isSourceFailure, MAX_MODEL_NAME, resolveBreakerConfig, retryAfterMs, stoppedSourceError } from './circuit-breaker.js';
+import { CircuitBreakerRegistry, failedHere, failureStatus, isOddModelName, isSourceFailure, MAX_MODEL_NAME, resolveBreakerConfig, retryAfterMs, sourceFailure, stoppedSourceError } from './circuit-breaker.js';
 import { StoppedSources, stoppedSourcesFile } from './stopped-sources.js';
 import { Notifier, resolveNotifyConfig } from './notify.js';
 import { LegLatency, latencyOrder, orderText, resolveRoutingOrder } from './leg-latency.js';
@@ -2307,8 +2307,9 @@ export class Gateway {
    * already, which is no second failure). Frees a half-open probe either way. `model`: what the source
    * was asked for.
    */
-  _breakerNote(run, adapter, err, signal, state = null, model = '') {
+  _breakerNote(run, adapter, e, signal, state = null, model = '') {
     if (!this.breakers?.active || !adapter) return;
+    const err = sourceFailure(e);
     if (state) state.breakerNoted = true;
     const odd = isOddModelName(model) && !this.#listsModel(adapter, model);
     if ((odd && model.length > MAX_MODEL_NAME) || !isSourceFailure(err, signal?.aborted, odd) || (err?.accountRefusal && this.catalogue?.groupClosedUntil(adapter.id))) {
@@ -2338,7 +2339,7 @@ export class Gateway {
     return (err, ok = !err || (REQUEST_FAULTS.has(err.inAnswer ? err.status : err.upstreamStatus ?? err.status) ? null : false)) => {
       if (finished) return;
       finished = true;
-      if (!signal?.aborted && !failedHere(err)) {
+      if (!signal?.aborted && !failedHere(sourceFailure(err))) {
         const at = this.now();
         this.#legLatency.record(`${adapter.id}/${model}`, at - started, { ok, at });
       }

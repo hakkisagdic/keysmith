@@ -2409,6 +2409,14 @@ function embeddingsUsage(said) {
 }
 
 /**
+ * The content type a relayed answer has for the client: the source's own, or, when it names none, that of
+ * what the client asked for. How the answer is read and how it ends (`endBrokenRelay`) go by this one.
+ */
+function relayType(upstream, stream) {
+  return upstream.headers.get('content-type') || (stream ? 'text/event-stream' : 'application/json');
+}
+
+/**
  * The end of a relayed answer that broke after its headers went out, cut by our own limit or by the
  * source. A stream's last frame says so in the wire's own form, as a translated answer's does, so a
  * client raises instead of taking the part it got, or nothing, for the whole. The blank line first
@@ -2491,7 +2499,8 @@ async function relayLeg({ adapter, model, sent }, { body, req, res, out, usage, 
     const t = await upstream.text().catch(() => '');
     throw refusedRelay(adapter, upstream, t);
   }
-  const sse = /text\/event-stream/i.test(upstream.headers.get('content-type') || '');
+  const type = relayType(upstream, body?.stream);
+  const sse = /text\/event-stream/i.test(type);
   if (res.headersSent) {
     // The hold ended while the upstream was asked: its answer carries on in the open stream,
     // when it is SSE (and the face, lazy, still wrote nothing but comments).
@@ -2501,7 +2510,7 @@ async function relayLeg({ adapter, model, sent }, { body, req, res, out, usage, 
     }
     out.face.detach();
   } else {
-    res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') || 'text/event-stream', 'x-keysmith-mode': 'passthrough' });
+    res.writeHead(upstream.status, { 'content-type': type, 'x-keysmith-mode': 'passthrough' });
   }
   // This row is the request's only one: the retries of a tool leg that failed before it are counted here.
   const retries = (out.failed || []).reduce((n, f) => n + (f.retries || 0), 0);
@@ -2609,7 +2618,8 @@ async function relayMessagesLeg({ adapter, model, sent }, { body, req, res, out,
     const t = await upstream.text().catch(() => '');
     throw refusedRelay(adapter, upstream, t);
   }
-  const sse = /text\/event-stream/i.test(upstream.headers.get('content-type') || '');
+  const type = relayType(upstream, body?.stream);
+  const sse = /text\/event-stream/i.test(type);
   if (res.headersSent) {
     if (!sse || !out.face || out.face.wroteData) {
       await upstream.body?.cancel?.().catch(() => {});
@@ -2617,7 +2627,7 @@ async function relayMessagesLeg({ adapter, model, sent }, { body, req, res, out,
     }
     out.face.detach();
   } else {
-    res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') || (body?.stream ? 'text/event-stream' : 'application/json'), 'x-keysmith-mode': 'passthrough' });
+    res.writeHead(upstream.status, { 'content-type': type, 'x-keysmith-mode': 'passthrough' });
   }
   const retries = (out.failed || []).reduce((n, f) => n + (f.retries || 0), 0);
   const upstreamId = upstreamIdFromHeaders(upstream.headers);

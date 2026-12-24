@@ -233,6 +233,20 @@ test('the day\'s requests are read from the log only for a source with requestsP
   assert.deepEqual(read, ['s'], 'read once');
 });
 
+test('rows that another process writes meanwhile are in a running gateway\'s day only after a restart', () => {
+  process.env.TZ = EAST;
+  const now = () => ms('2026-12-22T10:00:00Z');
+  const log = file('usage.jsonl');
+  const f = catalogue(source('s', { requestsPerDay: 3 }));
+  const start = () => new Gateway({ adapters: {}, catalogue: f }, { log: () => {}, usage: new UsageLog(log, { now }), now }).catalogue;
+  const running = start();
+  assert.equal(running.admit('s').ok, true);
+  const doctor = new UsageLog(log, { now });
+  for (let i = 0; i < 3; i++) doctor.record({ adapter: 's', model: 's/m', kind: 'http', status: 'ok', requests: 1, client: 'keysmith-doctor', usage: { input: 1, output: 1 } });
+  assert.deepEqual([running.admit('s').ok, running.state.get('s').dayCount], [true, 2]);
+  assert.equal(start().admit('s').ok, false);
+});
+
 test('a dayBoundary edited while the gateway runs counts the tokens again from the log', () => {
   process.env.TZ = EAST;
   const f = catalogue(source('s', { tokensPerDay: 60 }));

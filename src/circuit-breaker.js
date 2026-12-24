@@ -154,6 +154,13 @@ export function failedHere(err) {
   return !err?.sourceBroken && FAILED_HERE.some((k) => err?.[k]);
 }
 
+/**
+ * The failure that speaks for a leg's source: the error itself, or, when keysmith refused the request that
+ * should have followed a timeout, that timeout (`timedOut`). The client gets the refusal; the source was
+ * asked and did not answer.
+ */
+export const sourceFailure = (err) => err?.timedOut ?? err;
+
 /** The status a failed leg counts with: the provider's own when it gave one, else the error's, else null. */
 export function failureStatus(err) {
   return [err?.upstreamStatus, err?.status].find((n) => typeof n === 'number') ?? null;

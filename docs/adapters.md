@@ -319,8 +319,9 @@ that was sent nothing has 0. `retries` is for the reader of the log; the day is 
 row that an older keysmith wrote has no `requests`: each source that was asked counts once, and once
 more for each of its `retries`. What leaves no row is not counted: a request still open when the
 gateway was stopped. Each probe of `keysmith doctor --probe-models` leaves one (client
-`keysmith-doctor`). A row counts on the day it is written: a request let through at 23:59 and finished
-at 00:01 is one of the new day after a restart.
+`keysmith-doctor`). A gateway that runs meanwhile does not see the rows of another process (`doctor`,
+`keysmith chat`): they are in its counts only after a restart. A row counts on the day it is written: a
+request let through at 23:59 and finished at 00:01 is one of the new day after a restart.
 
 ### agy as a plain text model
 
@@ -1164,8 +1165,9 @@ keysmith route explain auto/text "Design a lock-free ring buffer" --json
 `keysmith status`, `keysmith doctor` and the operator status page show p50 and p95 in
 milliseconds for each `adapter/model` used for a completion. The figures use up to 100
 completed attempts per leg, including upstream failures. Skipped legs, cache hits, classifier
-calls and what keysmith itself refused (a limit, a spend cap) do not add samples. Legs with no
-samples have no figures.
+calls and what keysmith itself refused (a limit, a spend cap) do not add samples; a request that was
+sent and timed out does, also when keysmith refused the one after it. Legs with no samples have no
+figures.
 
 The gateway keeps the 256 most recently sampled legs in memory. A restart clears the window;
 the usage log does not refill it. These figures change which leg runs first only with

@@ -49,7 +49,8 @@ function helpText() {
   keysmith chat <model> <prompt>     one-shot request against your own gateway
   keysmith doctor [--probe-models]   is each adapter actually alive, and at what cost
                                      --probe-models sends a real request to every model listed (none to an explicit-only
-                                     adapter): it spends quota or money, and counts in usage and limits like any other
+                                     adapter): they spend quota or money and are in the usage log; a running gateway
+                                     counts them in its limits only after a restart
   keysmith tunnel <status|setup|run> cloudflared: named tunnel first, quick as fallback
   keysmith usage [--by d1[,d2]] [--since t] [--until t] [--format table|csv|json] [--tail N]
                                      [--status ok|error|limited|blocked|denied] [--tag T] [--key fp:<8 hex>]
@@ -2285,10 +2286,17 @@ async function cmdClose(flags, close) {
   try {
     res = close ? closeSource(file, name, { reason: flags.reason, force }) : openSource(file, name, { force });
   } catch (e) {
+    if (close) throw e;
     const { ClosedSources } = await import('./closed-sources.js');
-    if (close || !new ClosedSources({ file }).read().closed.has(name)) throw e;
-    if (stillStopped) warn(`! ${name} is still stopped too: ${stillStopped}`);
-    fail(`${name} is still closed: ${rel(file)} could not be written (${e.code || e.message})`);
+    const { problem, closed } = new ClosedSources({ file }).read();
+    const shut = closed.has(name);
+    if (shut || problem) {
+      if (stillStopped) warn(ended ? `! the running gateway ended the stop of ${name}, but a restart stops it again: ${stillStopped}` : `! ${name} is still stopped${shut ? ' too' : ''}: ${stillStopped}`);
+      else if (ended) warn(`! the stop of ${name} has ended, but the shutoff file could not be changed`);
+      if (!shut) throw e;
+      fail(`${name} is still closed: ${rel(file)} could not be written (${e.code || e.message})`);
+    }
+    res = { result: false }; // the name is not in it, so there was nothing to write
   }
   if (res.replaced) warn(`! ${rel(file)} was broken and has been replaced: the entries it held are lost${res.backup ? ` (a copy: ${rel(res.backup)})` : ' (it could not be copied)'} — close again whatever else has to stay closed`);
   if (!close) {
