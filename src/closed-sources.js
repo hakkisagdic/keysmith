@@ -24,21 +24,21 @@ import { LlmError } from './util.js';
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
-/** Parse the file's text: the whole document, or a throw whose message never quotes the text. */
-function parseDoc(text) {
+/** Parse the file's text: the whole document, or a throw whose message never quotes the text. `key` holds its entries. */
+function parseDoc(text, key) {
   let doc;
   try {
     doc = JSON.parse(text);
   } catch {
     throw new Error('it is not valid JSON');
   }
-  const bad = !isObject(doc) || !Object.hasOwn(doc, 'closed') || !isObject(doc.closed) || !Object.values(doc.closed).every(isObject);
-  if (bad) throw new Error('it is not { "closed": { "<name>": { … } } }');
+  const bad = !isObject(doc) || !Object.hasOwn(doc, key) || !isObject(doc[key]) || !Object.values(doc[key]).every(isObject);
+  if (bad) throw new Error(`it is not { "${key}": { "<name>": { … } } }`);
   return doc;
 }
 
 /** The document in `file`, or null when there is no file. Throws, without contents or path, when it cannot be used. */
-function readDoc(file) {
+export function readDoc(file, key = 'closed') {
   let text;
   try {
     // A pipe or a device would block or never end; only a regular file (or a link to one) is read.
@@ -48,7 +48,7 @@ function readDoc(file) {
     if (e.code === 'ENOENT' && !fs.lstatSync(file, { throwIfNoEntry: false })) return null;
     throw new Error(`it cannot be read (${e.code || 'unknown error'})`);
   }
-  return parseDoc(text);
+  return parseDoc(text, key);
 }
 
 /**
@@ -122,9 +122,10 @@ export function closedSourceError(kind, name, why) {
 /**
  * Change the file under a lock, through a temp file and a rename, 0600. A file that cannot be used
  * is refused, because writing over it would drop entries nobody can read; `force` replaces it, after
- * a dated copy when it can be copied. Returns `{ result, replaced, backup }`.
+ * a dated copy when it can be copied. Returns `{ result, replaced, backup }`. The stop file
+ * (src/stopped-sources.js) is written by it too, its entries under another `key`.
  */
-function editDoc(file, force, change) {
+export function editDoc(file, force, change, key = 'closed') {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const lock = `${file}.lock`;
   takeLock(lock);
@@ -133,17 +134,17 @@ function editDoc(file, force, change) {
     let replaced = false;
     let backup = null;
     try {
-      doc = readDoc(file) || { closed: {} };
+      doc = readDoc(file, key) || { [key]: {} };
     } catch (e) {
       if (!force) throw new Error(`${path.basename(file)} is broken: ${e.message}. Nothing was written: writing over it would drop the entries in it. Repair it, or pass --force to replace it (its entries are lost)`);
-      doc = { closed: {} };
+      doc = { [key]: {} };
       replaced = true;
       try { backup = backupFile(file, 'broken'); } catch {}
     }
-    const closed = new Map(Object.entries(doc.closed));
-    const result = change(closed);
+    const entries = new Map(Object.entries(doc[key]));
+    const result = change(entries);
     // fromEntries defines own properties: a name like `__proto__` is an entry, not a prototype.
-    if (result || replaced) writeJsonAtomic(file, { ...doc, closed: Object.fromEntries(closed) });
+    if (result || replaced) writeJsonAtomic(file, { ...doc, [key]: Object.fromEntries(entries) });
     return { result, replaced, backup };
   } finally {
     try { fs.unlinkSync(lock); } catch {}

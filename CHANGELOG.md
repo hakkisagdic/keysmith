@@ -12,6 +12,10 @@
 
 ### Added
 
+- Add `circuitBreaker.stopAfter`, `stopMs` and `stopMaxMs` (top level and per adapter, off by default) in `src/circuit-breaker.js`: a source that failed `stopAfter` times in a row is not asked again, not even by name, until one probe answers; each failed probe doubles the pause. Callers get `424` `source_stopped`, which common SDKs do not retry. The stop is kept in `stopped-sources.json` (`src/stopped-sources.js`) across restarts, is shown by `keysmith closed`, `status`, `doctor` and `GET /v1/keysmith/breakers`, and ends at once with `keysmith open <adapter>` or `POST /v1/keysmith/breakers/reset`.
+- Add `notify` (`{ "command": ["/path/to/prog"], "timeoutMs": 10000 }`, `src/notify.js`): a command run without a shell, with one JSON line on its stdin, when a source stops, recovers, or a key keeps asking for a stopped one. It holds no error text, prompt, answer, key or header.
+- `keysmith config set` takes the `circuitBreaker.*` fields, and a running gateway takes a changed top-level `circuitBreaker` or `notify` without a restart, as it did an adapter's own.
+- Fix what the circuit breaker counts: a streamed answer that succeeded now resets the count; an answer relayed as it comes whose source fails midway counts as a failure, not a success; a refusal by the catalogue's own limits or a full MCP bridge, and a CLI that fails over the request (an unknown model, a prompt too long), no longer count.
 - Add a logo, an icon and a brand page (`docs/brand`). The panel and the status page show the icon in the browser tab and use brass as their accent color.
 - Add `keysmith usage --features` (`src/feature-use.js`): how often each CLI command, MCP tool, gateway route and request feature was used in the last 7 and 30 days, and which were not. Commands, tools and routes that ask no model are now counted by name in `feature-use/<UTC day>.log` in the data directory (off with `log.usage: false`).
 - Fix the MCP bridge on opencode when `XDG_DATA_HOME` is set (`src/bridge/clis.js`): the session's agent now denies opencode's `tool-output` directory there too, so tool requests are no longer refused with a 502.

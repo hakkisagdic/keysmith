@@ -896,6 +896,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
       if (route === '/v1/keysmith/decision/models' && req.method === 'GET') return await handleDecisionModels(req, res, gateway, { scope, keyPolicy: who.requireDataPolicy, url });
       return json(res, 404, errorBody(`no route for ${req.method}`, faceName === 'messages' ? 'not_found_error' : 'invalid_request_error', 404, null, faceName));
     } catch (thrown) {
+      if (thrown?.stoppedAdapter) gateway.breakers.noteRefused(thrown.stoppedAdapter, { caller: who.label || who.fp || '', label: who.label });
       const e = finalizeRefusal(thrown, scope);
       const status = e instanceof LlmError ? e.status : 500;
       if (status >= 500) log(`${route} crashed: ${e.stack || e.message}`);
@@ -1979,7 +1980,7 @@ async function handleCountTokens(req, res, gateway, { usage, scope = null, keyPo
   let lastError = null;
   const chain = dataPolicies.length ? gateway.filterDataPolicy(eligible, dataPolicies) : eligible;
   for (const { adapter, model } of chain) {
-    const closed = gateway.closedError(adapter);
+    const closed = gateway.closedError(adapter) || gateway.stoppedError(adapter);
     if (closed) {
       lastError ||= closed;
       continue;
@@ -2338,6 +2339,7 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
   reserveBudget?.({ adapter, upstreamModel, tokens });
   const releaseSpend = gateway.reserveSpend(adapter, upstreamModel, scope, tokens);
   if (typeof holdSpend === 'function') holdSpend(releaseSpend);
+  const probed = gateway.probeStopped(adapter);
   let r;
   let text;
   try {
@@ -2353,10 +2355,12 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
     text = await r.text();
   } catch (e) {
     releaseSpend();
+    probed(e);
     // Refused here, its source heard nothing of it; any other failure is a leg that was asked.
     if (!e?.localLimit && !e?.accountClosed) meta.leg = legMetaOf(adapter, upstreamModel);
     throw e;
   }
+  probed(r.ok ? null : { status: r.status, retryAfter: r.headers?.get?.('retry-after') });
   const upstreamId = upstreamIdFromHeaders(r.headers);
   if (!r.ok) {
     gateway._noteAccountRefusal(adapter, {

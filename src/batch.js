@@ -26,6 +26,8 @@ import { prepareAdapter } from './gateway.js';
 import { isKeyExpired, parseKeys, requestDecision } from './keys.js';
 import { matchPrice, batchFactorOf, cacheWrite1hRate, roundUsd, fmtUsd, UsageLog, credentialAccount, utcMonth, parseSpendCaps } from './usage.js';
 import { ClosedSources } from './closed-sources.js';
+import { CircuitBreakerRegistry, resolveBreakerConfig, stoppedSourceError } from './circuit-breaker.js';
+import { StoppedSources, stoppedSourcesFile } from './stopped-sources.js';
 import { headerSecrets, redactSecrets, registerSecrets } from './redact.js';
 import { spendRefusal, spendCapMessage, windowCapMessage } from './spend-guard.js';
 
@@ -483,6 +485,9 @@ export async function submit(cfg, { name, file, adapterId, capUsd, keyRef = null
   // A batch is always money, so a shutoff file that cannot be read refuses it too.
   const closed = new ClosedSources({ cfg }).why(adapterId, () => true);
   if (closed) throw new BatchError(`adapter "${adapterId}" ${closed}`, 403);
+  // The gateway asked its own breaker before this; from the CLI the stop file says what it stopped.
+  const breaker = inline ? null : new CircuitBreakerRegistry({ config: resolveBreakerConfig(cfg.circuitBreaker, cfg.adapters), file: new StoppedSources({ file: stoppedSourcesFile(cfg) }) }).peek(adapterId);
+  if (breaker?.stopped && breaker.blocked) throw new BatchError(stoppedSourceError(adapterId, breaker).message, 424);
   if (!adapter._apiKey) throw new BatchError(`adapter "${adapterId}" has no credentials`);
   let requests = inline
     ? validateRequests(inline.requests.map((row, i) => ({ row, at: `request ${i + 1}` })), 'batch')

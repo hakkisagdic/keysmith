@@ -215,7 +215,7 @@ export function carriageLines(carriage) {
 
 export function skipLines(skips, { limit = 8 } = {}) {
   if (!skips.length) return [{ mark: '✓', text: 'no leg was passed by in the last 24 h' }];
-  const lines = skips.slice(0, limit).map((s) => ({ mark: s.reason === 'credit_guard' || s.reason === 'circuit_open' ? '!' : '·', text: `${s.target} ${s.reason} ×${s.count} (last ${s.last.slice(0, 16).replace('T', ' ')}Z)${s.detail ? ` — ${s.detail}` : ''}` }));
+  const lines = skips.slice(0, limit).map((s) => ({ mark: ['credit_guard', 'circuit_open', 'source_stopped'].includes(s.reason) ? '!' : '·', text: `${s.target} ${s.reason} ×${s.count} (last ${s.last.slice(0, 16).replace('T', ' ')}Z)${s.detail ? ` — ${s.detail}` : ''}` }));
   if (skips.length > limit) lines.push({ mark: '·', text: `… and ${skips.length - limit} more (keysmith usage --format json --tail N has every row)` });
   return lines;
 }

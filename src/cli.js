@@ -3,7 +3,7 @@ import fs, { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fingerprint, knownSecrets, redactKey, redactSecrets, registerSecrets, streamRedactor } from './redact.js';
-import { closedSourcesPath, configPath, dataDir, workspaceDir } from './paths.js';
+import { closedSourcesPath, configPath, dataDir, stoppedSourcesPath, workspaceDir } from './paths.js';
 import { kindOf, own, rel, truncate } from './util.js';
 import { noteCli, routeCounter } from './feature-use.js';
 
@@ -30,8 +30,10 @@ function helpText() {
                                      refuse a source, an alias or a virtual model at once, whatever the config says (even a
                                      broken one): written to the shutoff file, no restart. --force replaces a shutoff file
                                      that is broken: the entries in it are lost (a dated copy is kept when it can be read)
-  keysmith open <name> [--force]     take it out of the shutoff file (it does not undo a disable in the config)
-  keysmith closed                    what the shutoff file closes, and why; exit 1 when the file is broken
+  keysmith open <name> [--force]     take it out of the shutoff file, and ask a source again that circuitBreaker.stopAfter
+                                     stopped (it does not undo a disable in the config)
+  keysmith closed                    what the shutoff file closes, and why, and which sources are stopped after too many
+                                     failures; exit 1 when the shutoff file is broken
   keysmith vision <adapter> on|off   let an adapter see images: set <adapter> vision true|false
   keysmith tools <adapter> <mode>    how a CLI takes tool requests, off|emulate|mcp|auto: set <adapter> toolMode <mode>
   keysmith alias [<name> <leg>…]     list aliases, or set one; --prepend/--append/--drop <leg>, --local-only, --allow-explicit-only, --delete
@@ -994,8 +996,10 @@ async function buildGateway(cfg, { deferAdapterChecks = false } = {}) {
   const log = process.env.KEYSMITH_VERBOSE ? (m) => process.stderr.write(`[keysmith] ${redactSecrets(m)}\n`) : () => {};
   // The credit guard says a failed reading, or an adapter it holds back, whether or not the rest
   // is verbose: at most a line per ten minutes, and the one sign that a guard is blind.
-  const creditGuard = new CreditGuard({ statePath: creditStatePath(), log: (m) => process.stderr.write(`[keysmith] ${redactSecrets(m)}\n`) });
-  return { gateway: new Gateway(cfg, { log, usage, deferAdapterChecks, creditGuard }), usage, log };
+  // So does the breaker when it stops a source, and a notify command that fails.
+  const always = (m) => process.stderr.write(`[keysmith] ${redactSecrets(m)}\n`);
+  const creditGuard = new CreditGuard({ statePath: creditStatePath(), log: always });
+  return { gateway: new Gateway(cfg, { log, warn: always, usage, deferAdapterChecks, creditGuard }), usage, log };
 }
 
 async function cmdModels(flags) {
@@ -1073,6 +1077,9 @@ async function cmdServe(flags) {
   else if (cacheResolved.warning) warn(`! cache: ${cacheResolved.warning}`);
   const breakerResolved = resolveBreakerConfig(cfg?.circuitBreaker, cfg?.adapters);
   if (breakerResolved.error) warn(`! circuitBreaker: ${breakerResolved.error}`);
+  const { resolveNotifyConfig } = await import('./notify.js');
+  const notifyResolved = resolveNotifyConfig(cfg?.notify);
+  if (notifyResolved.error) warn(`! ${notifyResolved.error}`);
   const orderResolved = resolveRoutingOrder(cfg);
   if (orderResolved.error) warn(`! ${orderResolved.error}`);
   const structuredResolved = resolveStructuredConfig(cfg?.structuredOutput);
@@ -1414,6 +1421,7 @@ async function cmdStatus() {
   lines.push(`process : ${rec && alive(rec.pid) ? `running (pid ${rec.pid}, port ${rec.port})` : 'not running'}`);
   lines.push(`config  : ${rel(configPath())}${cfg ? '' : ' (missing — keysmith init)'}`);
   for (const l of (await closedLines()).lines) lines.push(`closed  : ${l}`);
+  for (const l of await stoppedLines(cfg)) lines.push(`stopped : ${l}`);
   if (cfg) {
     const [
       { UsageLog },
@@ -1446,7 +1454,7 @@ async function cmdStatus() {
     const breaker = resolveBreakerConfig(cfg?.circuitBreaker, cfg?.adapters);
     if (breaker.error) lines.push(`breaker : ✗ ${breaker.error}`);
     else if (breaker.enabled || Object.values(breaker.adapters).some((a) => a.enabled)) {
-      lines.push(`breaker : on — ${breaker.failureThreshold} failures open an adapter for ${Math.round(breaker.cooldownMs / 1000)} s`);
+      lines.push(`breaker : on — ${breakerText(breaker)}`);
       if (rec && alive(rec.pid)) {
         const rows = await liveBreakers(cfg, rec.port);
         if (rows) for (const l of breakerLines(rows)) lines.push(`breaker : ${l.mark} ${l.text}`);
@@ -1469,6 +1477,12 @@ async function cmdStatus() {
   }
   for (const l of formatRateLimitLines(readRateLimits())) lines.push(`limits  : ${l}`);
   out(lines.join('\n'));
+}
+
+/** The top-level breaker settings in words, for `status` and `doctor`. */
+function breakerText(b) {
+  const stop = b.stopAfter ? `, ${b.stopAfter} in a row stop it for ${Math.round(b.stopMs / 1000)} s, up to ${Math.round(b.stopMaxMs / 1000)} s` : '';
+  return `${b.failureThreshold} failures open an adapter for ${Math.round(b.cooldownMs / 1000)} s${stop}`;
 }
 
 /** The running gateway's circuit breakers, read with the config's first unscoped key; null when it cannot be asked. */
@@ -1826,7 +1840,8 @@ async function cmdDoctor(flags) {
     { gateway, usage, log },
     { guardConfig },
     { resolveRoutingOrder },
-    { resolveBreakerConfig },
+    { resolveBreakerConfig, stopTime },
+    { resolveNotifyConfig },
     { which },
     { DEFAULT_HEALTH_TIMEOUT_MS, probeHttpHealth },
     { UsageLog, needsPrice, accountHmacKey, execAccountMigrationWarnings },
@@ -1844,6 +1859,7 @@ async function cmdDoctor(flags) {
     import('./secret-guard.js'),
     import('./leg-latency.js'),
     import('./circuit-breaker.js'),
+    import('./notify.js'),
     import('./cli-adapter.js'),
     import('./http-adapter.js'),
     import('./usage.js'),
@@ -1864,7 +1880,12 @@ async function cmdDoctor(flags) {
   if (orderCfg.error) rows.push(['config', 'config error', orderCfg.error]);
   const breakerCfg = resolveBreakerConfig(cfg?.circuitBreaker, cfg?.adapters);
   if (breakerCfg.error) rows.push(['config', 'config error', `circuitBreaker: ${breakerCfg.error}`]);
-  else if (breakerCfg.enabled || Object.values(breakerCfg.adapters).some((a) => a.enabled)) rows.push(['config', 'circuit breaker', `on: ${breakerCfg.failureThreshold} failures open an adapter for ${Math.round(breakerCfg.cooldownMs / 1000)} s (keysmith status shows the open ones)`]);
+  else if (breakerCfg.enabled || Object.values(breakerCfg.adapters).some((a) => a.enabled)) rows.push(['config', 'circuit breaker', `on: ${breakerText(breakerCfg)} (keysmith status shows the open ones)`]);
+  const notifyCfg = resolveNotifyConfig(cfg?.notify);
+  if (notifyCfg.error) rows.push(['config', 'config error', notifyCfg.error]);
+  else if (notifyCfg.command && !which(notifyCfg.command[0])) rows.push(['config', 'notify warning', 'notify.command names a program that is not found: no notice is sent']);
+  const stopFile = gateway.breakers.file.read();
+  if (stopFile.problem) rows.push(['stop file', 'unreadable', `${rel(stoppedSourcesPath())}: ${stopFile.problem}. The sources it held are asked again; it is replaced at the next stop (a copy is kept)`]);
 
   const shutoff = gateway.closedSources.read();
   if (shutoff.problem) rows.push(['shutoff file', 'unreadable', `${shutoff.problem}: every source that can spend money is refused until it is repaired`]);
@@ -1897,6 +1918,11 @@ async function cmdDoctor(flags) {
       const closed = gateway.closedError(adapter);
       if (closed) {
         adapterRows.push([id, 'closed', shutoff.closed.has(id) ? `by the shutoff file — keysmith open ${id} takes it back` : 'it can spend money, and the shutoff file cannot be read']);
+        return adapterRows;
+      }
+      const stop = gateway.breakers.peek(id);
+      if (stop.stopped) {
+        adapterRows.push([id, 'stopped', `after ${stop.failures} failures in a row${stop.blocked ? `, not asked before ${stopTime(stop.endsAt)}` : ', the next request is its probe'} — keysmith open ${id} asks it again now`]);
         return adapterRows;
       }
       const tag = adapter.unsafeTools ? ' · UNSAFE TOOLS: can run commands, never an alias' : adapter.explicitOnly ? ' · explicit-only' : '';
@@ -2169,7 +2195,7 @@ async function cmdConfig(flags) {
   if (flags.dryRun && op !== 'get') out('(dry run: nothing written)');
   if (res.changed) {
     out(`backup ${rel(res.backup)}`);
-    if (key === 'structuredOutput.mode') {
+    if (key === 'structuredOutput.mode' || key.startsWith('circuitBreaker.')) {
       if (!(await signalRunningGateway())) noteLiveReload(key);
     } else {
       await noteRestart(key);
@@ -2179,7 +2205,8 @@ async function cmdConfig(flags) {
 
 /**
  * `keysmith close|open <name>`: one entry of the shutoff file (src/closed-sources.js). The config is
- * read only to say that a name is in it: closing has to work while the config is broken.
+ * read only to say that a name is in it: closing has to work while the config is broken. `open` also
+ * takes the name out of the stop file (src/stopped-sources.js), which holds what the breaker stopped.
  */
 async function cmdClose(flags, close) {
   const [name] = flags._;
@@ -2189,9 +2216,23 @@ async function cmdClose(flags, close) {
   const { closeSource, openSource } = await import('./closed-sources.js');
   const file = closedSourcesPath();
   const force = flags.force === true;
+  let started = false;
+  if (!close) {
+    const { clearStopped } = await import('./stopped-sources.js');
+    try {
+      const stop = clearStopped(stoppedSourcesPath(), name, { force });
+      started = stop.result || stop.replaced;
+      if (stop.replaced) warn(`! ${rel(stoppedSourcesPath())} was broken and has been replaced: no source is stopped any more`);
+      else if (started) out(`${name} is not stopped any more: it is asked from the next request on`);
+    } catch (e) {
+      // A broken stop file stops nothing, so it does not keep the shutoff file from being changed.
+      warn(`! ${e.message}`);
+    }
+  }
   const res = close ? closeSource(file, name, { reason: flags.reason, force }) : openSource(file, name, { force });
   if (res.replaced) warn(`! ${rel(file)} was broken and has been replaced: the entries it held are lost${res.backup ? ` (a copy: ${rel(res.backup)})` : ' (it could not be copied)'} — close again whatever else has to stay closed`);
   if (!close) {
+    if (!res.result && !res.replaced && started) return;
     if (!res.result && !res.replaced) fail(`"${name}" is not in ${rel(file)} — keysmith closed lists what is`);
     return out(`${name} is not closed any more (${rel(file)})`);
   }
@@ -2219,10 +2260,29 @@ async function closedLines() {
   return { problem, closed, lines: [...closed].map(([name, e]) => `${name}${typeof e.at === 'string' ? `  since ${truncate(e.at, 40)}` : ''}${e.reason ? `  ${truncate(e.reason, 160)}` : ''}`) };
 }
 
+/** The sources the breaker stopped, from the stop file, for `status` and `closed`. A config that cannot be read (`cfg` null) shows every entry. */
+async function stoppedLines(cfg) {
+  const [{ StoppedSources }, { resolveBreakerConfig, stopSettings, stopTime }] = await Promise.all([import('./stopped-sources.js'), import('./circuit-breaker.js')]);
+  const { problem, stopped } = new StoppedSources({ file: stoppedSourcesPath() }).read();
+  if (problem) return [`! ${rel(stoppedSourcesPath())} is broken: ${problem}. The sources it held are asked again`];
+  const breaker = cfg && resolveBreakerConfig(cfg.circuitBreaker, cfg.adapters);
+  return [...stopped].filter(([id]) => !breaker || stopSettings(breaker, id)).map(([id, e]) => {
+    const next = e.until > Date.now() ? `not asked before ${stopTime(e.until)}` : 'the next request is its probe';
+    return `${id}  stopped after ${e.failures} failures in a row${e.lastStatus ? ` (last status ${e.lastStatus})` : ''}, ${next} — keysmith open ${id} asks it again now`;
+  });
+}
+
 async function cmdClosed() {
   const { problem, lines } = await closedLines();
+  let cfg = null;
+  try {
+    const { loadConfig } = await import('./config.js');
+    cfg = loadConfig({ mint: false });
+  } catch {}
+  const stopped = await stoppedLines(cfg);
+  if (stopped.length) out(stopped.join('\n'));
   if (problem) fail(lines[0].slice(2));
-  out(lines.length ? lines.join('\n') : '(nothing is closed)');
+  if (lines.length || !stopped.length) out(lines.length ? lines.join('\n') : '(nothing is closed)');
 }
 
 async function cmdPrice(flags) {

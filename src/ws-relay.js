@@ -497,8 +497,11 @@ export function attachWsRelay(server, deps) {
     }
 
     try {
+      const stopped = gateway.stoppedError?.(found.adapter);
+      if (stopped) throw stopped;
       gateway.checkSpend(found.adapter, model, who.scope, { sent: true });
     } catch (err) {
+      if (err?.stoppedAdapter) gateway.breakers.noteRefused(err.stoppedAdapter, { caller: who.label || who.fp || '', label: who.label });
       recordSession('refused', { ms: 0, bytesIn: 0, bytesOut: 0, tokens: zeroUsage() });
       return rejectRefusal(socket, err, who.scope);
     }

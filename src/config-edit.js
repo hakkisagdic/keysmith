@@ -44,6 +44,12 @@ export const SCHEMA = {
   'routing.respectQuota': T.bool,
   'routing.order': T.oneOf(['declared', 'latency']),
   'keyflip.url': T.loopbackHttp,
+  'circuitBreaker.enabled': T.bool,
+  'circuitBreaker.failureThreshold': T.int(),
+  'circuitBreaker.cooldownMs': T.int(1, 86_400_000),
+  'circuitBreaker.stopAfter': T.int(0),
+  'circuitBreaker.stopMs': T.int(1, 2_592_000_000),
+  'circuitBreaker.stopMaxMs': T.int(1, 2_592_000_000),
 };
 const DISCOVERY_LEAF = /^discovery\.([A-Za-z0-9_-]+)\.(inputPricePath|outputPricePath|pricingUrl)$/;
 const HTTPS_STR = { type: 'string', https: true };
@@ -300,6 +306,10 @@ export function configEdit(file, op, key, raw, { write = true } = {}) {
     if (raw === undefined || raw === true) throw new Error(`usage: keysmith config set ${key} <value>`);
     after = parseValue(key, schema, raw);
     setPath(doc, key, after);
+    // Each is a good number alone, but the pair would leave the whole breaker off (resolveBreakerConfig).
+    if (/^circuitBreaker\.stop(Max)?Ms$/.test(key) && doc.circuitBreaker.stopMaxMs < doc.circuitBreaker.stopMs) {
+      throw new Error(`circuitBreaker.stopMaxMs (${doc.circuitBreaker.stopMaxMs}) must not be below circuitBreaker.stopMs (${doc.circuitBreaker.stopMs}) — set the other one first`);
+    }
   } else if (op === 'unset') {
     unsetPath(doc, key);
   } else {

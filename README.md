@@ -271,6 +271,9 @@ A script that writes the file should do what `keysmith close` does: hold `closed
 old one. `close` and `open` refuse to write onto a broken file, since that would drop entries nobody
 can read; `--force` replaces it, keeps a dated copy and loses the entries.
 
+`keysmith closed` and `keysmith open` also cover the sources the gateway stopped by itself, when that
+is turned on: [Stop a source that keeps failing](#stop-a-source-that-keeps-failing).
+
 ## Virtual models: automatic complexity & congestion routing
 
 `virtualModels` lets clients send one model name such as `auto/text` (or `auto/vision`) while
@@ -1379,14 +1382,46 @@ Off unless the config says so. Failover tries each leg of a route in turn, so a 
 "circuitBreaker": { "enabled": true, "failureThreshold": 3, "cooldownMs": 30000 }
 ```
 
-An adapter can override any of the three: `"adapters": { "groq": { "circuitBreaker": { "failureThreshold": 5 } } }` (`"enabled": false` there keeps one adapter out of it).
+An adapter can override any field, those of the [stop](#stop-a-source-that-keeps-failing) below too: `"adapters": { "groq": { "circuitBreaker": { "failureThreshold": 5 } } }` (`"enabled": false` there keeps one adapter out of it). `keysmith config set circuitBreaker.<field> <value>` changes the top-level block; a running gateway takes a change of either without a restart, and keeps the previous value when the new one is bad.
 
-- **What counts:** a network error, a timeout, a 5xx, a 408 and a 429 (the cooldown is then the longer of `cooldownMs` and the upstream's `retry-after`). A failure after the answer had started streaming counts too. A 400, 401, 403, 404 or any other 4xx, a client that aborts or closes its stream, and a leg keysmith itself refused (spend cap, key scope, credit guard) do not, and they do not reset the count either.
+- **What counts:** a network error, a timeout, a 5xx, a 408 and a 429 (the cooldown is then the longer of `cooldownMs` and the upstream's `retry-after`). A failure after the answer had started streaming counts too. A 400, 401, 403, 404 or any other 4xx, a client that aborts or closes its stream, and a leg keysmith itself refused (spend cap, key scope, credit guard, the catalogue's limits, a full MCP bridge) do not, and they do not reset the count either.
+- **CLI adapters** have no HTTP status: a run that fails ("internal error", "quota reached", no output) counts as a 502 or a 504. One that failed over the request does not count, read off the CLI's text: a model name it does not know, a prompt too long. A CLI that prints its error as a normal answer and exits with 0 cannot be told from one that works.
 - **States:** closed, then open after `failureThreshold` failures in a row; open adapters are skipped (the usage row's `skippedLegs` has `reason: "circuit_open"` and `retryAfterMs`); after `cooldownMs` one request is let through as the probe (half-open: a second request meanwhile is passed by) and a success closes the breaker, a failure reopens it.
 - **A route never fails without asking anyone:** when every leg of a route is open (a request that names one adapter alone is the same case), the leg whose cooldown ends first is asked as the probe.
 - **See it:** `GET /v1/keysmith/breakers` lists each adapter that has a state (`state`, `consecutiveFailures`, `retryAfterMs`, `lastStatus`: names and numbers, never an error text); `POST /v1/keysmith/breakers/reset` (optionally `?adapter=<id>`) closes them. Both are for an unscoped key; a scoped key gets 403. `keysmith status` and `keysmith doctor` show the setting and `keysmith status` the open ones.
-- A value that does not validate (`failureThreshold: 0`, say) leaves the breaker off and `keysmith doctor` names the field. The state is in memory; a restart closes every breaker.
+- A value that does not validate (`failureThreshold: 0`, say) leaves the breaker off and `keysmith doctor` names the field. An open breaker is kept in memory and a restart closes it; a stop is kept in a file.
 - The catalogue's own cooldown after an upstream 429 is separate and untouched: a leg the catalogue refuses locally is a skip, never a breaker failure.
+
+### Stop a source that keeps failing
+
+An open breaker is a preference: with nobody else to ask, the source is asked all the same. `stopAfter` makes it a refusal. After that many counted failures in a row nothing is sent to the source, not even for a request that names it, until one probe has answered. Off by default (`0`).
+
+```json
+"circuitBreaker": { "enabled": true, "failureThreshold": 3, "stopAfter": 10, "stopMs": 7200000, "stopMaxMs": 86400000 },
+"notify": { "command": ["/usr/local/bin/tell-me", "keysmith"], "timeoutMs": 10000 }
+```
+
+- **`failureThreshold` and `stopAfter`** read one count, and each works whatever the other is; both need `enabled`. With `stopAfter` higher, the source is first passed by for short cooldowns, and each failed probe of those adds one to the count until it stops. With `stopAfter` equal or lower, it stops without ever being merely open. A success sets the count back to 0.
+- **The pause** is `stopMs` (2 hours by default), or the upstream's `retry-after` when that is longer (at most 24 hours). Then ONE request is let through as the probe. A success opens the source; a failure doubles the pause, up to `stopMaxMs` (24 hours by default). Requests that were already out when the source stopped change nothing, however they end.
+- **What the caller gets:** a route goes on to its next leg (`skippedLegs` has `reason: "source_stopped"`). With no leg left the answer is `424` with code `source_stopped`: after how many failures, when the source is asked again, and the command that opens it. Common SDKs retry 408, 409, 429 and 5xx by themselves, and not a 424; `retry-after` holds the real wait.
+- **Open it at once:** `keysmith open <adapter>`, or `POST /v1/keysmith/breakers/reset`. No restart.
+- **See it:** `keysmith closed`, `status` and `doctor` list a stopped source apart from one closed by hand, and `GET /v1/keysmith/breakers` has it as `state: "stopped"` with `stoppedAt` and `stoppedUntil`. `doctor` does not ask it.
+- **The stop survives a restart** in `stopped-sources.json`, next to the shutoff file and written like it (lock, temp file, rename, `0600`): names, counts, times and a status number. Unlike a broken shutoff file, a broken stop file refuses nothing: `doctor` names it, and the next stop replaces it and keeps a copy.
+- Chat, messages, responses and tool requests are counted. Embeddings, `count_tokens`, a batch, a Gemini Live session and a `classifier` call are not, but they are refused while the source is stopped; an embedding can be the probe. Decision runtimes have no breaker.
+
+`notify` runs a command when something happens to a source; without it nothing is run. The command is started without a shell (give a full path), beside the request and never in its way, with one JSON line on its stdin and nothing of it in its arguments:
+
+```json
+{"event":"source_stopped","adapter":"groq","failures":10,"lastStatus":503,"until":"2027-01-31T12:00:00Z"}
+```
+
+| `event` | Sent |
+|---|---|
+| `source_stopped` | once for each stop; a failed probe is the same stop |
+| `source_recovered` | once, when the probe answered (`until` is `null`); not when you open the source yourself |
+| `caller_keeps_asking` | when one key was refused 20 times within an hour (`count`) for a stopped source, at most once in 24 hours for each key and source; `label` is the key's label, when it has one. Counted in memory: a restart starts again |
+
+No error text, prompt, answer, key or header is in it. The command gets `PATH`, `HOME` and a few variables of the desktop session, not the rest of the gateway's environment, where provider keys may be. One that cannot be run, fails or is still running after `timeoutMs` (then it is killed) is one log line until a notice gets through again; the notice is not sent a second time. `notify` is changed in the config file, not by `keysmith config set`.
 
 ## Provider quota: keyflip's panel, from keysmith
 

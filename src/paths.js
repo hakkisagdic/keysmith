@@ -21,6 +21,11 @@ export function closedSourcesPath(config = configPath()) {
   return process.env.KEYSMITH_CLOSED_SOURCES || path.join(path.dirname(config), 'closed-sources.json');
 }
 
+/** The stop file (src/stopped-sources.js): `stopped-sources.json` next to the shutoff file. */
+export function stoppedSourcesPath(config = configPath()) {
+  return path.join(path.dirname(closedSourcesPath(config)), 'stopped-sources.json');
+}
+
 export function dataDir() {
   // Note: the launchd plist (`src/service.js`) only sets PATH and writes to `~/.local/share/keysmith`.
   // Running CLI commands with a custom $KEYSMITH_DATA or $XDG_DATA_HOME reads both `usage.jsonl`

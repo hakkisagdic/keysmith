@@ -74,7 +74,7 @@ export const REQUEST_FEATURES = Object.freeze({
   'injection warning': (r) => (Array.isArray(r.injection) ? r.injection.length > 0 : Boolean(r.injection)),
   'fell back to another leg': (r) => Boolean(r.fallback) || (Array.isArray(r.failedLegs) && r.failedLegs.length > 0),
   'leg skipped: quota': (r) => skipped(r, 'quota'),
-  'leg skipped: breaker': (r) => skipped(r, 'circuit_open'),
+  'leg skipped: breaker': (r) => skipped(r, 'circuit_open') || skipped(r, 'source_stopped'),
   'leg skipped: credit guard': (r) => skipped(r, 'credit_guard'),
   'refused: key limit': (r) => r.status === 'limited',
   'refused: key scope': (r) => r.status === 'denied',

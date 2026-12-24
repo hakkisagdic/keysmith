@@ -91,7 +91,7 @@ export function createBatchHandler({ cfg, gateway, usage, now, readJson, guard, 
           throw invalid(`submit inline requests with endpoint ${ENDPOINT} and a 24h completion window`);
         }
         const adapter = adapterFor(body.adapter);
-        const closed = gateway.closedError(adapter);
+        const closed = gateway.closedError(adapter) || gateway.stoppedError(adapter);
         if (closed) throw closed;
         const requests = requestRows(body, guard);
         newId = `batch_${randomUUID().replaceAll('-', '')}`;

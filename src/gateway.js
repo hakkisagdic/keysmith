@@ -15,7 +15,9 @@ import { CatalogueLimiter, accountClosedError, catalogueSettings, loadCatalogue,
 import { ClosedSources, closedSourceError } from './closed-sources.js';
 import { CreditGuard, creditGuardError } from './credit-guard.js';
 import { QuotaHint, sourceVerdict } from './quota-view.js';
-import { CircuitBreakerRegistry, countsAsFailure, resolveBreakerConfig, retryAfterMs } from './circuit-breaker.js';
+import { CircuitBreakerRegistry, countsAsFailure, isCliRequestFault, resolveBreakerConfig, retryAfterMs, stoppedSourceError } from './circuit-breaker.js';
+import { StoppedSources, stoppedSourcesFile } from './stopped-sources.js';
+import { Notifier, resolveNotifyConfig } from './notify.js';
 import { LegLatency, latencyOrder, orderText, resolveRoutingOrder } from './leg-latency.js';
 import { mergeReports, rowFields, sumUsage, unknownUsage, usageOf, usageOfEvent } from './leg-usage.js';
 import { checkPromptCache } from './prompt-cache.js';
@@ -162,7 +164,7 @@ export class DecisionAdapter {
 export class Gateway {
   #legLatency = new LegLatency();
 
-  constructor(cfg, { log = () => {}, usage = null, deferAdapterChecks = false, loadProbe = null, now = null, adapters = null, creditGuard = null, quotaHint = null, closedSources = null } = {}) {
+  constructor(cfg, { log = () => {}, usage = null, deferAdapterChecks = false, loadProbe = null, now = null, adapters = null, creditGuard = null, quotaHint = null, closedSources = null, warn = log } = {}) {
     this.cfg = cfg;
     this.usage = usage;
     this.loadProbe = typeof loadProbe === 'function' ? loadProbe : defaultLoadProbe;
@@ -181,8 +183,19 @@ export class Gateway {
     // while routing.respectQuota is true.
     this.quotaHint = quotaHint || new QuotaHint({ getCfg: () => this.cfg, log: this.log });
     // Per-adapter circuit breaker (src/circuit-breaker.js): off unless config turns it on. A bad
-    // value leaves it off; `keysmith doctor` prints the error.
-    this.breakers = new CircuitBreakerRegistry({ config: resolveBreakerConfig(cfg?.circuitBreaker, cfg?.adapters), now: this.now, log: this.log });
+    // value leaves it off; `keysmith doctor` prints the error. What it stops is kept in a file next
+    // to the shutoff file, and told to the `notify` command (src/notify.js). Both are said through
+    // `warn`, which the CLI writes whether or not it is verbose, as it does the credit guard's lines.
+    const said = (m) => warn(redactSecrets(m));
+    this.notifier = new Notifier({ getCfg: () => this.cfg?.notify, log: said });
+    this.breakers = new CircuitBreakerRegistry({
+      config: resolveBreakerConfig(cfg?.circuitBreaker, cfg?.adapters),
+      now: this.now,
+      log: this.log,
+      warn: said,
+      file: new StoppedSources({ file: stoppedSourcesFile(cfg) }),
+      onEvent: (event) => this.notifier.send(event),
+    });
     if (this.usage && !this.usage.log) this.usage.log = this.log;
     // Catalogue limits (src/catalogue.js): only built when `catalogue` names a file; null otherwise, and every hook is skipped.
     this.catalogue = this._buildCatalogue(catalogueSettings(cfg).path);
@@ -302,6 +315,7 @@ export class Gateway {
   reloadRouting(disk, log = this.log) {
     if (!configObject(disk)) return false;
     const adaptersChanged = this._reloadAdapters(disk, log);
+    this._reloadBreaker(disk, log);
     const aliases = disk.aliases ?? {};
     const aliasPolicy = disk.aliasPolicy ?? {};
     if (!configObject(aliases) || !configObject(aliasPolicy)) {
@@ -314,6 +328,24 @@ export class Gateway {
     this.cfg.aliases = aliases;
     this.cfg.aliasPolicy = aliasPolicy;
     return true;
+  }
+
+  /** The top-level `circuitBreaker` and `notify`, and the adapters' overrides as _reloadAdapters left them. A bad value keeps the previous one. */
+  _reloadBreaker(disk, log) {
+    for (const [key, error] of [
+      ['circuitBreaker', resolveBreakerConfig(disk.circuitBreaker).error],
+      ['notify', resolveNotifyConfig(disk.notify).error],
+    ]) {
+      if (isDeepStrictEqual(this.cfg[key], disk[key])) continue;
+      if (error) {
+        log(`${key} reload refused, keeping the previous value: ${error}`);
+        continue;
+      }
+      this.cfg[key] = disk[key];
+      log(`${key} reloaded`);
+    }
+    const next = resolveBreakerConfig(this.cfg.circuitBreaker, this.cfg.adapters);
+    if (!isDeepStrictEqual(next, this.breakers.config)) this.breakers.configure(next);
   }
 
   _reloadAdapters(disk, log) {
@@ -388,7 +420,6 @@ export class Gateway {
     const catalogueChanged = this._attachFirstCatalogue(disk);
     if (!changed && !updates.length) return catalogueChanged;
     this.cfg.adapters = Object.fromEntries(effective);
-    this.breakers.config = resolveBreakerConfig(this.cfg.circuitBreaker, this.cfg.adapters);
     this._virtualCache.clear();
     this._ensureBridge();
     return true;
@@ -484,7 +515,37 @@ export class Gateway {
     return why ? closedSourceError('adapter', adapter.id, why) : null;
   }
 
-  /** The same for an alias or a virtual model listed by its own name; its legs are judged one by one. */
+  /**
+   * The 424 a stopped `adapter` is refused with now (src/circuit-breaker.js), or null, for the ways to
+   * a source that do not walk a route and whose failures are not counted: count_tokens, a batch, a live
+   * session, a classifier call. They are no probe, so they are held back only while the pause runs or
+   * a probe is out.
+   */
+  stoppedError(adapter) {
+    if (!adapter || !this.breakers.active) return null;
+    const v = this.breakers.peek(adapter.id);
+    if (!v.stopped || !v.blocked) return null;
+    const err = stoppedSourceError(adapter.id, v, this.now());
+    err.leg = legMetaOf(adapter);
+    return err;
+  }
+
+  /**
+   * The same for one that can be the probe (embeddings): throws, or returns how the request reports its
+   * end. Only a probe's end is noted: these requests are not counted while the source is not stopped.
+   */
+  probeStopped(adapter) {
+    const refused = this.stoppedError(adapter);
+    if (refused) throw refused;
+    if (!this.breakers.active || !this.breakers.peek(adapter.id).stopped) return () => {};
+    const { ticket } = this.breakers.check(adapter.id);
+    return (err) => {
+      if (err) this._breakerNote({ tickets: new Map([[adapter.id, ticket]]) }, adapter, err, null);
+      else this.breakers.recordSuccess(adapter.id, ticket);
+    };
+  }
+
+  /** closedError for an alias or a virtual model listed by its own name; its legs are judged one by one. */
   closedRouteError(name) {
     const why = this.closedSources.why(name);
     return why ? closedSourceError(this.isVirtualModel(name) ? 'virtual model' : 'alias', name, why) : null;
@@ -1404,7 +1465,7 @@ export class Gateway {
       // A classifier under the Kiro credit guard is asked only while its plan is under the
       // threshold, like any leg: held back, the request is labelled medium unasked. A paused
       // classifier is not asked at all, for the same reason a paused leg is passed by.
-      let unavailable = clfAdapter ? this.closedError(clfAdapter)?.message || null : null;
+      let unavailable = clfAdapter ? (this.closedError(clfAdapter) || this.stoppedError(clfAdapter))?.message || null : null;
       if (!unavailable && clfAdapter && adapterPaused(clfAdapter)) {
         unavailable = `classifier adapter "${clfAdapter.id}" is paused by its own pauseFile until its sign-in is renewed`;
       }
@@ -1766,6 +1827,8 @@ export class Gateway {
       // carry the request's tools, one the credit guard holds back), for the usage row.
       skips: [],
       onSkip,
+      // Adapter id -> what the circuit breaker gave this request for it, handed back with its outcome.
+      tickets: new Map(),
       // Every leg that was asked and failed, in order (_closeLeg), and the leg tried last.
       failed: [],
       last: null,
@@ -1896,16 +1959,16 @@ export class Gateway {
         releaseSpend();
         const err = this._closeLeg(run, leg, e, state.asked);
         if (err.scopeDenied) {
-          this.breakers.release(adapter.id);
+          this.breakers.release(adapter.id, run.tickets.get(adapter.id));
           if (chain.length === 1) throw err;
           lastError = lastError || err;
           continue;
         }
         if (err.clientError) {
-          this.breakers.release(adapter.id);
+          this.breakers.release(adapter.id, run.tickets.get(adapter.id));
           throw err;
         }
-        this._legFailed(leg, err, state, args.signal, chain.length > 1 ? 'trying next candidate' : 'giving up');
+        this._legFailed(leg, err, state, args.signal, chain.length > 1 ? 'trying next candidate' : 'giving up', run);
         if (run.virtualState) {
           recordVirtualFallback(run.virtualState, leg, err);
           run.onVirtual?.(snapshotVirtual(run.virtualState));
@@ -1932,7 +1995,8 @@ export class Gateway {
       run.onVirtual?.(snapshotVirtual(run.virtualState));
     }
     const finalErr = lastError || heldBack || new LlmError('no candidate in this route succeeded', { status: 502 });
-    if (run.localOnly && !args.signal?.aborted && !finalErr?.scopeDenied) {
+    // A stopped source keeps its own answer: clients retry the 503 of local_only_no_leg.
+    if (run.localOnly && !args.signal?.aborted && !finalErr?.scopeDenied && finalErr?.code !== 'source_stopped') {
       throw localOnlyNoLegError(run.requestedModel, finalErr?.message || 'all local legs failed', { cause: finalErr });
     }
     throw finalErr;
@@ -1943,7 +2007,7 @@ export class Gateway {
    * each leg named, with why — never a plain-text answer in its place.
    */
   _noToolLeg(requested, chain, run) {
-    const skips = run.skips.filter((x) => x.reason !== 'credit_guard' && x.reason !== 'circuit_open');
+    const skips = run.skips.filter((x) => !['credit_guard', 'circuit_open', 'source_stopped'].includes(x.reason));
     const direct = chain.length === 1 && chain[0].target === requested;
     const why = skips.map((x) => `${x.target}: ${x.detail || x.reason}`).join('; ') || 'no leg takes tools';
     const hint = skips.length && skips.every((x) => x.reason === 'too_many_tools')
@@ -1963,7 +2027,7 @@ export class Gateway {
    */
   _toolsNotCarried(err, run) {
     if (!err || typeof err !== 'object' || err.toolsNotCarried || err.toolSkipsNamed) return err;
-    const skips = run.skips.filter((x) => x.reason !== 'credit_guard' && x.reason !== 'circuit_open');
+    const skips = run.skips.filter((x) => !['credit_guard', 'circuit_open', 'source_stopped'].includes(x.reason));
     if (!skips.length) return err;
     err.message = `${err.message} — not asked, as they cannot carry this request's tools: ${skips.map((x) => `${x.target} (${truncate(x.detail || x.reason, 120)})`).join('; ')}`;
     err.toolSkipsNamed = true;
@@ -2136,7 +2200,8 @@ export class Gateway {
    * The circuit breaker's word on a leg (src/circuit-breaker.js): null when it may be asked, else
    * a 503 the leg is passed by with, the reason recorded as `circuit_open`. A route never fails
    * without asking anyone: when every leg's adapter is shut, the one whose cooldown ends first is
-   * asked (a request naming one adapter alone is that case), as the probe.
+   * asked (a request naming one adapter alone is that case), as the probe. That last resort is for an
+   * open breaker only: a stopped adapter is refused (424, `source_stopped`) whoever else is left.
    */
   _breakerOpen(leg, run, chain) {
     const reg = this.breakers;
@@ -2148,6 +2213,7 @@ export class Gateway {
       let all = true;
       for (const l of chain || []) {
         const p = reg.peek(l.adapter.id);
+        if (p.stopped && p.blocked) continue;
         if (!p.blocked) {
           all = false;
           break;
@@ -2157,21 +2223,28 @@ export class Gateway {
       run.breakerPick = all && pick ? pick.id : null;
     }
     const v = reg.check(id);
+    run.tickets.set(id, v.ticket);
     if (v.allow) return null;
-    if (run.breakerPick === id) {
+    if (run.breakerPick === id && !v.stopped) {
       reg.force(id);
       this.log(`circuit breaker: every leg of this route is shut, asking ${id} (cooldown ends first)`);
       return null;
     }
-    const err = new LlmError(`${id} is passed by: its circuit breaker is open after repeated upstream failures; retry in ${Math.max(1, Math.ceil(v.retryAfterMs / 1000))} s`, {
-      status: 503,
-      type: 'upstream_error',
-      provider: id,
-      retriable: true,
-    });
-    err.retryAfter = Math.max(1, Math.ceil(v.retryAfterMs / 1000));
+    let err;
+    if (v.stopped) {
+      err = stoppedSourceError(id, v, this.now());
+    } else {
+      err = new LlmError(`${id} is passed by: its circuit breaker is open after repeated upstream failures; retry in ${Math.max(1, Math.ceil(v.retryAfterMs / 1000))} s`, {
+        status: 503,
+        type: 'upstream_error',
+        provider: id,
+        retriable: true,
+      });
+      err.retryAfter = Math.max(1, Math.ceil(v.retryAfterMs / 1000));
+    }
     err.leg = legMetaOf(leg.adapter, leg.model);
-    this._skipLeg(run, leg, 'circuit_open', `circuit breaker ${v.state}`, { retryAfterMs: v.retryAfterMs });
+    if (v.stopped) this._skipLeg(run, leg, 'source_stopped', `stopped after ${v.failures} failures in a row`, { retryAfterMs: v.retryAfterMs });
+    else this._skipLeg(run, leg, 'circuit_open', `circuit breaker ${v.state}`, { retryAfterMs: v.retryAfterMs });
     if (run.virtualState) {
       recordVirtualFallback(run.virtualState, leg, err);
       run.onVirtual?.(snapshotVirtual(run.virtualState));
@@ -2182,19 +2255,27 @@ export class Gateway {
   /**
    * What a failed leg means for its adapter's breaker: a failure to count (the upstream could not
    * answer: network, timeout, 5xx, 429 with its retry-after), or nothing (a client abort, a 4xx
-   * that is the request's own, a refusal made here: spend cap, scope). Frees a half-open probe
-   * either way.
+   * that is the request's own, or its like in a CLI's text; a refusal made here: spend cap, scope,
+   * the catalogue's limits, a full MCP bridge). Frees a half-open probe either way.
    */
-  _breakerNote(adapter, err, signal, state = null) {
+  _breakerNote(run, adapter, err, signal, state = null) {
     if (!this.breakers?.active || !adapter) return;
     if (state) state.breakerNoted = true;
     const status = typeof err?.upstreamStatus === 'number' ? err.upstreamStatus : typeof err?.status === 'number' ? err.status : null;
-    const local = err?.spendCap || err?.spendUnpriced || err?.scopeDenied || err?.clientError || err?.toolsNotCarried || err?.localFailure || err?.invalidOutput;
-    if (signal?.aborted || local || !countsAsFailure(status)) {
-      this.breakers.release(adapter.id);
+    const local = ['spendCap', 'spendUnpriced', 'scopeDenied', 'clientError', 'toolsNotCarried', 'localFailure', 'invalidOutput', 'localLimit', 'accountClosed', 'notAsked'].some((k) => err?.[k])
+      || ['bridge_full', 'bridge_unavailable', 'no_bridge'].includes(err?.fallbackReason);
+    const ownFault = adapter.kind === 'cli' && status === 502 && isCliRequestFault(err?.message);
+    if (signal?.aborted || local || ownFault || !countsAsFailure(status)) {
+      this.breakers.release(adapter.id, run.tickets.get(adapter.id));
       return;
     }
-    this.breakers.recordFailure(adapter.id, { status, retryAfterMs: retryAfterMs(err?.retryAfter, this.now()) });
+    this.breakers.recordFailure(adapter.id, { status, retryAfterMs: retryAfterMs(err?.retryAfter, this.now()), ticket: run.tickets.get(adapter.id) });
+  }
+
+  /** How a relayed answer ended: `broken` is one whose source failed after it had started answering. */
+  _relayNoted(run, adapter, relayed, signal) {
+    if (relayed === 'broken') this._breakerNote(run, adapter, { status: 502 }, signal);
+    else this.breakers.recordSuccess(adapter.id, run.tickets.get(adapter.id));
   }
 
   #startLegLatency({ adapter, model }, signal) {
@@ -2235,23 +2316,26 @@ export class Gateway {
     let effort = null;
     let committed = false;
     const waiting = run.failed.length ? [{ type: 'failed_legs', failedLegs: [...run.failed] }] : [];
-    if (run.virtualState) {
-      run.virtualState.chosen = target || `${adapter.id}/${upstreamModel}`;
-      run.virtualState.chosenAdapter = adapter.id;
-      run.virtualState.chosenModel = upstreamModel;
-      if (tier) run.virtualState.tier = tier;
-      run.virtualState.latency = Math.max(0, Date.now() - run.virtualState.t0);
-      const snap = snapshotVirtual(run.virtualState);
-      run.onVirtual?.(snap);
-      yield { type: 'virtual', virtual: snap };
-    }
-    yield { type: 'leg', leg: legMetaOf(adapter, upstreamModel) };
     let seen = null;
     let seenUpstreamId = null;
-    const finishLatency = this.#startLegLatency({ adapter, model: upstreamModel }, run.signal);
+    let answered = false; // the `done` came, and nothing failed after it
+    let finishLatency = () => {};
     try {
+      if (run.virtualState) {
+        run.virtualState.chosen = target || `${adapter.id}/${upstreamModel}`;
+        run.virtualState.chosenAdapter = adapter.id;
+        run.virtualState.chosenModel = upstreamModel;
+        if (tier) run.virtualState.tier = tier;
+        run.virtualState.latency = Math.max(0, Date.now() - run.virtualState.t0);
+        const snap = snapshotVirtual(run.virtualState);
+        run.onVirtual?.(snap);
+        yield { type: 'virtual', virtual: snap };
+      }
+      yield { type: 'leg', leg: legMetaOf(adapter, upstreamModel) };
+      finishLatency = this.#startLegLatency({ adapter, model: upstreamModel }, run.signal);
       for await (const evt of events) {
         // Streaming faces can stop iterating at the terminal event without draining the generator.
+        if (evt.type === 'done' || evt.type === 'error') answered = evt.type === 'done';
         if (evt.type === 'done' || evt.type === 'error') finishLatency(null, evt.type === 'done' || (evt.requestFault || REQUEST_FAULTS.has(evt.status) ? null : false));
         seen = mergeReports(seen, usageOfEvent(evt));
         if (evt.type === 'upstream' && evt.upstreamId) seenUpstreamId = evt.upstreamId;
@@ -2310,7 +2394,7 @@ export class Gateway {
           const message = redactSecrets(evt.message);
           if (state.emitted) {
             // The upstream started answering and then failed: it counts against the adapter.
-            this._breakerNote(adapter, { status: evt.status || (evt.requestFault ? 400 : 502) }, null, state);
+            this._breakerNote(run, adapter, { status: evt.status || (evt.requestFault ? 400 : 502), message }, null, state);
             yield* waiting.splice(0);
             if (run.virtualState) {
               Object.assign(run.virtualState, { status: 'error', error: message, latency: Math.max(0, Date.now() - run.virtualState.t0) });
@@ -2339,11 +2423,9 @@ export class Gateway {
       }
       finishLatency();
       // The upstream answered to the end.
-      if (!state.breakerNoted) {
-        state.breakerNoted = true;
-        this.breakers.recordSuccess(adapter.id);
-      }
+      answered = true;
     } catch (e) {
+      answered = false;
       finishLatency(e);
       if (e && typeof e === 'object') {
         const used = mergeReports(seen, e.usage);
@@ -2353,9 +2435,13 @@ export class Gateway {
       }
       throw e;
     } finally {
-      // Ended without a verdict (the client closed the stream, the leg threw before _legFailed
-      // ran): a half-open probe is freed, never left holding the adapter shut.
-      if (!state.breakerNoted) this.breakers.release(adapter.id);
+      // A streaming face stops at `done`, so a success is noted here and not after the loop. Ended
+      // without a verdict (the client closed the stream, the leg threw before _legFailed ran): a
+      // half-open probe is freed, never left holding the adapter shut.
+      if (!state.breakerNoted && answered) {
+        state.breakerNoted = true;
+        this.breakers.recordSuccess(adapter.id, run.tickets.get(adapter.id));
+      } else if (!state.breakerNoted) this.breakers.release(adapter.id, run.tickets.get(adapter.id));
     }
     if (effort) yield effort;
     yield* waiting.splice(0);
@@ -2395,11 +2481,11 @@ export class Gateway {
   }
 
   /** A leg's failure as the LlmError the route keeps, noted and logged; thrown when it must end the route. */
-  _legFailed(leg, e, state, signal, next) {
+  _legFailed(leg, e, state, signal, next, run) {
     const { adapter, model: upstreamModel } = leg;
     const err = legError(leg, e);
     this._noteAccountRefusal(adapter, err);
-    this._breakerNote(adapter, err, signal, state);
+    this._breakerNote(run, adapter, err, signal, state);
     if (signal?.aborted) throw err;
     if (state.emitted) {
       this.log(`${adapter.id}/${truncate(upstreamModel, 60)} failed after it had started answering, so no other leg is tried: ${truncate(err.message, 160)}`);
@@ -2458,17 +2544,18 @@ export class Gateway {
             releaseSpend = this.reserveSpend(leg.adapter, leg.model, run.scope, this.estimateTokens(leg.adapter, leg.model, args, tools));
             run.holdSpend(releaseSpend);
             asked = !args.signal?.aborted;
-            if (await this.#timedRelay(leg, relay, args.signal)) {
-              this.breakers.recordSuccess(leg.adapter.id);
+            const relayed = await this.#timedRelay(leg, relay, args.signal);
+            if (relayed) {
+              this._relayNoted(run, leg.adapter, relayed, args.signal);
               yield { type: 'relayed', target: leg.target };
               return;
             }
             releaseSpend();
-            this.breakers.release(leg.adapter.id);
+            this.breakers.release(leg.adapter.id, run.tickets.get(leg.adapter.id));
           } catch (e) {
             releaseSpend();
             const err = this._closeLeg(run, leg, e, asked, true);
-            this._breakerNote(leg.adapter, err, args.signal);
+            this._breakerNote(run, leg.adapter, err, args.signal);
             this._noteAccountRefusal(leg.adapter, err);
             if (args.signal?.aborted) throw err;
             lastError = run.chainRoute && err.accountClosedGroup ? routeError(lastError, accountClosedError(leg.adapter.id)) : routeError(lastError, err);
@@ -2517,17 +2604,17 @@ export class Gateway {
           releaseSpend();
           const err = this._closeLeg(run, leg, e, st.asked);
           if (err.scopeDenied) {
-            this.breakers.release(leg.adapter.id);
+            this.breakers.release(leg.adapter.id, run.tickets.get(leg.adapter.id));
             if (chain.length === 1) throw err;
             lastError = lastError || err;
             refused.push({ target: leg.target, status: err.status });
             continue;
           }
           if (err.clientError) {
-            this.breakers.release(leg.adapter.id);
+            this.breakers.release(leg.adapter.id, run.tickets.get(leg.adapter.id));
             throw err;
           }
-          this._legFailed(leg, err, st, args.signal, i + 1 < chain.length ? 'trying next candidate' : 'giving up');
+          this._legFailed(leg, err, st, args.signal, i + 1 < chain.length ? 'trying next candidate' : 'giving up', run);
           lastError = run.chainRoute && err.accountClosedGroup ? routeError(lastError, accountClosedError(leg.adapter.id)) : routeError(lastError, err);
           refused.push({ target: leg.target, status: err.status });
         }
@@ -2563,8 +2650,9 @@ export class Gateway {
             run.onVirtual?.(snapshotVirtual(run.virtualState));
           }
           asked = !args.signal?.aborted;
-          if (await this.#timedRelay(leg, relay, args.signal)) {
-            this.breakers.recordSuccess(leg.adapter.id);
+          const relayed = await this.#timedRelay(leg, relay, args.signal);
+          if (relayed) {
+            this._relayNoted(run, leg.adapter, relayed, args.signal);
             if (run.virtualState) {
               run.virtualState.latency = Math.max(0, Date.now() - run.virtualState.t0);
               const snap = snapshotVirtual(run.virtualState);
@@ -2575,11 +2663,11 @@ export class Gateway {
             return;
           }
           releaseSpend();
-          this.breakers.release(leg.adapter.id);
+          this.breakers.release(leg.adapter.id, run.tickets.get(leg.adapter.id));
         } catch (e) {
           releaseSpend();
           const err = this._closeLeg(run, leg, e, asked, true);
-          this._breakerNote(leg.adapter, err, args.signal);
+          this._breakerNote(run, leg.adapter, err, args.signal);
           this._noteAccountRefusal(leg.adapter, err);
           if (args.signal?.aborted) throw err;
           if (run.virtualState) {
@@ -2630,13 +2718,13 @@ export class Gateway {
         releaseSpend();
         const err = this._closeLeg(run, leg, e, st.asked);
         if (err.scopeDenied) {
-          this.breakers.release(leg.adapter.id);
+          this.breakers.release(leg.adapter.id, run.tickets.get(leg.adapter.id));
           if (chain.length === 1) throw err;
           lastError = lastError || err;
           refused.push({ target: leg.target, status: err.status });
           continue;
         }
-        this._legFailed(leg, err, st, args.signal, more);
+        this._legFailed(leg, err, st, args.signal, more, run);
         // A failure that ends the route: a 409 from the bridge (another request is answering this
         // very tool result: no other leg makes a second answer to it), and the bridge's tripwire
         // (a CLI that reached for a tool of its own is a security event: the request is not moved
@@ -2673,7 +2761,7 @@ export class Gateway {
     // a 429 into a 502: answer with what the leg said instead.
     if (!rest.length) {
       const finalErr = lastError || heldBack || new LlmError(`every leg of "${requested}" has already refused this request`, { status: 502 });
-      if (run.localOnly && !args.signal?.aborted && !finalErr?.scopeDenied) {
+      if (run.localOnly && !args.signal?.aborted && !finalErr?.scopeDenied && finalErr?.code !== 'source_stopped') {
         throw localOnlyNoLegError(requested, finalErr?.message || 'all local legs failed', { cause: finalErr });
       }
       throw finalErr;
