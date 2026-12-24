@@ -150,6 +150,10 @@ export class OpenaiChatStream {
       this.opened = true;
       this._write(this._chunk({ role: 'assistant', content: '' }));
     }
+    this._keepalive();
+  }
+
+  _keepalive() {
     this.ka = keepalive(this.res, ': keepalive\n\n', { intervalMs: this.keepaliveMs, timers: this.timers });
   }
 
@@ -157,6 +161,12 @@ export class OpenaiChatStream {
   detach() {
     this.detached = true;
     this.ka?.stop();
+  }
+
+  /** The stream is this face's again: the leg that had it ended without an event in it. */
+  attach() {
+    this.detached = false;
+    this._keepalive();
   }
 
   text(text) {
@@ -275,6 +285,10 @@ export class AnthropicStream {
 
   open() {
     if (!this.lazy) this._open();
+    this._keepalive();
+  }
+
+  _keepalive() {
     const frame = this.lazy ? ': keepalive\n\n' : `event: ping\ndata: ${JSON.stringify({ type: 'ping' })}\n\n`;
     this.ka = keepalive(this.res, frame, { intervalMs: this.keepaliveMs, timers: this.timers });
   }
@@ -283,6 +297,12 @@ export class AnthropicStream {
   detach() {
     this.detached = true;
     this.ka?.stop();
+  }
+
+  /** The stream is this face's again: the leg that had it ended without an event in it. */
+  attach() {
+    this.detached = false;
+    this._keepalive();
   }
 
   _start(block) {

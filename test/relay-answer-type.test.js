@@ -13,6 +13,7 @@ import path from 'node:path';
 import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
 import { ThoughtSignatures } from '../src/thought-signatures.js';
+import { AnthropicStream, OpenaiChatStream } from '../src/tools/faces.js';
 import { UsageLog } from '../src/usage.js';
 
 /** A gateway that waits for what its source sends only later would wait for ever: that is a failure, not a run that hangs. */
@@ -31,6 +32,8 @@ const FACES = {
     url: '/v1/chat/completions',
     first: 'chat1',
     route: 'chat',
+    way: 'rawChat',
+    none: 'none',
     body: { messages, tools: chatTools },
     json: JSON.stringify({ id: 'x', choices: [{ index: 0, message: { role: 'assistant', content: 'WHOLE' }, finish_reason: 'stop' }], usage: { prompt_tokens: 6, completion_tokens: 2 } }),
     sse: data({ id: 'x', choices: [{ index: 0, delta: { content: 'STREAMED' }, finish_reason: 'stop' }] }) + 'data: [DONE]\n\n',
@@ -39,6 +42,8 @@ const FACES = {
     url: '/v1/messages',
     first: 'messages1',
     route: 'messages',
+    way: 'rawMessages',
+    none: { type: 'none' },
     body: { max_tokens: 20, messages, tools: [{ name: 'look', input_schema: { type: 'object', properties: {} } }] },
     json: JSON.stringify({ id: 'x', type: 'message', role: 'assistant', content: [{ type: 'text', text: 'WHOLE' }], stop_reason: 'end_turn', usage: { input_tokens: 6, output_tokens: 2 } }),
     sse: `event: content_block_delta\n${data({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'STREAMED' } })}event: message_stop\n${data({ type: 'message_stop' })}`,
@@ -74,7 +79,13 @@ before(async () => {
         at('chat1', 'openai'), at('chat2', 'openai'), at('messages1', 'anthropic'), at('messages2', 'anthropic'),
         at('ollama', 'openai', { ollama: true }), at('signed', 'openai', { thoughtSignatures: true }),
       ]),
-      aliases: { chat: ['chat1/m', 'chat2/m'], messages: ['messages1/m', 'messages2/m'] },
+      aliases: {
+        chat: ['chat1/m', 'chat2/m'],
+        messages: ['messages1/m', 'messages2/m'],
+        // The second is on the other wire: it cannot be relayed, and the face writes its text.
+        chatText: ['chat1/m', 'messages2/m'],
+        messagesText: ['messages1/m', 'chat2/m'],
+      },
     };
     const gateway = new Gateway(cfg, { log: () => {}, usage });
     const server = createServer(gateway, cfg, { usage, log: () => {} });
@@ -102,12 +113,14 @@ async function ask(hold, { url, body }, model, { stream = true, onOpen, onBytes,
   const res = await fetch(`http://127.0.0.1:${gateways[hold].server.address().port}${url}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body, ...more, model, stream }) });
   onOpen?.();
   let text = '';
+  const raw = [];
   const decoder = new TextDecoder();
   for await (const chunk of res.body) {
+    raw.push(chunk);
     text += decoder.decode(chunk, { stream: true });
     onBytes?.(text);
   }
-  return { status: res.status, type: res.headers.get('content-type'), text, row: usage.tail(1)[0] };
+  return { status: res.status, type: res.headers.get('content-type'), text, raw: Buffer.concat(raw).toString('latin1'), row: usage.tail(1)[0] };
 }
 
 /** The errors an SSE reader sees: it reads `data:` lines alone. */
@@ -195,12 +208,222 @@ for (const [name, face] of Object.entries(FACES)) {
     assert.equal(x.row.status, 'ok');
   });
 
-  test(`${name}: an untyped answer without a byte in it is what the client asked for`, async () => {
-    plays[face.first] = (res) => res.writeHead(200).end();
-    assert.match((await ask('never', face, `${face.first}/m`)).type, /^text\/event-stream/);
-    assert.match((await ask('never', face, `${face.first}/m`, { stream: false })).type, /^application\/json/);
+  test(`${name}: not streamed, an untyped answer is JSON for the client and passed on as it is, whatever it holds`, async () => {
+    for (const body of ['', '<html>no</html>', ': hello\n\n', face.json]) {
+      plays[face.first] = (res) => res.writeHead(200).end(body);
+      const x = await ask('never', face, `${face.first}/m`, { stream: false });
+      assert.match(x.type, /^application\/json/);
+      assert.deepEqual([x.status, x.text, x.row.status], [200, body, 'ok']);
+    }
   });
 }
+
+/* ------------------------------------------------- answers that are no stream, or one without an event */
+
+const SSE_TYPE = { 'content-type': 'text/event-stream' };
+const NO_EVENT = [
+  ['an empty body', ''],
+  ['blank lines only', '\r\n\n \n'],
+  ['a byte order mark only', '\uFEFF'],
+  ['HTML', '<html><body>data: no</body></html>'],
+  ['plain text', 'upstream connect error'],
+  ['text after blank lines', '\n\nupstream connect error'],
+  ['a JSON string', '"overloaded"'],
+  ['a word that starts as a field name', 'database: down\n\n'],
+  ['the start of a field name', 'dat'],
+  ['a field name after a space', ' data: {}\n\n'],
+  ['a field name alone', 'data'],
+  // `begun`: a stream by its start or its type, so passed on as it comes: only its end shows that nothing was in it.
+  ['a comment only', ': hello\n\n', { begun: true }],
+  ['a comment cut in its line', '\n: hel', { begun: true }],
+  ['fields without data', 'retry: 10\nevent: x\n', { begun: true }],
+  ['a stream by its type, empty', '', { begun: true, head: SSE_TYPE }],
+  ['a stream by its type, a comment only', ': hello\n\n', { begun: true, head: SSE_TYPE }],
+];
+
+for (const [name, face] of Object.entries(FACES)) {
+  for (const [what, body, { begun = false, head = {} } = {}] of NO_EVENT) {
+    for (const hold of ['atOnce', 'never']) {
+      const open = hold === 'atOnce';
+      const when = open ? 'in an open stream' : 'before the headers';
+      /** A source with that answer, once the client's stream is open where it opens first. */
+      const play = (client) => async (res) => {
+        if (open) await client.opened;
+        res.writeHead(200, head).end(body);
+      };
+
+      test(`${name}, ${when}: ${what} goes to the next source`, async () => {
+        const client = gate();
+        plays[face.first] = play(client);
+        plays[`${name}2`] = (res) => res.writeHead(200, SSE_TYPE).end(face.sse);
+        const x = await ask(hold, face, face.route, { onOpen: client.open });
+        assert.match(x.type, /^text\/event-stream/);
+        assert.deepEqual(asked.map(([id]) => id), [`${name}1`, `${name}2`]);
+        // What went before is ended by a blank line, or the first event would belong to its last line.
+        if (open || begun) assert.ok(x.text.endsWith(`\n\n${face.sse}`), x.text);
+        else assert.equal(x.text, face.sse);
+        assert.deepEqual(sseErrors(x.text), []);
+        assert.deepEqual([x.row.status, x.row.failedLegs?.map((l) => l.adapter)], ['ok', [face.first]]);
+      });
+
+      test(`${name}, ${when}: ${what} is an error without a next source, and no success of its own`, async () => {
+        plays[face.first] = (res) => res.writeHead(500, { 'content-type': 'application/json' }).end('{"error":{"message":"down"}}');
+        await ask(hold, face, `${face.first}/m`);
+        assert.equal(failures(hold, face.first), 1);
+        const client = gate();
+        plays[face.first] = play(client);
+        const x = await ask(hold, face, `${face.first}/m`, { onOpen: client.open });
+        if (open || begun) assert.equal(sseErrors(x.text).length, 1, x.text);
+        else assert.deepEqual([x.status, !!JSON.parse(x.text).error], [502, true]);
+        assert.equal(x.row.status, 'error');
+        assert.equal(failures(hold, face.first), 1);
+      });
+    }
+  }
+
+  test(`${name}: after a stream of comments the next source can also be one that answers in text`, async () => {
+    const other = name === 'chat' ? 'messages' : 'chat';
+    plays[face.first] = (res) => res.writeHead(200).end(': hello\n\n');
+    plays[`${other}2`] = (res) => res.writeHead(200, SSE_TYPE).end(FACES[other].sse);
+    const x = await ask('never', face, `${name}Text`, { tool_choice: face.none });
+    assert.ok(x.text.startsWith(': hello\n\n'), x.text);
+    assert.match(x.text, /STREAMED/);
+    assert.match(x.text, name === 'chat' ? /data: \[DONE\]\n\n$/ : /"message_stop"\}\n\n$/);
+    assert.deepEqual([x.row.status, x.row.failedLegs?.map((l) => l.adapter)], ['ok', [face.first]]);
+  });
+
+  test(`${name}: an error in plain JSON where a stream was announced reaches the client as an error event`, async () => {
+    plays[face.first] = (res) => res.writeHead(200, SSE_TYPE).end('{"error":{"message":"no room left","code":503}}');
+    const x = await ask('never', face, `${face.first}/m`);
+    assert.match(sseErrors(x.text)[0]?.error.message ?? '', /no room left/, x.text);
+    assert.equal(x.row.status, 'error');
+    assert.equal(failures('never', face.first), 1, 'the source named its own failure');
+  });
+
+  /** The first source's answer in exactly these pieces, one a read; an Error breaks it off there. */
+  async function inPieces(hold, pieces, { head = {}, ...more } = {}) {
+    const client = gate();
+    const adapter = gateways[hold].gateway.adapters.get(face.first);
+    const raw = adapter[face.way];
+    adapter[face.way] = async () => {
+      if (hold === 'atOnce') await client.opened;
+      const left = [...pieces];
+      const body = new ReadableStream({
+        pull(out) {
+          const next = left.shift();
+          if (next instanceof Error) out.error(next);
+          else if (next === undefined) out.close();
+          else out.enqueue(next);
+        },
+      });
+      return new Response(body, { headers: head });
+    };
+    try {
+      // The usage is the client's own wish, so that nothing is taken out of the answer: it is passed on byte for byte.
+      return await ask(hold, face, `${face.first}/m`, { onOpen: client.open, ...(name === 'chat' ? { stream_options: { include_usage: true } } : {}), ...more });
+    } finally {
+      adapter[face.way] = raw;
+    }
+  }
+  const bytes = (text) => [...Buffer.from(text)].map((b) => Uint8Array.of(b));
+  const latin1 = (text) => Buffer.from(text).toString('latin1');
+
+  for (const [what, start] of [
+    ['a field name', ''],
+    ['blank lines and a field name', '\r\n\n\r'],
+    ['a comment', ': hello\r\n\r\n'],
+    ['the field "id"', 'id\n'],
+    ['the field "retry"', 'retry: 10\n\n'],
+    ['a byte order mark', '\uFEFF'],
+    ['a byte order mark, a blank line and a comment', '\uFEFF\n: hello\n\n'],
+  ]) {
+    test(`${name}: an untyped stream that starts with ${what}, byte by byte, is a stream`, async () => {
+      const pieces = bytes(start + face.sse);
+      const before = await inPieces('never', pieces);
+      assert.match(before.type, /^text\/event-stream/);
+      assert.equal(before.raw, latin1(start + face.sse));
+      const open = await inPieces('atOnce', pieces);
+      assert.equal(open.raw, `: stream open\n\n${latin1(start.replace('\uFEFF', '') + face.sse)}`);
+      assert.deepEqual([before.row.status, open.row.status], ['ok', 'ok']);
+    });
+  }
+
+  for (const [what, head] of [['an untyped', {}], ['a typed', SSE_TYPE]]) {
+    test(`${name}: the byte order mark of ${what} answer is not put into the middle of an open stream`, async () => {
+      const mark = Buffer.from('\uFEFF');
+      for (const pieces of [[Buffer.from(`\uFEFF${face.sse}`)], [mark, Buffer.from(face.sse)], [mark.subarray(0, 1), mark.subarray(1), Buffer.from(face.sse)]]) {
+        const x = await inPieces('atOnce', pieces, { head });
+        assert.equal(x.raw, `: stream open\n\n${face.sse}`);
+      }
+    });
+  }
+
+  test(`${name}: untyped JSON after a byte order mark in pieces is JSON`, async () => {
+    const x = await inPieces('never', bytes(`\uFEFF\n${face.json}`));
+    assert.match(x.type, /^application\/json/);
+    assert.equal(x.raw, latin1(`\uFEFF\n${face.json}`));
+  });
+
+  test(`${name}: an answer that breaks off before its first event ends with the error event, as one that breaks later`, async () => {
+    for (const hold of ['never', 'atOnce']) {
+      for (const start of ['', '\n', 'dat', ': hello\n\n']) {
+        const x = await inPieces(hold, [...bytes(start), new Error('cut off')]);
+        assert.match(x.type, /^text\/event-stream/);
+        assert.match(sseErrors(x.text)[0]?.error.message ?? '', /cut off/, x.text);
+        assert.equal(x.row.status, 'error');
+      }
+    }
+  });
+
+  for (const hold of ['never', 'atOnce']) {
+    // Blank lines decide nothing and are kept until something does; a comment is with the client at once.
+    for (const [what, sign, seen] of [['comments', ': wait\n\n', true], ['blank lines', '\n', false]]) {
+      test(`${name}, ${hold === 'never' ? 'before the headers' : 'in an open stream'}: ${what} for a long time, then events, are streamed`, async () => {
+        const [client, event] = [gate(), gate()];
+        const signs = [gate(), gate(), gate()];
+        plays[face.first] = async (res) => {
+          if (hold === 'atOnce') await client.opened;
+          res.writeHead(200);
+          for (const s of signs) {
+            res.write(sign);
+            if (seen) await s.opened; // the client has it before the next one is sent
+          }
+          res.write(data({ first: true }));
+          await event.opened; // and the first event before the second
+          res.end(face.sse);
+        };
+        const x = await ask(hold, face, `${face.first}/m`, {
+          onOpen: client.open,
+          onBytes(text) {
+            if (seen) for (const s of signs.slice(0, text.split(sign).length - 1)) s.open();
+            if (text.includes('"first"')) event.open();
+          },
+        });
+        assert.ok(x.text.endsWith(sign.repeat(3) + data({ first: true }) + face.sse), x.text);
+        assert.equal(x.row.status, 'ok');
+      });
+    }
+  }
+}
+
+test('a stream given back by a leg that put no event in it has its keepalives and its face again', () => {
+  for (const Face of [OpenaiChatStream, AnthropicStream]) {
+    const written = [];
+    const ticks = new Set();
+    const timers = { setInterval: (fn) => (ticks.add(fn), fn), clearInterval: (fn) => ticks.delete(fn) };
+    const face = new Face({ write: (s) => written.push(s), end() {}, once() {} }, { id: 'x', model: 'm', lazy: true, timers });
+    face.open();
+    face.detach();
+    assert.equal(ticks.size, 0);
+    face.attach();
+    assert.equal(ticks.size, 1);
+    for (const tick of ticks) tick();
+    assert.deepEqual(written, [': keepalive\n\n']);
+    face.fail('down');
+    assert.match(written.join(''), /down/);
+    assert.equal(ticks.size, 0);
+  }
+});
 
 test('a client that leaves while the first bytes are awaited stops the source', async () => {
   const [headers, stopped] = [gate(), gate()];
@@ -276,6 +499,16 @@ test('ollama: an untyped JSON answer to a cut prompt is still a 400', async () =
   }
 });
 
+test('ollama: an untyped answer that is neither a stream nor JSON is an error for a stream, and passed on otherwise', async () => {
+  for (const body of ['', '<html>no</html>', 'upstream connect error']) {
+    plays.ollama = (res) => res.writeHead(200).end(body);
+    const x = await ask('never', FACES.chat, 'ollama/m');
+    assert.deepEqual([x.status, !!JSON.parse(x.text).error, x.row.status], [502, true, 'error']);
+    const whole = await ask('never', FACES.chat, 'ollama/m', { stream: false });
+    assert.deepEqual([whole.status, whole.text, whole.row.status], [200, body, 'ok']);
+  }
+});
+
 /* ------------------------------------------------------------- thought signatures */
 
 const call = { id: 'call_1', type: 'function', function: { name: 'look', arguments: '{}' } };
@@ -295,7 +528,7 @@ test('the thought signature of an untyped stream is kept, and goes back up with 
 });
 
 test('the observer reads an untyped answer by its first bytes, however it is split', () => {
-  for (const [stream, answer] of [[true, `\r\n${signedSse}`], [true, `\r\n${signedJson}`], [false, signedJson]]) {
+  for (const [stream, answer] of [[true, signedSse], [true, `\r\n${signedSse}`], [true, `\uFEFF: hello\n\n${signedSse}`], [true, `\r\n${signedJson}`], [false, signedJson]]) {
     const store = new ThoughtSignatures();
     const seen = store.observe(null, { stream });
     for (const byte of new TextEncoder().encode(answer)) seen.push(Uint8Array.of(byte));

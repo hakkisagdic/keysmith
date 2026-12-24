@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { LlmError, truncate } from './util.js';
+import { LlmError, eventError, truncate } from './util.js';
 import {
   chatId,
   openaiMessages,
@@ -19,7 +19,7 @@ import { loginPage, statusPage } from './status-page.js';
 import { createUiHandler } from './ui/shell.js';
 import { redactSecrets, registerSecrets } from './redact.js';
 import { frameError, pickChatRelayFields, streamError, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
-import { readAnswerType } from './answer-type.js';
+import { hasEvent, readAnswerType, withoutMark } from './answer-type.js';
 import { toolPath } from './tools/router.js';
 import { isLocalOnlyAlias } from './config.js';
 import { dataPolicyAllows, dataPolicyRefusal, readDataPolicy } from './data-policy.js';
@@ -1738,21 +1738,23 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
   }
 
   reserveBudget?.({ requested, chain, estArgs: { messages, maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens }, tools });
+  out.newFace = () => (meta.face = out.face = new OpenaiChatStream(res, { id, model: requested, created, includeUsage: !!body.stream_options?.include_usage, legacy, keepaliveMs, lazy: !!tools }));
   const events = await held(gateway.complete({ model: requested, messages, session: publicId, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens, temperature: body.temperature, includeReasoning: !!body.include_reasoning, scope, dataPolicies, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
   if (meta.virtual?.chosen && !res.headersSent) res.setHeader('x-keysmith-route', meta.virtual.chosen);
-  if (res.headersSent) {
-    // An HTTP leg is answering verbatim — its status, its headers, its bytes — and writes its
-    // own usage row: what is left here is waiting for it to finish.
+  if (res.headersSent && !out.face) {
+    // An HTTP leg is answering verbatim, and not with a stream — its status, its headers, its bytes —
+    // and writes its own usage row: what is left here is waiting for it to finish.
     meta.done = true;
     for await (const evt of events) void evt;
     return;
   }
-  // A stream's headers go out before its answer is known: the mode is the engine running now.
-  startSse(res, 'text/event-stream', out.mode ? { 'x-keysmith-mode': out.mode } : {});
-  const face = new OpenaiChatStream(res, { id, model: requested, created, includeUsage: !!body.stream_options?.include_usage, legacy, keepaliveMs, lazy: !!tools });
-  meta.face = face;
-  out.face = face;
-  face.open();
+  if (!res.headersSent) {
+    // A stream's headers go out before its answer is known: the mode is the engine running now.
+    startSse(res, 'text/event-stream', out.mode ? { 'x-keysmith-mode': out.mode } : {});
+    out.newFace().open();
+  }
+  // Else an HTTP leg opened the stream and has it. The face writes once that leg gave it back (`noEvent`).
+  const { face } = out;
   let ran = null;
   let sid = null;
   let errMessage = null;
@@ -1886,19 +1888,21 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
     });
     return;
   }
+  out.newFace = () => (meta.face = out.face = new AnthropicStream(res, { id, model: requested, keepaliveMs, lazy: relayable }));
   const events = await held(gateway.complete({ model: requested, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, scope, dataPolicies, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
-  if (res.headersSent) {
-    // An anthropic-wire leg is answering verbatim — its status, its headers, its bytes — and
-    // writes its own usage row: what is left here is waiting for it to finish.
+  if (res.headersSent && !out.face) {
+    // An anthropic-wire leg is answering verbatim, and not with a stream — its status, its headers, its
+    // bytes — and writes its own usage row: what is left here is waiting for it to finish.
     meta.done = true;
     for await (const evt of events) void evt;
     return;
   }
-  startSse(res, 'text/event-stream', out.mode ? { 'x-keysmith-mode': out.mode } : {});
-  const face = new AnthropicStream(res, { id, model: requested, keepaliveMs, lazy: relayable });
-  meta.face = face;
-  out.face = face;
-  face.open();
+  if (!res.headersSent) {
+    startSse(res, 'text/event-stream', out.mode ? { 'x-keysmith-mode': out.mode } : {});
+    out.newFace().open();
+  }
+  // Else an anthropic-wire leg opened the stream and has it. The face writes once that leg gave it back (`noEvent`).
+  const { face } = out;
   // Headers are on the wire by now, so a streamed response cannot advertise the session
   // id — use stream=false (or /v1/chat/completions) when you need to continue a CLI thread.
   let ran = null;
@@ -2455,7 +2459,7 @@ function clientGone(res) {
  * One HTTP leg of a tool request's route: the client's body to the upstream, byte for byte both
  * ways (gateway._toolRoute calls it, in the route's order). `true` once the upstream's answer went
  * out, or the `error` event of one that broke or is an error; a refusal before that is thrown, and
- * the route moves on.
+ * the route moves on. So is a stream that ended without an event (`noEvent`), whatever comments it had.
  *
  * A streamed request's headers may already be out when the walk gets here (held(): an earlier
  * leg, a CLI working on its answer, took longer than limits.streamHoldMs). As long as the client
@@ -2495,7 +2499,9 @@ async function relayLeg({ adapter, model, sent }, { body, req, res, out, usage, 
   // How the answer is read and how it ends (`endBrokenRelay`) go by this type too. The hold can end while the
   // first bytes of an answer without one are awaited, so whether the stream is open is asked after it.
   const { type, sse, body: answer } = await readAnswerType(upstream, !!body?.stream);
-  if (res.headersSent) {
+  if (!type) await refuseNoStream(adapter, answer);
+  const open = res.headersSent;
+  if (open) {
     // The hold ended while the upstream was asked: its answer carries on in the open stream,
     // when it is SSE (and the face, lazy, still wrote nothing but comments).
     if (!sse || !out.face || out.face.wroteData) {
@@ -2505,6 +2511,7 @@ async function relayLeg({ adapter, model, sent }, { body, req, res, out, usage, 
     out.face.detach();
   } else {
     res.writeHead(upstream.status, { 'content-type': type, 'x-keysmith-mode': 'passthrough' });
+    if (sse) out.newFace?.().detach(); // has the stream back if this one ends without an event
   }
   // This row is the request's only one: the retries of a tool leg that failed before it are counted here.
   const retries = (out.failed || []).reduce((n, f) => n + (f.retries || 0), 0);
@@ -2537,7 +2544,7 @@ async function relayLeg({ adapter, model, sent }, { body, req, res, out, usage, 
   const uReason = body?.stream && !streamUsageAllowed ? `${adapter.id} has streamUsage false: streamed relay requests no usage from the upstream` : null;
   const spent = () => relayedUsage(rawText, adapter) ?? (uReason ? unknownUsage(uReason) : null);
   try {
-    for await (const chunk of relayChunks(answer, () => sse && relayEnded(rawText))) {
+    for await (const chunk of relayChunks(open ? withoutMark(answer) : answer, () => sse && relayEnded(rawText))) {
       if (!answered) answered = true;
       const str = decoder.decode(chunk, { stream: true });
       rawText += str;
@@ -2574,6 +2581,7 @@ async function relayLeg({ adapter, model, sent }, { body, req, res, out, usage, 
     record(usage, { ...row, status: 'error', ...(answered ? { answered: true } : {}), error: redactSecrets(e.message || String(e)) });
     return { type: 'error', message: e.message || String(e) };
   }
+  if (sse && body?.stream && !hasEvent(rawText)) throw noEvent(res, out.face, adapter, rawText, upstreamId);
   res.end();
   const row = {
     model: requested,
@@ -2615,7 +2623,9 @@ async function relayMessagesLeg({ adapter, model, sent }, { body, req, res, out,
   // How the answer is read and how it ends (`endBrokenRelay`) go by this type too. The hold can end while the
   // first bytes of an answer without one are awaited, so whether the stream is open is asked after it.
   const { type, sse, body: answer } = await readAnswerType(upstream, !!body?.stream);
-  if (res.headersSent) {
+  if (!type) await refuseNoStream(adapter, answer);
+  const open = res.headersSent;
+  if (open) {
     if (!sse || !out.face || out.face.wroteData) {
       await answer?.cancel?.().catch(() => {});
       throw cannotRelay(adapter.id, sse ? 'with another leg\'s frames in it' : 'and the upstream answered without SSE');
@@ -2623,6 +2633,7 @@ async function relayMessagesLeg({ adapter, model, sent }, { body, req, res, out,
     out.face.detach();
   } else {
     res.writeHead(upstream.status, { 'content-type': type, 'x-keysmith-mode': 'passthrough' });
+    if (sse) out.newFace?.().detach(); // has the stream back if this one ends without an event
   }
   const retries = (out.failed || []).reduce((n, f) => n + (f.retries || 0), 0);
   const upstreamId = upstreamIdFromHeaders(upstream.headers);
@@ -2645,7 +2656,7 @@ async function relayMessagesLeg({ adapter, model, sent }, { body, req, res, out,
     });
   };
   try {
-    for await (const chunk of relayChunks(answer, () => sse && relayEnded(rawText, true))) {
+    for await (const chunk of relayChunks(open ? withoutMark(answer) : answer, () => sse && relayEnded(rawText, true))) {
       if (!answered) answered = true;
       rawText += decoder.decode(chunk, { stream: true });
       res.write(chunk);
@@ -2658,6 +2669,7 @@ async function relayMessagesLeg({ adapter, model, sent }, { body, req, res, out,
     row('error', { ...(answered ? { answered: true } : {}), error: redactSecrets(e.message || String(e)) });
     return { type: 'error', message: e.message || String(e) };
   }
+  if (sse && body?.stream && !hasEvent(rawText)) throw noEvent(res, out.face, adapter, rawText, upstreamId);
   res.end();
   // A provider can answer 200 and then send an `error` event inside the stream: the row says so.
   const relayedError = extractRelayedError(rawText);
@@ -2822,6 +2834,37 @@ function cannotRelay(id, why) {
   const err = new LlmError(`${id}: the stream was already open ${why}, so its answer cannot be relayed`, { status: 502, provider: id });
   err.localFailure = true; // keysmith's own refusal, not the upstream failing: no circuit-breaker count
   return err;
+}
+
+/**
+ * A 200 to a streamed request with nothing in it to stream. An answer came and is of no use (`invalidOutput`):
+ * for the circuit breaker that is neither a success nor a failure of its source.
+ */
+function noStream(id, why) {
+  return Object.assign(new LlmError(`${id}: ${why}`, { status: 502, provider: id }), { invalidOutput: true });
+}
+
+/**
+ * Refuse an untyped answer that is no stream and no JSON object (a proxy's error page, a word, nothing at all).
+ * None of it went out, so the route moves on, with the headers still to choose when they are not out: no reader
+ * of a stream could use it, and an error with its own status is something a client acts on.
+ */
+async function refuseNoStream(adapter, answer) {
+  await answer?.cancel?.().catch(() => {});
+  throw noStream(adapter.id, 'a stream was asked for, and the upstream answered without SSE');
+}
+
+/**
+ * The failure of a relayed stream that ended without one event, whatever type it was given. The client had
+ * comments at most, so the stream goes back to its face and the route moves on in it; without another leg the
+ * face ends it with the error. The blank line ends what was cut in the middle.
+ */
+function noEvent(res, face, adapter, rawText, upstreamId) {
+  res.write('\n\n');
+  face.attach();
+  const told = extractRelayedError(rawText); // an error in plain JSON, where a stream was announced
+  const err = told ? eventError(told, adapter.id) : noStream(adapter.id, 'the upstream\'s stream ended without an event');
+  return Object.assign(err, { usage: relayedUsage(rawText, adapter), ...(upstreamId ? { upstreamId } : {}) });
 }
 
 /* ---------------------------------------------------------------------- UHP stores & routing */

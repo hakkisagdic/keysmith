@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { answerType, isSse } from './answer-type.js';
+import { answerTyper, isSse } from './answer-type.js';
 
 /**
  * Gemini thought signatures, carried across clients that drop them.
@@ -145,7 +145,8 @@ export class ThoughtSignatures {
    */
   observe(contentType, { caller = '', messages = [], stream = false, maxBodyBytes = 32 * 1024 * 1024 } = {}) {
     const decoder = new TextDecoder();
-    let type = answerType(contentType, stream);
+    const typeOf = answerTyper(contentType, stream);
+    let type = typeOf();
     let convo = null; // the request's conversation, hashed once a call is stored
     let buf = '';
     let size = 0;
@@ -227,8 +228,11 @@ export class ThoughtSignatures {
       push: (chunk) => {
         if (overflow) return;
         const text = typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
-        type ??= answerType(contentType, stream, text);
-        if (!type) return; // blank so far
+        type ??= typeOf(text);
+        if (type === null) {
+          buf += text; // not known yet
+          return;
+        }
         if (isSse(type)) {
           buf += text;
           drainEvents(false);
