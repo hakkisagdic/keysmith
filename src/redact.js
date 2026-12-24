@@ -49,6 +49,7 @@ const SECRET_HEADER_RE = /(key|token|secret|auth|password)/i;
 const HEADER_SCHEME = /^(?:Bearer|Basic) (.*)$/i;
 
 const known = new Set();
+let version = 0; // secretsVersion()
 
 export function fingerprint(key) {
   return crypto.createHash('sha256').update(String(key)).digest('hex').slice(0, 8);
@@ -82,7 +83,10 @@ export function registerSecrets(keys) {
   // key with a scope (keys.js). Both are the same secret.
   for (const entry of Array.isArray(keys) ? keys : []) {
     const k = typeof entry === 'string' ? entry : entry && typeof entry === 'object' && typeof entry.key === 'string' ? entry.key : null;
-    if (k && k.length >= MIN_REGISTERED) known.add(k);
+    if (k && k.length >= MIN_REGISTERED && !known.has(k)) {
+      known.add(k);
+      version++;
+    }
   }
 }
 
@@ -117,7 +121,12 @@ function secretHeaderName(name) {
  * looks for every registered secret; a dead token can no longer open anything.
  */
 export function forgetSecrets(keys) {
-  for (const k of Array.isArray(keys) ? keys : []) if (typeof k === 'string') known.delete(k);
+  for (const k of Array.isArray(keys) ? keys : []) if (typeof k === 'string' && known.delete(k)) version++;
+}
+
+/** Grows with every key registered or forgotten: a redacted text that is kept holds for one value of it only. */
+export function secretsVersion() {
+  return version;
 }
 
 export function knownSecrets() {

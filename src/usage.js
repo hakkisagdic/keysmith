@@ -788,6 +788,22 @@ function priceTable(pricing) {
 }
 const PRICE_TABLE = { text: null, list: [] };
 
+/**
+ * Run `pass`, which prices many rows by `pricing` without a pause: the table is read once at its start, and a
+ * model once found is not looked up again. Telling the table by its content for each row took minutes on a long
+ * log with many prices. Nothing can change the table meanwhile, and nothing is kept after it.
+ */
+function pricedOnce(pricing, pass) {
+  const outer = PASS;
+  PASS = { pricing, table: priceTable(pricing), found: new Map() };
+  try {
+    return pass();
+  } finally {
+    PASS = outer;
+  }
+}
+let PASS = null;
+
 function splitTargetModel(model) {
   const s = String(model || '');
   const i = s.indexOf('/');
@@ -800,7 +816,15 @@ function splitTargetModel(model) {
  * `adapter/model` directly, any entry whose model glob matches `model` is used.
  * `namedOnly` leaves out the entries for every adapter, such as the built-in list prices.
  */
-export function matchPrice(pricing, adapter, model, { upstreamModel = null, anyAdapter = false, namedOnly = false } = {}) {
+export function matchPrice(pricing, adapter, model, opts = {}) {
+  if (!PASS || PASS.pricing !== pricing) return findPrice(priceTable(pricing), adapter, model, opts);
+  const asked = JSON.stringify([adapter, model, opts.upstreamModel, opts.anyAdapter, opts.namedOnly]);
+  let rates = PASS.found.get(asked);
+  if (rates === undefined) PASS.found.set(asked, (rates = findPrice(PASS.table, adapter, model, opts)));
+  return rates;
+}
+
+function findPrice(table, adapter, model, { upstreamModel = null, anyAdapter = false, namedOnly = false }) {
   const parsed = splitTargetModel(model);
   const adapterId = adapter || parsed.adapter || '';
   const rawCandidates = [upstreamModel, parsed.model, String(model || '')].filter(Boolean);
@@ -809,7 +833,6 @@ export function matchPrice(pricing, adapter, model, { upstreamModel = null, anyA
     if (lastSlash >= 0 && lastSlash + 1 < c.length) rawCandidates.push(c.slice(lastSlash + 1));
   }
   const candidates = [...new Set(rawCandidates)];
-  const table = priceTable(pricing);
 
   for (const { aGlob, aRe, mRe, rates } of table) {
     if (namedOnly && aGlob === '*') continue;
@@ -875,6 +898,36 @@ function passedLimits(leg) {
   if ((leg.kind && leg.kind !== 'http') || leg.batch || ['external', 'ws'].includes(leg.face) || /^hit/.test(leg.cache || '')) return false;
   if (['limited', 'denied', 'blocked'].includes(leg.status)) return false;
   return leg.failedLeg === true || leg.status === 'ok' || leg.answered === true || leg.usage === null || Boolean(leg.usageReason) || tokensOf(leg.usage) > 0;
+}
+
+/** A log line read for the time from `since` on: `{ row }` when it is of that time, `{ end: true }` when it ends the walk (rowsSince). */
+function rowSince(line, since) {
+  let row;
+  try {
+    row = JSON.parse(line);
+  } catch {
+    return { end: false };
+  }
+  const t = Date.parse(row?.ts || '');
+  if (!Number.isFinite(t)) return { end: false };
+  if (t >= since) return { row, end: false };
+  return { end: !(t >= since - 24 * 3_600_000 || row.face === 'external' || row.batch === true) };
+}
+
+function addSourceTokens(totals, row) {
+  for (const [id, n] of sourceTokens(row)) if (id && n > 0) totals[id] = (totals[id] || 0) + n;
+}
+
+function addSourceRequests(totals, row) {
+  const retries = (x) => (x?.retries > 0 ? x.retries : 0);
+  const legs = rowParts(row);
+  const failed = legs.length > 1 ? row.failedLegs.map(retries) : [];
+  failed.push(Math.max(0, retries(row) - failed.reduce((n, x) => n + x, 0))); // a row's `retries` are those of all its legs
+  legs.forEach((leg, i) => {
+    const written = leg?.face !== 'external' && !leg?.batch && Number.isInteger(leg?.requests);
+    const n = written ? leg.requests : passedLimits(leg) ? 1 + failed[i] : 0;
+    if (leg?.adapter && n > 0) totals[leg.adapter] = (totals[leg.adapter] || 0) + n;
+  });
 }
 
 /** What a group counts of failed legs, and of tokens known only as a total; `reportedCosts` is for its own use. */
@@ -1147,9 +1200,9 @@ function forEachLine(file, onLine, { startOffset = 0, onError = null } = {}) {
       }
       carry = chunkStr.slice(start);
     }
-    const tail = (carry + decoder.end()).trim();
-    if (tail) onLine(tail);
-    return { ok: true, ino: st.ino, size: pos, mtimeMs: st.mtimeMs };
+    const rest = carry + decoder.end();
+    if (rest.trim()) onLine(rest.trim());
+    return { ok: true, ino: st.ino, size: pos, mtimeMs: st.mtimeMs, whole: rest === '' }; // `whole`: it ends with a line's end
   } catch (err) {
     if (err && err.code === 'ENOENT') {
       return { ok: true, ino: 0, size: 0, mtimeMs: 0, missing: true };
@@ -1165,7 +1218,7 @@ function forEachLine(file, onLine, { startOffset = 0, onError = null } = {}) {
 
 /**
  * Walk a file's lines backwards from EOF in 64 KiB Buffer chunks. Stops immediately when
- * `onLine(line)` returns `false`.
+ * `onLine(line)` returns `false`. Tells what file it read, as forEachLine does.
  */
 function readLinesReverse(file, onLine, { onError = null } = {}) {
   let fd = null;
@@ -1177,12 +1230,14 @@ function readLinesReverse(file, onLine, { onError = null } = {}) {
     }
     const buf = Buffer.allocUnsafe(CHUNK_BYTES);
     let pos = st.size;
+    const read = { ok: true, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, whole: true };
     let remainder = Buffer.alloc(0);
     while (pos > 0) {
       const toRead = Math.min(CHUNK_BYTES, pos);
       pos -= toRead;
       const bytesRead = fs.readSync(fd, buf, 0, toRead, pos);
       if (bytesRead <= 0) break;
+      if (pos + toRead === st.size) read.whole = buf[bytesRead - 1] === 0x0a;
       const combined = remainder.length
         ? Buffer.concat([buf.subarray(0, bytesRead), remainder])
         : Buffer.from(buf.subarray(0, bytesRead));
@@ -1191,7 +1246,7 @@ function readLinesReverse(file, onLine, { onError = null } = {}) {
         if (combined[i] === 0x0a) {
           if (end > i + 1) {
             const line = combined.subarray(i + 1, end).toString('utf8').trim();
-            if (line && onLine(line) === false) return { ok: true };
+            if (line && onLine(line) === false) return read;
           }
           end = i;
         }
@@ -1202,7 +1257,7 @@ function readLinesReverse(file, onLine, { onError = null } = {}) {
       const line = remainder.toString('utf8').trim();
       if (line) onLine(line);
     }
-    return { ok: true };
+    return read;
   } catch (err) {
     if (err && err.code === 'ENOENT') return { ok: true, missing: true };
     onError?.(err, file);
@@ -1423,6 +1478,7 @@ export class UsageLog {
     this._tailRingBytes = 0;
     this._tailFile = null; // { file, ino, offset }
     this._unloggedEvents = []; // timestamped unlogged refusals & failures (up to MAX_UNLOGGED_EVENTS)
+    this._sourceTotals = new Map(); // `${what}:${since}` -> { totals, files: Map(file -> what was read of it) }
   }
 
   _nowDate() {
@@ -2296,30 +2352,12 @@ export class UsageLog {
    * numbers. Rows without a known count add their estimate.
    */
   monthTokensByAdapter() {
-    const now = this._nowDate();
-    const month = utcMonth(now);
-    const since = Date.parse(`${month}-01T00:00:00.000Z`);
-    const out = {};
-    for (const row of this.rowsSince(since)) {
-      for (const [id, n] of sourceTokens(row)) {
-        if (!id || !(n > 0)) continue;
-        out[id] = (out[id] || 0) + n;
-      }
-    }
-    return out;
+    return this._totalsSince('tokens', Date.parse(`${utcMonth(this._nowDate())}-01T00:00:00.000Z`), addSourceTokens);
   }
 
   /** Today's tokens per source, as `monthTokensByAdapter` counts the month; `boundary`: `local` or `utc` day. */
   dayTokensByAdapter(boundary = 'local') {
-    const since = startOfDay(this._nowDate().getTime(), boundary);
-    const out = {};
-    for (const row of this.rowsSince(since)) {
-      for (const [id, n] of sourceTokens(row)) {
-        if (!id || !(n > 0)) continue;
-        out[id] = (out[id] || 0) + n;
-      }
-    }
-    return out;
+    return this._totalsSince('tokens', startOfDay(this._nowDate().getTime(), boundary), addSourceTokens);
   }
 
   /**
@@ -2328,20 +2366,55 @@ export class UsageLog {
    * an external run are not keysmith's, and those of a batch are lines of its file, which the limits never see.
    */
   dayRequestsByAdapter(boundary = 'local') {
-    const since = startOfDay(this._nowDate().getTime(), boundary);
-    const out = {};
-    const retries = (x) => (x?.retries > 0 ? x.retries : 0);
-    for (const row of this.rowsSince(since)) {
-      const legs = rowParts(row);
-      const failed = legs.length > 1 ? row.failedLegs.map(retries) : [];
-      failed.push(Math.max(0, retries(row) - failed.reduce((n, x) => n + x, 0))); // a row's `retries` are those of all its legs
-      legs.forEach((leg, i) => {
-        const written = leg?.face !== 'external' && !leg?.batch && Number.isInteger(leg?.requests);
-        const n = written ? leg.requests : passedLimits(leg) ? 1 + failed[i] : 0;
-        if (leg?.adapter && n > 0) out[leg.adapter] = (out[leg.adapter] || 0) + n;
-      });
+    return this._totalsSince('requests', startOfDay(this._nowDate().getTime(), boundary), addSourceRequests);
+  }
+
+  /**
+   * The sums `add(totals, row)` makes of every row since `since`, by source. One walk of the log answers for all
+   * sources: the catalogue asks once per source, and a walk for each held the gateway after a start. The sums are
+   * kept while the files they came from are the same ones; what was appended since is read and added, and anything
+   * else (a file replaced, rewritten, shortened, new or gone, a failed read) means a new walk.
+   */
+  _totalsSince(what, since, add) {
+    const id = `${what}:${since}`;
+    let kept = this._sourceTotals.get(id);
+    this._sourceTotals.delete(id);
+    if (!kept || !this._catchUp(kept, since, add)) {
+      const totals = {};
+      kept = { totals, files: this._walkSince(since, (row) => add(totals, row)) };
     }
-    return out;
+    if (kept.files) this._sourceTotals.set(id, kept);
+    // The month's tokens, and the tokens and requests of a local and of a UTC day; older periods go first.
+    while (this._sourceTotals.size > 5) this._sourceTotals.delete(this._sourceTotals.keys().next().value);
+    return { ...kept.totals };
+  }
+
+  /** Add to `kept` the rows its files got since they were read; false when that does not make it whole. */
+  _catchUp({ totals, files }, since, add) {
+    let known = 0;
+    for (const f of this.files()) {
+      const st = safeStat(f);
+      const read = files.get(f);
+      if (!read && (!st || st.isDirectory() || st.size === 0)) continue;
+      if (!read || st?.ino !== read.ino || st.size < read.size) return false;
+      known++;
+      if (st.size === read.size) {
+        if (st.mtimeMs !== read.mtimeMs) return false;
+        continue;
+      }
+      if (!read.whole) return false; // its last line was still being written
+      let ended = false;
+      const more = forEachLine(f, (line) => {
+        const { row, end } = rowSince(line, since);
+        if (row) add(totals, row);
+        ended = end;
+        return !end;
+      }, { startOffset: read.size });
+      // A row that ends a walk hides those before it: only a new walk leaves them out.
+      if (ended || !more.ok || more.ino !== read.ino) return false;
+      files.set(f, more);
+    }
+    return known === files.size;
   }
 
   /** Read settled row IDs without assuming that retries append in timestamp order. */
@@ -2668,32 +2741,30 @@ export class UsageLog {
    * time of its last row, which can be such a one.
    */
   rowsSince(since) {
-    const allFiles = this.files();
-    if (!allFiles.length) return [];
     const rows = [];
-    for (let fIdx = allFiles.length - 1; fIdx >= 0; fIdx--) {
-      const f = allFiles[fIdx];
-      const range = this._fileRange(f);
-      if (range.size === 0) continue;
-      readLinesReverse(
+    this._walkSince(since, (row) => rows.push(row));
+    return rows.reverse();
+  }
+
+  /** rowsSince's walk, newest row first, without keeping the rows. What was read of each file, or null when one could not be. */
+  _walkSince(since, onRow) {
+    const files = new Map();
+    let failed = false;
+    for (const f of this.files().reverse()) {
+      if (this._fileRange(f).size === 0) continue;
+      const read = readLinesReverse(
         f,
         (line) => {
-          let e;
-          try {
-            e = JSON.parse(line);
-          } catch {
-            return true;
-          }
-          const t = Date.parse(e?.ts || '');
-          if (!Number.isFinite(t)) return true;
-          if (t < since) return t >= since - 24 * 3_600_000 || e.face === 'external' || e.batch === true;
-          rows.push(e);
-          return true;
+          const { row, end } = rowSince(line, since);
+          if (row) onRow(row);
+          return !end;
         },
         { onError: (err, file) => this._logReadError(err, file) },
       );
+      if (read.ok && !read.missing) files.set(f, read);
+      else failed = true;
     }
-    return rows.reverse();
+    return failed ? null : files;
   }
 
   /**
@@ -3955,7 +4026,11 @@ export class UsageLog {
    * - When `fromDays: false` (used by `keysmith usage` on the command line), streams the candidate
    *   log files whose `[firstMs, lastMs]` range overlaps `[sinceMs, untilMs]`.
    */
-  query({ by = ['model'], since = null, until = null, hours = null, filter = null, now = null, fromDays = false } = {}) {
+  query(opts = {}) {
+    return pricedOnce(this.pricing, () => this._query(opts));
+  }
+
+  _query({ by = ['model'], since = null, until = null, hours = null, filter = null, now = null, fromDays = false }) {
     const dims = parseBy(by);
     const nowMs = now != null ? (now instanceof Date ? now.getTime() : Number(now)) : this._nowDate().getTime();
     const rawSinceMs =

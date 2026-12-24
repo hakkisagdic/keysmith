@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import * as L from '../src/leg-usage.js';
+import { forgetSecrets, registerSecrets } from '../src/redact.js';
 import { rowTokens, sourceTokens } from '../src/quota.js';
 import * as U from '../src/usage.js';
 
@@ -554,6 +555,29 @@ test('C31: an old row counts as src/quota.js counts it, and as these numbers say
     assert.deepEqual(Object.fromEntries(limitTokensBySource(row)), bySource, `${name}: per source`);
     assert.deepEqual([...limitTokensBySource(row)], [...sourceTokens(row)], `${name}: sourceTokens`);
   }
+});
+
+/* ------------------------------------------------------------------ reasons */
+
+test('a reason read again is not searched for keys again, until a key comes or goes', (t) => {
+  const key = 'FAKE-EXAMPLE-0123456789abcdef';
+  const row = { adapter: 'a', model: 'm', status: 'ok', usage: null, usageReason: `the source said ${key}` };
+  assert.equal(rowCounts(row).reason, row.usageReason);
+  registerSecrets([key]);
+  t.after(() => forgetSecrets([key]));
+  assert.ok(!rowCounts(row).reason.includes(key), 'a key registered after the first reading is taken out');
+
+  const replace = t.mock.method(String.prototype, 'replace');
+  for (let i = 0; i < 1000; i++) rowCounts(row);
+  const searched = replace.mock.calls.length;
+  assert.ok(searched < 10, `1000 readings of one reason: ${searched} searches`);
+});
+
+test('many different reasons do not pile up, and a long one reads as before', () => {
+  for (let i = 0; i < 1200; i++) assert.equal(unknownUsage(`FAKE reason ${i}`).reason, `FAKE reason ${i}`);
+  assert.equal(unknownUsage(` ${'x'.repeat(5000)} `).reason, `${'x'.repeat(199)}…`);
+  assert.equal(unknownUsage('   ').reason, SILENT);
+  assert.equal(unknownUsage(7).reason, SILENT);
 });
 
 /* ------------------------------------------------------------- whole module */

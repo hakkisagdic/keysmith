@@ -12,6 +12,7 @@
  *   reason                  a count is missing, and why; redacted, at most 200 characters
  *   cacheInclusive          `true` when the provider's input count held the cache; never stored
  */
+import { secretsVersion } from './redact.js';
 import { truncate } from './util.js';
 
 const COUNTS = ['input', 'output', 'cacheRead', 'cacheWrite', 'cacheWrite1h', 'reasoning', 'unsplit'];
@@ -29,7 +30,25 @@ const made = new WeakSet(); // the values built here: no other object is taken f
 const isObject = (x) => x !== null && typeof x === 'object';
 const valid = (n) => n >= 0; // false for undefined (not sent) and NaN (malformed)
 const finite = (n) => Math.min(n || 0, Number.MAX_VALUE);
-const reasonOf = (x, otherwise) => (typeof x === 'string' && truncate(x.trim(), 200)) || otherwise;
+
+/**
+ * The reason as it may be printed. A report reads the same few of them from every row of the log, and looking for
+ * every registered key in each held the gateway for minutes: what was read is kept until a key comes or goes.
+ */
+const REASONS = { version: -1, read: new Map() };
+function reasonOf(x, otherwise) {
+  if (typeof x !== 'string') return otherwise;
+  if (REASONS.version !== secretsVersion() || REASONS.read.size >= 500) {
+    REASONS.version = secretsVersion();
+    REASONS.read.clear();
+  }
+  let text = REASONS.read.get(x);
+  if (text === undefined) {
+    text = truncate(x.trim(), 200);
+    if (x.length <= 1000) REASONS.read.set(x, text);
+  }
+  return text || otherwise;
+}
 
 function safely(fn, otherwise) {
   try {
