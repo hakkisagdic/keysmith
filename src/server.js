@@ -18,7 +18,7 @@ import { fromFrame, mergeReports, settleRow, unknownUsage, usageOf, usageOfEvent
 import { loginPage, statusPage } from './status-page.js';
 import { createUiHandler } from './ui/shell.js';
 import { redactSecrets, registerSecrets } from './redact.js';
-import { pickChatRelayFields, streamError, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
+import { frameError, pickChatRelayFields, streamError, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
 import { toolPath } from './tools/router.js';
 import { isLocalOnlyAlias } from './config.js';
 import { dataPolicyAllows, dataPolicyRefusal, readDataPolicy } from './data-policy.js';
@@ -2409,15 +2409,16 @@ function embeddingsUsage(said) {
 }
 
 /**
- * The end of a relayed answer that broke after it began. When our own limit cut a stream, its last
- * frame says so in the wire's own form, as a translated answer's does, so a client raises instead
- * of taking the part it got for the whole. The blank line first ends a frame cut in the middle.
+ * The end of a relayed answer that broke after its headers went out, cut by our own limit or by the
+ * source. A stream's last frame says so in the wire's own form, as a translated answer's does, so a
+ * client raises instead of taking the part it got, or nothing, for the whole. The blank line first
+ * ends a frame cut in the middle. A JSON answer of which no byte went out (`answered`) is that error.
  */
-function endBrokenRelay(res, e, { sse, anthropic = false }) {
-  if (sse && e?.limit) {
-    const error = { message: `keysmith: ${redactSecrets(e.message)}`, type: anthropic ? 'api_error' : 'upstream_error' };
-    res.write(anthropic ? `\n\nevent: error\ndata: ${JSON.stringify({ type: 'error', error })}\n\n` : `\n\ndata: ${JSON.stringify({ error })}\n\ndata: [DONE]\n\n`);
-  }
+function endBrokenRelay(res, e, { sse, answered, anthropic = false }) {
+  const error = { message: `keysmith: ${redactSecrets(e?.message || String(e))}`, type: anthropic ? 'api_error' : 'upstream_error' };
+  const body = JSON.stringify(anthropic ? { type: 'error', error } : { error });
+  if (sse) res.write(anthropic ? `\n\nevent: error\ndata: ${body}\n\n` : `\n\ndata: ${body}\n\ndata: [DONE]\n\n`);
+  else if (!answered) res.write(body);
   res.end();
 }
 
@@ -2556,7 +2557,7 @@ async function relayLeg({ adapter, model, sent }, { body, req, res, out, usage, 
     if (addedIncludeUsage && sse && sseBuf) {
       try { flushSseEvents(true); } catch {}
     }
-    endBrokenRelay(res, e, { sse });
+    endBrokenRelay(res, e, { sse, answered });
     const row = {
       model: requested,
       ms: Date.now() - t0,
@@ -2648,7 +2649,7 @@ async function relayMessagesLeg({ adapter, model, sent }, { body, req, res, out,
   } catch (e) {
     // Part of the answer is out: it is the answer, broken, and no other leg is asked.
     log(`passthrough via ${adapter.id} failed after it had started answering: ${e.message}`);
-    endBrokenRelay(res, e, { sse, anthropic: true });
+    endBrokenRelay(res, e, { sse, answered, anthropic: true });
     row('error', { ...(answered ? { answered: true } : {}), error: redactSecrets(e.message || String(e)) });
     return { type: 'error', message: e.message || String(e) };
   }
@@ -2770,7 +2771,7 @@ function extractRelayedError(rawText) {
   if (!rawText) return null;
   const pick = (obj) => {
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
-    const e = obj.type === 'error' ? (obj.error ?? obj) : obj.error;
+    const e = frameError(obj);
     if (!e) return null;
     if (typeof e !== 'object') return streamError(String(e), e);
     const message = typeof e.message === 'string' && e.message ? e.message : JSON.stringify(e);

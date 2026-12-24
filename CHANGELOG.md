@@ -43,6 +43,12 @@
 
 ### Fixed
 
+- A stream that ends with an error before any text is an error for the caller, not an empty answer: also when the source writes CRLF line ends, leaves out the blank line after its last event, sends the error object as the whole event, or breaks off while its events are relayed as they come (`src/http-adapter.js`, `src/server.js`).
+- `keysmith open` says what is still closed or stopped, and exits 1, when the shutoff file or the stop file cannot be written (a full disk); it said the source was asked again.
+- `keysmith doctor --probe-models` writes a usage row for each request it sends (client `keysmith-doctor`), so its requests count like any other, and the help says that it sends them.
+- `keysmith doctor` shows a CLI source without a declared model list as a remark (`· no model list`), not as an error.
+- An `efforts` entry in the config that is not a list of level names no longer takes the model list down: it is left out, and named in the log and in `keysmith doctor`.
+- A request the caller gave up on before it was sent is not counted as sent, and what keysmith itself refused (a limit, a closed account) adds no sample to a source's latency.
 - Every source a request asked is counted once, on its own source, with one reader for all token counts (`src/leg-usage.js`, FAB-5758). A usage row with failed legs has `own` (`{usage, usageReason, cost}` of its last leg) beside the request's `usage` and `cost`; each of `failedLegs` has its `adapter`, `usage`, `usageReason` and `cost`; `usage.unsplit` holds tokens named only as a total; unknown counts are never a 0. Going back to an older version needs no conversion: it ignores these fields, and counts tokens in `unsplit` as 0 until the day or month of those rows is over.
 - `requestsPerDay` of a catalogue source survives a restart: the day's requests are counted from the usage log's rows, as its tokens already were, so a restart no longer gives a source its whole day again. `keysmith usage` shows the same count.
 - A `cacheWrite1h` price of 0 is a price: it was read as missing and replaced by twice the input price. `keysmith price list` and the cost of a row use the same rate, also when the config's value is not a number.

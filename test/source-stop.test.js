@@ -1105,6 +1105,36 @@ test('CLI: open ends a stop that only the running gateway knows, since its file 
   assert.equal((await open()).status, 1, 'nothing left to open');
 });
 
+test('CLI: open while the stop file cannot be written: the running gateway asks again, and it says whether a restart stops it', async (t) => {
+  for (const gatewayWrites of [true, false]) {
+    const r = await rig(t);
+    r.clock.t = Date.now(); // the CLI reads the real clock
+    await r.stop();
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(r.file, 'utf8')).stopped), ['a']);
+    r.up.mode.a = 'ok';
+    fs.mkdirSync(r.env.KEYSMITH_DATA, { recursive: true });
+    fs.writeFileSync(path.join(r.env.KEYSMITH_DATA, 'keysmith.pid'), JSON.stringify({ pid: process.pid, port: Number(new URL(r.base).port), config: r.config }));
+    const full = path.join(r.dir, 'full-disk.cjs');
+    fs.writeFileSync(full, "const fs = require('node:fs'); const { renameSync } = fs; fs.renameSync = (from, to) => { if (to.endsWith('stopped-sources.json')) throw Object.assign(new Error('made up'), { code: 'ENOSPC' }); return renameSync(from, to); };");
+    const { renameSync } = fs;
+    const mocked = gatewayWrites ? null : t.mock.method(fs, 'renameSync', (from, to) => {
+      if (to === r.file) throw Object.assign(new Error('made up'), { code: 'ENOSPC' });
+      return renameSync(from, to);
+    });
+    const x = await runCli(['open', 'a'], { env: { ...r.env, NODE_OPTIONS: `--require=${full}` } });
+    mocked?.mock.restore();
+    const left = Object.keys(JSON.parse(fs.readFileSync(r.file, 'utf8')).stopped);
+    if (gatewayWrites) {
+      assert.deepEqual([x.status, x.stderr, left], [0, '', []], 'the gateway took it out of the file itself');
+      assert.match(x.stdout, /^a is not stopped any more/);
+    } else {
+      assert.deepEqual([x.status, x.stdout, left], [1, '', ['a']]);
+      assert.match(x.stderr, /the running gateway asks a again, but a restart stops it again: .*stopped-sources\.json could not be written \(ENOSPC\)/);
+    }
+    assert.equal((await r.ask()).status, 200);
+  }
+});
+
 test('CLI: closed, status and doctor show a stop apart from a close; open reaches the running gateway; config set', async (t) => {
   const r = await rig(t);
   r.clock.t = Date.now(); // the CLI reads the real clock

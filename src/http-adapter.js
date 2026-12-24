@@ -608,6 +608,7 @@ export class HttpAdapter {
    * the request is let through, so the leg's row says what the catalogue counted.
    */
   async _meteredFetch(url, opts, { cooldownNeedsLimits = false, sent = null } = {}) {
+    opts.signal?.throwIfAborted(); // as `fetch` would, before anything is counted: nothing leaves this machine
     if (this.limiter) {
       const d = this.limiter.admit(this.id, { cooldownNeedsLimits });
       if (!d.ok) throw d.accountClosed ? accountClosedError(this.id, { own: true }) : catalogueLimitError(this.id, d);
@@ -1379,6 +1380,11 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
   yield { type: 'done', finishReason: clientCalls.length ? 'tool_calls' : 'stop' };
 }
 
+/** The error a frame (or a JSON body) carries: its `error`, or the frame itself when that is the error object. Null for any other. */
+export function frameError(d) {
+  return d?.error || (d?.type === 'error' || d?.object === 'error' ? d : null);
+}
+
 /**
  * An error the upstream put in its answer. `requestFault`: it is about the request (what an HTTP 400,
  * 413 or 422 says), so it is no failure of the leg. A number the error carries decides; without one,
@@ -1631,7 +1637,8 @@ async function* parseOpenaiStream(body, { reportsCost = false } = {}) {
     if (choice?.finish_reason) finishReason = choice.finish_reason;
     // Redacted here, at the source: a provider that rejects its key mid-stream quotes it, and
     // this message is written to clients, logs and the usage log further on.
-    if (d.error) yield streamError(typeof d.error === 'string' ? d.error : d.error.message || JSON.stringify(d.error), d.error);
+    const failed = frameError(d);
+    if (failed) yield streamError(typeof failed === 'string' ? failed : failed.message || JSON.stringify(failed), failed);
   }
   yield { type: 'done', finishReason };
 }
@@ -1697,7 +1704,13 @@ async function* parseAnthropicStream(body, { reportsCost = false } = {}) {
   yield { type: 'done', finishReason };
 }
 
-/** Server-Sent Events -> the `data:` payload of each event (or a single JSON body when a stub answers without SSE). */
+/** The `data:` payload of one event's lines, which end in LF or CRLF. */
+const sseData = (block) => block.split(/\r?\n/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5).replace(/^ /, '')).join('\n');
+
+/**
+ * Server-Sent Events -> the `data:` payload of each event (or a single JSON body when a stub answers without SSE).
+ * A last event without its blank line is read too: it can be the error that ended the stream.
+ */
 export async function* sseEvents(body) {
   if (!body) return;
   const decoder = new TextDecoder();
@@ -1705,15 +1718,9 @@ export async function* sseEvents(body) {
   let yielded = false;
   for await (const chunk of iterate(body)) {
     buf += decoder.decode(chunk, { stream: true });
-    let i;
-    while ((i = buf.indexOf('\n\n')) >= 0) {
-      const block = buf.slice(0, i);
-      buf = buf.slice(i + 2);
-      const data = block
-        .split('\n')
-        .filter((l) => l.startsWith('data:'))
-        .map((l) => l.slice(5).replace(/^ /, ''))
-        .join('\n');
+    for (let m; (m = /\r?\n\r?\n/.exec(buf)); ) {
+      const data = sseData(buf.slice(0, m.index));
+      buf = buf.slice(m.index + m[0].length);
       if (data.trim()) {
         yielded = true;
         yield data;
@@ -1722,7 +1729,8 @@ export async function* sseEvents(body) {
   }
   buf += decoder.decode();
   const tail = buf.trim();
-  if (!yielded && tail.startsWith('{')) yield tail;
+  const last = !yielded && tail.startsWith('{') ? tail : sseData(tail);
+  if (last.trim()) yield last;
 }
 
 export function upstreamIdFromHeaders(headers) {

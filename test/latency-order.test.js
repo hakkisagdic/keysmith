@@ -29,7 +29,7 @@ function rig(legs, cfg = {}, { order = 'latency', opts = {} } = {}) {
     complete: async function* () {
       asked.push(id);
       time += leg.ms;
-      if (leg.fail) throw new LlmError('down', { status: leg.fail });
+      if (leg.fail) throw Object.assign(new LlmError('down', { status: leg.fail }), leg.marks);
       if (leg.session) yield { type: 'session', id: leg.session };
       yield { type: 'delta', text: id };
       yield { type: 'done' };
@@ -215,6 +215,26 @@ test('a request the upstream calls malformed does not move the leg', async () =>
   g.legs.fast.fail = 400;
   for (let i = 0; i < 3; i++) await assert.rejects(g.gateway.collect({ model: 'fast/m', messages }));
   assert.deepEqual(await order(g), ['fast', 'slow']);
+});
+
+test('a failure of keysmith\'s own is no measurement of the leg: neither a fast one nor a failed one', async () => {
+  // Each mark a local failure carries, with the status it is thrown with; it takes no time at all.
+  for (const [mark, status] of [['localFailure', 502], ['localFailure', 400], ['notAsked', 400], ['localLimit', 429], ['accountClosed', 402], ['toolsNotCarried', 502], ['clientError', 400]]) {
+    const g = rig({ slow: { ms: 900 }, fast: { ms: 20 } });
+    await g.measure('slow', 'fast');
+    const figures = g.gateway.legLatencySnapshot();
+    Object.assign(g.legs.slow, { ms: 0, fail: status, marks: { [mark]: true } });
+    for (let i = 0; i < 10; i++) await assert.rejects(g.gateway.collect({ model: 'slow/m', messages }));
+    assert.deepEqual(g.gateway.legLatencySnapshot(), figures, `${mark}, ${status}`);
+    assert.deepEqual(await order(g), ['fast', 'slow'], mark);
+  }
+  // A source that cannot run at all failed itself, and says so (`sourceBroken`); an answer that came
+  // and could not be used (`invalidOutput`) took the source its time.
+  for (const mark of ['sourceBroken', 'invalidOutput']) {
+    const g = rig({ broken: { ms: 0, fail: 502, marks: { [mark]: true } } });
+    await assert.rejects(g.gateway.collect({ model: 'broken/m', messages }));
+    assert.deepEqual(g.gateway.legLatencySnapshot().legs[0].order, { held: true }, mark);
+  }
 });
 
 test('a leg kept behind its place is measured anew', async () => {
