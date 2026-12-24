@@ -178,7 +178,8 @@ test('a model name that could pass for the source\'s own words is told apart', (
   const arn = 'arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0';
   for (const n of ['temporary-x', 'currently-x', 'capacity/overload-7b', 'metadata-x', 'a b', 'a\nb', `a${' '.repeat(100)}b`, 'x'.repeat(61), arn, '"x"']) assert.equal(isOddModelName(n), true, n);
   for (const n of ['', undefined, 'gpt-6-astra-xhigh', 'accounts/fireworks/models/deepseek-v4p1', 'anthropic.claude-sonnet-4-5-v1:0', 'claude-opus-5-6[1m]', 'not', 'model']) assert.equal(isOddModelName(n), false, String(n));
-  for (const m of ['error: internal error', 'error: quota reached', 'model temporary-x not found']) assert.equal(isCliRequestFault(m, true), true, m);
+  for (const m of ['model temporary-x not found', 'The model a b is overloaded', '{"error":"model_not_found","model":"capacity-x"}']) assert.equal(isCliRequestFault(m, true), true, m);
+  for (const m of ['fetch failed', 'error: internal error', 'error: quota reached']) assert.equal(isCliRequestFault(m, true), false, `${m}: it names no model`);
   for (const m of ['error: model not not found', 'error: model model not found', `There's an issue with the selected model (${'x'.repeat(60)}). It may not exist or you may not have access to it.`]) assert.equal(isCliRequestFault(m), true, m);
   assert.equal(isCliRequestFault(`Model ${arn} is currently overloaded`), false, 'a listed one is judged by the text');
   // a source chooses this text, and an HTTP one can make it as long as it likes
@@ -586,7 +587,7 @@ test('a CLI: internal error and quota stop it, a model it does not have does not
   const r = await rig(t, {
     more: (dir, source) => {
       const bin = path.join(dir, 'fake-cli');
-      fs.writeFileSync(bin, '#!/bin/sh\necho "$0 $1" >> "$(dirname "$0")/runs"\ncase "$1" in nope|*-x|"a temporary b") echo "error: model $1 not found" >&2;; quota) echo "error: quota reached" >&2;; *) echo "error: internal error" >&2;; esac\nexit 1\n', { mode: 0o700 });
+      fs.writeFileSync(bin, '#!/bin/sh\necho "$0 $1" >> "$(dirname "$0")/runs"\ncase "$1" in nope|*-x|"a temporary b"|qqq*) echo "error: model $1 not found" >&2;; quota) echo "error: quota reached" >&2;; *) echo "error: internal error" >&2;; esac\nexit 1\n', { mode: 0o700 });
       return { adapters: { a: source('a'), b: source('b'), cli: { kind: 'cli', bin, args: ['{model}'], parser: 'raw', cwd: dir, models: ['m', 'nope', 'quota', LISTED] } }, aliases: { long: [`cli/${IN_ALIAS}`] } };
     },
   });
@@ -603,6 +604,26 @@ test('a CLI: internal error and quota stop it, a model it does not have does not
 
 /** How many failures in a row `id` has now. */
 const failuresOf = (r, id) => r.gateway.breakers.snapshot().find((x) => x.adapter === id)?.consecutiveFailures ?? 0;
+
+test('a long name the source lists itself: a source that is down is stopped, also when that list is old or was never read', async (t) => {
+  const name = 'hf.co/some-one/A-Model-Distill-32B-With-A-Very-Long-Name-GGUF:Q4_K_M';
+  assert.equal(isOddModelName(name), true);
+  const r = await rig(t, {
+    more: (dir, source) => {
+      const { models, ...unlisted } = source('a');
+      return { adapters: { a: unlisted, dead: { ...unlisted, baseUrl: 'http://127.0.0.1:1/v1' }, b: source('b') } };
+    },
+  });
+  for (let i = 0; i < 3; i++) assert.equal((await r.ask(`dead/${name}`)).status, 502);
+  assert.equal((await r.ask(`dead/${name}`)).status, 424, 'no answer at all');
+  r.up.mode.a = { error: { message: `Model ${name} is currently overloaded` } };
+  await r.ask(`a/${name}`);
+  assert.equal(failuresOf(r, 'a'), 0, 'a name nobody lists');
+  r.gateway.adapters.get('a')._modelCache = { list: [{ id: name }], at: 0 };
+  for (let i = 0; i < 3; i++) await r.ask(`a/${name}`);
+  assert.equal((await r.ask(`a/${name}`)).status, 424, 'told by the source');
+});
+
 const TOOLS = [{ type: 'function', function: { name: 'look', parameters: { type: 'object', properties: {} } } }];
 
 test('an error inside a 200 answer counts as the same one with a status would, on every way to a source', async (t) => {

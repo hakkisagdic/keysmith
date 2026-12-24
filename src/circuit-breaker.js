@@ -134,10 +134,13 @@ export function isOddModelName(name) {
   const text = String(name ?? '');
   return !/^[\w.:/@+[\]-]{0,60}$/.test(text) || OUTAGE_TEXT.test(text) || /metadata/i.test(text);
 }
-/** `oddModel`: the request asked for a name that is odd (`isOddModelName`) and that nothing here lists. Its failures say nothing of the source. */
+/**
+ * `oddModel`: the request asked for a name that is odd (`isOddModelName`) and that nothing here lists. A text
+ * about a model then says nothing of the source; one that names none ("fetch failed") is judged as ever.
+ */
 export function isCliRequestFault(message, oddModel = false) {
   const text = String(message ?? '').slice(0, 4000).replace(/\bnot currently (?=supported\b)/gi, 'not ');
-  if (oddModel || TOLD_IN_TEXT.test(text)) return true;
+  if (TOLD_IN_TEXT.test(text) || (oddModel && /model/i.test(text))) return true;
   return !OUTAGE_TEXT.test(text) && REQUEST_FAULT_TEXTS.some((p) => p.test(text));
 }
 

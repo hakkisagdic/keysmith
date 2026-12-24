@@ -2310,9 +2310,10 @@ export class Gateway {
     this.breakers.recordFailure(adapter.id, { status: failureStatus(err), retryAfterMs: retryAfterMs(err?.retryAfter, this.now()), ticket: run.tickets.get(adapter.id) });
   }
 
-  /** Whether the owner or the source names this model: the adapter's list, its default, a leg of an alias or a virtual model. */
+  /** Whether the owner or the source names this model: the adapter's list (the last one read, however old), its default, a leg of an alias or a virtual model. */
   #listsModel(adapter, model) {
     if (model === adapter.defaultModel || knownModels(adapter)?.ids.includes(model)) return true;
+    if (adapter._modelCache?.list?.some?.((m) => (typeof m === 'string' ? m : m?.id) === model)) return true;
     return JSON.stringify([this.cfg.aliases, this.cfg.virtualModels]).includes(JSON.stringify(`${adapter.id}/${model}`));
   }
 
