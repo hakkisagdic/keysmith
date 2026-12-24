@@ -1249,6 +1249,7 @@ export class Gateway {
         };
         try {
           add(await a.models());
+          if (a.outOfCredit) errors.push(`${a.id}: listed, but the provider answered its last model request with 402: it asks for credit or payment`);
         } catch (e) {
           const reason = redactSecrets(`${a.id}: ${e.message}`);
           errors.push(reason);

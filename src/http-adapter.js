@@ -181,6 +181,7 @@ export class HttpAdapter {
     this.renewKey = null; // set by the gateway: `(refusedKey) => a newer key, or null` (src/live-keys.js)
     this.signIn = null; // what its owner runs to sign in again, when keysmith knows it
     this.loginRefused = null; // `{ at, status }` while the provider answers 401 to this source's key
+    this.outOfCredit = null; // the same while it answers 402 to a model request: a model list costs nothing and says nothing of it
     this._declared = cfg.models;
     // Google lists `models/gemini-3.8-flash` and answers to `gemini-3.8-flash`: the listing
     // drops the prefix, so the catalogue, alias checks and requests all use the short id.
@@ -403,7 +404,7 @@ export class HttpAdapter {
     this._keyBefore = this._apiKey;
     this._apiKey = key;
     this.headers = headers;
-    this.loginRefused = null;
+    this.loginRefused = this.outOfCredit = null;
     this._modelsFailed = null;
     if (this._modelCache) this._modelCache = { ...this._modelCache, at: 0 };
   }
@@ -694,6 +695,8 @@ export class HttpAdapter {
       if (sent) sent.requests++;
     };
     const res = await this._fetchWithKey(url, opts, { before: admit, callersKey });
+    if (!callersKey && res.status === 402) this.outOfCredit = { at: Date.now(), status: 402 };
+    else if (!callersKey && res.ok) this.outOfCredit = null;
     if (res.status === 429 && this.limiter) {
       this.limiter.noteUpstream429(this.id, res.headers?.get?.('retry-after'), { onlyWithLimits: cooldownNeedsLimits });
     }

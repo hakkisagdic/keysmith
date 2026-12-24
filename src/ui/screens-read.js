@@ -4,15 +4,20 @@ import { usageSummary, spendCapsOf } from '../status-page.js';
 
 const PAID_BASES = new Set(['metered', 'paid']);
 
-/** Why a source's own key is refused, for its owner, or null. The provider's last answer to it, not a guess. */
-function refusedLogin(id, adapter) {
-  if (!adapter?.loginRefused) return null;
+/** Why the provider refuses a source's own account (`state`, `detail`), for its owner, or null. Its last answer, not a guess. */
+function refusedAccount(id, adapter) {
+  if (adapter?.loginRefused) return { state: 'login-refused', detail: loginText(id, adapter) };
+  if (adapter?.outOfCredit) return { state: 'no-credit', detail: `${id} kredi ya da ödeme istiyor (402): modeller listede, ama çağrılara cevap vermiyor` };
+  return null;
+}
+
+function loginText(id, adapter) {
   return adapter.signIn
     ? `${id} girişi reddedildi, yeniden giriş gerekli: Terminal'de ${adapter.signIn}`
     : `${id} anahtarı reddedildi (401): anahtarı yenileyin`;
 }
 
-/** `{ uptimeS, requests24h, failures24h, blocked24h, tokensIn, tokensOut, breakers, responseCache, loadErrors, loginErrors, usageErrors, spend }` */
+/** `{ uptimeS, requests24h, failures24h, blocked24h, tokensIn, tokensOut, breakers, responseCache, loadErrors, accountErrors, usageErrors, spend }` */
 export function statusJson({ gateway, cfg, usage, startedAt, responseCache, now = Date.now() }) {
   const summary = usageSummary(usage);
   let breakers = [];
@@ -39,7 +44,7 @@ export function statusJson({ gateway, cfg, usage, startedAt, responseCache, now 
       ? { hits: stats.hits ?? 0, misses: stats.misses ?? 0, entries: stats.entries ?? 0 }
       : null,
     loadErrors: Object.entries(gateway?.loadErrors || {}).map(([adapter, why]) => ({ adapter, why: String(why) })),
-    loginErrors: [...(gateway?.adapters?.values?.() || [])].filter((a) => a.loginRefused && !a.disabled).map((a) => ({ adapter: a.id, why: refusedLogin(a.id, a) })),
+    accountErrors: [...(gateway?.adapters?.values?.() || [])].filter((a) => !a.disabled && refusedAccount(a.id, a)).map((a) => ({ adapter: a.id, why: refusedAccount(a.id, a).detail })),
     usageErrors: (usage?.readErrors?.() || []).map(String),
     spend: spendCapsOf(usage, cfg).map((s) => ({
       target: s.target, kind: s.kind, spent: s.spent ?? null, cap: s.cap ?? null, exceeded: !!s.exceeded, error: s.error ? String(s.error) : null,
@@ -86,7 +91,7 @@ export function sourcesJson({ gateway, cfg }) {
     if (Object.hasOwn(loadErrors, id)) health = { state: 'load-error', detail: String(loadErrors[id]) };
     else if (closed) health = { state: 'closed', detail: null };
     else if (!enabled) health = { state: 'disabled', detail: null };
-    else if (adapter?.loginRefused) health = { state: 'login-refused', detail: refusedLogin(id, adapter) };
+    else if (refusedAccount(id, adapter)) health = refusedAccount(id, adapter);
     else if (br && br.state !== 'closed') health = { state: `breaker-${br.state}`, detail: null };
     else health = { state: 'ok', detail: null };
     const basis = effectiveCostBasis(raw, adapter, kind);

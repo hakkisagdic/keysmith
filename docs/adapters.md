@@ -1024,6 +1024,10 @@ under `keysmith.errors` in `/v1/models`; for Traycer it says to run `traycer log
 open breaker that a `401` or `402` caused ends its pause when the key changes: the next request is
 its probe.
 
+A `402` to a model request is shown the same way (`no-credit` in the panel, a line in
+`keysmith.errors`) until one is answered: Traycer's free plan lists its models and answers none
+of them without inference credits.
+
 ### A model list that cannot be read
 
 When an HTTP source's model list fails (a timeout, an error, a `200` without a list), its models stay

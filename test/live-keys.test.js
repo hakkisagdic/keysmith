@@ -64,6 +64,7 @@ async function fixture(t, { token = FIRST, renews = undefined, adapter = {}, con
       if (isList && up.list === 'hang') return req.socket.destroy();
       if (isList && up.list === 'down') return res.writeHead(503).end('{}');
       if (req.headers.authorization !== `Bearer ${up.accepts}`) return res.writeHead(401).end('{"error":{"message":"invalid token"}}');
+      if (!isList && up.credit === false) return res.writeHead(402).end('{"error":{"message":"You have no inference credits."}}');
       res.writeHead(200, { 'content-type': isList ? 'application/json' : 'text/event-stream' });
       if (isList) return res.end(JSON.stringify(up.list === 'nolist' ? { message: 'try again' } : { data: up.models.map((id) => ({ id, provider: 'meta' })) }));
       res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
@@ -177,7 +178,7 @@ test('a refused sign-in is shown with what to do, by the model list and the pane
   const { cfg, chat, gateway, models, up, write } = await fixture(t, { renews: '' });
   const startedAt = Date.now();
   const health = () => sourcesJson({ gateway, cfg }).sources[0].health;
-  const loginErrors = () => statusJson({ gateway, cfg, usage: null, startedAt }).loginErrors;
+  const accountErrors = () => statusJson({ gateway, cfg, usage: null, startedAt }).accountErrors;
   await models();
   assert.equal(health().state, 'ok');
 
@@ -187,13 +188,32 @@ test('a refused sign-in is shown with what to do, by the model list and the pane
   assert.match(refused.errors[0], /returned 401.*sign in again \(traycer login\)/);
   assert.equal(health().state, 'login-refused');
   assert.match(health().detail, /girişi reddedildi, yeniden giriş gerekli.*traycer login/);
-  assert.deepEqual(loginErrors(), [{ adapter: 'traycer', why: health().detail }]);
+  assert.deepEqual(accountErrors(), [{ adapter: 'traycer', why: health().detail }]);
   assert.equal((await chat()).status, 401);
 
   write(SECOND);
   assert.equal((await chat()).status, 200);
   assert.equal(health().state, 'ok');
-  assert.deepEqual(loginErrors(), []);
+  assert.deepEqual(accountErrors(), []);
+});
+
+test('a source that lists its models and answers 402 to every request says so until it answers one', async (t) => {
+  const { cfg, chat, gateway, models, up } = await fixture(t);
+  const health = () => sourcesJson({ gateway, cfg }).sources[0].health;
+  up.credit = false;
+  assert.deepEqual((await models()).errors, []);
+  assert.notEqual((await chat()).status, 200);
+  const listed = await models('?refresh');
+  assert.deepEqual(listed.ids, ALL);
+  assert.match(listed.errors[0], /^traycer: listed, but .*402.*credit/);
+  assert.equal(health().state, 'no-credit');
+  assert.match(health().detail, /kredi ya da ödeme istiyor/);
+  assert.equal(statusJson({ gateway, cfg, usage: null, startedAt: Date.now() }).accountErrors.length, 1);
+
+  up.credit = true;
+  assert.equal((await chat()).status, 200);
+  assert.deepEqual((await models()).errors, []);
+  assert.equal(health().state, 'ok');
 });
 
 test('a token that ran out is renewed by its own client, and the request goes on', async (t) => {

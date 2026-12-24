@@ -205,7 +205,7 @@ function sourcesView(d){
   var rows=d.sources.map(function(s){
     var name=el('span','',s.id);
     if(s.paid)name.append(document.createTextNode(' '),el('span','badge paid','ÜCRETLİ'));
-    var health=(s.health.state==='login-refused'?'giriş reddedildi, yeniden giriş gerekli':s.health.state)+(s.health.path?' ('+s.health.path+')':'');
+    var health=({'login-refused':'giriş reddedildi, yeniden giriş gerekli','no-credit':'kredi ya da ödeme istiyor'}[s.health.state]||s.health.state)+(s.health.path?' ('+s.health.path+')':'');
     return [{node:name},s.kind,{t:s.enabled?'açık':'kapalı',cls:s.enabled?'ok':'mut'},health,
       sourceModels(s,notice),s.costBasis,s.keyRef||(s.hasKey?'var, adı yok':null),{node:sourceActions(s,notice),cls:'acts'}];
   });

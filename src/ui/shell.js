@@ -43,7 +43,7 @@ main.appendChild(g);
 main.appendChild(el('h2','','Devre kesiciler'));
 main.appendChild(d.breakers.length?table(['kaynak','durum','ardışık hata','yeniden deneme (ms)','tetik'],d.breakers.map(function(b){return[b.adapter,{t:b.state,cls:b.state==='closed'?'ok':'bad'},b.consecutiveFailures+'/'+b.failureThreshold,b.retryAfterMs,b.trips]})):el('p','mut','Devre kesici kaydı yok.'));
 main.appendChild(el('h2','','Yükleme hataları'));
-var errs=d.loadErrors.map(function(e){return[{t:e.adapter,cls:'bad'},{t:e.why,cls:'wrap'}]}).concat((d.loginErrors||[]).map(function(e){return[{t:e.adapter,cls:'bad'},{t:e.why,cls:'wrap'}]})).concat(d.usageErrors.map(function(e){return[{t:'kullanım günlüğü',cls:'bad'},{t:e,cls:'wrap'}]}));
+var errs=d.loadErrors.map(function(e){return[{t:e.adapter,cls:'bad'},{t:e.why,cls:'wrap'}]}).concat((d.accountErrors||[]).map(function(e){return[{t:e.adapter,cls:'bad'},{t:e.why,cls:'wrap'}]})).concat(d.usageErrors.map(function(e){return[{t:'kullanım günlüğü',cls:'bad'},{t:e,cls:'wrap'}]}));
 main.appendChild(errs.length?table(['nerede','neden'],errs):el('p','ok','Yok.'));}
 function apiPath(v){return v==='usage'?usageApiPath():v==='log'?logApiPath():'/ui/api/'+v}
 function failed(){main.replaceChildren(el('p','bad','Ekran yüklenemedi: ağ geçidine ulaşılamıyor ya da yanıtı okunamadı. keysmith status ile bakın.'))}
