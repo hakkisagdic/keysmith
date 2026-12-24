@@ -242,3 +242,41 @@ test('cheap-public tries only listed legs in order, never falls through outside 
   assert.match((gw.aliasIssues['bad-model-chain'] || []).join('\n'), /modelsOnly/);
   assert.match((gw.aliasIssues['paid-chain'] || []).join('\n'), /priced\/paid/);
 });
+
+test('aliasIssues: a subscription CLI leg is not called priced, while metered and HTTP legs with the same priced model still are', () => {
+  const priced = { input: 3, output: 15 };
+  const allow = { allowExplicitOnly: true };
+  const cfg = {
+    adapters: {
+      'sub-cli': { kind: 'cli', bin: 'claude', args: ['{prompt}'], explicitOnly: true, models: ['claude-sonnet-4-5'] },
+      'metered-cli': { kind: 'cli', bin: 'claude', args: ['{prompt}'], explicitOnly: true, costBasis: 'metered', models: ['claude-sonnet-4-5'] },
+      'paid-http': { kind: 'http', wire: 'openai', baseUrl: 'http://127.0.0.1:1/v1', apiKey: false, explicitOnly: true, models: ['claude-sonnet-4-5'] },
+    },
+    aliases: {
+      'sub-priced': ['sub-cli/claude-sonnet-4-5'],
+      'sub-unknown': ['sub-cli/not-in-list'],
+      'metered-priced': ['metered-cli/claude-sonnet-4-5'],
+      'http-priced': ['paid-http/claude-sonnet-4-5'],
+    },
+    aliasPolicy: {
+      'sub-priced': allow,
+      'sub-unknown': allow,
+      'metered-priced': allow,
+      'http-priced': allow,
+    },
+    pricing: {
+      'sub-cli/*': priced,
+      'metered-cli/*': priced,
+      'paid-http/*': priced,
+    },
+  };
+  const gw = new Gateway(cfg);
+
+  assert.equal(gw.adapters.get('sub-cli').costBasis, 'subscription');
+  assert.equal(gw.aliasIssues['sub-priced'], undefined);
+  assert.match((gw.aliasIssues['metered-priced'] || []).join('\n'), /priced\/paid/);
+  assert.match((gw.aliasIssues['http-priced'] || []).join('\n'), /priced\/paid/);
+  assert.deepEqual(gw.aliasIssues['sub-unknown'], [
+    'sub-cli/not-in-list: "not-in-list" is not among sub-cli\'s declared models — it will be sent upstream and rejected',
+  ]);
+});

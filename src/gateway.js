@@ -792,7 +792,7 @@ export class Gateway {
               problems.push(`${leg}: "${model}" is not among ${adapterId}'s ${known.from} — it will be sent upstream and rejected`);
             }
           }
-          if (allowExplicit) {
+          if (allowExplicit && adapter.costBasis !== 'subscription') {
             const rate = model ? matchPrice(this.cfg?.pricing, adapterId, model) : null;
             const rawAdapter = own(this.cfg?.adapters, adapterId) ? this.cfg.adapters[adapterId] : null;
             const rawModelObj = Array.isArray(rawAdapter?.models)
