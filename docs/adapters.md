@@ -315,7 +315,10 @@ limits let a request through, so every request counts, whatever came of it: a se
 timeout (`timeoutRetries`), each question of EMULATE, and EMULATE after native UHP tools failed. A request
 that keysmith refused before that (`modelsOnly`, `freeOnly`, a picture it cannot read, a tool prompt over
 `maxPromptChars`, a limit), or that the caller had given up on by then, is not in it, and a source
-that was sent nothing has 0. `retries` is for the reader of the log; the day is not counted from it. A
+that was sent nothing has 0. A request that the caller gave up on while its connection was still being set up
+is taken back from the number and from the limits of the day it was counted on. One that a time limit of
+keysmith's own ended there (`timeoutMs`, a classifier's `classifierTimeoutMs`) stays in both: the source did
+not take the connection in time. `retries` is for the reader of the log; the day is not counted from it. A
 row that an older keysmith wrote has no `requests`: each source that was asked counts once, and once
 more for each of its `retries`. What leaves no row is not counted: a request still open when the
 gateway was stopped. Each probe of `keysmith doctor --probe-models` leaves one (client

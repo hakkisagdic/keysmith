@@ -24,6 +24,15 @@ for (const name of ['undici:client:sendHeaders', 'undici:request:bodyChunkSent',
 }
 
 /**
+ * The reason to abort a request with when a time limit of keysmith's own ends it (`ownLimit`). An adapter gets one
+ * signal, for a caller who leaves and for such a limit; the source is to blame for the second only.
+ */
+export const ownLimitError = (message) => Object.assign(new Error(message), { code: 'ETIMEDOUT', status: 504, ownLimit: true });
+
+/** Whether whoever asked has left: `signal` is aborted, and not by a limit of our own. */
+export const callerLeft = (signal) => Boolean(signal?.aborted && !signal.reason?.ownLimit);
+
+/**
  * Run `send`, which calls `fetch` once: `{ run, neverLeft }`. `neverLeft()` is true only when the request was seen
  * waiting and nothing of it was seen going out. Where nothing is told (another `fetch`), it is taken as sent.
  */

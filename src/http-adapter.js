@@ -1,7 +1,7 @@
 import { LlmError, REQUEST_FAULTS } from './util.js';
 import { ThoughtSignatures, limitsFrom } from './thought-signatures.js';
 import { readAnswerType } from './answer-type.js';
-import { watchRequest } from './request-left.js';
+import { callerLeft, watchRequest } from './request-left.js';
 import { redactSecrets } from './redact.js';
 import { checkMedia, hasMedia, upstreamMessages } from './media.js';
 import { checkMaxTools } from './tools/router.js';
@@ -610,7 +610,7 @@ export class HttpAdapter {
    * the request is let through, so the leg's row says what the catalogue counted. `caller`: the signal of who
    * asked. A request it aborts while the connection is still being set up never left: both counts take it back,
    * and the failure is marked `notAsked`. One that our own time limit ends there stays counted: the source did
-   * not take the connection in time.
+   * not take the connection in time. That limit can come in through `caller` too (the classifier's, `callerLeft`).
    */
   async _meteredFetch(url, opts, { cooldownNeedsLimits = false, sent = null, caller = null } = {}) {
     opts.signal?.throwIfAborted(); // as `fetch` would, before anything is counted: nothing leaves this machine
@@ -625,7 +625,7 @@ export class HttpAdapter {
     try {
       res = await request.run(async () => await fetch(url, opts));
     } catch (e) {
-      if (!caller?.aborted || !request.neverLeft()) throw e;
+      if (!callerLeft(caller) || !request.neverLeft()) throw e;
       if (sent) sent.requests--;
       this.limiter?.takeBack(this.id, admitted);
       throw Object.assign(new LlmError(`${this.id}: ${e?.message || 'client disconnected'}`, { status: 499, provider: this.id }), { notAsked: true });
@@ -930,8 +930,8 @@ export class HttpAdapter {
       let upstreamAnswered = false;
       const controller = new AbortController();
       const onAbort = () => {
-        clientAborted = true;
-        controller.abort(new Error('client disconnected'));
+        clientAborted = true; // or the limit of the one who asked is over (the classifier's): not asked again either
+        controller.abort(callerLeft(signal) ? new Error('client disconnected') : signal.reason);
       };
       if (signal?.aborted) onAbort();
       else signal?.addEventListener('abort', onAbort, { once: true });
@@ -971,7 +971,7 @@ export class HttpAdapter {
           cleanup();
           if (e instanceof LlmError) throw e;
           if (clock.kind) throw timeoutFailure();
-          const timeout = /abort|timeout/i.test(e.message ?? '');
+          const timeout = e.ownLimit || /abort|timeout/i.test(e.message ?? '');
           throw new LlmError(`${this.id}: ${e.message}`, { status: timeout ? 504 : 502, provider: this.id, retriable: true });
         }
         noteRateLimits(this.id, effectiveModel, res.headers, { status: res.status });
@@ -1717,8 +1717,9 @@ async function* parseAnthropicStream(body, { reportsCost = false } = {}) {
 
 /**
  * A frame of a wire whose events name themselves in `type` (Anthropic, UHP) as its object, null for one that is none.
- * An error is often not the wire's own (a proxy's), and then has no `type`: its `error` says it, or the `event:`
- * line. It gets the type, and an error told in words becomes one with a `message`.
+ * An error is often not the wire's own (a proxy's): the line `event: error` says it, whatever `type` the data has
+ * (the error's own, `overloaded_error`), or an `error` in data without a type. It gets the type `error`. One that has
+ * no `error` is the error itself, and one told in words becomes an object with a `message`.
  */
 function typedFrame({ event, data }) {
   let d;
@@ -1729,9 +1730,10 @@ function typedFrame({ event, data }) {
     d = data;
   }
   const object = d && typeof d === 'object' ? d : null;
-  if (object?.type) return object;
-  const error = object?.error || (event === 'error' ? d : null);
-  if (!error) return object;
+  const named = event === 'error' || object?.type === 'error';
+  if (object?.type && !named) return object;
+  const error = object?.error || (named ? d ?? data : null);
+  if (!error && !named) return object;
   return { ...object, type: 'error', error: typeof error === 'object' ? error : { message: String(error) } };
 }
 

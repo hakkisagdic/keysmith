@@ -26,6 +26,7 @@ import { flattenMessages } from './util.js';
 import { RESERVED_MCP_REASON, isReservedMcpName } from './keys.js';
 import { orderText } from './leg-latency.js';
 import { mergeReports, usageOfEvent } from './leg-usage.js';
+import { ownLimitError } from './request-left.js';
 
 export const TIER_ORDER = Object.freeze(['simple', 'medium', 'complex']);
 export const ALL_TIERS = Object.freeze(['simple', 'medium', 'complex', 'congested']);
@@ -811,8 +812,9 @@ export async function classifyPrompt({
   // `finish` is a function declaration below: the timer can only fire after this call has returned.
   const timer = setTimeout(() => {
     timedOut = true;
-    ac.abort();
-    rejectDeadline(Object.assign(new Error(`classifier timed out after ${timeoutMs}ms`), { code: 'ETIMEDOUT', status: 504 }));
+    const late = ownLimitError(`classifier timed out after ${timeoutMs}ms`);
+    ac.abort(late); // with the reason: without one the adapter takes it for a caller who left
+    rejectDeadline(late);
     // An adapter that does not stop on abort still gets its row (without token counts) at the deadline.
     finish();
   }, timeoutMs);
