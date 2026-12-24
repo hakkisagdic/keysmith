@@ -17,6 +17,7 @@ import { UsageLog } from '../src/usage.js';
 import { emulate } from '../src/tools/emulate.js';
 import { toolEvents } from '../src/tools/router.js';
 import { mergeReports, sumUsage, tokensOf, unknownUsage, usageOfEvent } from '../src/leg-usage.js';
+import { LlmError } from '../src/util.js';
 
 const c = (input, output, more = {}) => ({ input, output, cacheRead: 0, cacheWrite: 0, ...more });
 const BAD = 'a token count was malformed';
@@ -209,6 +210,23 @@ test('emulate: a second run that fails with a usage of its own: each run once', 
   assert.deepEqual(r.error.usage, c(8, 4));
   r = await emulated([[new Error('FAKE failure')]]);
   assert.equal(r.error.usage, undefined, 'nothing was said: the leg carries no usage');
+});
+
+test("emulate: a second run that the source's own limits refuse is no retry, and the first one still counts; one that the source refuses is", async () => {
+  const second = async (first, mark) => {
+    const refusal = Object.assign(new LlmError('FAKE refusal', { status: 429 }), mark);
+    let n = 0;
+    const emulateRun = async () => (n++
+      ? { events: list([]), stop() {}, done: Promise.resolve({ code: 1, abortError: refusal }) }
+      : { events: list(first), stop() {}, done: Promise.resolve({ code: 0 }) });
+    const { seen, error } = await drive(emulate(fake([], { emulateRun }), { spec: SPEC, messages: ASK }));
+    assert.equal(error, refusal);
+    return [seen.filter((e) => e.type === 'retry').length, error.retries, error.usage];
+  };
+  const limit = { localLimit: { adapterId: 'fake' } };
+  assert.deepEqual(await second([text('prose'), usage(20, 5)], limit), [0, undefined, c(20, 5)]);
+  assert.deepEqual(await second([text('prose')], limit), [0, undefined, c(0, 0, { reason: GAP })], 'asked once, and what it spent is unknown');
+  assert.deepEqual(await second([text('prose'), usage(20, 5)], {}), [1, 1, c(20, 5, { reason: GAP })]);
 });
 
 /* ------------------------------------------------------------------ router */

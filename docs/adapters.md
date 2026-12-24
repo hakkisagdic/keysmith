@@ -308,6 +308,15 @@ clients' parsers take null and 0 only where they require a number (face by face:
 [Unknown usage on the wire](clients.md#unknown-usage-on-the-wire)); and the usage row is
 `usage: null` with a `usageReason` — never a 0, which reads as a free request.
 
+After a restart, the day's requests of a source with `requestsPerDay` are counted from these rows
+(README, "Catalogue limits"): each source that was asked, with its `retries`. A request that keysmith
+refused before it was sent (`modelsOnly`, `freeOnly`, a picture it cannot read, a limit) is not counted.
+A second request to the same source is one of the `retries`: after a silent timeout (`timeoutRetries`),
+or EMULATE after native UHP tools failed. The row does not have that second request, so the count is one
+too low, when the call was the classifier's or `keysmith chat`'s, when its stream carried an error before
+any text, or when its answer did not fit the structured output that was asked for. A row counts on the day
+it is written: a request let through at 23:59 and finished at 00:01 is one of the new day after a restart.
+
 ### agy as a plain text model
 
 Out of the box `agy -p` is a coding agent: a ~20k-token harness prompt, every MCP server in

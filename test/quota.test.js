@@ -463,7 +463,24 @@ test('DailyQuota: counted when let in, refused at the cap until the next local m
   assert.match(overCapMessage({ perDay: 1, retryAfter: 1 }), /daily cap on requests is used up .* in 1 min/);
 });
 
-test('UsageLog.rowsSince reads back from the end and stops at the first older row', (t) => {
+test('UsageLog.rowsSince: a row written late with an earlier time does not cut off the rows before it, one of the gateway from days ago ends the reading', (t) => {
+  const usage = new UsageLog(path.join(tmp(t), 'usage.jsonl'), { now: () => at(2026, 10, 20, 12) });
+  const row = (time, more) => usage.record({ ts: new Date(time).toISOString(), adapter: 's', kind: 'http', model: 's/m', status: 'ok', usage: { input: 1, output: 1 }, ...more });
+  const today = () => usage.rowsSince(at(2026, 10, 20)).length;
+  row(at(2026, 10, 20, 1));
+  row(at(2026, 10, 19, 23, 59)); // yesterday's, written behind today's
+  assert.equal(today(), 1, 'also when it is the last row of the file');
+  row(at(2026, 10, 20, 2));
+  row(at(2026, 10, 10), { face: 'external' });
+  row(at(2026, 10, 10), { face: 'batch', batch: true });
+  assert.equal(today(), 2);
+  assert.deepEqual([usage.dayRequestsByAdapter(), usage.dayTokensByAdapter()], [{ s: 2 }, { s: 4 }]);
+  row(at(2026, 10, 10));
+  row(at(2026, 10, 20, 3));
+  assert.equal(today(), 1);
+});
+
+test('UsageLog.rowsSince reads back from the end and leaves out the older rows', (t) => {
   const dir = tmp(t);
   const clock = { t: at(2026, 10, 19, 23, 0, 0) };
   const usage = new UsageLog(path.join(dir, 'usage.jsonl'), { now: () => clock.t });

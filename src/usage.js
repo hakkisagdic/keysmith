@@ -2640,10 +2640,12 @@ export class UsageLog {
   }
 
   /**
-   * Every row written at or after `since` (ms), oldest first — what the daily caps rebuild their
-   * counts from at start (quota.js). Walks backwards in 64 KiB chunks from the end of `usage.jsonl`
-   * into any archive whose recorded `[firstMs, lastMs]` range overlaps `since`, stopping at the
-   * first older row.
+   * Every row whose time is at or after `since` (ms), in the order written — what the daily caps rebuild
+   * their counts from at start (quota.js). Walks each file backwards in 64 KiB chunks. One older row does
+   * not end that: a row can be written late, with an earlier `ts`, behind rows of today. The gateway stamps
+   * its own rows as it writes them, so one of those from more than 24 hours before `since` ends it. A row of
+   * an external run or a batch never does, since its `ts` can be of any day; nor is a file passed by for the
+   * time of its last row, which can be such a one.
    */
   rowsSince(since) {
     const allFiles = this.files();
@@ -2653,7 +2655,6 @@ export class UsageLog {
       const f = allFiles[fIdx];
       const range = this._fileRange(f);
       if (range.size === 0) continue;
-      if (Number.isFinite(since) && range.lastMs != null && range.lastMs < since) continue;
       readLinesReverse(
         f,
         (line) => {
@@ -2665,9 +2666,7 @@ export class UsageLog {
           }
           const t = Date.parse(e?.ts || '');
           if (!Number.isFinite(t)) return true;
-          if (t < since) {
-            return false;
-          }
+          if (t < since) return t >= since - 24 * 3_600_000 || e.face === 'external' || e.batch === true;
           rows.push(e);
           return true;
         },

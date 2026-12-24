@@ -15,6 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fetchResults } from '../src/batch.js';
+import { discoveredPath, writeDiscovered } from '../src/catalogue.js';
 import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
@@ -29,7 +30,7 @@ const BAD = 'a token count was malformed';
 const ONLY = 'only a total was reported';
 const SILENT = 'no token counts were reported';
 let dir, upstream, bin, dataBefore;
-let acts = {}; // what each source does
+let acts = {}; // what each source does; `first`: to its first request alone
 let hits = []; // each request: its source, and whether tools came with it
 let results = ''; // a batch's results file
 
@@ -63,7 +64,10 @@ before(async () => {
     if (req.url.endsWith('/results')) return res.end(results);
     const [, id, , end] = req.url.split('/');
     hits.push([id, Boolean(JSON.parse(body).tools)]);
-    const { status = 200, whole, said = [], cut } = acts[id];
+    const { first, ...always } = acts[id];
+    acts[id] = always;
+    const { status = 200, whole, said = [], cut, silent } = first ?? always;
+    if (silent) return; // no answer at all: the gateway's own limit ends it
     if (whole) return res.writeHead(status, { 'content-type': whole.startsWith('event:') ? 'text/event-stream' : 'application/json' }).end(whole);
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const text = frames(end === 'messages' ? 'anthropic' : 'openai', said, !cut && !said.some((x) => x.fails));
@@ -294,6 +298,110 @@ test('a classifier call that a limit of its source refuses here has no usage, an
     assert.equal(s.usage.dayRequestsByAdapter().a, 1);
   } finally {
     await s.close();
+  }
+});
+
+/* --------------------------------------------------------------- requests of a day */
+
+/** A catalogue file of `limits`, by source. */
+function limitsFile(limits) {
+  const file = path.join(dir, `limits-${Math.random()}.json`);
+  fs.writeFileSync(file, JSON.stringify({ version: 1, sources: Object.entries(limits).map(([id, l]) => ({ id: `${id}-src`, reach: { keysmith: id }, limits: l, models: [{ id: 'm' }] })) }));
+  return file;
+}
+const TOOLS = [{ type: 'function', function: { name: 'look', parameters: { type: 'object', properties: {} } } }];
+const sentTo = (id) => hits.filter(([x]) => x === id).length;
+
+test('a request that modelsOnly, freeOnly or a bad picture refuses here is no request of its source, direct, in an alias or to the classifier, also after a restart', async () => {
+  acts = { a: known, b: known, c: known };
+  writeDiscovered(discoveredPath(process.env.KEYSMITH_DATA, 'c'), ['m']);
+  const config = {
+    file: path.join(dir, 'refused-here.jsonl'),
+    catalogue: limitsFile({ a: { requestsPerDay: 1 }, b: { requestsPerDay: 5 }, c: { requestsPerDay: 1 } }),
+    adapters: { a: source('a', { modelsOnly: true, media: ['image'] }), b: source('b'), c: source('c', { freeOnly: true, models: ['m', 'x'] }) },
+    aliases: { named: ['a/x', 'b/m'], free: ['c/x', 'b/m'], picture: ['a/m', 'b/m'] },
+    virtualModels: { 'auto/text': { classifier: 'c/x',tiers: { simple: ['b/m'], medium: ['b/m'], complex: ['b/m'] } } },
+  };
+  const picture = [{ role: 'user', content: [{ type: 'text', text: 'hi' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,%%%' } }] }];
+  const s = await boot(config);
+  try {
+    for (const [model, more, why] of [['a/x', {}, /not one of the models named/], ['a/x', { tools: TOOLS }, /not one of the models named/], ['c/x', {}, /not on the discovered free list/], ['a/m', { messages: picture }, /is not valid base64/]]) {
+      for (const stream of [false, true]) {
+        const r = await s.ask(...FACES.chat(stream, { model, ...more }));
+        assert.equal(r.status, 400, r.text);
+        assert.match(r.text, why);
+      }
+    }
+    assert.deepEqual(hits, []);
+    assert.equal(s.rows().length, 8);
+    for (const row of s.rows()) assert.deepEqual(part(row), { ...end(row.adapter, 'error'), cost: paid(0) }, 'known to have cost nothing');
+    for (const [model, more] of [['named', {}], ['free', {}], ['picture', { messages: picture }]]) {
+      const r = await s.ask(...FACES.chat(false, { model, ...more }));
+      assert.equal(r.status, 200, r.text);
+      assert.deepEqual(part(s.rows().at(-1)), { ...end('b'), ...own }, `${model}: the leg that was not asked is not in the row`);
+    }
+    assert.equal((await s.ask(...FACES.chat(false, { model: 'auto/text', messages: [{ role: 'user', content: 'question 1' }] }))).status, 200);
+    await s.gateway.settleClassifierCalls();
+    assert.deepEqual(s.rows().filter((x) => x.purpose === 'classifier').map(part), [{ ...end('c', 'error'), cost: paid(0) }]);
+    assert.deepEqual([sentTo('a'), sentTo('b'), sentTo('c')], [0, 4, 0]);
+    assert.deepEqual(s.usage.dayRequestsByAdapter(), { b: 4 });
+  } finally {
+    await s.close();
+  }
+  const again = await boot(config);
+  try {
+    for (const [id, count] of [['a', 1], ['b', 5], ['c', 1]]) {
+      const r = await again.ask(...FACES.chat(false, { model: `${id}/m` }));
+      assert.equal(r.status, 200, `${id}: ${r.text}`);
+      assert.equal(again.gateway.catalogue.state.get(id).dayCount, count, id);
+      assert.equal((await again.ask(...FACES.chat(false, { model: `${id}/m` }))).status, 402, `${id}: its day is over`);
+    }
+  } finally {
+    await again.close();
+  }
+});
+
+test('a request sent again after a silent timeout is in the row as a retry, and one that the limits refused then is not', async () => {
+  const silent = { silent: true };
+  for (const [name, a, requestsPerDay, model, stream, status, retries, day] of [
+    ['the second one answers', { first: silent, ...known }, 9, 'a/m', false, 200, 1, { a: 2 }],
+    ['the second one answers, streamed', { first: silent, ...known }, 9, 'a/m', true, 200, 1, { a: 2 }],
+    ['none answers', silent, 9, 'a/m', false, 504, 1, { a: 2 }],
+    ['none answers, and B does', silent, 9, 'route', false, 200, undefined, { a: 2, b: 1 }],
+    ['the second one is over the limit', silent, 1, 'a/m', false, 402, undefined, { a: 1 }],
+    ['the second one is over the limit, and B answers', silent, 1, 'route', false, 200, undefined, { a: 1, b: 1 }],
+  ]) {
+    acts = { a, b: known };
+    const s = await boot({ catalogue: limitsFile({ a: { requestsPerDay } }), more: { timeoutMs: 600, timeoutRetries: 1 } });
+    try {
+      const r = await s.ask(...FACES.chat(stream, { model }));
+      assert.equal(r.status, status, `${name}: ${r.text}`);
+      const [row] = s.rows();
+      assert.equal(row.retries, retries, name);
+      assert.equal(row.failedLegs?.[0].retries, day.b && day.a > 1 ? 1 : undefined, name);
+      assert.deepEqual(s.usage.dayRequestsByAdapter(), day, name);
+      assert.equal(sentTo('a'), day.a, name);
+      assert.equal(s.gateway.catalogue.state.get('a').dayCount, day.a, `${name}: as the running counter`);
+    } finally {
+      await s.close();
+    }
+  }
+});
+
+test('native tools that fail and the EMULATE request after them are two requests of the source, one when its limits refuse the second', async () => {
+  const answer = { id: 'r1', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '{"final":"ok"}' }] }], usage: { input_tokens: 6, output_tokens: 2 } };
+  for (const [requestsPerDay, status, retries, count] of [[9, 200, 1, 2], [1, 402, undefined, 1]]) {
+    acts = { a: { first: { status: 502, whole: JSON.stringify({ error: { message: 'FAKE failure' } }) }, whole: JSON.stringify(answer) } };
+    const s = await boot({ catalogue: limitsFile({ a: { requestsPerDay } }), adapters: { a: source('a', { wire: 'uhp', toolMode: 'auto' }) }, aliases: {} });
+    try {
+      const r = await s.ask(...FACES.chat(false, { model: 'a/m', tools: TOOLS }));
+      assert.equal(r.status, status, r.text);
+      const [row] = s.rows();
+      assert.deepEqual([row.toolMode, row.fallback, row.retries], ['emulate', 'uhp_failed', retries]);
+      assert.deepEqual([sentTo('a'), s.usage.dayRequestsByAdapter()], [count, { a: count }]);
+    } finally {
+      await s.close();
+    }
   }
 });
 

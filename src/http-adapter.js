@@ -4,7 +4,7 @@ import { redactSecrets } from './redact.js';
 import { checkMedia, hasMedia, upstreamMessages } from './media.js';
 import { checkMaxTools } from './tools/router.js';
 import { credentialAccount, hostOf } from './usage.js';
-import { fromFrame, fromProvider, mergeReports } from './leg-usage.js';
+import { fromFrame, fromProvider, mergeReports, unknownUsage } from './leg-usage.js';
 import { usageEvent as eventOfUsage } from './parsers.js';
 import { accountClosedError, catalogueLimitError, discoveredPath, isAccountRefusal, readDiscovered } from './catalogue.js';
 import { dataDir } from './config.js';
@@ -353,7 +353,7 @@ export class HttpAdapter {
       } catch (e) {
         const isTimeout = e instanceof LlmError && e.status === 504;
         if (killed || isTimeout) {
-          resolveDone({ code: 1, killed: true, stderr: stopReason || e?.message || 'timeout' });
+          resolveDone({ code: 1, killed: true, stderr: stopReason || e?.message || 'timeout', retries: e?.retries });
         } else if (e instanceof LlmError) {
           // A refusal (this source's own cooldown, the upstream's 429) keeps its status and
           // retry-after, as it does on a plain completion: the engine throws it as it is.
@@ -582,22 +582,19 @@ export class HttpAdapter {
     return Object.entries(this._declared).map(([id, v]) => ({ id, ...(typeof v === 'object' && v ? v : {}) }));
   }
 
-  /** Enforce `freeOnly` and `modelsOnly` before dispatching any upstream request. */
+  /** Enforce `freeOnly` and `modelsOnly` before dispatching any upstream request; a refusal is marked `notAsked`, so no count takes it for one. */
   assertModelAllowed(model, upstream = this.upstreamModel(model)) {
+    const refuse = (message) => Object.assign(new LlmError(message, { status: 400, type: 'invalid_request_error', provider: this.id }), { notAsked: true });
     if (this.freeOnly) {
       const free = readDiscovered(discoveredPath(dataDir(), this.id));
       if (!free || !(free.has(upstream) || free.has(model))) {
-        throw new LlmError(`${model} is not on the discovered free list (keysmith discover ${this.id})`, {
-          status: 400, type: 'invalid_request_error', provider: this.id,
-        });
+        throw refuse(`${model} is not on the discovered free list (keysmith discover ${this.id})`);
       }
     }
     if (this.modelsOnly) {
       const named = new Set(this._declaredModelList().map((m) => m.id));
       if (!(named.has(upstream) || named.has(model))) {
-        throw new LlmError(`${model} is not one of the models named for ${this.id} (${[...named].join(', ') || 'none'}); add it to the adapter's models to allow it`, {
-          status: 400, type: 'invalid_request_error', provider: this.id,
-        });
+        throw refuse(`${model} is not one of the models named for ${this.id} (${[...named].join(', ') || 'none'}); add it to the adapter's models to allow it`);
       }
     }
   }
@@ -1025,18 +1022,30 @@ export class HttpAdapter {
       }
     };
 
-    // `timeoutRetries` extra attempts, and only while nothing has reached the caller yet.
+    // `timeoutRetries` extra attempts, and only while nothing has reached the caller yet. The `retry` event of
+    // one, for the usage row, comes with its first event: before that this source's limits can still refuse it.
+    const again = [];
     for (let attemptNo = 0; ; attemptNo++) {
       try {
         for await (const evt of attempt.call(this)) {
+          yield* again.splice(0);
           delivered = true;
           yield evt;
         }
+        yield* again.splice(0);
         return;
       } catch (e) {
         if (e?.silentBudget && !clientAborted && !signal?.aborted && attemptNo < this.timeoutRetries) {
           process.stderr.write(`keysmith: adapter "${this.id}": upstream silent on attempt ${attemptNo + 1}, retrying (${e.message})\n`);
+          again.push({ type: 'retry', reason: 'timeout', message: e.message });
           continue;
+        }
+        if (attemptNo > 0 && e && typeof e === 'object') {
+          // An attempt that the limits refused was not sent; those before it were, and what they spent is not known.
+          const refused = Boolean(e.localLimit || e.accountClosed);
+          if (refused) e.usage = unknownUsage(`${this.id} did not answer within its time limit`);
+          const retries = attemptNo - (refused ? 1 : 0);
+          if (retries) e.retries = retries;
         }
         throw e;
       }

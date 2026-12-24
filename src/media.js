@@ -70,8 +70,9 @@ export function sniffMedia(bytes) {
   return hit ? { kind: hit[0], mediaType: hit[1] } : null;
 }
 
+/** Media is read before its request goes out, so the source was not asked (`notAsked`): the leg cost nothing. */
 function refuse(adapterId, message) {
-  return new LlmError(`adapter "${adapterId}": ${message}`, { status: 400, type: 'invalid_request_error', provider: adapterId });
+  return Object.assign(new LlmError(`adapter "${adapterId}": ${message}`, { status: 400, type: 'invalid_request_error', provider: adapterId }), { notAsked: true });
 }
 
 /** A URL as an error message may show it: scheme and host, never a path or query that may be a signed token. */

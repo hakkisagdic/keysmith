@@ -197,6 +197,21 @@ test('after a restart the day\'s requests are counted from the legs the log says
   assert.deepEqual([1, 2, 3, 4].map(() => l.admit('u').ok), [true, true, true, false]);
 });
 
+test('the day\'s requests are read from the log only for a source with requestsPerDay, also when it is set while the gateway runs', () => {
+  process.env.TZ = EAST;
+  const read = [];
+  const f = catalogue(source('s', { tokensPerDay: 60 }));
+  const { l, clock } = limiter('2026-12-22T10:00:00Z', f, { seedDayRequests: (id) => { read.push(id); return 4; } });
+  assert.equal(l.admit('s').ok, true);
+  assert.deepEqual(read, []);
+  fs.writeFileSync(f, JSON.stringify({ version: 1, sources: [source('s', { tokensPerDay: 60, requestsPerDay: 6 })] }));
+  assert.deepEqual([1, 2, 3].map(() => l.admit('s').ok), [true, true, false], 'the log has 4, the one of this process among them');
+  clock.t = ms('2026-12-22T21:00:00Z');
+  assert.equal(l.admit('s').ok, true);
+  assert.equal(l.state.get('s').dayCount, 1);
+  assert.deepEqual(read, ['s'], 'read once');
+});
+
 test('a dayBoundary edited while the gateway runs counts the tokens again from the log', () => {
   process.env.TZ = EAST;
   const f = catalogue(source('s', { tokensPerDay: 60 }));

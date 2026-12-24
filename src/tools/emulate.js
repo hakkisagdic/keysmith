@@ -226,12 +226,16 @@ export function correction(reason) {
  * `maxPromptChars`, the CLI's own failure (502, or 504 for a run killed at `timeoutMs`), 499 for a
  * client that left, 502 `tool_emulation_error` for a second invalid reply. What the runs spent is
  * spent all the same, so the error carries it: `usage` (every run added up, `carried` included)
- * and `retries` (how many times the reply was asked for again), for the usage row that reports it.
+ * and `retries` (how many times the source was asked again), for the usage row that reports it. A run
+ * counts, and its `retry` event comes, once it was let through: an HTTP source's own limits can refuse
+ * it. `again`: a `retry` event for each request an engine before this one sent for the same turn.
  */
 export async function* emulate(adapter, opts = {}) {
-  // `usage`: what is spent so far; `run`: what the run going on now reported, `running` while there is one.
+  // `usage`: what is spent so far; `run`: what the run going on now reported, `running` while there is one;
+  // `asked`: how many requests went out; `again`: the `retry` events that wait for the next one to.
   const carried = usageOf(opts.carried);
-  const spent = { usage: carried, run: null, running: false, said: !!carried, retries: 0 };
+  const again = [...(opts.again || [])];
+  const spent = { usage: carried, run: null, running: false, said: !!carried, asked: again.length, again };
   try {
     yield* engine(adapter, opts, spent);
   } catch (e) {
@@ -242,19 +246,23 @@ export async function* emulate(adapter, opts = {}) {
         endRun(adapter, spent);
       }
       if (spent.said) e.usage = spent.usage; // null, nothing said, when no run reported anything
-      if (spent.retries) e.retries = spent.retries;
+      if (spent.asked > 1) e.retries = spent.asked - 1;
     }
     throw e;
   }
 }
 
-/** The run going on now is over: its usage is added to the others', and a run that said nothing is marked. */
-function endRun(adapter, spent) {
+/**
+ * The run going on now is over: its usage is added to the others', and a run that said nothing is marked.
+ * `repeats`: how many times its adapter sent it again by itself.
+ */
+function endRun(adapter, spent, repeats = 0) {
   const gap = () => (typeof adapter?.usageGap === 'function' ? adapter.usageGap() : `${adapter?.id || 'the CLI'} reported no token counts`);
   spent.said ||= !!spent.run;
   spent.usage = sumUsage(spent.usage, spent.run || unknownUsage(gap()));
   spent.run = null;
   spent.running = false;
+  spent.asked += 1 + repeats;
 }
 
 async function* engine(adapter, { model, effort = null, spec, messages, signal, minRetryBudgetMs = MIN_RETRY_BUDGET_MS, newNonce: make = newNonce }, spent) {
@@ -272,7 +280,6 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
     const deadline = Date.now() + adapter.timeoutMs;
     let reason = null;
     for (let attempt = 0; ; attempt++) {
-      spent.retries = attempt;
       const text = attempt === 0 ? prompt : `${correction(reason)}\n\n${prompt}`;
       const run = await adapter.emulateRun({ text, model, effort, timeoutMs: Math.max(1_000, deadline - Date.now()), signal });
       spent.running = true;
@@ -282,13 +289,18 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
       let cutErrorType = null;
       let cutAfterText = false;
       let endedAtToolCall = false;
+      let repeats = 0;
       const errors = [];
       for await (const evt of run.events) {
+        yield* spent.again.splice(0);
         if (evt.type === 'delta') {
           if (!cut) reply += evt.text;
         } else if (evt.type === 'reasoning') {
           if (!cut) yield evt;
         } else if (evt.type === 'upstream') {
+          yield evt;
+        } else if (evt.type === 'retry') {
+          repeats++;
           yield evt;
         } else if (evt.type === 'usage' || evt.type === 'usage_unknown') {
           spent.run = mergeReports(spent.run, usageOfEvent(evt));
@@ -330,9 +342,16 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
         // `session` and `done` mean nothing here: this path resumes no CLI session.
       }
       const outcome = await run.done;
-      endRun(adapter, spent);
-      if (signal?.aborted) throw new LlmError(`adapter "${adapter.id}": client disconnected`, { status: 499, provider: adapter.id });
       const abortError = outcome.abortError;
+      if (!abortError?.usage && ['localLimit', 'accountClosed', 'notAsked'].some((k) => abortError?.[k])) {
+        // Refused here: the source heard nothing of this run, only of those before it (what they spent may be unknown).
+        spent.running = false;
+        spent.said ||= spent.asked > 0;
+      } else {
+        yield* spent.again.splice(0);
+        endRun(adapter, spent, Math.max(repeats, abortError?.retries || outcome.retries || 0));
+      }
+      if (signal?.aborted) throw new LlmError(`adapter "${adapter.id}": client disconnected`, { status: 499, provider: adapter.id });
       if (abortError instanceof LlmError) throw abortError;
       if (abortError) {
         throw new LlmError(abortError.message, {
@@ -379,7 +398,7 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
         reason = errors.length ? 'the model called a tool of its own, which was refused, instead of replying with the JSON object' : 'the reply is empty';
       }
       if (attempt === 0 && deadline - Date.now() > minRetryBudgetMs) {
-        yield { type: 'retry', reason: 'invalid_reply', message: reason };
+        spent.again.push({ type: 'retry', reason: 'invalid_reply', message: reason });
         continue;
       }
       const err = new LlmError(`adapter "${adapter.id}": ${attempt ? 'the reply could not be used, twice' : 'the reply could not be used, and too little of timeoutMs was left to ask again'}: ${reason}`, {

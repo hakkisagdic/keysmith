@@ -186,7 +186,7 @@ export class CatalogueLimiter {
   _st(id) {
     let s = this.state.get(id);
     if (!s) {
-      s = { minute: [], day: null, dayCount: 0, tokenDay: null, dayTokens: 0, month: null, monthTokens: 0, cooldownUntil: 0, accountClosedUntil: 0 };
+      s = { minute: [], day: null, dayCount: 0, daySeeded: false, tokenDay: null, dayTokens: 0, month: null, monthTokens: 0, cooldownUntil: 0, accountClosedUntil: 0 };
       this.state.set(id, s);
     }
     return s;
@@ -219,14 +219,17 @@ export class CatalogueLimiter {
     const boundary = entry.dayBoundary;
     const day = dayOf(t, boundary);
     if (s.day !== day) {
-      // Asked for the first time since a start: today's requests before it are in the usage log's rows. A later
-      // day starts at 0, since this process counted every request of it.
-      let seed = 0;
-      if (s.day === null) {
-        try { seed = Number(this.seedDayRequests(adapterId, boundary)) || 0; } catch { seed = 0; }
-      }
+      s.daySeeded = s.day !== null; // a later day starts at 0: this process counted every request of it
       s.day = day;
-      s.dayCount = seed;
+      s.dayCount = 0;
+    }
+    if (rpd && !s.daySeeded) {
+      // The limit is read for the first time since a start: today's requests before it are in the usage log's
+      // rows, and so are the finished ones counted here since, when the limit was set only now.
+      s.daySeeded = true;
+      let seed = 0;
+      try { seed = Number(this.seedDayRequests(adapterId, boundary)) || 0; } catch { seed = 0; }
+      s.dayCount = Math.max(s.dayCount, seed);
     }
     if (rpd && s.dayCount >= rpd) {
       return { ok: false, retryAfter: Math.max(1, Math.ceil((nextMidnight(t, boundary) - t) / 1000)), why: 'requests per day', limit: `${rpd} requests/day` };
