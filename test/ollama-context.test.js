@@ -165,7 +165,7 @@ test('K2: prompts Ollama cut do not stop it for everyone, whichever way they cam
   }
 });
 
-test('K1: max_tokens is no part of the prompt:a short request with a high cap is answered here', async () => {
+test('K1: max_tokens is no part of the prompt: a short request with a high cap is answered here', async () => {
   for (const extra of [{}, { tools }]) {
     for (const model of ['ollama/m', 'pair']) {
       asked.length = 0;

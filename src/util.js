@@ -308,13 +308,16 @@ export function kindOf(cfg) {
 export const REQUEST_FAULTS = new Set([400, 413, 422]);
 
 /**
- * The failure an adapter's `error` event stands for, whoever reads the event: a request's own fault
- * (`requestFault`) is a 400 and no 502, and the number the provider's error carried goes with it
- * (`upstreamStatus`). `discard`: the answer is there and is no answer to this request (a prompt Ollama
- * cut, src/ollama-context.js); a leg with a longer context may still give one.
+ * The failure an adapter's `error` event stands for, whoever reads the event. `status` is what the
+ * client is answered and the route goes by. For the circuit breaker's count alone (isSourceFailure) the
+ * error is marked with whose fault it is (`requestFault`) and the number the provider's error carried
+ * (`upstreamStatus`); `inAnswer`: an event said so, and no HTTP status. `discard`: the answer is there
+ * and is no answer to this request (a prompt Ollama cut, src/ollama-context.js); a leg with a longer
+ * context may still give one.
  */
-export function eventError(evt, provider) {
-  const err = new LlmError(redactSecrets(evt.message), { status: evt.status || (evt.requestFault ? 400 : 502), provider });
+export function eventError(evt, provider, status = evt.status || (evt.requestFault ? 400 : 502)) {
+  const err = Object.assign(new LlmError(redactSecrets(evt.message), { status, provider }), { inAnswer: true });
+  if (evt.requestFault) err.requestFault = true;
   if (evt.upstreamStatus) err.upstreamStatus = evt.upstreamStatus;
   return evt.discard ? Object.assign(err, { type: 'invalid_request_error', code: evt.code, legTooSmall: true }) : err;
 }

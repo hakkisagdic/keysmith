@@ -15,6 +15,7 @@ import path from 'node:path';
 import { CircuitBreakerRegistry, isCliRequestFault, resolveBreakerConfig, stoppedSourceError } from '../src/circuit-breaker.js';
 import { Gateway } from '../src/gateway.js';
 import { Notifier, resolveNotifyConfig } from '../src/notify.js';
+import { getParser } from '../src/parsers.js';
 import { createServer } from '../src/server.js';
 import { StoppedSources, clearStopped } from '../src/stopped-sources.js';
 import { UsageLog } from '../src/usage.js';
@@ -274,6 +275,43 @@ test('a stop file another writer holds keeps no request waiting, and is written 
   assert.deepEqual(Object.keys(doc.stopped), ['a']);
 });
 
+test('a stop taken out of the file while its delayed write waits is not written back', async (t) => {
+  const file = path.join(tmp(t), 'stopped-sources.json');
+  const { reg, clock, fail, send } = registry(STOP, { file });
+  for (let i = 0; i < 3; i++) fail();
+  clock.t += 2 * HOUR;
+  // `keysmith open` holds the lock while the probe fails, and takes the entry out.
+  fs.writeFileSync(`${file}.lock`, '');
+  assert.equal(fail(), true, 'the probe');
+  assert.deepEqual([...reg.unsaved], ['a'], 'its longer pause waits to be written');
+  fs.writeFileSync(file, '{"stopped":{}}');
+  fs.unlinkSync(`${file}.lock`);
+  await waitFor(() => reg.unsaved.size === 0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), { stopped: {} });
+  assert.equal(send().allow, true);
+});
+
+test('no pause ends later than stopMaxMs from now: a clock set back, a date written by hand, a long retry-after', (t) => {
+  const file = path.join(tmp(t), 'stopped-sources.json');
+  const saved = () => JSON.parse(fs.readFileSync(file)).stopped.a.until;
+  const { reg, clock, fail, send } = registry(STOP, { file, clock: { t: START + 365 * 24 * HOUR } });
+  for (let i = 0; i < 3; i++) fail();
+  clock.t = START;
+  assert.deepEqual([send().allow, reg.peek('a').retryAfterMs, saved()], [false, 6 * HOUR, '2027-01-31T16:00:00.000Z']);
+  clock.t += 6 * HOUR;
+  assert.equal(send().allow, true, 'the probe');
+
+  fs.writeFileSync(file, JSON.stringify({ stopped: { a: { failures: 3, lastStatus: 503, at: '2027-01-31T10:00:00Z', until: '2099-01-01T00:00:00Z', pauseMs: HOUR } } }));
+  const byHand = { t: START };
+  assert.equal(registry(STOP, { file, clock: byHand }).reg.peek('a').retryAfterMs, 6 * HOUR);
+  byHand.t += 5 * HOUR;
+  assert.equal(registry(STOP, { file, clock: byHand }).reg.peek('a').retryAfterMs, HOUR, 'a restart does not begin it anew');
+
+  const long = registry();
+  for (let i = 0; i < 3; i++) long.reg.recordFailure('a', { status: 429, retryAfterMs: 20 * HOUR, ticket: long.send().ticket });
+  assert.deepEqual([long.reg.peek('a').retryAfterMs, long.events[0].until], [6 * HOUR, '2027-01-31T16:00:00Z'], 'and the notice says the same');
+});
+
 test('a caller that keeps asking is told once a day for each caller and source, after 20 within an hour', () => {
   const { reg, clock, events, fail } = registry({ ...STOP, stopMs: 100 * HOUR, stopMaxMs: 100 * HOUR });
   const night = { caller: 'night-job', label: 'night-job' };
@@ -310,7 +348,7 @@ test('the refusal is one no SDK and not opencode asks again on, whatever the sou
 
 /* ---- through the gateway */
 
-/** A server for `ids`: `mode[id]` is a status to fail with, 'ok', 'cut' (an error inside the stream), `{ error }` (that error inside a 200, on the route's own wire) or a promise of one of them. */
+/** A server for `ids`: `mode[id]` is a status to fail with, 'ok', 'cut' (an error inside the stream), `{ error }` (that error inside a 200, on the route's own wire), `{ text }` (that answer) or a promise of one of them. */
 async function upstream(t) {
   const hits = {};
   const looks = {};
@@ -337,10 +375,10 @@ async function upstream(t) {
     }
     if (req.url.endsWith('/embeddings')) return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [{ embedding: [1] }], usage: { prompt_tokens: 1 } }));
     if (!JSON.parse(raw).stream) {
-      return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 'c', object: 'chat.completion', model: 'm', choices: [{ index: 0, message: { role: 'assistant', content: `from ${id}` }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } }));
+      return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ id: 'c', object: 'chat.completion', model: 'm', choices: [{ index: 0, message: { role: 'assistant', content: m.text ?? `from ${id}` }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } }));
     }
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant', content: `from ${id}` }, finish_reason: m === 'cut' ? null : 'stop' }] })}\n\n`);
+    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant', content: m.text ?? `from ${id}` }, finish_reason: m === 'cut' ? null : 'stop' }] })}\n\n`);
     res.end(m === 'cut' ? `data: ${JSON.stringify({ error: { message: 'upstream broke' } })}\n\n` : 'data: [DONE]\n\n');
   });
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
@@ -582,6 +620,76 @@ test('an error inside a 200 answer counts as the same one with a status would, o
       assert.equal(failuresOf(r, id), counts ? 2 : 0, `${way}: ${JSON.stringify(error)}`);
     }
   }
+});
+
+test('a request fault told inside a 200 answer: its status and the route\'s next leg are as they were without the breaker', async (t) => {
+  for (const circuitBreaker of [{ enabled: false }, STOP]) {
+    const r = await rig(t, {
+      circuitBreaker,
+      more: (dir, source) => ({
+        structuredOutput: { mode: 'heal' },
+        adapters: { a: source('a'), b: source('b'), uhp: { ...source('uhp'), wire: 'uhp', toolMode: 'uhp' }, emu: { ...source('emu'), wire: 'uhp', toolMode: 'emulate' } },
+        virtualModels: { 'auto/x': { classifier: 'b/m', rules: [{ match: 'canary', label: 'simple' }], tiers: { simple: ['a/m', 'b/m'], medium: ['b/m'], complex: ['b/m'] } } },
+      }),
+    });
+    for (const id of ['a', 'uhp', 'emu']) r.up.mode[id] = { error: { type: 'invalid_request_error', code: 'context_length_exceeded', message: 'this prompt is longer than the context' } };
+    r.up.mode.b = { text: '{"from":"b"}' };
+    const structured = { body: { response_format: { type: 'json_object' } } };
+    for (let i = 0; i < 4; i++) {
+      const x = await r.ask('auto/x', structured);
+      assert.equal(x.status, 200, x.text);
+      assert.equal(x.json.choices[0].message.content, '{"from":"b"}');
+    }
+    assert.equal(r.up.hits.a, 4, 'asked each time, and passed on each time');
+    assert.equal((await r.ask('a/m', structured)).status, 502);
+    assert.equal((await r.ask('uhp/m', { body: { tools: TOOLS } })).status, 502);
+    assert.equal((await r.ask('emu/m', { body: { tools: TOOLS } })).status, 502);
+    assert.equal((await r.ask('a/m')).status, 400, 'a plain answer');
+    assert.deepEqual(r.gateway.breakers.snapshot().filter((x) => x.consecutiveFailures), []);
+  }
+});
+
+test('a CLI that tells the provider\'s status counts by it, on stdout and on stderr; its answer stays a 502', async (t) => {
+  const counts = { 400: false, 403: false, 404: false, 413: false, 422: false, 401: true, 402: true, 408: true, 429: true, 500: true, 503: true };
+  const r = await rig(t, {
+    more: (dir, source) => {
+      const bin = path.join(dir, 'fake-opencode');
+      fs.writeFileSync(bin, `#!/bin/sh
+case "$1" in
+stderr) echo "Error: OpenCode's free tier can only be used from within OpenCode." >&2; exec sleep 60;;
+late-*) echo '{"type":"text","part":{"id":"p1","text":"half an answer"}}';;
+esac
+echo '{"type":"error","error":{"name":"APIError","data":{"message":"made up","statusCode":'"\${1#late-}"'}}}'
+exit 1
+`, { mode: 0o700 });
+      const cli = { kind: 'cli', bin, args: ['{model}'], parser: 'opencode-ndjson', cwd: dir, models: ['stderr', ...Object.keys(counts).flatMap((s) => [s, `late-${s}`])] };
+      return { adapters: { a: source('a'), b: source('b'), oc: cli, emu: { ...cli, toolMode: 'emulate' } } };
+    },
+  });
+  const check = async (id, model, body, counted) => {
+    r.gateway.breakers.reset();
+    for (let i = 0; i < 2; i++) assert.equal((await r.ask(`${id}/${model}`, { body })).status, 502, `${id}/${model}`);
+    assert.equal(failuresOf(r, id), counted ? 2 : 0, `${id}/${model}`);
+  };
+  for (const [status, counted] of Object.entries(counts)) {
+    await check('oc', status, {}, counted);
+    await check('oc', `late-${status}`, {}, counted);
+    await check('emu', status, { tools: TOOLS }, counted);
+  }
+  await check('oc', 'stderr', {}, false);
+  await check('emu', 'stderr', { tools: TOOLS }, false);
+});
+
+test('the parsers that are told the provider\'s status pass it on', async () => {
+  const errorOf = async (parser, line) => {
+    for await (const e of getParser(parser)((async function* () { yield JSON.stringify(line); })())) if (e.type === 'error') return e.upstreamStatus;
+  };
+  const body = JSON.stringify({ type: 'error', status: 403, error: { message: 'made up' } });
+  assert.equal(await errorOf('codex-json', { type: 'turn.failed', error: { message: body } }), 403);
+  assert.equal(await errorOf('codex-json', { type: 'error', message: body }), 403);
+  assert.equal(await errorOf('codex-json', { type: 'error', message: 'Reconnecting... 1/5' }), undefined);
+  assert.equal(await errorOf('harness-json', { type: 'error', error: { data: { message: 'made up', statusCode: 404 } } }), 404);
+  assert.equal(await errorOf('opencode-ndjson', { type: 'error', error: { data: { message: 'made up', statusCode: 200 } } }), undefined);
 });
 
 test('a request longer than a command line is a 400 of its own and no failure of the CLI, nor of its probe', async (t) => {
@@ -931,6 +1039,28 @@ test('a notify command that is missing, fails or hangs: no request waits for it,
 });
 
 /* ---- the CLI */
+
+test('CLI: open ends a stop that only the running gateway knows, since its file could not be written', async (t) => {
+  const r = await rig(t);
+  const { renameSync } = fs;
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === r.file) throw Object.assign(new Error('made up'), { code: 'ENOSPC' });
+    return renameSync(from, to);
+  });
+  await r.stop();
+  assert.deepEqual([(await r.ask()).status, fs.existsSync(r.file)], [424, false]);
+  const open = () => runCli(['open', 'a'], { env: r.env });
+  assert.equal((await open()).status, 1, 'no gateway is known to run');
+  assert.equal((await r.ask()).status, 424);
+  fs.mkdirSync(r.env.KEYSMITH_DATA, { recursive: true });
+  fs.writeFileSync(path.join(r.env.KEYSMITH_DATA, 'keysmith.pid'), JSON.stringify({ pid: process.pid, port: Number(new URL(r.base).port), config: r.config }));
+  r.up.mode.a = 'ok';
+  const x = await open();
+  assert.deepEqual([x.status, x.stderr], [0, '']);
+  assert.match(x.stdout, /^a is not stopped any more/);
+  assert.equal((await r.ask()).status, 200);
+  assert.equal((await open()).status, 1, 'nothing left to open');
+});
 
 test('CLI: closed, status and doctor show a stop apart from a close; open reaches the running gateway; config set', async (t) => {
   const r = await rig(t);

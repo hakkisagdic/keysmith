@@ -17,6 +17,7 @@ import { createServer } from '../src/server.js';
 import { UsageLog } from '../src/usage.js';
 import { CLI_PROFILES } from '../src/profiles.js';
 import { CliAdapter } from '../src/cli-adapter.js';
+import { resolveBreakerConfig } from '../src/circuit-breaker.js';
 import { SESSION_DEFAULTS } from '../src/bridge/hub.js';
 import { SHIM } from '../src/bridge/agy.js';
 import { CLAUDE_BRIDGE_ARGS, CLAUDE_RESULT_CEILING, claudeDriver, codexDriver, opencodeDriver, qoderDriver } from '../src/bridge/clis.js';
@@ -464,6 +465,25 @@ test('opencode: its own `invalid` tool (a call to a tool it does not have) is no
 });
 
 /* ------------------------------------------------------------------------------ codex */
+
+test('opencode: a 403 it tells, on stdout or on stderr, is a 502 as ever and no failure of its for the circuit breaker', async () => {
+  const { breakers } = gateway;
+  const off = breakers.config;
+  breakers.configure(resolveBreakerConfig({ enabled: true, failureThreshold: 100, stopAfter: 2 }));
+  try {
+    for (const scenario of ['refused', 'refused-late', 'refused-stderr']) {
+      for (let i = 0; i < 3; i++) {
+        const { r } = await conversation('oc/m', `Weather ${tag()} SCENARIO=${scenario}`).ask();
+        assert.equal(r.status, 502, r.text);
+        assert.match(r.text, /can only be used from within OpenCode/);
+      }
+      assert.deepEqual(breakers.snapshot().filter((x) => x.consecutiveFailures), [], scenario);
+    }
+  } finally {
+    breakers.reset();
+    breakers.configure(off);
+  }
+});
 
 test('codex: the preamble, then the call shown before it is sent; the result back to the same process; the token never in its argv', async () => {
   const t = tag();

@@ -360,7 +360,7 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
         throw err;
       }
       const parserFailure = errors.find((e) => e.code !== 'tool_denied');
-      if (parserFailure) throw eventError(parserFailure, adapter.id);
+      if (parserFailure) throw eventError(parserFailure, adapter.id, 502);
       if (outcome.code !== 0 && !(endedAtToolCall && outcome.killed)) {
         throw new LlmError(`${adapter.id} exited ${outcome.code}: ${truncate(outcome.stderr || 'no output', 300)}`, {
           status: outcome.killed ? 504 : 502, provider: adapter.id, retriable: !!outcome.killed,

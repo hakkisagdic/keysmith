@@ -266,7 +266,7 @@ test('verbatim tool relays are ordered too, and one that broke mid-answer is a f
   let answer = true;
   const tools = { face: 'openai', spec: { choice: { mode: 'auto' } }, relay: async (leg) => { relayed.push(leg.adapter.id); return answer; } };
   await g.ask('route', { tools });
-  answer = { type: 'error', message: 'broken' };
+  answer = { type: 'error', message: 'broken', requestFault: true }; // whose fault it was is the circuit breaker's alone
   await g.ask('route', { tools });
   answer = true;
   await g.ask('route', { tools });

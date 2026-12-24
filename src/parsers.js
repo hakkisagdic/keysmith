@@ -18,7 +18,9 @@
  *   {type:'usage_unknown', reason}  a report with no count that could be read, and why
  *   {type:'session', id}            resumable conversation id
  *   {type:'error', message, code?}  code 'tool_denied': the run called a tool the
- *                                   harness refused, and answered nothing
+ *                                   harness refused, and answered nothing. `upstreamStatus`: the
+ *                                   provider's own status, when the CLI tells it (for the circuit
+ *                                   breaker's count only)
  *   {type:'tool', name}             the agent started a tool call. For the adapter only
  *                                   (see `stopAtToolCall`); it never reaches a client
  *   {type:'done', finishReason}
@@ -36,6 +38,9 @@ const EV = {
   tool: (name) => ({ type: 'tool', name }),
   done: (finishReason = 'stop') => ({ type: 'done', finishReason }),
 };
+
+/** `upstreamStatus` for the error event of a CLI that told the provider's status; nothing for what is no error status. */
+const toldStatus = (n) => (Number.isInteger(n) && n >= 400 && n < 600 ? { upstreamStatus: n } : {});
 
 /** A usage value as an event: `usage`, or `usage_unknown` when it holds no count. */
 export function usageEvent(usage, extra = {}) {
@@ -198,7 +203,7 @@ export async function* opencodeNdjson(lines) {
     } else if (d.type === 'error') {
       const why = part.message || d.error?.message || d.error?.data?.message;
       const status = d.error?.data?.statusCode;
-      yield EV.error(why ? `opencode${status ? ` ${status}` : ''}: ${truncate(String(why), 400)}` : 'opencode error');
+      yield { ...EV.error(why ? `opencode${status ? ` ${status}` : ''}: ${truncate(String(why), 400)}` : 'opencode error'), ...toldStatus(status) };
     }
   }
   yield EV.done('stop');
@@ -458,12 +463,12 @@ export async function* codexJson(lines, { finalOnly = false } = {}) {
     } else if (d.type === 'turn.failed') {
       const why = typeof d.error === 'string' && d.error ? d.error : d.error?.message || held || 'turn failed';
       held = null;
-      yield EV.error(truncate(`codex: ${why}`, 400));
+      yield { ...EV.error(truncate(`codex: ${why}`, 400)), ...toldStatus(json(why)?.status) }; // the provider's error body, when it is one
     } else if (d.type === 'error') {
       held = typeof d.message === 'string' && d.message ? d.message : 'error';
     }
   }
-  if (held !== null) yield EV.error(truncate(`codex: ${held}`, 400));
+  if (held !== null) yield { ...EV.error(truncate(`codex: ${held}`, 400)), ...toldStatus(json(held)?.status) };
   yield* flush();
   yield EV.done('stop');
 }
@@ -781,7 +786,7 @@ export async function* harnessJson(lines) {
         d.part?.message ||
         d.message ||
         'harness error';
-      yield EV.error(truncate(String(why), 400));
+      yield { ...EV.error(truncate(String(why), 400)), ...toldStatus(d.error?.data?.statusCode) };
     }
   }
 

@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { LlmError, truncate } from '../util.js';
+import { OPENCODE_FREE_TIER } from '../cli-adapter.js';
 import { dataDir, expand } from '../config.js';
 import { kindOf, lessUsage, mergeReports, sumUsage, unknownUsage, usageOfEvent } from '../leg-usage.js';
 import { usageEvent } from '../parsers.js';
@@ -544,19 +545,21 @@ export class McpBridge {
         } else if (type === 'error') {
           errors.push(evt);
         } else if (type === 'exit') {
-          if (!s.mcp.ready) {
-            throw fail(driver.notReadyReason(evt), 502, `${adapter.id} ${evt.code === 0 ? 'ended' : `exited ${evt.code}`} before it listed the bridge's tools: ${truncate(evt.stderr || 'no output', 200)}`);
-          }
           const failure = errors.find((e) => e.code !== 'tool_denied') || errors[0] || null;
+          // The provider's own status, when the CLI told it: for the circuit breaker's count only.
+          const upstreamStatus = failure?.upstreamStatus ?? (OPENCODE_FREE_TIER.test(evt.stderr || '') ? 403 : null);
+          if (!s.mcp.ready) {
+            throw fail(driver.notReadyReason(evt), 502, `${adapter.id} ${evt.code === 0 ? 'ended' : `exited ${evt.code}`} before it listed the bridge's tools: ${truncate(evt.stderr || 'no output', 200)}`, { upstreamStatus });
+          }
           if (cut || (!failure && evt.code === 0)) {
             yield report();
             yield { type: 'done', finishReason: 'stop' };
             return;
           }
           const why = failure ? failure.message : `${adapter.id} exited ${evt.code}${evt.killed ? ' (killed)' : ''}: ${truncate(evt.stderr || 'no output', 200)}`;
-          if (!text) throw fail(failure?.code || 'cli_error', 502, why);
+          if (!text) throw fail(failure?.code || 'cli_error', 502, why, { upstreamStatus });
           yield report();
-          yield { type: 'error', message: why };
+          yield { type: 'error', message: why, ...(upstreamStatus ? { upstreamStatus } : {}) };
           return;
         } else if (type === 'ready_timeout') {
           throw fail('ready_timeout', 502, `${adapter.id} did not list the bridge's tools within readyTimeoutMs (${s.limits.readyTimeoutMs} ms)`);
@@ -647,13 +650,15 @@ function count(v, fallback) {
 /**
  * A bridge failure: `fallbackReason` (the usage row's `failure`, and its `fallback` when auto runs
  * EMULATE instead), `noFallback` (EMULATE does not answer in its place), `routeEnd` (no other leg
- * of the route does either: gateway._toolWalk), and what the turn spent (`usage`).
+ * of the route does either: gateway._toolWalk), what the turn spent (`usage`), and the provider's own
+ * status when the CLI told it (`upstreamStatus`, marked as eventError in src/util.js marks it).
  */
-function bridgeError(adapter, reason, status, message, { noFallback = false, routeEnd = false, usage = null, retriable = false } = {}) {
+function bridgeError(adapter, reason, status, message, { noFallback = false, routeEnd = false, usage = null, retriable = false, upstreamStatus = null } = {}) {
   const e = new LlmError(message, { status, provider: adapter.id, retriable });
   e.fallbackReason = reason;
   if (noFallback) e.noFallback = true;
   if (routeEnd) e.routeEnd = true;
   if (usage) e.usage = usage;
+  if (upstreamStatus) Object.assign(e, { upstreamStatus, inAnswer: true });
   return e;
 }

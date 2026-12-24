@@ -709,7 +709,7 @@ test('the circuit breaker: calls the client\'s schema refuses are no failure of 
   assert.equal(failures('agym'), 0);
 }));
 
-test('a foreign tool while the result waits for a process slot:the session is closed then, and the result is never written to it', async () => {
+test('a foreign tool while the result waits for a process slot: the session is closed then, and the result is never written to it', async () => {
   // agys has one process slot. Another key's turn holds it, generating, while this conversation's
   // result waits for it; agy shows a tool of its own in that wait — once the test has seen the
   // result attached (FOREIGN_ON), never on a clock the holder's start-up could outrun.

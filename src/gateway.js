@@ -2319,7 +2319,7 @@ export class Gateway {
     const started = this.now();
     let finished = false;
     // A request the upstream calls malformed says nothing about how the leg is doing: `ok` null.
-    return (err, ok = !err || (REQUEST_FAULTS.has(err.upstreamStatus ?? err.status) ? null : false)) => {
+    return (err, ok = !err || (REQUEST_FAULTS.has(err.inAnswer ? err.status : err.upstreamStatus ?? err.status) ? null : false)) => {
       if (finished) return;
       finished = true;
       if (!signal?.aborted && !err?.localFailure && !err?.clientError && !err?.scopeDenied) {
@@ -2333,7 +2333,7 @@ export class Gateway {
     const finishLatency = this.#startLegLatency(leg, signal);
     try {
       const relayed = await relay(leg);
-      if (relayed) finishLatency(null, relayed.type !== 'error' || (relayed.requestFault ? null : false));
+      if (relayed) finishLatency(null, relayed.type !== 'error');
       return relayed;
     } catch (err) {
       finishLatency(err);
@@ -2887,7 +2887,7 @@ export class Gateway {
     const cliFailure = leg?.kind === 'cli';
     // `discard`: the text is there, and is no answer to this request (a prompt Ollama cut, src/ollama-context.js).
     if (err?.message && (cliFailure || err.discard || !(text || toolCalls.length))) {
-      const e = eventError({ ...err, status: cliFailure || err.discard ? err.status || 502 : 502 }, leg?.adapter || null);
+      const e = eventError(err, leg?.adapter || null, cliFailure || err.discard ? err.status || 502 : 502);
       if (usage) e.usage = usage;
       if (leg) e.leg = leg;
       if (upstreamId) e.upstreamId = upstreamId;
@@ -2973,7 +2973,7 @@ async function* withStructuredOutput(events, spec, adapterId) {
       seen = mergeReports(seen, usageOfEvent(evt));
       if (evt.type === 'upstream' && evt.upstreamId) seenUpstreamId = evt.upstreamId;
       if (evt.type === 'error') {
-        throw eventError(evt, adapterId);
+        throw eventError(evt, adapterId, evt.status || 502);
       }
       if (evt.type === 'delta') {
         const chunk = typeof evt.text === 'string' ? evt.text : String(evt.text ?? '');

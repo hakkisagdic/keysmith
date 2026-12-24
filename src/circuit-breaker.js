@@ -108,11 +108,12 @@ export function countsAsFailure(status) {
 }
 
 /**
- * Whether a source failed over the request and not over itself, read off its text. A CLI, and an error
- * without a number inside a 200 answer, has no HTTP status: whatever it says ("internal error", "quota
- * reached", a model it does not have) becomes a 502, or a 504 when keysmith's clock stopped it. An HTTP
- * source answers a wrong model name or a prompt too long with a 4xx, which never counts; these must not
- * either, or one misconfigured caller would stop the source for everyone. What is not known counts.
+ * Whether a source failed over the request and not over itself, read off its text. A CLI that does not
+ * tell the provider's status (`upstreamStatus`), and an error without a number inside a 200 answer, has
+ * none: whatever it says ("internal error", "quota reached", a model it does not have) becomes a 502, or
+ * a 504 when keysmith's clock stopped it. An HTTP source answers a wrong model name or a prompt too long
+ * with a 4xx, which never counts; these must not either, or one misconfigured caller would stop the
+ * source for everyone. What is not known counts.
  */
 const REQUEST_FAULT_TEXTS = [
   /\b(?:unknown|invalid|unsupported|unrecogni[sz]ed|nonexistent|no such) model\b/i,
@@ -127,8 +128,8 @@ export function isCliRequestFault(message) {
   return !/temporar|currently|right now|at the moment|capacity|overload/i.test(text) && REQUEST_FAULT_TEXTS.some((p) => p.test(text));
 }
 
-/** What marks an error as keysmith's own refusal, or as an answer that came and could not be used. */
-const NOT_THE_SOURCE = ['spendCap', 'spendUnpriced', 'scopeDenied', 'clientError', 'toolsNotCarried', 'localFailure', 'invalidOutput', 'localLimit', 'accountClosed', 'notAsked'];
+/** What marks an error as keysmith's own refusal, an answer that came and could not be used, or the request's fault (`eventError`). */
+const NOT_THE_SOURCE = ['spendCap', 'spendUnpriced', 'scopeDenied', 'clientError', 'toolsNotCarried', 'localFailure', 'invalidOutput', 'localLimit', 'accountClosed', 'notAsked', 'requestFault'];
 
 /** The status a failed leg counts with: the provider's own when it gave one, else the error's, else null. */
 export function failureStatus(err) {
@@ -281,7 +282,7 @@ export class CircuitBreakerRegistry {
       const s = this._state(id);
       if (!s.stop) {
         this._bump(id);
-        this.log(`circuit breaker: ${id} is stopped until ${stopTime(e.until)} (from the stop file)`);
+        this.log(`circuit breaker: ${id} is stopped (from the stop file)`);
       } else if (!s.stop.persisted || s.stop.until === e.until) continue;
       Object.assign(s, { state: 'open', failures: e.failures, lastStatus: e.lastStatus, openUntil: e.until, probe: false, stop: { at: e.at, until: e.until, pauseMs: e.pauseMs, persisted: true } });
     }
@@ -297,11 +298,13 @@ export class CircuitBreakerRegistry {
    * Write `id`'s stop, or its end, and whatever an earlier write could not. Until a write succeeds what
    * is known here holds over what the file says. A file another writer holds is not waited for, since
    * every request would wait too: it is tried again soon. One that cannot be written is logged, and
-   * tried again at the next change.
+   * tried again at the next change. The file is looked at first: a stop taken out of it meanwhile
+   * (`keysmith open`) is not written back.
    */
   _save(id = null) {
     if (!this.file) return;
     if (id !== null) this.unsaved.add(id);
+    this._sync();
     const entry = (s) => (s?.stop ? { failures: s.failures, lastStatus: s.lastStatus, at: s.stop.at, until: s.stop.until, pauseMs: s.stop.pauseMs } : null);
     const changes = new Map([...this.unsaved].map((k) => [k, entry(this.states.get(k))]));
     // A broken file is replaced by this write: every stop known here goes into the new one.
@@ -330,7 +333,7 @@ export class CircuitBreakerRegistry {
 
   _stop(id, s, set, t, ra) {
     s.trips++;
-    s.stop = { at: t, until: t + Math.max(set.stopMs, ra), pauseMs: set.stopMs, persisted: false };
+    s.stop = { at: t, until: t + Math.min(set.stopMaxMs, Math.max(set.stopMs, ra)), pauseMs: set.stopMs, persisted: false };
     s.state = 'open';
     s.openUntil = s.stop.until;
     s.probe = false;
@@ -364,9 +367,17 @@ export class CircuitBreakerRegistry {
     return !!ticket && ticket.epoch !== (this.epochs.get(id) || 0);
   }
 
-  /** What `peek` says of a stopped adapter: blocked until its pause is over, and while its one probe is out. */
-  _peekStop(s, set) {
+  /**
+   * What `peek` says of a stopped adapter: blocked until its pause is over, and while its one probe is
+   * out. A pause that ends more than `stopMaxMs` from now (the clock was set back, the file was edited by
+   * hand) is cut to that, in the file too: a restart would begin it anew.
+   */
+  _peekStop(id, s, set) {
     const t = this.now();
+    if (s.stop.until > t + set.stopMaxMs) {
+      s.stop.until = s.openUntil = t + set.stopMaxMs;
+      this._save(id);
+    }
     const v = { enabled: true, stopped: true, state: 'stopped', failures: s.failures };
     if (t < s.stop.until) return { ...v, blocked: true, retryAfterMs: s.stop.until - t, endsAt: s.stop.until };
     if (s.probe && !this._probeStale(s, set)) return { ...v, blocked: true, probing: true, retryAfterMs: 60_000, endsAt: s.probeAt + this._probeMs(s, set) };
@@ -374,8 +385,9 @@ export class CircuitBreakerRegistry {
   }
 
   /**
-   * Without changing anything: `{ blocked, state, retryAfterMs, endsAt }`. `blocked` is true while
-   * the adapter is in cooldown, or half-open with a probe already out; `stopped` marks a stop.
+   * Without changing anything but a pause that is too long: `{ blocked, state, retryAfterMs, endsAt }`.
+   * `blocked` is true while the adapter is in cooldown, or half-open with a probe already out; `stopped`
+   * marks a stop.
    */
   peek(id) {
     const set = this.settingsFor(id);
@@ -383,7 +395,7 @@ export class CircuitBreakerRegistry {
     if (set.stopAfter) this._sync();
     const s = this.states.get(id);
     if (!s || s.state === 'closed') return { enabled: true, blocked: false, state: 'closed', retryAfterMs: 0, endsAt: 0 };
-    if (s.stop) return this._peekStop(s, set);
+    if (s.stop) return this._peekStop(id, s, set);
     const t = this.now();
     if (s.state === 'open' && t < s.openUntil) return { enabled: true, blocked: true, state: 'open', retryAfterMs: s.openUntil - t, endsAt: s.openUntil };
     if (s.probe && !this._probeStale(s, set)) {
@@ -467,7 +479,7 @@ export class CircuitBreakerRegistry {
       // The probe failed: still stopped, for twice as long. The same outage, so no second notice.
       s.failures++;
       s.stop.pauseMs = Math.min(set.stopMaxMs, s.stop.pauseMs * 2);
-      s.stop.until = s.openUntil = t + Math.max(s.stop.pauseMs, asked);
+      s.stop.until = s.openUntil = t + Math.min(set.stopMaxMs, Math.max(s.stop.pauseMs, asked));
       s.state = 'open';
       s.probe = false;
       s.probeId = 0;

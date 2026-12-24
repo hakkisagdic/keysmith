@@ -275,7 +275,7 @@ export async function* toolEvents(
       });
       for await (const evt of stream) {
         if (!started && evt.type === 'error') {
-          throw Object.assign(eventError(evt, adapter.id), {
+          throw Object.assign(eventError(evt, adapter.id, 502), {
             fallbackReason: evt.code || null,
             noFallback: !!evt.noFallback,
           });
@@ -321,7 +321,7 @@ export async function* toolEvents(
           continue;
         }
         // An error before any answer is the bridge failing, whether it threw or said so.
-        if (!started && evt.type === 'error') throw Object.assign(eventError(evt, adapter.id), { fallbackReason: evt.code || null, noFallback: !!evt.noFallback });
+        if (!started && evt.type === 'error') throw Object.assign(eventError(evt, adapter.id, 502), { fallbackReason: evt.code || null, noFallback: !!evt.noFallback });
         if (!started && evt.type !== 'delta' && evt.type !== 'tool_call') {
           held.push(evt);
           continue;

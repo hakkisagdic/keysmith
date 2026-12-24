@@ -1485,16 +1485,40 @@ function breakerText(b) {
   return `${b.failureThreshold} failures open an adapter for ${Math.round(b.cooldownMs / 1000)} s${stop}`;
 }
 
-/** The running gateway's circuit breakers, read with the config's first unscoped key; null when it cannot be asked. */
-async function liveBreakers(cfg, port) {
+/**
+ * End a stop that only the running gateway knows (its file could not be written): `open`'s other half.
+ * True when `id` was stopped there and is not any more.
+ */
+async function resetLiveStop(id) {
+  const rec = readPid();
+  if (!rec || !alive(rec.pid) || typeof rec.config !== 'string' || path.resolve(rec.config) !== path.resolve(configPath())) return false;
+  let cfg;
+  try {
+    const { loadConfig } = await import('./config.js');
+    cfg = loadConfig({ mint: false });
+  } catch {
+    return false;
+  }
+  if (!(await liveBreakers(cfg, rec.port))?.some((b) => b.adapter === id && b.state === 'stopped')) return false;
+  if (await liveBreakers(cfg, rec.port, id)) return true;
+  warn(`! the running gateway has ${id} stopped and did not reset it — POST /v1/keysmith/breakers/reset?adapter=${encodeURIComponent(id)} does, with an unscoped key`);
+  return false;
+}
+
+/**
+ * The running gateway's circuit breakers, read with the config's first unscoped key; null when it cannot
+ * be asked. With `reset`, an adapter's id, that one is closed instead, and the answer is whether it was.
+ */
+async function liveBreakers(cfg, port, reset = null) {
   const { parseKeys } = await import('./keys.js');
   const { entries } = parseKeys(Array.isArray(cfg?.auth?.keys) ? cfg.auth.keys : []);
   const key = entries.find((e) => e.key && !e.scope && !e.disabled)?.key;
   if (cfg?.auth?.enabled !== false && !key) return null;
   try {
-    const r = await fetch(`http://127.0.0.1:${port}/v1/keysmith/breakers`, { headers: key ? { authorization: `Bearer ${key}` } : {}, signal: AbortSignal.timeout(3000) });
+    const r = await fetch(`http://127.0.0.1:${port}/v1/keysmith/breakers${reset === null ? '' : `/reset?adapter=${encodeURIComponent(reset)}`}`, { method: reset === null ? 'GET' : 'POST', headers: key ? { authorization: `Bearer ${key}` } : {}, signal: AbortSignal.timeout(3000) });
     if (!r.ok) return null;
     const body = await r.json();
+    if (reset !== null) return body?.reset > 0;
     return Array.isArray(body?.breakers) ? body.breakers : null;
   } catch {
     return null;
@@ -2228,6 +2252,7 @@ async function cmdClose(flags, close) {
       // A broken stop file stops nothing, so it does not keep the shutoff file from being changed.
       warn(`! ${e.message}`);
     }
+    if (!started && (started = await resetLiveStop(name))) out(`${name} is not stopped any more: it is asked from the next request on`);
   }
   const res = close ? closeSource(file, name, { reason: flags.reason, force }) : openSource(file, name, { force });
   if (res.replaced) warn(`! ${rel(file)} was broken and has been replaced: the entries it held are lost${res.backup ? ` (a copy: ${rel(res.backup)})` : ' (it could not be copied)'} — close again whatever else has to stay closed`);

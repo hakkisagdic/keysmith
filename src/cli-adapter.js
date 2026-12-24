@@ -958,12 +958,11 @@ export class CliAdapter {
     child.stderr.on('data', (c) => {
       stderr += c;
       if (stderr.length > 64_000) stderr = keepTail(stderr, 32_000);
-      if (this._isOpencode && !killed && /can only be used from within OpenCode/i.test(stderr)) {
-        stop("refused by upstream: OpenCode's free tier can only be used from within OpenCode", {
-          status: 502,
-          retriable: false,
-          message: `${this.id}: OpenCode's free tier can only be used from within OpenCode (${truncate(stderr, 200)})`,
-        });
+      if (this._isOpencode && !killed && OPENCODE_FREE_TIER.test(stderr)) {
+        stop(
+          "refused by upstream: OpenCode's free tier can only be used from within OpenCode",
+          Object.assign(new LlmError(`${this.id}: OpenCode's free tier can only be used from within OpenCode (${truncate(stderr, 200)})`, { status: 502, provider: this.id, retriable: false }), { upstreamStatus: 403 }),
+        );
       }
     });
     let sawFirstEvent = false;
@@ -1024,6 +1023,9 @@ export class CliAdapter {
     };
   }
 }
+
+/** What opencode writes on stderr when its free tier refuses the run: the provider's 403, without the number. */
+export const OPENCODE_FREE_TIER = /can only be used from within OpenCode/i;
 
 // An agy sign-in prompt is a CLI diagnostic, not a word in a JSON model response.
 const AGY_SIGN_IN_PROMPT = /^[ \t]*(?:(?:agy|error):[ \t]*)?(?:(?:please|you (?:must|need to))[ \t]+)?(?:sign[ -]?in|log[ -]?in|authenticate|authentication)(?=[ \t]*(?::|[.!]?$)|[ \t]+(?:required|to|with|first|before)\b)/i;

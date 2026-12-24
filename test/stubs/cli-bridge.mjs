@@ -319,6 +319,17 @@ if (prompt.includes('<<<TOOL_RESULT')) {
       finish(`Weather: ${r.text}`);
       break;
     }
+    case 'refused':
+    case 'refused-late':
+    case 'refused-stderr': {
+      // opencode's free tier refuses the run: an error line with the provider's status, or the text on stderr.
+      const message = "OpenCode's free tier can only be used from within OpenCode.";
+      if (scenario === 'refused-late') out.text('Let me check. ');
+      if (scenario === 'refused-stderr') process.stderr.write(`Error: ${message}\n`);
+      else line({ type: 'error', sessionID: 'ses_stub', error: { name: 'APIError', data: { message, statusCode: 403, isRetryable: false } } });
+      process.exit(1);
+      break;
+    }
     case 'invalid-tool': {
       // opencode's own `invalid` tool: a call to a tool it does not have, answered with an error; the model goes on.
       out.finished('invalid', { tool: 'bash' }, 'Invalid tool', 'call_invalid');
