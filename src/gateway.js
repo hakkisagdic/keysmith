@@ -15,7 +15,7 @@ import { CatalogueLimiter, accountClosedError, catalogueSettings, loadCatalogue,
 import { ClosedSources, closedSourceError } from './closed-sources.js';
 import { CreditGuard, creditGuardError } from './credit-guard.js';
 import { QuotaHint, sourceVerdict } from './quota-view.js';
-import { CircuitBreakerRegistry, failureStatus, isSourceFailure, resolveBreakerConfig, retryAfterMs, stoppedSourceError } from './circuit-breaker.js';
+import { CircuitBreakerRegistry, failureStatus, isOddModelName, isSourceFailure, resolveBreakerConfig, retryAfterMs, stoppedSourceError } from './circuit-breaker.js';
 import { StoppedSources, stoppedSourcesFile } from './stopped-sources.js';
 import { Notifier, resolveNotifyConfig } from './notify.js';
 import { LegLatency, latencyOrder, orderText, resolveRoutingOrder } from './leg-latency.js';
@@ -2303,11 +2303,17 @@ export class Gateway {
   _breakerNote(run, adapter, err, signal, state = null, model = '') {
     if (!this.breakers?.active || !adapter) return;
     if (state) state.breakerNoted = true;
-    if (!isSourceFailure(err, signal?.aborted, model) || (err?.accountRefusal && this.catalogue?.groupClosedUntil(adapter.id))) {
+    if (!isSourceFailure(err, signal?.aborted, isOddModelName(model) && !this.#listsModel(adapter, model)) || (err?.accountRefusal && this.catalogue?.groupClosedUntil(adapter.id))) {
       this.breakers.release(adapter.id, run.tickets.get(adapter.id));
       return;
     }
     this.breakers.recordFailure(adapter.id, { status: failureStatus(err), retryAfterMs: retryAfterMs(err?.retryAfter, this.now()), ticket: run.tickets.get(adapter.id) });
+  }
+
+  /** Whether the owner or the source names this model: the adapter's list, its default, a leg of an alias or a virtual model. */
+  #listsModel(adapter, model) {
+    if (model === adapter.defaultModel || knownModels(adapter)?.ids.includes(model)) return true;
+    return JSON.stringify([this.cfg.aliases, this.cfg.virtualModels]).includes(JSON.stringify(`${adapter.id}/${model}`));
   }
 
   /** How a relayed answer ended: `true`, or the `error` event of one that failed after it had started. */

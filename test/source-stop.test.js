@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { CircuitBreakerRegistry, isCliRequestFault, resolveBreakerConfig, stoppedSourceError } from '../src/circuit-breaker.js';
+import { CircuitBreakerRegistry, isCliRequestFault, isOddModelName, resolveBreakerConfig, stoppedSourceError } from '../src/circuit-breaker.js';
 import { Gateway } from '../src/gateway.js';
 import { Notifier, resolveNotifyConfig } from '../src/notify.js';
 import { getParser } from '../src/parsers.js';
@@ -174,21 +174,17 @@ test('a CLI that fails over the request (a wrong model, a prompt too long) does 
   }
 });
 
-test('the name of the model is the caller\'s text: its words and its length do not make a request\'s fault the source\'s', () => {
-  const long = 'x'.repeat(200);
-  for (const [m, model] of [
-    ['cli exited 1: error: model temporary-x not found', 'temporary-x'], ['opencode: Model not found: currently-x', 'currently-x'],
-    ['model a temporary b not found', 'a temporary  b'], ['{"error":"model_not_found","model":"capacity/overload-7b"}', 'capacity/overload-7b'],
-    [`error: model ${long} not found`, long], [`error: model ${long.slice(0, 150)}…`, long],
-    ['error: model not not found', 'not'], ['error: model model not found', 'model'],
-  ]) assert.equal(isCliRequestFault(m, model), true, m);
-  for (const [m, model] of [
-    ['model x is temporarily not found', 'x'], ['Model x is not available: overloaded', 'x'], ['error: internal error', 'temporary-x'], ['error: quota reached', long],
-  ]) assert.equal(isCliRequestFault(m, model), false, m);
+test('a model name that could pass for the source\'s own words is told apart', () => {
+  const arn = 'arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0';
+  for (const n of ['temporary-x', 'currently-x', 'capacity/overload-7b', 'metadata-x', 'a b', 'a\nb', `a${' '.repeat(100)}b`, 'x'.repeat(61), arn, '"x"']) assert.equal(isOddModelName(n), true, n);
+  for (const n of ['', undefined, 'gpt-6-astra-xhigh', 'accounts/fireworks/models/deepseek-v4p1', 'anthropic.claude-sonnet-4-5-v1:0', 'claude-opus-5-6[1m]', 'not', 'model']) assert.equal(isOddModelName(n), false, String(n));
+  for (const m of ['error: internal error', 'error: quota reached', 'model temporary-x not found']) assert.equal(isCliRequestFault(m, true), true, m);
+  for (const m of ['error: model not not found', 'error: model model not found', `There's an issue with the selected model (${'x'.repeat(60)}). It may not exist or you may not have access to it.`]) assert.equal(isCliRequestFault(m), true, m);
+  assert.equal(isCliRequestFault(`Model ${arn} is currently overloaded`), false, 'a listed one is judged by the text');
   // a source chooses this text, and an HTTP one can make it as long as it likes
-  const before = process.cpuUsage().user;
-  for (const m of [`model${' '.repeat(1e6)}`, `model ${'model '.repeat(2e5)}`, `API Error${' '.repeat(1e6)}`, `"status"${' '.repeat(1e6)}`]) isCliRequestFault(m, 'x '.repeat(5e5));
-  assert.ok(process.cpuUsage(({ user: before, system: 0 })).user < 500_000, 'linear');
+  const before = process.cpuUsage();
+  for (const m of [`model${' '.repeat(1e6)}`, `model ${'model '.repeat(2e5)}`, `API Error${' '.repeat(1e6)}`, `"status"${' '.repeat(1e6)}`]) { isCliRequestFault(m); isOddModelName(m); }
+  assert.ok(process.cpuUsage(before).user < 500_000, 'linear');
 });
 
 test('the stop file: 0600, atomic, read after a restart, broken is never fatal and keeps what is known', (t) => {
@@ -585,19 +581,22 @@ test('what does not count: a 4xx, a client that leaves, what keysmith refuses it
 });
 
 test('a CLI: internal error and quota stop it, a model it does not have does not', async (t) => {
+  const LISTED = `listed-${'y'.repeat(80)}`;
+  const IN_ALIAS = `alias-${'z'.repeat(80)}`;
   const r = await rig(t, {
     more: (dir, source) => {
       const bin = path.join(dir, 'fake-cli');
-      fs.writeFileSync(bin, '#!/bin/sh\necho "$0 $1" >> "$(dirname "$0")/runs"\ncase "$1" in nope|currently-x|"a temporary b") echo "error: model $1 not found" >&2;; quota) echo "error: quota reached" >&2;; *) echo "error: internal error" >&2;; esac\nexit 1\n', { mode: 0o700 });
-      return { adapters: { a: source('a'), b: source('b'), cli: { kind: 'cli', bin, args: ['{model}'], parser: 'raw', cwd: dir, models: ['m', 'nope', 'quota'] } } };
+      fs.writeFileSync(bin, '#!/bin/sh\necho "$0 $1" >> "$(dirname "$0")/runs"\ncase "$1" in nope|*-x|"a temporary b") echo "error: model $1 not found" >&2;; quota) echo "error: quota reached" >&2;; *) echo "error: internal error" >&2;; esac\nexit 1\n', { mode: 0o700 });
+      return { adapters: { a: source('a'), b: source('b'), cli: { kind: 'cli', bin, args: ['{model}'], parser: 'raw', cwd: dir, models: ['m', 'nope', 'quota', LISTED] } }, aliases: { long: [`cli/${IN_ALIAS}`] } };
     },
   });
   const runs = () => fs.readFileSync(path.join(r.dir, 'runs'), 'utf8').trim().split('\n').length;
-  for (const m of ['nope', 'nope', 'currently-x', 'currently-x', 'currently-x', 'currently-x', 'a temporary b', 'a temporary b', 'a temporary b', 'a temporary b']) assert.equal((await r.ask(`cli/${m}`)).status, 502, m);
-  assert.equal(runs(), 10);
-  await r.ask('cli/m');
+  const names = ['nope', 'nope', 'currently-x', 'currently-x', 'metadata-x', 'metadata-x', 'a temporary b', 'a temporary b', 'q'.repeat(200), 'q'.repeat(200)];
+  for (const m of names) assert.equal((await r.ask(`cli/${m}`)).status, 502, m);
+  assert.equal(runs(), 10, 'ten in a row, and each was asked');
+  await r.ask(`cli/${LISTED}`); // odd names, but the owner's: their failures count
+  await r.ask('long');
   await r.ask('cli/quota');
-  await r.ask('cli/m');
   assert.equal((await r.ask('cli/m')).status, 424);
   assert.equal(runs(), 13, 'no process is started for a stopped CLI');
 });

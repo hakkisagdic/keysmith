@@ -118,7 +118,7 @@ export function countsAsFailure(status) {
 const REQUEST_FAULT_TEXTS = [
   /\b(?:unknown|invalid|unsupported|unrecogni[sz]ed|nonexistent|no such) model\b/i,
   /model[_\s]?not[_\s]?found/i,
-  /\bmodel\b(?! metadata)[^\n]{0,80}\b(?:does not exist|may not exist|not found|is not supported|is not available|is not recogni[sz]ed)\b/i,
+  /\bmodel\b(?! metadata)[^\n]{0,160}\b(?:does not exist|may not exist|not found|is not supported|is not available|is not recogni[sz]ed)\b/i,
   /prompt is too long|context_length_exceeded|maximum context length/i,
   /argument list too long|\bE2BIG\b/i,
 ];
@@ -126,16 +126,19 @@ const REQUEST_FAULT_TEXTS = [
 const TOLD_IN_TEXT = /\bAPI Error:?\s*(?:400|403|404|413|422)\b|"status"\s*:\s*(?:400|403|404|413|422)\b/i;
 /** What a source says of itself while it cannot answer: next to one of these, "model x is not available" is an outage. */
 const OUTAGE_TEXT = /temporar|currently|right now|at the moment|capacity|overload/i;
-/** Longer than this, a model name is no name a source has, and it pushes the words around it out of reach of the patterns above. */
-const LONG_MODEL_NAME = 60;
-/** `model`: the name the request asked for. The caller chose it, so its words are not the source's ("temporary-x"). */
-export function isCliRequestFault(message, model = '') {
+/**
+ * Whether a model name could pass for the source's own words in an error that repeats it: it holds a word
+ * the patterns here look for, or characters or a length that keep them from matching. The caller chose it.
+ */
+export function isOddModelName(name) {
+  const text = String(name ?? '');
+  return !/^[\w.:/@+[\]-]{0,60}$/.test(text) || OUTAGE_TEXT.test(text) || /metadata/i.test(text);
+}
+/** `oddModel`: the request asked for a name that is odd (`isOddModelName`) and that nothing here lists. Its failures say nothing of the source. */
+export function isCliRequestFault(message, oddModel = false) {
   const text = String(message ?? '').slice(0, 4000).replace(/\bnot currently (?=supported\b)/gi, 'not ');
-  const name = String(model ?? '').slice(0, 4000).replace(/\s+/g, ' ').trim();
-  if (TOLD_IN_TEXT.test(text)) return true;
-  if (name.length > LONG_MODEL_NAME && text.replace(/\s+/g, ' ').includes(name.slice(0, LONG_MODEL_NAME))) return true;
-  if (OUTAGE_TEXT.test(text) && !OUTAGE_TEXT.test(name)) return false;
-  return REQUEST_FAULT_TEXTS.some((p) => p.test(text));
+  if (oddModel || TOLD_IN_TEXT.test(text)) return true;
+  return !OUTAGE_TEXT.test(text) && REQUEST_FAULT_TEXTS.some((p) => p.test(text));
 }
 
 /** What marks an error as keysmith's own refusal, an answer that came and could not be used, or the request's fault (`eventError`). */
@@ -153,15 +156,15 @@ export function failureStatus(err) {
  * provider answered with is keysmith's: a workspace file it cannot write, a bridge that is full. The
  * exception is marked where it is thrown (`sourceBroken`): a source whose own setup cannot work, a CLI
  * not on PATH or a key or secret that cannot be read. A failed CLI run is a 502 or a 504, or a 401 when
- * the CLI asks for a sign-in. `model`: the name the request asked the source for.
+ * the CLI asks for a sign-in. `oddModel`: see `isCliRequestFault`.
  */
-export function isSourceFailure(err, clientLeft = false, model = '') {
+export function isSourceFailure(err, clientLeft = false, oddModel = false) {
   if (clientLeft) return false;
   if (err?.sourceBroken) return true;
   if (NOT_THE_SOURCE.some((k) => err?.[k])) return false;
   const status = failureStatus(err);
   const told = typeof err?.upstreamStatus === 'number';
-  if (!told && (status === 500 || status === 503 || (status === 502 && isCliRequestFault(err.message, model)))) return false;
+  if (!told && (status === 500 || status === 503 || (status === 502 && isCliRequestFault(err.message, oddModel)))) return false;
   return countsAsFailure(status);
 }
 
