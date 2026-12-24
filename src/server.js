@@ -19,6 +19,7 @@ import { loginPage, statusPage } from './status-page.js';
 import { createUiHandler } from './ui/shell.js';
 import { redactSecrets, registerSecrets } from './redact.js';
 import { frameError, pickChatRelayFields, streamError, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
+import { readAnswerType } from './answer-type.js';
 import { toolPath } from './tools/router.js';
 import { isLocalOnlyAlias } from './config.js';
 import { dataPolicyAllows, dataPolicyRefusal, readDataPolicy } from './data-policy.js';
@@ -2409,14 +2410,6 @@ function embeddingsUsage(said) {
 }
 
 /**
- * The content type a relayed answer has for the client: the source's own, or, when it names none, that of
- * what the client asked for. How the answer is read and how it ends (`endBrokenRelay`) go by this one.
- */
-function relayType(upstream, stream) {
-  return upstream.headers.get('content-type') || (stream ? 'text/event-stream' : 'application/json');
-}
-
-/**
  * The end of a relayed answer that broke after its headers went out, cut by our own limit or by the
  * source. A stream's last frame says so in the wire's own form, as a translated answer's does, so a
  * client raises instead of taking the part it got, or nothing, for the whole. The blank line first
@@ -2499,13 +2492,14 @@ async function relayLeg({ adapter, model, sent }, { body, req, res, out, usage, 
     const t = await upstream.text().catch(() => '');
     throw refusedRelay(adapter, upstream, t);
   }
-  const type = relayType(upstream, body?.stream);
-  const sse = /text\/event-stream/i.test(type);
+  // How the answer is read and how it ends (`endBrokenRelay`) go by this type too. The hold can end while the
+  // first bytes of an answer without one are awaited, so whether the stream is open is asked after it.
+  const { type, sse, body: answer } = await readAnswerType(upstream, !!body?.stream);
   if (res.headersSent) {
     // The hold ended while the upstream was asked: its answer carries on in the open stream,
     // when it is SSE (and the face, lazy, still wrote nothing but comments).
     if (!sse || !out.face || out.face.wroteData) {
-      await upstream.body?.cancel?.().catch(() => {});
+      await answer?.cancel?.().catch(() => {});
       throw cannotRelay(adapter.id, sse ? 'with another leg\'s frames in it' : 'and the upstream answered without SSE');
     }
     out.face.detach();
@@ -2543,7 +2537,7 @@ async function relayLeg({ adapter, model, sent }, { body, req, res, out, usage, 
   const uReason = body?.stream && !streamUsageAllowed ? `${adapter.id} has streamUsage false: streamed relay requests no usage from the upstream` : null;
   const spent = () => relayedUsage(rawText, adapter) ?? (uReason ? unknownUsage(uReason) : null);
   try {
-    for await (const chunk of relayChunks(upstream.body, () => sse && relayEnded(rawText))) {
+    for await (const chunk of relayChunks(answer, () => sse && relayEnded(rawText))) {
       if (!answered) answered = true;
       const str = decoder.decode(chunk, { stream: true });
       rawText += str;
@@ -2618,11 +2612,12 @@ async function relayMessagesLeg({ adapter, model, sent }, { body, req, res, out,
     const t = await upstream.text().catch(() => '');
     throw refusedRelay(adapter, upstream, t);
   }
-  const type = relayType(upstream, body?.stream);
-  const sse = /text\/event-stream/i.test(type);
+  // How the answer is read and how it ends (`endBrokenRelay`) go by this type too. The hold can end while the
+  // first bytes of an answer without one are awaited, so whether the stream is open is asked after it.
+  const { type, sse, body: answer } = await readAnswerType(upstream, !!body?.stream);
   if (res.headersSent) {
     if (!sse || !out.face || out.face.wroteData) {
-      await upstream.body?.cancel?.().catch(() => {});
+      await answer?.cancel?.().catch(() => {});
       throw cannotRelay(adapter.id, sse ? 'with another leg\'s frames in it' : 'and the upstream answered without SSE');
     }
     out.face.detach();
@@ -2650,7 +2645,7 @@ async function relayMessagesLeg({ adapter, model, sent }, { body, req, res, out,
     });
   };
   try {
-    for await (const chunk of relayChunks(upstream.body, () => sse && relayEnded(rawText, true))) {
+    for await (const chunk of relayChunks(answer, () => sse && relayEnded(rawText, true))) {
       if (!answered) answered = true;
       rawText += decoder.decode(chunk, { stream: true });
       res.write(chunk);

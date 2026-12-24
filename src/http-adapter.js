@@ -1,5 +1,6 @@
 import { LlmError, REQUEST_FAULTS } from './util.js';
 import { ThoughtSignatures, limitsFrom } from './thought-signatures.js';
+import { readAnswerType } from './answer-type.js';
 import { redactSecrets } from './redact.js';
 import { checkMedia, hasMedia, upstreamMessages } from './media.js';
 import { checkMaxTools } from './tools/router.js';
@@ -647,9 +648,9 @@ export class HttpAdapter {
       body: JSON.stringify(payload),
     }, { signal, stream: body.stream === true, sent });
     noteRateLimits(this.id, upstream, res.headers, { status: res.status });
-    if (admitted && res.ok && res.body) return refuseCutRelay(this.id, res, (usage) => this.ollama.cut(upstream, admitted, usage));
+    if (admitted && res.ok && res.body) return refuseCutRelay(this.id, res, !!body.stream, (usage) => this.ollama.cut(upstream, admitted, usage));
     if (!this.thoughtSignatures || !res.ok || !res.body) return res;
-    const seen = this.thoughtSignatures.observe(res.headers.get('content-type'), { caller, messages: outgoing.messages });
+    const seen = this.thoughtSignatures.observe(res.headers.get('content-type'), { caller, messages: outgoing.messages, stream: !!body.stream });
     return watchBody(res, {
       // Read first, pass on second: the signature is stored before the client holds the
       // chunk, so its next request cannot outrun it.
@@ -1064,17 +1065,19 @@ export class HttpAdapter {
 /**
  * An Ollama relay's answer, passed on unless `cutBy(usage)` says that it answers a cut prompt. A
  * JSON body is a 400 before anything went out, so the route can move on; a stream, whose text
- * is already with the client, gets an error in place of the event that names its usage.
+ * is already with the client, gets an error in place of the event that names its usage. An answer
+ * without a `content-type` is passed on without one.
  */
-async function refuseCutRelay(id, res, cutBy) {
+async function refuseCutRelay(id, res, stream, cutBy) {
   const refusal = { type: 'invalid_request_error', code: 'context_length_exceeded' };
   const usageIn = (json) => (json?.usage ? fromProvider(json.usage, { dialect: 'openai' }) : null);
   const kept = { status: res.status, statusText: res.statusText, headers: res.headers };
-  if (!/text\/event-stream/i.test(res.headers.get('content-type') || '')) {
-    const text = await res.text();
-    const usage = usageIn(bodyJson(text));
+  const { sse, body: answer } = await readAnswerType(res, stream);
+  if (!sse) {
+    const bytes = await new Response(answer).arrayBuffer();
+    const usage = usageIn(bodyJson(new TextDecoder().decode(bytes)));
     const why = usage && (await cutBy(usage));
-    if (!why) return new Response(text, kept);
+    if (!why) return new Response(bytes, kept); // a string would add a type of its own
     throw Object.assign(new LlmError(why, { ...refusal, status: 400, provider: id }), { usage, legTooSmall: true });
   }
   const decoder = new TextDecoder();
@@ -1087,7 +1090,7 @@ async function refuseCutRelay(id, res, cutBy) {
     const why = usage && (await cutBy(usage));
     return encoder.encode((why ? `data: ${JSON.stringify({ error: { message: why, param: null, ...refusal }, usage: json.usage })}` : block) + tail);
   };
-  const body = res.body.pipeThrough(new TransformStream({
+  const body = answer.pipeThrough(new TransformStream({
     async transform(chunk, out) {
       buf += decoder.decode(chunk, { stream: true });
       for (let m; (m = /\r?\n\r?\n/.exec(buf)); buf = buf.slice(m.index + m[0].length)) out.enqueue(await event(buf.slice(0, m.index), m[0]));
