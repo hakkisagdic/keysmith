@@ -287,6 +287,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
   }
 
   function reloadKeys(force = false) {
+    gateway?.refreshKeys?.();
     let st = null;
     try {
       if (cfgFile) {
@@ -2353,7 +2354,7 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
       headers: { 'content-type': 'application/json', ...adapter.authHeaders(), ...adapter.headers },
       body: JSON.stringify({ ...body, model: sent }),
       signal: AbortSignal.timeout(adapter.timeoutMs),
-    }, { cooldownNeedsLimits: true, sent: leg.sent });
+    }, { cooldownNeedsLimits: true, sent: leg.sent, callersKey: !!body.api_key });
     noteRateLimits(adapterId, sent || upstreamModel || null, r.headers, { status: r.status });
     text = await r.text();
   } catch (e) {

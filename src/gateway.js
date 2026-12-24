@@ -42,6 +42,7 @@ import {
   validateVirtualModels,
 } from './virtual-models.js';
 import { kindOf, own } from './util.js';
+import { RENEW_GAP_MS, keyStamp, renewerOf, runRenewer } from './live-keys.js';
 
 export { kindOf, own };
 
@@ -210,6 +211,8 @@ export class Gateway {
     this.loadErrors = Object.create(null); // adapter id -> why it never constructed; doctor and /status must say so
     this._brokenKeys = new Set(); // the ones of loadErrors whose key could not be read
     this._failedReloadBlocks = new Map();
+    this._keyStamps = new Map(); // adapter id -> what the files of its references looked like when they were read
+    this._renewals = new Map(); // a client that keeps such a file -> its last run (src/live-keys.js)
     this.sessions = new Map(); // x-keysmith-session id -> {adapter instance, upstream session}
     this.inFlight = 0;
     // Upstream URL -> the one thought-signature store every adapter on it shares, so a
@@ -288,6 +291,9 @@ export class Gateway {
   _buildAdapter(id, raw, { reloading = false } = {}) {
     if (isReservedMcpName(id)) throw new Error(RESERVED_MCP_REASON);
     if (!configObject(raw)) throw new Error('adapter config must be an object');
+    const stamp = kindOf(raw) === 'cli' ? null : keyStamp(raw);
+    if (stamp) this._keyStamps.set(id, stamp);
+    else this._keyStamps.delete(id);
     const prepared = prepareAdapter(id, raw);
     registerSecrets([prepared._apiKey]);
     registerSecrets(headerSecrets(prepared.headers));
@@ -305,7 +311,78 @@ export class Gateway {
     if (prepared.thoughtSignatures) prepared._signatureStore = this._signatureStore(prepared);
     const adapter = new HttpAdapter(id, prepared, { warnPromptCache: !reloading });
     adapter.limiter = this.catalogue;
+    adapter.signIn = renewerOf(raw)?.signIn ?? null;
+    adapter.renewKey = (refused) => this._renewKey(adapter, raw, refused);
     return adapter;
+  }
+
+  /**
+   * Take the keys that changed in their files since they were read (src/live-keys.js): one `stat` per
+   * file. A source that is loaded keeps its instance and all it knows; one that did not load for want of
+   * its key is built. The server calls this before every request.
+   */
+  refreshKeys() {
+    for (const [id, was] of this._keyStamps) {
+      const raw = own(this.cfg.adapters, id) ? this.cfg.adapters[id] : this._failedReloadBlocks.get(id);
+      const now = raw ? keyStamp(raw) : null;
+      if (now === was) continue;
+      if (now) this._keyStamps.set(id, now);
+      else this._keyStamps.delete(id);
+      if (now) this._takeKey(id, raw, this.adapters.get(id));
+    }
+  }
+
+  _takeKey(id, raw, live) {
+    const name = JSON.stringify(id);
+    try {
+      if (!live) {
+        const adapter = this._buildAdapter(id, raw, { reloading: true });
+        this.adapters.set(id, adapter);
+        (this.cfg.adapters ??= {})[id] = raw;
+        this._failedReloadBlocks.delete(id);
+        delete this.loadErrors[id];
+        this._brokenKeys.delete(id);
+        this.breakers.keyChanged(id, { anyStatus: true });
+        this.log(`adapter ${name} loaded: its key can be read now`);
+        return;
+      }
+      const { _apiKey: key, headers = {} } = prepareAdapter(id, raw);
+      if (key === live._apiKey && isDeepStrictEqual(headers, live.headers)) return;
+      registerSecrets([key]);
+      registerSecrets(headerSecrets(headers));
+      if (live.takeKey) live.takeKey(key, headers);
+      else Object.assign(live, { _apiKey: key, headers });
+      this.breakers.keyChanged(id);
+      this.log(`adapter ${name}: its key changed, the new one is in use`);
+    } catch (e) {
+      const why = reloadBuildError(id, e, Object.keys(raw));
+      if (!live) this.loadErrors[id] = why;
+      this.log(`adapter ${name}: its key file changed and gives no key${live ? ', the key in use stays' : ''}: ${why}`);
+    }
+  }
+
+  /**
+   * A newer key than `refused`, which the provider answered 401 to, or null. The file may have one
+   * already; if not, the client that keeps it is run once for everyone who waits, and not again for
+   * RENEW_GAP_MS.
+   */
+  async _renewKey(adapter, raw, refused) {
+    const newer = () => {
+      this.refreshKeys();
+      return adapter._apiKey !== refused ? adapter._apiKey : null;
+    };
+    const there = newer();
+    const renewer = renewerOf(raw);
+    if (there || !renewer) return there;
+    let run = this._renewals.get(renewer);
+    if (!run || this.now() - run.at >= RENEW_GAP_MS) {
+      run = { at: this.now(), done: runRenewer(renewer) };
+      this._renewals.set(renewer, run);
+      const ok = await run.done;
+      this.log(`adapter ${JSON.stringify(adapter.id)}: its key was refused (401); ${renewer.argv.at(-1)} of its own client ${ok ? 'ran' : 'failed'}`);
+    }
+    await run.done;
+    return newer();
   }
 
   _ensureBridge() {
@@ -1128,7 +1205,7 @@ export class Gateway {
     for (const [id, msg] of Object.entries(this.loadErrors)) if (this.adapterVisible(id, scope)) errors.push(`${id}: configured but did not load — ${msg}`);
     await Promise.all(
       this.publicAdapters.filter((a) => a.kind !== 'decision' && this.adapterVisible(a.id, scope) && dataPolicyAllows(this.cfg, a.id, dataPolicies)).map(async (a) => {
-        if (refresh) a._modelCache = null;
+        if (refresh) a._modelCache = a._modelsFailed = null;
         if (a.kind === 'cli' && a._isOpencode && !a._versionProbed) {
           a._versionProbed = true;
           const ver = await a.checkVersion?.();
@@ -1137,8 +1214,7 @@ export class Gateway {
             this.log(`adapter "${a.id}": ${ver.warning}`);
           }
         }
-        try {
-          const list = await a.models();
+        const add = (list, more = {}) => {
           const entry = (id, m, extra = {}) => ({
             id: `${a.id}/${id}`,
             object: 'model',
@@ -1154,6 +1230,7 @@ export class Gateway {
               note: m.note || null,
               ...(m.efforts && a.takesEffort ? { efforts: m.efforts } : {}),
               ...extra,
+              ...more,
             },
           });
           for (const m of list) {
@@ -1169,8 +1246,15 @@ export class Gateway {
               models.push(entry(id, m, { effort: level, name: m.name ? `${m.name} (effort ${level})` : null }));
             }
           }
+        };
+        try {
+          add(await a.models());
         } catch (e) {
-          errors.push(redactSecrets(`${a.id}: ${e.message}`));
+          const reason = redactSecrets(`${a.id}: ${e.message}`);
+          errors.push(reason);
+          // One failed reading takes no model away: the last list stays, each entry marked as old.
+          const last = a.lastModels?.();
+          if (last) add(last.list, { stale: { since: new Date(last.at).toISOString(), reason } });
         }
       }),
     );

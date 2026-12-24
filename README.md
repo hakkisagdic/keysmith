@@ -871,7 +871,7 @@ clients must mask sensitive text before calling keysmith. Details:
 
 ## Secrets stay out of the config
 
-An adapter's `apiKey` is a *reference*, resolved at load and never written to a log:
+An adapter's `apiKey` is a *reference*, resolved at load and never written to a log. The file behind a `{file:…}`, `{json:…}` or `{dotenv:…}` is looked at again before each request, so a token another program renews there is used from the next request on, and a source whose file was missing loads once it is there:
 
 ```json
 "{env:OPENAI_API_KEY}"

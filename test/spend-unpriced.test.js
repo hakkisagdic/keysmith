@@ -650,7 +650,7 @@ test('K12: every spend entry point reaches the same refusal', async () => {
   assert.equal(up.hits.get('bclip') || 0, 0);
 });
 
-const NETWORK_CALL_PATTERNS = ['fetch(', 'fetchFn(', 'fetchImpl(', '._meteredFetch(', '._relayFetch(', '.request('];
+const NETWORK_CALL_PATTERNS = ['fetch(', 'fetchFn(', 'fetchImpl(', '._fetchWithKey(', '._meteredFetch(', '._relayFetch(', '.request('];
 
 const NETWORK_CALL_SPECS = [
   { file: 'src/batch.js', call: 'fetch(', anchor: 'adapter.route(suffix)', model: true, by: 'K8' },
@@ -662,12 +662,13 @@ const NETWORK_CALL_SPECS = [
   { file: 'src/cli.js', call: 'fetch(', anchor: 'priceUrl', free: 'price list read' },
   { file: 'src/decision-route.js', call: 'fetch(', anchor: 'await fetch(targetUrl', model: true, by: 'K9' },
   { file: 'src/decision-route.js', call: 'fetch(', anchor: '/v1/models', free: 'model list read' },
-  { file: 'src/http-adapter.js', call: 'fetch(', anchor: 'await fetch(url, opts)', model: true, by: 'K1/K7/K11/K12', helper: '._meteredFetch(' },
+  { file: 'src/http-adapter.js', call: 'fetch(', anchor: 'return fetch(url, {', model: true, by: 'K1/K7/K11/K12', helper: '._fetchWithKey(' },
+  { file: 'src/http-adapter.js', call: '._fetchWithKey(', anchor: 'await this._fetchWithKey(url', model: true, by: 'K1/K7/K11/K12', helper: '._meteredFetch(' },
   { file: 'src/http-adapter.js', call: '._meteredFetch(', anchor: 'await this._meteredFetch(url', model: true, by: 'K1/K7', helper: '._relayFetch(' },
   { file: 'src/http-adapter.js', call: '._relayFetch(', anchor: "route('/chat/completions')", model: true, by: 'K1/K7' },
   { file: 'src/http-adapter.js', call: '._relayFetch(', anchor: "route('/messages')", model: true, by: 'K7' },
   { file: 'src/http-adapter.js', call: 'fetch(', anchor: "route('/messages/count_tokens')", free: 'token count' },
-  { file: 'src/http-adapter.js', call: 'fetch(', anchor: 'route(modelsPath)', free: 'model list read' },
+  { file: 'src/http-adapter.js', call: '._fetchWithKey(', anchor: 'route(modelsPath)', free: 'model list read' },
   { file: 'src/http-adapter.js', call: 'fetch(', anchor: "route('/harnesses')", free: 'harness list read' },
   { file: 'src/http-adapter.js', call: '._meteredFetch(', anchor: 'route(endpoint)', model: true, by: 'K11' },
   { file: 'src/http-adapter.js', call: 'fetchFn(', anchor: 'await fetchFn(target.url', free: 'health probe' },
@@ -684,8 +685,8 @@ const NETWORK_CALL_SPECS = [
 
 const NETWORK_CALL_RE = new RegExp(
   [
-    String.raw`\[['"\`](?:fetch|fetchFn|fetchImpl|_meteredFetch|_relayFetch|request)['"\`]\]\s*(?:\?\.\s*)?\(`,
-    String.raw`(?:\?\.|\.)\s*(?:_meteredFetch|_relayFetch|request)\s*(?:\?\.\s*)?\(`,
+    String.raw`\[['"\`](?:fetch|fetchFn|fetchImpl|_fetchWithKey|_meteredFetch|_relayFetch|request)['"\`]\]\s*(?:\?\.\s*)?\(`,
+    String.raw`(?:\?\.|\.)\s*(?:_fetchWithKey|_meteredFetch|_relayFetch|request)\s*(?:\?\.\s*)?\(`,
     String.raw`(?:fetchFn|fetchImpl|fetch)(?:\s*\?\.\s*)?\(`,
     String.raw`(?:(?:^|[=(,:;?{!&|.])\s*|\b(?:await|return|void)\s+)(?:fetchFn|fetchImpl|fetch)\s+\(`,
     String.raw`\bhttps?\.get\s*(?:\?\.\s*)?\(`,
@@ -694,10 +695,10 @@ const NETWORK_CALL_RE = new RegExp(
   'g',
 );
 
-const HELPER_CALL_RE = /(?:\[\s*['"`](?:_meteredFetch|_relayFetch)['"`]\s*\]|(?:\?\.|\.)\s*(?:_meteredFetch|_relayFetch))\s*(?:\?\.\s*)?\(/g;
-const SPLIT_CALL_END_RE = /(?:fetch|fetchFn|fetchImpl|\._meteredFetch|\._relayFetch|\.request)\s*$/;
+const HELPER_CALL_RE = /(?:\[\s*['"`](?:_fetchWithKey|_meteredFetch|_relayFetch)['"`]\s*\]|(?:\?\.|\.)\s*(?:_fetchWithKey|_meteredFetch|_relayFetch))\s*(?:\?\.\s*)?\(/g;
+const SPLIT_CALL_END_RE = /(?:fetch|fetchFn|fetchImpl|\._fetchWithKey|\._meteredFetch|\._relayFetch|\.request)\s*$/;
 const SPLIT_CALL_NEXT_RE = /^\s*(?:\?\.\s*)?\(/;
-const HELPER_DEF_RE = /^\s*async\s+(?:_meteredFetch|_relayFetch)\s*\([^)]*\)\s*\{\s*$/;
+const HELPER_DEF_RE = /^\s*async\s+(?:_fetchWithKey|_meteredFetch|_relayFetch)\s*\([^)]*\)\s*\{\s*$/;
 
 function countNetworkCallsOnLine(file, lines, i) {
   const l = lines[i];
@@ -706,9 +707,9 @@ function countNetworkCallsOnLine(file, lines, i) {
   const isHelperDef = file === 'src/http-adapter.js' && HELPER_DEF_RE.test(l);
   let extraRefs = 0;
   if (!isHelperDef) {
-    const allHelperRefs = (l.match(/\b(?:_meteredFetch|_relayFetch)\b/g) || []).length;
+    const allHelperRefs = (l.match(/\b(?:_fetchWithKey|_meteredFetch|_relayFetch)\b/g) || []).length;
     const calledHelperRefs = (l.match(HELPER_CALL_RE) || []).length;
-    const splitHelperRef = split && /\b(?:_meteredFetch|_relayFetch)\s*$/.test(l) ? 1 : 0;
+    const splitHelperRef = split && /\b(?:_fetchWithKey|_meteredFetch|_relayFetch)\s*$/.test(l) ? 1 : 0;
     extraRefs = Math.max(0, allHelperRefs - calledHelperRefs - splitHelperRef);
   }
   return direct + split + extraRefs;

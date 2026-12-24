@@ -1979,13 +1979,16 @@ async function cmdDoctor(flags) {
         adapterRows.push([id, 'ok', `${adapter.baseUrl} · decision pass-through (/v1/systemone, /v1/decisions)${count}${tag}`]);
         return adapterRows;
       }
-      const probe = await probeHttpHealth(id, raw, adapter, { timeoutMs: doctorTimeoutMs });
+      const refused = adapter._apiKey;
+      let probe = await probeHttpHealth(id, raw, adapter, { timeoutMs: doctorTimeoutMs });
+      // What the gateway does on a 401: a token that only ran out is renewed, and asked with again.
+      if (probe.httpStatus === 401 && refused && (await adapter.renewKey?.(refused))) probe = await probeHttpHealth(id, raw, adapter, { timeoutMs: doctorTimeoutMs });
       const safeBase = probe.target?.account ? adapter.baseUrl.split(probe.target.account).join('<account>') : adapter.baseUrl;
       if (probe.ok) {
         adapterRows.push([id, 'ok', `${safeBase} · ${probe.target.displayPath} (${probe.httpStatus}, ${probe.latencyMs} ms)${tag}`]);
         return adapterRows;
       }
-      const detail = probe.error ? truncate(probe.error, 70) : `HTTP ${probe.httpStatus} (${probe.target.displayPath})`;
+      const detail = probe.error ? truncate(probe.error, 70) : `HTTP ${probe.httpStatus} (${probe.target.displayPath})${probe.httpStatus === 401 && adapter.signIn ? `: ${adapter.signInHint}` : ''}`;
       adapterRows.push([id, probe.status, detail]);
       return adapterRows;
     }),
