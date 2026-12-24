@@ -124,12 +124,17 @@ const REQUEST_FAULT_TEXTS = [
 ];
 /** The provider's 4xx, told inside the text: Claude Code's `API Error: 400 {…}`, an error body in JSON. It says more than the words around it. */
 const TOLD_IN_TEXT = /\bAPI Error:?\s*(?:400|403|404|413|422)\b|"status"\s*:\s*(?:400|403|404|413|422)\b/i;
-/** The name of the model in an error text. The caller chose it, so it says nothing about the source ("temporary-x"). */
-const MODEL_NAME = /(\bmodel\b\s*(?:not found)?:?\s*)(?!(?:temporarily|currently)\b)["'`]?[^\s"'`]+["'`]?|["'`][^\s"'`]+["'`](?=\s+model\b)/gi;
-export function isCliRequestFault(message) {
-  const text = String(message ?? '').replace(/\bnot currently (?=supported\b)/gi, 'not ');
+/** What a source says of itself while it cannot answer: next to one of these, "model x is not available" is an outage. */
+const OUTAGE_TEXT = /temporar|currently|right now|at the moment|capacity|overload/i;
+/** Longer than this, a model name is no name a source has, and it pushes the words around it out of reach of the patterns above. */
+const LONG_MODEL_NAME = 60;
+/** `model`: the name the request asked for. The caller chose it, so its words are not the source's ("temporary-x"). */
+export function isCliRequestFault(message, model = '') {
+  const text = String(message ?? '').slice(0, 4000).replace(/\bnot currently (?=supported\b)/gi, 'not ');
+  const name = String(model ?? '').slice(0, 4000).replace(/\s+/g, ' ').trim();
   if (TOLD_IN_TEXT.test(text)) return true;
-  if (/temporar|currently|right now|at the moment|capacity|overload/i.test(text.replace(MODEL_NAME, '$1'))) return false;
+  if (name.length > LONG_MODEL_NAME && text.replace(/\s+/g, ' ').includes(name.slice(0, LONG_MODEL_NAME))) return true;
+  if (OUTAGE_TEXT.test(text) && !OUTAGE_TEXT.test(name)) return false;
   return REQUEST_FAULT_TEXTS.some((p) => p.test(text));
 }
 
@@ -148,15 +153,15 @@ export function failureStatus(err) {
  * provider answered with is keysmith's: a workspace file it cannot write, a bridge that is full. The
  * exception is marked where it is thrown (`sourceBroken`): a source whose own setup cannot work, a CLI
  * not on PATH or a key or secret that cannot be read. A failed CLI run is a 502 or a 504, or a 401 when
- * the CLI asks for a sign-in.
+ * the CLI asks for a sign-in. `model`: the name the request asked the source for.
  */
-export function isSourceFailure(err, clientLeft = false) {
+export function isSourceFailure(err, clientLeft = false, model = '') {
   if (clientLeft) return false;
   if (err?.sourceBroken) return true;
   if (NOT_THE_SOURCE.some((k) => err?.[k])) return false;
   const status = failureStatus(err);
   const told = typeof err?.upstreamStatus === 'number';
-  if (!told && (status === 500 || status === 503 || (status === 502 && isCliRequestFault(err.message)))) return false;
+  if (!told && (status === 500 || status === 503 || (status === 502 && isCliRequestFault(err.message, model)))) return false;
   return countsAsFailure(status);
 }
 

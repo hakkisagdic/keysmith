@@ -2297,12 +2297,13 @@ export class Gateway {
    * What a failed leg means for its adapter's breaker: a failure to count (the upstream could not
    * answer: network, timeout, 5xx, 429 with its retry-after; or its key or account was refused), or
    * nothing (isSourceFailure says which; and a refusal of an account that the catalogue has closed
-   * already, which is no second failure). Frees a half-open probe either way.
+   * already, which is no second failure). Frees a half-open probe either way. `model`: what the source
+   * was asked for.
    */
-  _breakerNote(run, adapter, err, signal, state = null) {
+  _breakerNote(run, adapter, err, signal, state = null, model = '') {
     if (!this.breakers?.active || !adapter) return;
     if (state) state.breakerNoted = true;
-    if (!isSourceFailure(err, signal?.aborted) || (err?.accountRefusal && this.catalogue?.groupClosedUntil(adapter.id))) {
+    if (!isSourceFailure(err, signal?.aborted, model) || (err?.accountRefusal && this.catalogue?.groupClosedUntil(adapter.id))) {
       this.breakers.release(adapter.id, run.tickets.get(adapter.id));
       return;
     }
@@ -2310,8 +2311,8 @@ export class Gateway {
   }
 
   /** How a relayed answer ended: `true`, or the `error` event of one that failed after it had started. */
-  _relayNoted(run, adapter, relayed, signal) {
-    if (relayed.type === 'error') this._breakerNote(run, adapter, eventError(relayed, adapter.id), signal);
+  _relayNoted(run, { adapter, model }, relayed, signal) {
+    if (relayed.type === 'error') this._breakerNote(run, adapter, eventError(relayed, adapter.id), signal, null, model);
     else this.breakers.recordSuccess(adapter.id, run.tickets.get(adapter.id));
   }
 
@@ -2431,7 +2432,7 @@ export class Gateway {
           const message = redactSecrets(evt.message);
           if (state.emitted) {
             // The upstream started answering and then failed: it counts against the adapter.
-            this._breakerNote(run, adapter, eventError(evt, adapter.id), run.signal, state);
+            this._breakerNote(run, adapter, eventError(evt, adapter.id), run.signal, state, upstreamModel);
             yield* waiting.splice(0);
             if (run.virtualState) {
               Object.assign(run.virtualState, { status: 'error', error: message, latency: Math.max(0, Date.now() - run.virtualState.t0) });
@@ -2521,7 +2522,7 @@ export class Gateway {
   _legFailed(leg, e, state, signal, next, run) {
     const { adapter, model: upstreamModel } = leg;
     const err = legError(leg, e);
-    this._breakerNote(run, adapter, err, signal, state); // before this refusal closes the account: it counts once
+    this._breakerNote(run, adapter, err, signal, state, upstreamModel); // before this refusal closes the account: it counts once
     this._noteAccountRefusal(adapter, err);
     if (signal?.aborted) throw err;
     if (state.emitted) {
@@ -2583,7 +2584,7 @@ export class Gateway {
             asked = !args.signal?.aborted;
             const relayed = await this.#timedRelay(leg, relay, args.signal);
             if (relayed) {
-              this._relayNoted(run, leg.adapter, relayed, args.signal);
+              this._relayNoted(run, leg, relayed, args.signal);
               yield { type: 'relayed', target: leg.target };
               return;
             }
@@ -2592,7 +2593,7 @@ export class Gateway {
           } catch (e) {
             releaseSpend();
             const err = this._closeLeg(run, leg, e, asked, true);
-            this._breakerNote(run, leg.adapter, err, args.signal);
+            this._breakerNote(run, leg.adapter, err, args.signal, null, leg.model);
             this._noteAccountRefusal(leg.adapter, err);
             if (args.signal?.aborted) throw err;
             lastError = run.chainRoute && err.accountClosedGroup ? routeError(lastError, accountClosedError(leg.adapter.id)) : routeError(lastError, err);
@@ -2689,7 +2690,7 @@ export class Gateway {
           asked = !args.signal?.aborted;
           const relayed = await this.#timedRelay(leg, relay, args.signal);
           if (relayed) {
-            this._relayNoted(run, leg.adapter, relayed, args.signal);
+            this._relayNoted(run, leg, relayed, args.signal);
             if (run.virtualState) {
               run.virtualState.latency = Math.max(0, Date.now() - run.virtualState.t0);
               const snap = snapshotVirtual(run.virtualState);
@@ -2704,7 +2705,7 @@ export class Gateway {
         } catch (e) {
           releaseSpend();
           const err = this._closeLeg(run, leg, e, asked, true);
-          this._breakerNote(run, leg.adapter, err, args.signal);
+          this._breakerNote(run, leg.adapter, err, args.signal, null, leg.model);
           this._noteAccountRefusal(leg.adapter, err);
           if (args.signal?.aborted) throw err;
           if (run.virtualState) {

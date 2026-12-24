@@ -164,8 +164,7 @@ test('a CLI that fails over the request (a wrong model, a prompt too long) does 
     'codex: The \'gpt-nonexistent\' model is not supported when using Codex with a ChatGPT account.', 'opencode: Model not found: nope/none',
     'There\'s an issue with the selected model (nope). It may not exist or you may not have access to it.', 'cli exited 1: error: unknown model "x"',
     'claude: Prompt is too long', 'cli exited 126: /bin/sh: Argument list too long', '{"type":"error","status":400,"error":{"message":"bad"}}',
-    // the name of the model is the caller's text, whatever words it is made of
-    'cli exited 1: error: model temporary-x not found', 'Model not found: capacity/overload-7b', 'The "currently" model is not supported', 'model x is not currently supported',
+    'model x is not currently supported',
     // Claude Code tells the provider's status in its text; it says more than the words around it
     'API Error: 400 {"type":"error","error":{"message":"input is currently too long"}}', 'API Error: 403 {"type":"error"}', 'claude: API Error: 413 request too large',
   ]) assert.equal(isCliRequestFault(m), true, m);
@@ -173,6 +172,23 @@ test('a CLI that fails over the request (a wrong model, a prompt too long) does 
     'the model is currently overloaded', 'model x: at capacity, model not found', 'API Error: 401 bad key', 'API Error: 500 {"type":"error"}', 'API Error: 529 overloaded', '', null]) {
     assert.equal(isCliRequestFault(m), false, String(m));
   }
+});
+
+test('the name of the model is the caller\'s text: its words and its length do not make a request\'s fault the source\'s', () => {
+  const long = 'x'.repeat(200);
+  for (const [m, model] of [
+    ['cli exited 1: error: model temporary-x not found', 'temporary-x'], ['opencode: Model not found: currently-x', 'currently-x'],
+    ['model a temporary b not found', 'a temporary  b'], ['{"error":"model_not_found","model":"capacity/overload-7b"}', 'capacity/overload-7b'],
+    [`error: model ${long} not found`, long], [`error: model ${long.slice(0, 150)}…`, long],
+    ['error: model not not found', 'not'], ['error: model model not found', 'model'],
+  ]) assert.equal(isCliRequestFault(m, model), true, m);
+  for (const [m, model] of [
+    ['model x is temporarily not found', 'x'], ['Model x is not available: overloaded', 'x'], ['error: internal error', 'temporary-x'], ['error: quota reached', long],
+  ]) assert.equal(isCliRequestFault(m, model), false, m);
+  // a source chooses this text, and an HTTP one can make it as long as it likes
+  const before = process.cpuUsage().user;
+  for (const m of [`model${' '.repeat(1e6)}`, `model ${'model '.repeat(2e5)}`, `API Error${' '.repeat(1e6)}`, `"status"${' '.repeat(1e6)}`]) isCliRequestFault(m, 'x '.repeat(5e5));
+  assert.ok(process.cpuUsage(({ user: before, system: 0 })).user < 500_000, 'linear');
 });
 
 test('the stop file: 0600, atomic, read after a restart, broken is never fatal and keeps what is known', (t) => {
@@ -572,18 +588,18 @@ test('a CLI: internal error and quota stop it, a model it does not have does not
   const r = await rig(t, {
     more: (dir, source) => {
       const bin = path.join(dir, 'fake-cli');
-      fs.writeFileSync(bin, '#!/bin/sh\necho "$0 $1" >> "$(dirname "$0")/runs"\ncase "$1" in nope) echo "error: model nope not found" >&2;; quota) echo "error: quota reached" >&2;; *) echo "error: internal error" >&2;; esac\nexit 1\n', { mode: 0o700 });
+      fs.writeFileSync(bin, '#!/bin/sh\necho "$0 $1" >> "$(dirname "$0")/runs"\ncase "$1" in nope|currently-x|"a temporary b") echo "error: model $1 not found" >&2;; quota) echo "error: quota reached" >&2;; *) echo "error: internal error" >&2;; esac\nexit 1\n', { mode: 0o700 });
       return { adapters: { a: source('a'), b: source('b'), cli: { kind: 'cli', bin, args: ['{model}'], parser: 'raw', cwd: dir, models: ['m', 'nope', 'quota'] } } };
     },
   });
   const runs = () => fs.readFileSync(path.join(r.dir, 'runs'), 'utf8').trim().split('\n').length;
-  for (let i = 0; i < 5; i++) assert.equal((await r.ask('cli/nope')).status, 502);
-  assert.equal(runs(), 5);
+  for (const m of ['nope', 'nope', 'currently-x', 'currently-x', 'currently-x', 'currently-x', 'a temporary b', 'a temporary b', 'a temporary b', 'a temporary b']) assert.equal((await r.ask(`cli/${m}`)).status, 502, m);
+  assert.equal(runs(), 10);
   await r.ask('cli/m');
   await r.ask('cli/quota');
   await r.ask('cli/m');
   assert.equal((await r.ask('cli/m')).status, 424);
-  assert.equal(runs(), 8, 'no process is started for a stopped CLI');
+  assert.equal(runs(), 13, 'no process is started for a stopped CLI');
 });
 
 /** How many failures in a row `id` has now. */
