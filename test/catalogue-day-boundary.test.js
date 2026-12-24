@@ -179,7 +179,7 @@ test('after a restart the day\'s requests are counted from the legs the log says
   row({ status: 'error', usage: undefined }); // refused here
   row({ status: 'limited', usage: null });
   row({ cache: 'hit' });
-  row({ face: 'batch', batch: true });
+  row({ face: 'batch', batch: true, requests: 1 }); // as batch.js writes it
   row({ face: 'external' });
   row({ kind: 'cli' });
   row({ retries: 1 }); // two requests

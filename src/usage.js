@@ -780,7 +780,7 @@ function priceTable(pricing) {
   if (PRICE_TABLE.text !== text) {
     PRICE_TABLE.list = mergedPriceEntries(custom).map(({ pattern, rates }) => {
       const [aGlob, mGlob] = splitPricePattern(pattern);
-      return { aGlob, aRe: globToRegExp(aGlob), mRe: globToRegExp(mGlob), rates };
+      return { aGlob, aRe: globToRegExp(aGlob), mRe: globToRegExp(mGlob), rates: rates && { ...rates } };
     });
     PRICE_TABLE.text = text;
   }
@@ -2325,7 +2325,7 @@ export class UsageLog {
   /**
    * Today's requests per source that its catalogue limits let through: the `requests` that each leg wrote down. A leg
    * of an older row has none: one that was asked (`passedLimits`) counts once and with its retries. The `requests` of
-   * an external run are not keysmith's.
+   * an external run are not keysmith's, and those of a batch are lines of its file, which the limits never see.
    */
   dayRequestsByAdapter(boundary = 'local') {
     const since = startOfDay(this._nowDate().getTime(), boundary);
@@ -2336,7 +2336,7 @@ export class UsageLog {
       const failed = legs.length > 1 ? row.failedLegs.map(retries) : [];
       failed.push(Math.max(0, retries(row) - failed.reduce((n, x) => n + x, 0))); // a row's `retries` are those of all its legs
       legs.forEach((leg, i) => {
-        const written = leg?.face !== 'external' && Number.isInteger(leg?.requests);
+        const written = leg?.face !== 'external' && !leg?.batch && Number.isInteger(leg?.requests);
         const n = written ? leg.requests : passedLimits(leg) ? 1 + failed[i] : 0;
         if (leg?.adapter && n > 0) out[leg.adapter] = (out[leg.adapter] || 0) + n;
       });
