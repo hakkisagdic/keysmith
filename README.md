@@ -1531,8 +1531,10 @@ records:
   They count toward the token limits. They have no price in `usd`; `limitUsd` counts them at the
   dearer of the input and output rates.
 - **`usageReason`** — why a count is missing. Unknown is never a 0: such a row has `usage: null`.
+- **`requests`** — how many requests the row's own HTTP `adapter` was sent: 2 when it was asked again, 0
+  when keysmith refused the request itself. On a row of `keysmith usage record`, what was recorded.
 - **`failedLegs`** — the sources that were asked before the one the row ends on. Each has its `adapter`
-  (`account` when it has one), `usage`, `usageReason` when a count is missing, and `cost`.
+  (`account` when it has one), `requests` (HTTP), `usage`, `usageReason` when a count is missing, and `cost`.
 - **`own`** — only beside `failedLegs`: `{usage, usageReason, cost}` of the row's own `adapter`, the last
   leg. The row's `usage` and `cost` are then the whole request's. Inside `own` and `failedLegs`, unknown
   counts are zeros with a `usageReason`. Limits, caps and reports count every leg on its own source.

@@ -821,6 +821,7 @@ export async function classifyPrompt({
   // One read of the reply, to its end: `decided` resolves with the text as soon as it holds a
   // label (or at its end), and the read goes on for the token counts. The row is written once.
   const call = { out: '', usage: null, error: null, decidedMs: null };
+  const sent = adapter.kind === 'http' ? { requests: 0 } : null; // as a leg's (countedLeg, src/gateway.js)
   let resolveSettled;
   const settled = new Promise((r) => (resolveSettled = r));
   let result = null; // what was returned: its label and reason go in the row
@@ -842,6 +843,7 @@ export async function classifyPrompt({
           usage: call.usage,
           // Refused here, before the source heard of it (a catalogue limit, a closed account).
           ...(['localLimit', 'accountClosed', 'notAsked'].some((k) => call.error?.[k]) ? { notAsked: true } : {}),
+          ...(sent ? { requests: sent.requests } : {}),
           classifyMs: result.classifyMs,
           ms: Math.max(0, Date.now() - t0),
           ...(result.refusal ? { refusal: result.refusal } : {}),
@@ -875,6 +877,7 @@ export async function classifyPrompt({
           maxTokens,
           temperature: 0,
           signal: ac.signal,
+          sent,
         });
         for await (const ev of iter) {
           if (ev.type === 'delta' && typeof ev.text === 'string') {

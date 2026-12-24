@@ -1782,7 +1782,7 @@ async function cmdRoute(flags) {
 function recordChat(usage, gateway, model, started, { status = 'ok', legs = {}, error = null, isLocalOnlyAlias = () => false } = {}) {
   try {
     // The leg that answered, and those that failed before it: an alias's first leg is only the one asked first.
-    const { _leg, _legs, usage: used = null, upstreamId, failure } = legs;
+    const { _leg, _legs, requests, usage: used = null, upstreamId, failure } = legs;
     const leg = _leg || gateway.resolveLegMeta(model) || {};
     const localOnly = isLocalOnlyAlias(gateway?.cfg, model);
     const basis = (l) => (localOnly ? { ...l, costBasis: 'local' } : l);
@@ -1791,6 +1791,7 @@ function recordChat(usage, gateway, model, started, { status = 'ok', legs = {}, 
       status,
       ms: Date.now() - started,
       ...(_legs ? { _legs: { own: _legs.own && basis(_legs.own), failed: _legs.failed.map(basis) } } : { usage: used, ...(used?.reason ? { usageReason: used.reason } : {}) }),
+      ...(requests === undefined ? {} : { requests }),
       ...(upstreamId ? { upstreamId } : {}),
       ...(failure ? { failure } : {}),
       stream: false,

@@ -197,6 +197,27 @@ test('after a restart the day\'s requests are counted from the legs the log says
   assert.deepEqual([1, 2, 3, 4].map(() => l.admit('u').ok), [true, true, true, false]);
 });
 
+test('a row that says how many requests each leg was sent is counted by that alone, an older row by its retries, and an external run not at all', () => {
+  process.env.TZ = EAST;
+  const usage = new UsageLog(file('usage.jsonl'), { now: () => ms('2026-12-21T21:00:00Z') });
+  const day = (more) => {
+    const before = usage.dayRequestsByAdapter();
+    usage.record({ adapter: 'l', model: 'l/m', kind: 'http', status: 'ok', usage: { input: 1, output: 1 }, ...more });
+    const after = usage.dayRequestsByAdapter();
+    return ['u', 'l'].map((id) => (after[id] || 0) - (before[id] || 0));
+  };
+  const legs = (failed, own = { usage: { input: 1, output: 1 } }) => ({ usage: undefined, _legs: { own, failed: [{ target: 'u/m', adapter: 'u', kind: 'http', status: 502, ...failed }] } });
+  assert.deepEqual(day({ requests: 2 }), [0, 2]);
+  assert.deepEqual(day({ requests: 1, retries: 3 }), [0, 1]);
+  assert.deepEqual(day({ requests: 0, status: 'error', usage: null }), [0, 0], 'refused here, and nobody marked it');
+  assert.deepEqual(day({ requests: 1, retries: 1, ...legs({ requests: 2 }) }), [2, 1]);
+  assert.deepEqual(day({ requests: 2, retries: 1, ...legs({ requests: 2, retries: 1 }) }), [2, 2]);
+  assert.deepEqual(day({ requests: 0, status: 'error', ...legs({ requests: 1 }, undefined) }), [1, 0]);
+  assert.deepEqual(day({ retries: 1 }), [0, 2], 'older');
+  assert.deepEqual(day({ retries: 3, ...legs({ retries: 1 }) }), [2, 3], 'older, with a failed leg');
+  assert.deepEqual(day({ face: 'external', requests: 40 }), [0, 0]);
+});
+
 test('the day\'s requests are read from the log only for a source with requestsPerDay, also when it is set while the gateway runs', () => {
   process.env.TZ = EAST;
   const read = [];

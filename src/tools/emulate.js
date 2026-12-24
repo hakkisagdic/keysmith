@@ -229,6 +229,7 @@ export function correction(reason) {
  * and `retries` (how many times the source was asked again), for the usage row that reports it. A run
  * counts, and its `retry` event comes, once it was let through: an HTTP source's own limits can refuse
  * it. `again`: a `retry` event for each request an engine before this one sent for the same turn.
+ * `sent`: the leg's count of requests, for the adapter: an HTTP one raises it for each it lets through.
  */
 export async function* emulate(adapter, opts = {}) {
   // `usage`: what is spent so far; `run`: what the run going on now reported, `running` while there is one;
@@ -265,7 +266,7 @@ function endRun(adapter, spent, repeats = 0) {
   spent.asked += 1 + repeats;
 }
 
-async function* engine(adapter, { model, effort = null, spec, messages, signal, minRetryBudgetMs = MIN_RETRY_BUDGET_MS, newNonce: make = newNonce }, spent) {
+async function* engine(adapter, { model, effort = null, spec, messages, signal, minRetryBudgetMs = MIN_RETRY_BUDGET_MS, newNonce: make = newNonce, sent = null }, spent) {
   adapter.ready();
   const prompt = renderPrompt({ spec, messages, newNonce: make });
   if (prompt.length > adapter.maxPromptChars) {
@@ -281,7 +282,7 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
     let reason = null;
     for (let attempt = 0; ; attempt++) {
       const text = attempt === 0 ? prompt : `${correction(reason)}\n\n${prompt}`;
-      const run = await adapter.emulateRun({ text, model, effort, timeoutMs: Math.max(1_000, deadline - Date.now()), signal });
+      const run = await adapter.emulateRun({ text, model, effort, timeoutMs: Math.max(1_000, deadline - Date.now()), signal, sent });
       spent.running = true;
       let reply = '';
       let cut = null;

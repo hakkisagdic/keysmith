@@ -238,7 +238,7 @@ export function pickEngine(adapter, spec, mcp, ctx = {}) {
  * pick) next to what the engine spent (`usage`, `retries`: emulate.js), for the usage row.
  */
 export async function* toolEvents(
-  { adapter, model, target = null, effort = null },
+  { adapter, model, target = null, effort = null, sent = null },
   { spec, messages, plain, signal, includeReasoning = false, maxTokens, state = null, mcp = null, log = () => {}, caller = '', face = 'openai', harnessId = null, trace = null },
 ) {
   const ctx = { messages, caller, target: target || `${adapter.id}/${model}`, effort };
@@ -248,7 +248,7 @@ export async function* toolEvents(
     // history (earlier calls, fenced results) rendered the EMULATE way, and no session resumed.
     if (state) state.mode = 'emulate';
     const rendered = { system: '', prompt: renderPrompt({ spec, messages }) };
-    const events = adapter.complete({ model, messages: plain, session: null, signal, maxTokens, includeReasoning, effort, rendered, harnessId, trace });
+    const events = adapter.complete({ model, messages: plain, session: null, signal, maxTokens, includeReasoning, effort, rendered, harnessId, trace, sent });
     yield* withMode(dropSessions(events), 'emulate', null);
     return;
   }
@@ -273,6 +273,7 @@ export async function* toolEvents(
         toolChoice: spec.choice,
         harnessId,
         trace,
+        sent,
       });
       for await (const evt of stream) {
         if (!started && evt.type === 'error') {
@@ -357,7 +358,7 @@ export async function* toolEvents(
     }
   }
   if (state) state.mode = 'emulate';
-  yield* withMode(emulate(adapter, { model, effort, spec, messages, signal, carried, again }), 'emulate', fallback);
+  yield* withMode(emulate(adapter, { model, effort, spec, messages, signal, carried, again, sent }), 'emulate', fallback);
 }
 
 /** `tool_mode` in front of the first event that is part of the answer (or its end); a failure marked with the engine's mode. */

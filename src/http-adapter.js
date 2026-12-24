@@ -320,7 +320,7 @@ export class HttpAdapter {
    * Run one EMULATE tool turn over UHP or Traycer when the upstream does not execute client tools natively
    * (e.g. HarnessRouter CE, which reports `ignored_fields: ["tools"]`).
    */
-  emulateRun({ text, model, effort = null, timeoutMs = this.timeoutMs, signal }) {
+  emulateRun({ text, model, effort = null, timeoutMs = this.timeoutMs, signal, sent = null }) {
     const ctrl = new AbortController();
     const onAbort = () => ctrl.abort(new Error('client disconnected'));
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -345,6 +345,7 @@ export class HttpAdapter {
           includeReasoning: true,
           effort,
           timeoutMs,
+          sent,
         });
         for await (const evt of stream) {
           yield evt;
@@ -603,12 +604,15 @@ export class HttpAdapter {
    * The one door every metered upstream request goes through: the catalogue admits it first (one
    * admit per request, a retry included) and an upstream 429 starts that source's cooldown.
    * Model listings and `/messages/count_tokens` are free and call `fetch` directly.
+   * `sent`: the count of the leg that asks (`{ requests }`). It goes up here and nowhere else, once
+   * the request is let through, so the leg's row says what the catalogue counted.
    */
-  async _meteredFetch(url, opts, { cooldownNeedsLimits = false } = {}) {
+  async _meteredFetch(url, opts, { cooldownNeedsLimits = false, sent = null } = {}) {
     if (this.limiter) {
       const d = this.limiter.admit(this.id, { cooldownNeedsLimits });
       if (!d.ok) throw d.accountClosed ? accountClosedError(this.id, { own: true }) : catalogueLimitError(this.id, d);
     }
+    if (sent) sent.requests++;
     const res = await fetch(url, opts);
     if (res.status === 429 && this.limiter) {
       this.limiter.noteUpstream429(this.id, res.headers?.get?.('retry-after'), { onlyWithLimits: cooldownNeedsLimits });
@@ -625,7 +629,7 @@ export class HttpAdapter {
    * `caller` names the gateway key the request came with (a hash of it, never the key): a
    * signature only ever goes back up on a request from the caller it came down to.
    */
-  async rawChat(body, { caller = '', signal = null } = {}) {
+  async rawChat(body, { caller = '', signal = null, sent = null } = {}) {
     if (this.wire !== 'openai') {
       throw new LlmError(`adapter "${this.id}" cannot relay tool calls on the ${this.wire} wire`, { status: 400, provider: this.id });
     }
@@ -640,7 +644,7 @@ export class HttpAdapter {
     const res = await this._relayFetch(this.route('/chat/completions'), {
       headers: { 'content-type': 'application/json', ...this.authHeaders(), ...this.headers },
       body: JSON.stringify(payload),
-    }, { signal, stream: body.stream === true });
+    }, { signal, stream: body.stream === true, sent });
     noteRateLimits(this.id, upstream, res.headers, { status: res.status });
     if (admitted && res.ok && res.body) return refuseCutRelay(this.id, res, (usage) => this.ollama.cut(upstream, admitted, usage));
     if (!this.thoughtSignatures || !res.ok || !res.body) return res;
@@ -667,11 +671,11 @@ export class HttpAdapter {
    * (FAB-4125), and every byte is a sign of life: thinking, a comment, a keepalive. Anything else
    * has `timeoutMs` for the whole answer. The limits hold for the body too, a refusal's included.
    */
-  async _relayFetch(url, { headers, body }, { signal = null, stream = false } = {}) {
+  async _relayFetch(url, { headers, body }, { signal = null, stream = false, sent = null } = {}) {
     const { signal: reqSignal, clock, clear } = this._relayLimits(signal, stream);
     let res;
     try {
-      res = await this._meteredFetch(url, { method: 'POST', headers, body, signal: reqSignal }, { cooldownNeedsLimits: true });
+      res = await this._meteredFetch(url, { method: 'POST', headers, body, signal: reqSignal }, { cooldownNeedsLimits: true, sent });
     } catch (e) {
       clear();
       throw e;
@@ -727,7 +731,7 @@ export class HttpAdapter {
    * `signal`: the client's — one that goes away (Claude Code's Esc) stops the upstream's answer,
    * which would otherwise run on, and be paid for, to its end.
    */
-  async rawMessages(body, { beta = null, signal = null } = {}) {
+  async rawMessages(body, { beta = null, signal = null, sent = null } = {}) {
     if (this.wire !== 'anthropic') {
       throw new LlmError(`adapter "${this.id}" cannot relay a Messages request on the ${this.wire} wire`, { status: 400, provider: this.id });
     }
@@ -738,7 +742,7 @@ export class HttpAdapter {
       headers: this._anthropicRelayHeaders(beta),
       // The client's own fields win over `modelParams`, as on the chat relay.
       body: JSON.stringify(this._cached({ ...this.paramsFor(upstream), ...allowed, model: upstream }, upstream)),
-    }, { signal, stream: body.stream === true });
+    }, { signal, stream: body.stream === true, sent });
     noteRateLimits(this.id, upstream, res.headers, { status: res.status });
     return res;
   }
@@ -789,6 +793,7 @@ export class HttpAdapter {
     harnessId = null,
     trace = null,
     idempotencyKey = null,
+    sent = null,
   }) {
     const isTraycer = this.wire === 'traycer';
     const traycerTarget = isTraycer ? await this._resolveTraycerModel(model) : null;
@@ -945,7 +950,7 @@ export class HttpAdapter {
             headers: requestHeaders,
             body: requestBody,
             signal: controller.signal,
-          });
+          }, { sent });
         } catch (e) {
           cleanup();
           if (e instanceof LlmError) throw e;

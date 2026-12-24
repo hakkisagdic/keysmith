@@ -521,7 +521,7 @@ function fields(own, failed, price, identity) {
   const legs = failed.map((f) => {
     const x = asLeg(f) ?? {};
     const usage = usageOf(x.usage) ?? unknownUsage();
-    const kept = Object.fromEntries(['target', 'kind', 'status', 'failure', 'toolMode', 'fallback', 'retries'].filter((k) => x[k] !== undefined).map((k) => [k, x[k]]));
+    const kept = Object.fromEntries(['target', 'kind', 'status', 'failure', 'toolMode', 'fallback', 'retries', 'requests'].filter((k) => x[k] !== undefined).map((k) => [k, x[k]]));
     return { usage, row: { ...kept, adapter: sourceOf(x), ...(x.account ? { account: x.account } : {}), usage: stored(usage), ...marks(usage), cost: priced(price, x, usage) } };
   });
   const counted = [...legs.map((l) => l.usage), ...(ran ? [said] : [])].some((u) => kindOf(u) !== 'unknown');
@@ -576,7 +576,7 @@ export function rowParts(row) {
     const shared = Object.fromEntries(SHARED.filter((k) => row[k] !== undefined).map((k) => [k, row[k]]));
     const spent = (x) => ({ usage: x?.usage ?? null, ...(x?.usageReason ? { usageReason: x.usageReason } : {}), cost: x?.cost });
     return [
-      ...failedOf(row).map((f) => ({ ...shared, model: f?.target, adapter: sourceOf(f), account: f?.account ?? null, ...(f?.kind ? { kind: f.kind } : {}), status: 'error', legStatus: f?.status, failedLeg: true, ...spent(f) })),
+      ...failedOf(row).map((f) => ({ ...shared, model: f?.target, adapter: sourceOf(f), account: f?.account ?? null, ...(f?.kind ? { kind: f.kind } : {}), status: 'error', legStatus: f?.status, failedLeg: true, ...(f?.requests === undefined ? {} : { requests: f.requests }), ...spent(f) })),
       { ...request, ...spent(own) },
     ];
   }, [row]);

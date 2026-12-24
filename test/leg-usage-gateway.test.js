@@ -68,14 +68,20 @@ after(async () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-/** A source that is played in the process: `throws` (an LlmError with what it spent on it) or `plays` its events. */
+/** A source that is played in the process, asked once: `throws` (an LlmError with what it spent on it) or `plays` its events. */
 function play(adapter, { throws, plays }) {
   const fail = () => { throw Object.assign(new LlmError('FAKE refusal', { status: throws.status }), throws); };
   adapter.complete = async function* (opts) {
+    if (opts.sent) opts.sent.requests++;
     if (throws) fail();
     for (const x of plays) typeof x === 'function' ? await x(opts) : yield x;
   };
-  if (throws) adapter.rawChat = async () => fail();
+  if (throws) {
+    adapter.rawChat = async (body, { sent }) => {
+      sent.requests++;
+      fail();
+    };
+  }
 }
 
 /** A running gateway on `file`. `perSource`: the catalogue limits of a source; `cfg`: what else its configuration has. */
@@ -164,7 +170,7 @@ const c = (input, output, more) => ({ input, output, cacheRead: 0, cacheWrite: 0
 /** A cost by the price table; one with a `reason` came from incomplete counts, so it is a lower bound. */
 const paid = (usd, more) => ({ usd, basis: 'metered', ...(more?.reason ? { partial: true } : {}), ...more });
 const silent = (reason = SILENT) => ({ usage: c(0, 0), usageReason: reason, cost: { usd: null, basis: 'unpriced', reason } });
-const A = { target: 'a/m', kind: 'http', adapter: 'a', account: 'FAKE_KEY_A', status: 502 };
+const A = { target: 'a/m', kind: 'http', adapter: 'a', account: 'FAKE_KEY_A', status: 502, requests: 1 };
 const A25 = { ...A, usage: c(20, 5), cost: paid(0.0225) };
 const B8 = { usage: c(6, 2), cost: paid(0.007) };
 const ANSWERS = { text: 'ok', usage: { prompt_tokens: 6, completion_tokens: 2 } };
@@ -254,7 +260,7 @@ test('C10, C11, C22: a CLI asked twice in one leg is one leg; a silent second ru
 
 test('every way to ask a leg puts its failure on the one list, in order, and the sources add up to what they reported', async () => {
   const called = [...messages, { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'look', arguments: '{}' } }] }, { role: 'tool', tool_call_id: 'call_1', content: 'done' }];
-  const B503 = { target: 'b/m', kind: 'http', adapter: 'b', status: 503, ...silent() };
+  const B503 = { target: 'b/m', kind: 'http', adapter: 'b', status: 503, requests: 1, ...silent() };
   const ways = {
     'plain completions': [{}, {}],
     'a tool history (relay, then a completion)': [{ messages: called }, {}],

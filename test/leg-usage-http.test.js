@@ -157,7 +157,7 @@ const c = (input, output, more) => ({ input, output, cacheRead: 0, cacheWrite: 0
 const paid = (usd, more) => ({ usd, basis: 'metered', ...(more?.reason ? { partial: true } : {}), ...more });
 const none = (reason) => ({ usd: null, basis: 'unpriced', reason });
 const end = (adapter, status = 'ok') => ({ adapter, status });
-const leg = (id, spent) => ({ kind: 'http', target: `${id}/m`, adapter: id, status: 502, ...spent });
+const leg = (id, spent) => ({ kind: 'http', target: `${id}/m`, adapter: id, status: 502, requests: 1, ...spent });
 const own = { usage: c(6, 2), cost: paid(0.007) };
 const known = { said: ['ok', [6, 2]] };
 const TOTAL = { usage: c(0, 0, { unsplit: 40 }), cost: { ...none(ONLY), limitUsd: 0.04 } };
@@ -402,6 +402,84 @@ test('native tools that fail and the EMULATE request after them are two requests
     } finally {
       await s.close();
     }
+  }
+});
+
+/** What an answer on the uhp wire says. */
+const says = (reply) => ({ whole: JSON.stringify({ id: 'r1', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: reply }] }], usage: { input_tokens: 6, output_tokens: 2 } }) });
+const FAKE502 = { status: 502, whole: JSON.stringify({ error: { message: 'FAKE failure' } }) };
+
+test('each leg\'s row has the number of requests that its source was sent, and the day after a restart is their sum', async (t) => {
+  const silent = { silent: true };
+  const again = { timeoutMs: 400, timeoutRetries: 1 };
+  const uhp = (more) => ({ a: source('a', { wire: 'uhp', toolMode: 'emulate', timeoutMs: 60_000, ...more }), b: source('b') });
+  const tools = { tools: TOOLS };
+  const plain = { model: 'a/m' };
+  const limit = (requestsPerDay) => ({ a: { requestsPerDay }, b: { requestsPerDay: 9 }, c: { requestsPerDay: 9 } });
+  const chat = (more) => FACES.chat(false, more);
+  // name: [what the sources do, the configuration, the request, its status, the row's own count, those of its failed legs, the day]
+  const cases = {
+    'A is silent, then sends an error before any text, and B answers': [{ a: { first: silent, said: [{ fails: [20, 5] }] }, b: known }, { more: again }, chat(), 200, 1, [2], { a: 2, b: 1 }],
+    'A is silent twice, and B once before it answers': [{ a: silent, b: { first: silent, ...known } }, { more: again }, chat(), 200, 2, [2], { a: 2, b: 2 }],
+    'silent once, then an answer': [{ a: { first: silent, ...known } }, { more: again }, chat(plain), 200, 2, undefined, { a: 2 }],
+    'silent once, and the limits refuse the second': [{ a: silent }, { more: again, limits: limit(1) }, chat(plain), 402, 1, undefined, { a: 1 }],
+    'silent once, then an answer that is not the JSON asked for': [{ a: { first: silent, ...known } }, { more: again, structuredOutput: { mode: 'heal' } }, chat({ ...plain, response_format: { type: 'json_object' } }), 502, 2, undefined, { a: 2 }],
+    'a tool prompt over maxPromptChars': [{}, { adapters: uhp({ maxPromptChars: 10 }) }, chat({ ...plain, ...tools }), 400, 0, undefined, {}],
+    'a tool prompt over maxPromptChars, and B takes the request': [{ b: known }, { adapters: uhp({ maxPromptChars: 10 }) }, chat(tools), 200, 1, undefined, { b: 1 }],
+    'B fails, and the tool prompt is over the maxPromptChars of A': [{ b: FAKE502 }, { adapters: uhp({ maxPromptChars: 10 }), route: ['b/m', 'a/m'] }, chat(tools), 400, 0, [1], { b: 1 }],
+    'EMULATE asks again': [{ a: { first: says('prose'), ...says('{"final":"ok"}') } }, { adapters: uhp() }, chat({ ...plain, ...tools }), 200, 2, undefined, { a: 2 }],
+    'EMULATE asks again, and the limits refuse it': [{ a: says('prose') }, { adapters: uhp(), limits: limit(1) }, chat({ ...plain, ...tools }), 402, 1, undefined, { a: 1 }],
+    'native tools fail, then EMULATE asks twice': [{ a: { first: FAKE502, ...says('prose') } }, { adapters: uhp({ toolMode: 'auto' }) }, chat({ ...plain, ...tools }), 502, 3, undefined, { a: 3 }],
+    'native tools fail, then EMULATE asks twice, and B answers': [{ a: { first: FAKE502, ...says('prose') }, b: known }, { adapters: uhp({ toolMode: 'auto' }) }, chat(tools), 200, 1, [3], { a: 3, b: 1 }],
+    'a relay on the Messages face': [{ a: { whole: '{"id":"m1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":6,"output_tokens":2}}' } }, { wires: { a: 'anthropic' } }, ['/v1/messages', { ...plain, max_tokens: 64, messages, tools: [{ name: 'look', input_schema: { type: 'object', properties: {} } }] }], 200, 1, undefined, { a: 1 }],
+    'embeddings': [{ a: { whole: '{"data":[],"usage":{"prompt_tokens":6,"total_tokens":6}}' } }, {}, ['/v1/embeddings', { model: 'a/m', input: 'hi' }], 200, 1, undefined, { a: 1 }],
+  };
+  for (const [name, [does, { limits = limit(9), ...cfg }, request, status, requests, failed, day]] of Object.entries(cases)) {
+    await t.test(name, async () => {
+      acts = does;
+      const s = await boot({ catalogue: limitsFile(limits), ...cfg });
+      try {
+        const r = await s.ask(...request);
+        assert.equal(r.status, status, r.text);
+        for (const id of ['a', 'b']) assert.deepEqual([sentTo(id), s.gateway.catalogue.state.get(id)?.dayCount ?? 0], [day[id] ?? 0, day[id] ?? 0], `${id} got them, and the running counter says so`);
+        for (const log of [s.usage, new UsageLog(s.file, { now: () => NOW })]) assert.deepEqual(log.dayRequestsByAdapter(), day);
+        assert.deepEqual(s.rows().map((row) => [row.requests, row.failedLegs?.map((f) => f.requests)]), [[requests, failed]]);
+      } finally {
+        await s.close();
+      }
+    });
+  }
+});
+
+test('the requests of a classifier and of keysmith chat are in their rows, also behind a virtual model', async () => {
+  const again = { timeoutMs: 400, timeoutRetries: 1 };
+  const virtualModels = { 'auto/text': { classifier: 'c/m', classifierTimeoutMs: 5000, tiers: { simple: ['a/m'], medium: ['a/m'], complex: ['a/m'] } } };
+  const twice = () => ({ a: { first: { silent: true }, ...known }, c: { first: { silent: true }, said: ['simple', [6, 2]] } });
+  const sent = () => some({ a: sentTo('a'), c: sentTo('c') });
+  acts = twice();
+  const s = await boot({ more: again, virtualModels });
+  try {
+    const r = await s.ask(...FACES.chat(false, { model: 'auto/text' }));
+    assert.equal(r.status, 200, r.text);
+    await s.gateway.settleClassifierCalls();
+    assert.deepEqual([sent(), s.usage.dayRequestsByAdapter()], [{ a: 2, c: 2 }, { a: 2, c: 2 }]);
+    for (const [model, flags] of [['a/m', []], ['auto/text', []], ['auto/text', ['--stream']]]) {
+      hits = [];
+      acts = twice();
+      const home = fs.mkdtempSync(path.join(dir, 'chat-'));
+      const config = path.join(home, 'config.json');
+      fs.writeFileSync(config, JSON.stringify({ port: 8787, auth: { enabled: false, keys: [] }, adapters: { a: source('a', again), c: source('c', again) }, virtualModels }), { mode: 0o600 });
+      const env = { ...process.env, HOME: home, KEYSMITH_CONFIG: config, KEYSMITH_DATA: path.join(home, 'data') };
+      const child = spawn(process.execPath, [CLI, 'chat', model, 'hi', ...flags], { env, stdio: ['ignore', 'ignore', 'pipe'] });
+      let err = '';
+      child.stderr.on('data', (x) => (err += x));
+      const [code] = await once(child, 'close');
+      assert.equal(code, 0, err);
+      assert.equal(sentTo('a'), 2, 'asked again after the silence'); // a busy machine does not ask the classifier
+      assert.deepEqual(new UsageLog(path.join(home, 'data', 'usage.jsonl')).dayRequestsByAdapter(), sent(), `keysmith chat ${model} ${flags}`);
+    }
+  } finally {
+    await s.close();
   }
 });
 

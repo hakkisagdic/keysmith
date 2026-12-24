@@ -769,6 +769,25 @@ export function mergedPriceEntries(pricing) {
   return list.sort((a, b) => b.score - a.score);
 }
 
+/**
+ * `mergedPriceEntries` with its globs compiled, built once per price table. Every row of a report is priced:
+ * sorting the table and compiling its globs for each row held the gateway for minutes after a restart.
+ * A table is told by its content, so an entry changed in place counts at once.
+ */
+function priceTable(pricing) {
+  const custom = pricing && typeof pricing === 'object' ? pricing : null;
+  const text = custom ? JSON.stringify(custom) : '';
+  if (PRICE_TABLE.text !== text) {
+    PRICE_TABLE.list = mergedPriceEntries(custom).map(({ pattern, rates }) => {
+      const [aGlob, mGlob] = splitPricePattern(pattern);
+      return { aGlob, aRe: globToRegExp(aGlob), mRe: globToRegExp(mGlob), rates };
+    });
+    PRICE_TABLE.text = text;
+  }
+  return PRICE_TABLE.list;
+}
+const PRICE_TABLE = { text: null, list: [] };
+
 function splitTargetModel(model) {
   const s = String(model || '');
   const i = s.indexOf('/');
@@ -790,19 +809,14 @@ export function matchPrice(pricing, adapter, model, { upstreamModel = null, anyA
     if (lastSlash >= 0 && lastSlash + 1 < c.length) rawCandidates.push(c.slice(lastSlash + 1));
   }
   const candidates = [...new Set(rawCandidates)];
-  const entries = mergedPriceEntries(pricing);
+  const table = priceTable(pricing);
 
-  for (const { pattern, rates } of entries) {
-    const [aGlob, mGlob] = splitPricePattern(pattern);
+  for (const { aGlob, aRe, mRe, rates } of table) {
     if (namedOnly && aGlob === '*') continue;
-    if (!globToRegExp(aGlob).test(adapterId)) continue;
-    const mRe = globToRegExp(mGlob);
-    if (candidates.some((c) => mRe.test(c))) return rates;
+    if (aRe.test(adapterId) && candidates.some((c) => mRe.test(c))) return rates;
   }
   if (anyAdapter) {
-    for (const { pattern, rates } of entries) {
-      const [, mGlob] = splitPricePattern(pattern);
-      const mRe = globToRegExp(mGlob);
+    for (const { mRe, rates } of table) {
       if (candidates.some((c) => mRe.test(c))) return rates;
     }
   }
@@ -2308,7 +2322,11 @@ export class UsageLog {
     return out;
   }
 
-  /** Today's requests per source that its catalogue limits let through: each leg that was asked (`passedLimits`), with its retries. */
+  /**
+   * Today's requests per source that its catalogue limits let through: the `requests` that each leg wrote down. A leg
+   * of an older row has none: one that was asked (`passedLimits`) counts once and with its retries. The `requests` of
+   * an external run are not keysmith's.
+   */
   dayRequestsByAdapter(boundary = 'local') {
     const since = startOfDay(this._nowDate().getTime(), boundary);
     const out = {};
@@ -2318,7 +2336,9 @@ export class UsageLog {
       const failed = legs.length > 1 ? row.failedLegs.map(retries) : [];
       failed.push(Math.max(0, retries(row) - failed.reduce((n, x) => n + x, 0))); // a row's `retries` are those of all its legs
       legs.forEach((leg, i) => {
-        if (leg?.adapter && passedLimits(leg)) out[leg.adapter] = (out[leg.adapter] || 0) + 1 + failed[i];
+        const written = leg?.face !== 'external' && Number.isInteger(leg?.requests);
+        const n = written ? leg.requests : passedLimits(leg) ? 1 + failed[i] : 0;
+        if (leg?.adapter && n > 0) out[leg.adapter] = (out[leg.adapter] || 0) + n;
       });
     }
     return out;

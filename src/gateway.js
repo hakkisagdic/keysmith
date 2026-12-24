@@ -1594,6 +1594,7 @@ export class Gateway {
           status: r.status,
           reason: r.reason,
           ...(r.label ? { label: r.label } : {}),
+          ...(r.requests === undefined ? {} : { requests: r.requests }),
           classifyMs: r.classifyMs,
           ms: r.ms,
           usage,
@@ -1928,6 +1929,7 @@ export class Gateway {
             ms: snap.latency,
             latency: snap.latency,
             status: snap.status,
+            requests: 0, // this row is the route's: `keysmith chat` writes the request's own, with what each leg was sent
             ...(snap.error ? { error: snap.error } : {}),
           });
         } catch {}
@@ -1943,7 +1945,8 @@ export class Gateway {
   async *_failover(chain, args, run, carried) {
     let lastError = carried;
     let heldBack = null; // a leg the credit guard passed by: the answer only when no other leg had one
-    for (const leg of chain) {
+    for (const declared of chain) {
+      const leg = countedLeg(declared);
       const { adapter, model: upstreamModel } = leg;
       // The account of this leg's group was refused during this walk (or an earlier one): an
       // alias/virtual route passes by the rest of the group; a directly named source is served.
@@ -1992,6 +1995,7 @@ export class Gateway {
           ...(legEffort ? { effort: legEffort } : {}),
           ...(args.harnessId ? { harnessId: args.harnessId } : {}),
           ...(args.trace ? { trace: args.trace } : {}),
+          sent: leg.sent,
         });
         const legEvents = args.structured
           ? withStructuredOutput(withEffort(events, planned), args.structured, adapter.id)
@@ -2358,7 +2362,7 @@ export class Gateway {
    * CLI session and maps none. The legs that failed before this one, and its own usage, reach the
    * face with its answer: until it answers they are the error's to carry (_closeLeg).
    */
-  async *_leg({ adapter, model: upstreamModel, target, tier }, events, run, state, { canResume = false, sessions = true } = {}) {
+  async *_leg({ adapter, model: upstreamModel, target, tier, sent }, events, run, state, { canResume = false, sessions = true } = {}) {
     // Which effort the leg ran at is said once its answer is: a leg that fails before answering
     // takes its `effort` event with it.
     let effort = null;
@@ -2379,7 +2383,7 @@ export class Gateway {
         run.onVirtual?.(snap);
         yield { type: 'virtual', virtual: snap };
       }
-      yield { type: 'leg', leg: legMetaOf(adapter, upstreamModel) };
+      yield { type: 'leg', leg: legMetaOf(adapter, upstreamModel, sent) };
       finishLatency = this.#startLegLatency({ adapter, model: upstreamModel }, run.signal);
       for await (const evt of events) {
         // Streaming faces can stop iterating at the terminal event without draining the generator.
@@ -2410,7 +2414,7 @@ export class Gateway {
             run.onVirtual?.(snap);
             yield { type: 'virtual', virtual: snap };
           }
-          yield { type: 'leg', leg: legMetaOf(adapter, upstreamModel) };
+          yield { type: 'leg', leg: legMetaOf(adapter, upstreamModel, sent) };
         }
         // One rule for both adapter kinds: chain-of-thought is only ever forwarded to
         // a client that asked for it. Providers and CLIs emit it freely; a UI that
@@ -2518,12 +2522,14 @@ export class Gateway {
    * it joins `run.failed` with what it said it spent (nothing said is unknown, never zero). A refusal made here, before
    * anything was sent (a spend cap, a limit, a scope), joins no list: it cost nothing; nor does a leg
    * whose client had left before it was called (`asked`: every adapter refuses an aborted signal
-   * before it sends). `relayed`: the leg's own face asked. Returns the failure as the LlmError the route keeps.
+   * before it sends). An HTTP leg's own count says whether its source was asked; a CLI has none, so the
+   * marks of its failure do. `relayed`: the leg's own face asked. Returns the failure as the LlmError the route keeps.
    */
   _closeLeg(run, leg, e, asked, relayed = false) {
     const err = legError(leg, e, relayed);
     run.last = legRecord(err, leg.target || `${leg.adapter.id}/${leg.model}`);
-    const refusedHere = ['localLimit', 'accountClosed', 'notAsked', 'clientError'].some((k) => err[k]) && !run.last.usage && !err.retries;
+    const unsent = leg.sent ? !leg.sent.requests : ['localLimit', 'accountClosed', 'notAsked', 'clientError'].some((k) => err[k]);
+    const refusedHere = unsent && !run.last.usage && !err.retries;
     if (asked && !refusedHere) run.failed.push(run.last);
     return err;
   }
@@ -2569,7 +2575,7 @@ export class Gateway {
     // completion after the walk, so it is not "passed by" there.
     const textAllowed = !!spec?.historyOnly || spec?.choice?.mode === 'none';
     for (let i = 0; i < chain.length; i++) {
-      const leg = chain[i];
+      const leg = countedLeg(chain[i]);
       // The account of this leg's group was refused: an alias/virtual walk passes by the rest of
       // the group, and an all-closed route answers as a spent day does (402, no retry-after).
       if (run.chainRoute && this.catalogue?.groupClosedUntil(leg.adapter.id)) {
@@ -2645,6 +2651,7 @@ export class Gateway {
             ...(legEffort ? { effort: legEffort } : {}),
             ...(args.harnessId ? { harnessId: args.harnessId } : {}),
             ...(args.trace ? { trace: args.trace } : {}),
+            sent: leg.sent,
           });
           yield* this._leg({ ...leg, model: planned.model }, withEffort(events, planned), run, st, { canResume, sessions: true });
           return;
@@ -3050,7 +3057,15 @@ function pausedError(adapter) {
   });
 }
 
-export function legMetaOf(adapter, upstreamModel = '') {
+/**
+ * A leg of a walk with its own count of the requests its source was sent, for the usage row (`requests`):
+ * the HTTP adapter raises it at its one door, where a request is let through. A CLI has none, since no source
+ * limit holds it.
+ */
+const countedLeg = (leg) => (leg.adapter.kind === 'http' ? { ...leg, sent: { requests: 0 } } : leg);
+
+/** What a usage row says of a leg. `sent`: its count of requests (countedLeg), still going up while the leg runs. */
+export function legMetaOf(adapter, upstreamModel = '', sent = null) {
   if (!adapter) return null;
   const mapped = typeof adapter.upstreamModel === 'function' ? adapter.upstreamModel(upstreamModel) : upstreamModel;
   return {
@@ -3060,6 +3075,7 @@ export function legMetaOf(adapter, upstreamModel = '') {
     account: adapter.account ?? null,
     ...(adapter.costBasis ? { costBasis: adapter.costBasis } : {}),
     model: mapped || '',
+    ...(sent ? { sent } : {}),
   };
 }
 
@@ -3095,7 +3111,7 @@ export function failureOf(e) {
  * not list its tools in time) is an upstream error the bridge itself reports as a 502. A relay's
  * failure (`relayed`) is the face's own, with the source's name in front.
  */
-function legError({ adapter, model }, e, relayed = false) {
+function legError({ adapter, model, sent }, e, relayed = false) {
   const message = e?.message ?? '';
   let err = e;
   if (relayed && !(e instanceof LlmError)) {
@@ -3105,7 +3121,7 @@ function legError({ adapter, model }, e, relayed = false) {
     err = Object.assign(new LlmError(message, { status, provider: adapter.id }), engineMarks(e));
   }
   for (const k of ['answered', 'upstreamId', 'notAsked']) if (e?.[k] && !err[k]) err[k] = e[k];
-  err.leg = e?.leg || legMetaOf(adapter, model);
+  err.leg = { ...(e?.leg || legMetaOf(adapter, model)), ...(sent ? { sent } : {}) };
   return err;
 }
 
@@ -3114,7 +3130,7 @@ function legError({ adapter, model }, e, relayed = false) {
  * status, and what it spent. Names and numbers only, never a message, which can quote the model's reply.
  */
 function legRecord(err, target = null) {
-  const { model: upstreamModel = '', ...meta } = err.leg || {};
+  const { model: upstreamModel = '', sent, ...meta } = err.leg || {};
   const failure = failureOf(err);
   return {
     target,
@@ -3125,6 +3141,7 @@ function legRecord(err, target = null) {
     ...(failure ? { failure } : {}),
     ...(err.fallback ? { fallback: err.fallback } : {}),
     ...(err.retries ? { retries: err.retries } : {}),
+    ...(sent ? { requests: sent.requests } : {}),
     ...(err.upstreamId ? { upstreamId: err.upstreamId } : {}),
     ...(err.answered ? { answered: true } : {}),
     usage: usageOf(err.usage),

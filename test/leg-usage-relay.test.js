@@ -141,7 +141,7 @@ const c = (input, output, more) => ({ input, output, cacheRead: 0, cacheWrite: 0
 const paid = (usd, more) => ({ usd, basis: 'metered', ...(more?.reason ? { partial: true } : {}), ...more });
 const none = (reason) => ({ usd: null, basis: 'unpriced', ...(reason ? { reason } : {}) });
 const end = (adapter, status = 'ok') => ({ adapter, status });
-const leg = (id, usage, cost) => ({ kind: 'http', target: `${id}/m`, adapter: id, status: 502, usage, cost });
+const leg = (id, usage, cost) => ({ kind: 'http', target: `${id}/m`, adapter: id, status: 502, requests: 1, usage, cost });
 const known = { reports: [[6, 2]] };
 const own = { usage: c(6, 2), cost: paid(0.007) };
 

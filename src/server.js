@@ -2342,6 +2342,7 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
   if (typeof holdSpend === 'function') holdSpend(releaseSpend);
   // The body goes up as it came: an `api_key` in it is the caller's own (a proxy such as LiteLLM takes one).
   const probed = gateway.probeStopped(adapter, { callersKey: !!body.api_key });
+  const leg = legMetaOf(adapter, upstreamModel, { requests: 0 });
   let r;
   let text;
   try {
@@ -2352,14 +2353,14 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
       headers: { 'content-type': 'application/json', ...adapter.authHeaders(), ...adapter.headers },
       body: JSON.stringify({ ...body, model: sent }),
       signal: AbortSignal.timeout(adapter.timeoutMs),
-    }, { cooldownNeedsLimits: true });
+    }, { cooldownNeedsLimits: true, sent: leg.sent });
     noteRateLimits(adapterId, sent || upstreamModel || null, r.headers, { status: r.status });
     text = await r.text();
   } catch (e) {
     releaseSpend();
     probed(e);
     // Refused here, its source heard nothing of it; any other failure is a leg that was asked.
-    if (!e?.localLimit && !e?.accountClosed) meta.leg = legMetaOf(adapter, upstreamModel);
+    if (leg.sent.requests) meta.leg = leg;
     throw e;
   }
   probed(r.ok ? null : { upstreamStatus: r.status, retryAfter: r.headers?.get?.('retry-after') });
@@ -2385,7 +2386,8 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
       stream: false,
       client: req.headers['user-agent'],
       via: '/v1/embeddings',
-      _leg: legMetaOf(adapter, upstreamModel),
+      _leg: leg,
+      requests: leg.sent.requests,
       ...(upstreamId ? { upstreamId } : {}),
       ...(r.ok ? {} : { error: `${adapterId} ${r.status}` }),
     });
@@ -2460,7 +2462,7 @@ function clientGone(res) {
  * the upstream, whose answer could not go out (a request spent for nothing, on a quota of ~20 a
  * day for some models).
  */
-async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t0, caller = '', requested }) {
+async function relayLeg({ adapter, model, sent }, { body, req, res, out, usage, log, t0, caller = '', requested }) {
   if (res.headersSent && (!out.face || out.face.wroteData)) throw Object.assign(cannotRelay(adapter.id, 'with another leg\'s frames in it'), { notAsked: true });
   // Running from here: a stream whose hold ends while the upstream is asked opens as passthrough,
   // and its answer carries on in it. After a refusal the next leg names its own engine, and a
@@ -2483,7 +2485,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
   // A client that goes away mid-answer stops the upstream's too: an answer nobody reads is
   // still paid for to its last token.
   const gone = clientGone(res);
-  const upstream = await adapter.rawChat(upstreamBody, { caller, signal: gone });
+  const upstream = await adapter.rawChat(upstreamBody, { caller, signal: gone, sent });
   if (!upstream.ok) {
     const t = await upstream.text().catch(() => '');
     throw refusedRelay(adapter, upstream, t);
@@ -2503,7 +2505,7 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
   // This row is the request's only one: the retries of a tool leg that failed before it are counted here.
   const retries = (out.failed || []).reduce((n, f) => n + (f.retries || 0), 0);
   const upstreamId = upstreamIdFromHeaders(upstream.headers);
-  const leg = legMetaOf(adapter, model);
+  const leg = legMetaOf(adapter, model, sent);
   const decoder = new TextDecoder();
   let rawText = '';
   let sseBuf = '';
@@ -2595,13 +2597,13 @@ async function relayLeg({ adapter, model }, { body, req, res, out, usage, log, t
  * or not. A stream whose headers already went out (held(): a slower leg before it) carries on
  * only while the face wrote SSE comments alone (AnthropicStream lazy), never after a frame of its own.
  */
-async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage, log, t0, requested }) {
+async function relayMessagesLeg({ adapter, model, sent }, { body, req, res, out, usage, log, t0, requested }) {
   if (res.headersSent && (!out.face || out.face.wroteData)) throw Object.assign(cannotRelay(adapter.id, 'with another leg\'s frames in it'), { notAsked: true });
   out.mode = 'passthrough';
   // A client that goes away mid-answer stops the upstream's too: on an API key, an answer nobody
   // reads is still paid for to its last token.
   const gone = clientGone(res);
-  const upstream = await adapter.rawMessages({ ...body, model }, { beta: req.headers['anthropic-beta'], signal: gone });
+  const upstream = await adapter.rawMessages({ ...body, model }, { beta: req.headers['anthropic-beta'], signal: gone, sent });
   if (!upstream.ok) {
     const t = await upstream.text().catch(() => '');
     throw refusedRelay(adapter, upstream, t);
@@ -2618,7 +2620,7 @@ async function relayMessagesLeg({ adapter, model }, { body, req, res, out, usage
   }
   const retries = (out.failed || []).reduce((n, f) => n + (f.retries || 0), 0);
   const upstreamId = upstreamIdFromHeaders(upstream.headers);
-  const leg = legMetaOf(adapter, model);
+  const leg = legMetaOf(adapter, model, sent);
   const decoder = new TextDecoder();
   let rawText = '';
   let answered = false;
@@ -2997,12 +2999,15 @@ export function keepLegs(meta, { leg, upstreamId, usage, failedLegs }) {
 /**
  * A row's legs, for stamp: `_legs` when a leg failed before the last one, else the last one's `usage`
  * (null: it named none; undefined: the row says nothing of it). `asked: false`: the last one was refused
- * here, before its source heard of it.
+ * here, before its source heard of it. `requests`: how many the last one's source was sent (an HTTP leg's `sent`,
+ * or the number its failure kept).
  */
 export function legsEntry({ leg, upstreamId, usage, failed, asked = true }) {
   const own = asked ? { ...leg, upstreamModel: leg?.upstreamModel || leg?.model, usage } : undefined;
+  const requests = leg?.sent ? leg.sent.requests : leg?.requests;
   return {
     ...(leg ? { _leg: leg } : {}),
+    ...(requests === undefined ? {} : { requests }),
     ...(upstreamId ? { upstreamId } : {}),
     ...(failed?.length ? { _legs: { own, failed } } : usage === undefined ? {} : { usage }),
   };
