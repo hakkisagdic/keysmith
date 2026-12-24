@@ -15,7 +15,7 @@ import { CatalogueLimiter, accountClosedError, catalogueSettings, loadCatalogue,
 import { ClosedSources, closedSourceError } from './closed-sources.js';
 import { CreditGuard, creditGuardError } from './credit-guard.js';
 import { QuotaHint, sourceVerdict } from './quota-view.js';
-import { CircuitBreakerRegistry, failureStatus, isOddModelName, isSourceFailure, resolveBreakerConfig, retryAfterMs, stoppedSourceError } from './circuit-breaker.js';
+import { CircuitBreakerRegistry, failureStatus, isOddModelName, isSourceFailure, MAX_MODEL_NAME, resolveBreakerConfig, retryAfterMs, stoppedSourceError } from './circuit-breaker.js';
 import { StoppedSources, stoppedSourcesFile } from './stopped-sources.js';
 import { Notifier, resolveNotifyConfig } from './notify.js';
 import { LegLatency, latencyOrder, orderText, resolveRoutingOrder } from './leg-latency.js';
@@ -2303,7 +2303,8 @@ export class Gateway {
   _breakerNote(run, adapter, err, signal, state = null, model = '') {
     if (!this.breakers?.active || !adapter) return;
     if (state) state.breakerNoted = true;
-    if (!isSourceFailure(err, signal?.aborted, isOddModelName(model) && !this.#listsModel(adapter, model)) || (err?.accountRefusal && this.catalogue?.groupClosedUntil(adapter.id))) {
+    const odd = isOddModelName(model) && !this.#listsModel(adapter, model);
+    if ((odd && model.length > MAX_MODEL_NAME) || !isSourceFailure(err, signal?.aborted, odd) || (err?.accountRefusal && this.catalogue?.groupClosedUntil(adapter.id))) {
       this.breakers.release(adapter.id, run.tickets.get(adapter.id));
       return;
     }

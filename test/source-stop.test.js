@@ -179,7 +179,7 @@ test('a model name that could pass for the source\'s own words is told apart', (
   for (const n of ['temporary-x', 'currently-x', 'capacity/overload-7b', 'metadata-x', 'a b', 'a\nb', `a${' '.repeat(100)}b`, 'x'.repeat(61), arn, '"x"']) assert.equal(isOddModelName(n), true, n);
   for (const n of ['', undefined, 'gpt-6-astra-xhigh', 'accounts/fireworks/models/deepseek-v4p1', 'anthropic.claude-sonnet-4-5-v1:0', 'claude-opus-5-6[1m]', 'not', 'model']) assert.equal(isOddModelName(n), false, String(n));
   for (const m of ['model temporary-x not found', 'The model a b is overloaded', '{"error":"model_not_found","model":"capacity-x"}']) assert.equal(isCliRequestFault(m, true), true, m);
-  for (const m of ['fetch failed', 'error: internal error', 'error: quota reached']) assert.equal(isCliRequestFault(m, true), false, `${m}: it names no model`);
+  for (const m of ['fetch failed', 'modelscope: fetch failed', 'error: internal error', 'error: quota reached']) assert.equal(isCliRequestFault(m, true), false, `${m}: it names no model`);
   for (const m of ['error: model not not found', 'error: model model not found', `There's an issue with the selected model (${'x'.repeat(60)}). It may not exist or you may not have access to it.`]) assert.equal(isCliRequestFault(m), true, m);
   assert.equal(isCliRequestFault(`Model ${arn} is currently overloaded`), false, 'a listed one is judged by the text');
   // a source chooses this text, and an HTTP one can make it as long as it likes
@@ -587,12 +587,12 @@ test('a CLI: internal error and quota stop it, a model it does not have does not
   const r = await rig(t, {
     more: (dir, source) => {
       const bin = path.join(dir, 'fake-cli');
-      fs.writeFileSync(bin, '#!/bin/sh\necho "$0 $1" >> "$(dirname "$0")/runs"\ncase "$1" in nope|*-x|"a temporary b"|qqq*) echo "error: model $1 not found" >&2;; quota) echo "error: quota reached" >&2;; *) echo "error: internal error" >&2;; esac\nexit 1\n', { mode: 0o700 });
+      fs.writeFileSync(bin, '#!/bin/sh\necho "$0 $1" >> "$(dirname "$0")/runs"\ncase "$1" in nope|*-x|"a temporary b") echo "error: model $1 not found" >&2;; qqq*) echo "The $1 model is not supported" >&2;; quota) echo "error: quota reached" >&2;; *) echo "error: internal error" >&2;; esac\nexit 1\n', { mode: 0o700 });
       return { adapters: { a: source('a'), b: source('b'), cli: { kind: 'cli', bin, args: ['{model}'], parser: 'raw', cwd: dir, models: ['m', 'nope', 'quota', LISTED] } }, aliases: { long: [`cli/${IN_ALIAS}`] } };
     },
   });
   const runs = () => fs.readFileSync(path.join(r.dir, 'runs'), 'utf8').trim().split('\n').length;
-  const names = ['nope', 'nope', 'currently-x', 'currently-x', 'metadata-x', 'metadata-x', 'a temporary b', 'a temporary b', 'q'.repeat(200), 'q'.repeat(200)];
+  const names = ['nope', 'nope', 'currently-x', 'currently-x', 'metadata-x', 'metadata-x', 'a temporary b', 'a temporary b', 'q'.repeat(400), 'q'.repeat(400)];
   for (const m of names) assert.equal((await r.ask(`cli/${m}`)).status, 502, m);
   assert.equal(runs(), 10, 'ten in a row, and each was asked');
   await r.ask(`cli/${LISTED}`); // odd names, but the owner's: their failures count
@@ -611,11 +611,11 @@ test('a long name the source lists itself: a source that is down is stopped, als
   const r = await rig(t, {
     more: (dir, source) => {
       const { models, ...unlisted } = source('a');
-      return { adapters: { a: unlisted, dead: { ...unlisted, baseUrl: 'http://127.0.0.1:1/v1' }, b: source('b') } };
+      return { adapters: { a: unlisted, 'modelscope-down': { ...unlisted, baseUrl: 'http://127.0.0.1:1/v1' }, b: source('b') } };
     },
   });
-  for (let i = 0; i < 3; i++) assert.equal((await r.ask(`dead/${name}`)).status, 502);
-  assert.equal((await r.ask(`dead/${name}`)).status, 424, 'no answer at all');
+  for (let i = 0; i < 3; i++) assert.equal((await r.ask(`modelscope-down/${name}`)).status, 502);
+  assert.equal((await r.ask(`modelscope-down/${name}`)).status, 424, 'no answer at all');
   r.up.mode.a = { error: { message: `Model ${name} is currently overloaded` } };
   await r.ask(`a/${name}`);
   assert.equal(failuresOf(r, 'a'), 0, 'a name nobody lists');

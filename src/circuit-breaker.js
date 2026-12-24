@@ -134,13 +134,15 @@ export function isOddModelName(name) {
   const text = String(name ?? '');
   return !/^[\w.:/@+[\]-]{0,60}$/.test(text) || OUTAGE_TEXT.test(text) || /metadata/i.test(text);
 }
+/** A longer name that nothing here lists never counts: the text of an error is cut at 300 characters, and behind such a name nothing of the source's own words is left. */
+export const MAX_MODEL_NAME = 200;
 /**
  * `oddModel`: the request asked for a name that is odd (`isOddModelName`) and that nothing here lists. A text
  * about a model then says nothing of the source; one that names none ("fetch failed") is judged as ever.
  */
 export function isCliRequestFault(message, oddModel = false) {
   const text = String(message ?? '').slice(0, 4000).replace(/\bnot currently (?=supported\b)/gi, 'not ');
-  if (TOLD_IN_TEXT.test(text) || (oddModel && /model/i.test(text))) return true;
+  if (TOLD_IN_TEXT.test(text) || (oddModel && /\bmodels?(?![a-z])/i.test(text))) return true;
   return !OUTAGE_TEXT.test(text) && REQUEST_FAULT_TEXTS.some((p) => p.test(text));
 }
 
