@@ -115,7 +115,7 @@ async function ask(hold, { url, body }, model, { stream = true, onOpen, onBytes,
   let text = '';
   const raw = [];
   const decoder = new TextDecoder();
-  for await (const chunk of res.body) {
+  for await (const chunk of res.body ?? []) { // a 204 has none
     raw.push(chunk);
     text += decoder.decode(chunk, { stream: true });
     onBytes?.(text);
@@ -299,6 +299,92 @@ for (const [name, face] of Object.entries(FACES)) {
     assert.equal(x.row.status, 'error');
     assert.equal(failures('never', face.first), 1, 'the source named its own failure');
   });
+
+  // Google wraps its errors in an array.
+  const wrapped = (error) => JSON.stringify([{ error }], null, 2);
+
+  test(`${name}: an error in a JSON array where a stream was announced reaches the client with its reason`, async () => {
+    plays[face.first] = (res) => res.writeHead(200, SSE_TYPE).end(wrapped({ message: 'no room left', code: 503 }));
+    const x = await ask('never', face, `${face.first}/m`);
+    assert.match(sseErrors(x.text)[0]?.error.message ?? '', /no room left/, x.text);
+    assert.equal(x.row.status, 'error');
+    assert.equal(failures('never', face.first), 1, 'the source named its own failure');
+    // One that is the request's own fault is no failure of the source, in an array as without one.
+    plays[face.first] = (res) => res.writeHead(200, SSE_TYPE).end(wrapped({ message: 'bad schema', code: 400 }));
+    const y = await ask('never', face, `${face.first}/m`);
+    assert.match(sseErrors(y.text)[0]?.error.message ?? '', /bad schema/, y.text);
+    assert.equal(failures('never', face.first), 1);
+  });
+
+  for (const [what, head, stream] of [['announced as a stream, not asked for as one', SSE_TYPE, false], ['untyped, asked for as a stream', {}, true], ['typed as JSON', { 'content-type': 'application/json' }, false]]) {
+    test(`${name}: an error in a JSON array, ${what}, is an error in the usage row and for the breaker`, async () => {
+      const body = wrapped({ message: 'no room left', code: 503 });
+      plays[face.first] = (res) => res.writeHead(200, head).end(body);
+      const x = await ask('never', face, `${face.first}/m`, { stream });
+      assert.equal(x.text, body, 'the client has it byte for byte');
+      assert.equal(x.row.status, 'error');
+      assert.match(x.row.error, /no room left/);
+      assert.equal(failures('never', face.first), 1);
+    });
+  }
+
+  test(`${name}: a JSON array without an error is an answer`, async () => {
+    plays[face.first] = (res) => res.writeHead(200, { 'content-type': 'application/json' }).end(`[${face.json}]`);
+    const x = await ask('never', face, `${face.first}/m`, { stream: false });
+    assert.deepEqual([x.text, x.row.status], [`[${face.json}]`, 'ok']);
+  });
+
+  for (const status of [204, 205, 304]) {
+    for (const [what, head] of [['typed as a stream', SSE_TYPE], ['untyped', {}]]) {
+      test(`${name}: a ${status}, ${what}, is passed on as it is and is no failure of its source`, async () => {
+        for (const stream of [true, false]) {
+          plays[face.first] = (res) => res.writeHead(status, head).end();
+          plays[`${name}2`] = (res) => res.writeHead(200, SSE_TYPE).end(face.sse); // not to be asked
+          asked.length = 0;
+          const x = await ask('never', face, face.route, { stream });
+          assert.deepEqual([x.status, x.type, x.text], [status, head['content-type'] ?? null, '']);
+          assert.deepEqual([x.row.status, asked.length, failures('never', face.first)], ['ok', 1, 0]);
+        }
+      });
+    }
+
+    test(`${name}: a ${status} cannot be passed on in an open stream: the next source is asked, and it is no failure either`, async () => {
+      let client = gate();
+      plays[face.first] = async (res) => {
+        await client.opened;
+        res.writeHead(status, SSE_TYPE).end();
+      };
+      plays[`${name}2`] = (res) => res.writeHead(200, SSE_TYPE).end(face.sse);
+      const x = await ask('atOnce', face, face.route, { onOpen: client.open });
+      assert.ok(x.text.endsWith(face.sse), x.text);
+      assert.deepEqual([sseErrors(x.text), x.row.status, failures('atOnce', face.first)], [[], 'ok', 0]);
+      client = gate();
+      const alone = await ask('atOnce', face, `${face.first}/m`, { onOpen: client.open });
+      assert.equal(sseErrors(alone.text).length, 1, alone.text);
+      assert.match(alone.text, new RegExp(`answered ${status}`));
+      assert.deepEqual([alone.row.status, failures('atOnce', face.first)], ['error', 0]);
+    });
+  }
+
+  for (const [what, head] of [['untyped', {}], ['typed', { 'content-type': 'application/json' }]]) {
+    test(`${name}: what ${what} JSON dropped in an open stream used is unknown, not zero`, async () => {
+      let client = gate();
+      plays[face.first] = async (res) => {
+        await client.opened;
+        res.writeHead(200, head).end(face.json);
+      };
+      const x = await ask('atOnce', face, `${face.first}/m`, { onOpen: client.open });
+      assert.match(x.text, /answered without SSE/);
+      assert.deepEqual([x.row.status, x.row.requests, x.row.usage], ['error', 1, null]);
+      assert.match(x.row.usageReason, /was not read/);
+      // Beside the next source's answer it is as unknown: the reason says so in the row of a failed leg.
+      plays[`${name}2`] = (res) => res.writeHead(200, SSE_TYPE).end(face.sse);
+      client = gate();
+      const y = await ask('atOnce', face, face.route, { onOpen: client.open });
+      assert.equal(y.row.status, 'ok');
+      assert.match(y.row.failedLegs[0].usageReason, /was not read/);
+    });
+  }
 
   /** The first source's answer in exactly these pieces, one a read; an Error breaks it off there. */
   async function inPieces(hold, pieces, { head = {}, ...more } = {}) {

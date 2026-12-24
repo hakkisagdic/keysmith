@@ -2336,10 +2336,12 @@ export class Gateway {
     const started = this.now();
     let finished = false;
     // A request the upstream calls malformed says nothing about how the leg is doing: `ok` null.
-    return (err, ok = !err || (REQUEST_FAULTS.has(err.inAnswer ? err.status : err.upstreamStatus ?? err.status) ? null : false)) => {
+    return (e, told) => {
       if (finished) return;
       finished = true;
-      if (!signal?.aborted && !failedHere(sourceFailure(err))) {
+      const err = sourceFailure(e);
+      const ok = told !== undefined ? told : !err || (REQUEST_FAULTS.has(err.inAnswer ? err.status : err.upstreamStatus ?? err.status) ? null : false);
+      if (!signal?.aborted && !failedHere(err)) {
         const at = this.now();
         this.#legLatency.record(`${adapter.id}/${model}`, at - started, { ok, at });
       }

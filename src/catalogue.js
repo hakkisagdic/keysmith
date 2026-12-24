@@ -247,7 +247,19 @@ export class CatalogueLimiter {
     s.minute.push(t);
     s.dayCount += 1;
     this.dailyQuota?.note(adapterId, 'requests', s.dayCount, t, entry);
-    return { ok: true };
+    return { ok: true, counted: { t, day } };
+  }
+
+  /** Take back what `admit` counted for a request that never left (`admitted`: what it returned). */
+  takeBack(adapterId, admitted) {
+    if (!admitted?.counted) return;
+    const { t, day } = admitted.counted;
+    const s = this._st(adapterId);
+    const i = s.minute.indexOf(t);
+    if (i >= 0) s.minute.splice(i, 1);
+    if (s.day !== day || s.dayCount < 1) return; // its day is over
+    s.dayCount -= 1;
+    this.dailyQuota?.note(adapterId, 'requests', s.dayCount, t, this.catalogue.get().get(adapterId));
   }
 
   _monthTokens(id, s, t) {

@@ -15,6 +15,9 @@ const MARK = [0xef, 0xbb, 0xbf]; // the UTF-8 byte order mark
 /** Whether a content type is that of an event stream. */
 export const isSse = (type) => /text\/event-stream/i.test(type || '');
 
+/** Whether an answer cannot have a body, by its status, whatever type it names. (The relays send no HEAD request, the other such case.) */
+export const isBodiless = (res) => [204, 205, 304].includes(res.status);
+
 /** Whether the text of a stream holds an event: a `data` field with something in it. A reader is told of nothing else. */
 export const hasEvent = (text) => /(?:^|[\r\n])data:[ \t]*[^\s]/.test(text);
 

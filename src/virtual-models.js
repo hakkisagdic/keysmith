@@ -841,8 +841,9 @@ export async function classifyPrompt({
           label: failed || result.reason === 'classifier_invalid' ? null : result.label,
           error: failed ? result.error : call.error && !timedOut ? call.error?.message || String(call.error) : null,
           usage: call.usage,
-          // Refused here, before the source heard of it (a catalogue limit, a closed account).
-          ...(['localLimit', 'accountClosed', 'notAsked'].some((k) => call.error?.[k]) ? { notAsked: true } : {}),
+          // Refused here, before the source heard of it (a catalogue limit, a closed account). Not when an attempt
+          // before the refused one was sent: the source may have worked on it, and what it used is unknown.
+          ...(!sent?.requests && !call.usage && ['localLimit', 'accountClosed', 'notAsked'].some((k) => call.error?.[k]) ? { notAsked: true } : {}),
           ...(sent ? { requests: sent.requests } : {}),
           classifyMs: result.classifyMs,
           ms: Math.max(0, Date.now() - t0),

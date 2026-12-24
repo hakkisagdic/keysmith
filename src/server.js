@@ -19,7 +19,7 @@ import { loginPage, statusPage } from './status-page.js';
 import { createUiHandler } from './ui/shell.js';
 import { redactSecrets, registerSecrets } from './redact.js';
 import { frameError, pickChatRelayFields, streamError, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
-import { hasEvent, readAnswerType, withoutMark } from './answer-type.js';
+import { hasEvent, isBodiless, readAnswerType, withoutMark } from './answer-type.js';
 import { toolPath } from './tools/router.js';
 import { isLocalOnlyAlias } from './config.js';
 import { dataPolicyAllows, dataPolicyRefusal, readDataPolicy } from './data-policy.js';
@@ -2492,6 +2492,7 @@ async function relayLeg({ adapter, model, sent }, { body, req, res, out, usage, 
   // still paid for to its last token.
   const gone = clientGone(res);
   const upstream = await adapter.rawChat(upstreamBody, { caller, signal: gone, sent });
+  if (isBodiless(upstream)) return relayBodiless(upstream, { adapter, model, sent }, { body, req, res, out, usage, t0, requested });
   if (!upstream.ok) {
     const t = await upstream.text().catch(() => '');
     throw refusedRelay(adapter, upstream, t);
@@ -2504,10 +2505,7 @@ async function relayLeg({ adapter, model, sent }, { body, req, res, out, usage, 
   if (open) {
     // The hold ended while the upstream was asked: its answer carries on in the open stream,
     // when it is SSE (and the face, lazy, still wrote nothing but comments).
-    if (!sse || !out.face || out.face.wroteData) {
-      await answer?.cancel?.().catch(() => {});
-      throw cannotRelay(adapter.id, sse ? 'with another leg\'s frames in it' : 'and the upstream answered without SSE');
-    }
+    if (!sse || !out.face || out.face.wroteData) await dropAnswer(adapter, answer, sse);
     out.face.detach();
   } else {
     res.writeHead(upstream.status, { 'content-type': type, 'x-keysmith-mode': 'passthrough' });
@@ -2616,6 +2614,7 @@ async function relayMessagesLeg({ adapter, model, sent }, { body, req, res, out,
   // reads is still paid for to its last token.
   const gone = clientGone(res);
   const upstream = await adapter.rawMessages({ ...body, model }, { beta: req.headers['anthropic-beta'], signal: gone, sent });
+  if (isBodiless(upstream)) return relayBodiless(upstream, { adapter, model, sent }, { body, req, res, out, usage, t0, requested });
   if (!upstream.ok) {
     const t = await upstream.text().catch(() => '');
     throw refusedRelay(adapter, upstream, t);
@@ -2626,10 +2625,7 @@ async function relayMessagesLeg({ adapter, model, sent }, { body, req, res, out,
   if (!type) await refuseNoStream(adapter, answer);
   const open = res.headersSent;
   if (open) {
-    if (!sse || !out.face || out.face.wroteData) {
-      await answer?.cancel?.().catch(() => {});
-      throw cannotRelay(adapter.id, sse ? 'with another leg\'s frames in it' : 'and the upstream answered without SSE');
-    }
+    if (!sse || !out.face || out.face.wroteData) await dropAnswer(adapter, answer, sse);
     out.face.detach();
   } else {
     res.writeHead(upstream.status, { 'content-type': type, 'x-keysmith-mode': 'passthrough' });
@@ -2779,7 +2775,7 @@ const RELAYED_ERROR_MAX = 500;
 /**
  * The provider's own error inside a 200 answer a relay passed on, for the usage row: an
  * openai-wire chunk `data: {"error": …}`, an anthropic-wire `event: error` (`{"type":"error"}`),
- * or a JSON body that is one of the two. Only the parsed shape counts: a text that says "error"
+ * or a JSON body that is one of the two, or an array with one in it. Only the parsed shape counts: a text that says "error"
  * is an answer. Null when there is none. The message goes through redactSecrets (a provider may
  * quote the key it rejected), then is capped; the client's bytes are not touched. It is an adapter's
  * `error` event (streamError), so whose fault it is reads the same as on a translated answer.
@@ -2804,8 +2800,9 @@ function extractRelayedError(rawText) {
   };
   let found = null;
   const trimmed = rawText.trim();
-  if (trimmed.startsWith('{')) {
-    found = pick(parse(trimmed));
+  if (/^[[{]/.test(trimmed)) {
+    // Google wraps its error in an array.
+    for (const obj of [parse(trimmed)].flat()) found ||= pick(obj);
   } else {
     let event = null;
     for (const line of rawText.split(/\r?\n/)) {
@@ -2834,6 +2831,36 @@ function cannotRelay(id, why) {
   const err = new LlmError(`${id}: the stream was already open ${why}, so its answer cannot be relayed`, { status: 502, provider: id });
   err.localFailure = true; // keysmith's own refusal, not the upstream failing: no circuit-breaker count
   return err;
+}
+
+/** Drop an answer that cannot go on in the open stream. Its source worked on it, and what it says of that is not read: unknown, not zero. */
+async function dropAnswer(adapter, answer, sse) {
+  await answer?.cancel?.().catch(() => {});
+  const err = cannotRelay(adapter.id, sse ? 'with another leg\'s frames in it' : 'and the upstream answered without SSE');
+  throw Object.assign(err, { usage: unknownUsage(`the answer of ${adapter.id} was dropped and was not read`) });
+}
+
+/**
+ * An answer that cannot have a body (`isBodiless`), whatever type it names: passed on with its own status, and no
+ * failure of its source. A stream that is open has its status already: there the route moves on.
+ */
+function relayBodiless(upstream, { adapter, model, sent }, { body, req, res, out, usage, t0, requested }) {
+  if (res.headersSent) throw cannotRelay(adapter.id, `and the upstream answered ${upstream.status}, without a body`);
+  const type = upstream.headers.get('content-type');
+  res.writeHead(upstream.status, { ...(type ? { 'content-type': type } : {}), 'x-keysmith-mode': 'passthrough' });
+  res.end();
+  record(usage, {
+    model: requested,
+    status: 'ok',
+    ms: Date.now() - t0,
+    stream: !!body?.stream,
+    via: 'passthrough',
+    client: req.headers['user-agent'] || (adapter.wire === 'anthropic' ? 'anthropic' : undefined),
+    toolMode: 'passthrough',
+    ...legsEntry({ leg: legMetaOf(adapter, model, sent), upstreamId: upstreamIdFromHeaders(upstream.headers), usage: null, failed: out.failed }),
+    ...marks({ retries: (out.failed || []).reduce((n, f) => n + (f.retries || 0), 0) }),
+  });
+  return true;
 }
 
 /**

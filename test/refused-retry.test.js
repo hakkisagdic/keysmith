@@ -11,6 +11,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { Gateway } from '../src/gateway.js';
+import { UsageLog } from '../src/usage.js';
 
 const NOW = Date.UTC(2026, 9, 15, 12, 0, 0);
 const COOLDOWN = 30_000;
@@ -38,8 +39,8 @@ after(async () => {
   await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
 });
 
-/** A gateway on one source of its own; `does`: its answers in order, silence once they are used up. */
-function rig({ requestsPerDay = 1, does = [], ...adapter } = {}) {
+/** A gateway on one source of its own; `does`: its answers in order, silence once they are used up. `config(id)`: more of the gateway's config. */
+function rig({ requestsPerDay = 1, does = [], usage = null, config = () => ({}), ...adapter } = {}) {
   const id = `s${Object.keys(plays).length + 1}`;
   plays[id] = { hits: 0, does };
   const catalogue = path.join(dir, `${id}.json`);
@@ -50,7 +51,8 @@ function rig({ requestsPerDay = 1, does = [], ...adapter } = {}) {
     catalogue,
     routing: { order: 'latency' },
     circuitBreaker: { enabled: true, failureThreshold: 1, cooldownMs: COOLDOWN },
-  }, { log: () => {}, now: () => NOW });
+    ...config(id),
+  }, { log: () => {}, now: () => NOW, ...(usage ? { usage } : {}) });
   return {
     id,
     gateway,
@@ -130,4 +132,87 @@ test('native tools timed out, EMULATE got an answer it cannot use, and its next 
   assert.ok((await r.ask({ tools: TOOLS })).localLimit);
   assert.equal(r.hits(), 2);
   assert.deepEqual(r.verdict(), NOTHING);
+});
+
+/* ------------------------------------------- native tools that fail in another way than by silence */
+
+const native = (more) => rig({ wire: 'uhp', toolMode: 'auto', timeoutRetries: 0, ...more });
+const refusal = (status) => ({ status, body: { error: { message: 'FAKE refusal' } } });
+
+for (const status of [401, 402, 429, 500, 503]) {
+  test(`native tools answered with a ${status}, and the limits refuse the EMULATE request after them: a failure of the source`, async () => {
+    const r = native({ does: [refusal(status)] });
+    const e = await r.ask({ tools: TOOLS });
+    assert.deepEqual([e.status, Boolean(e.localLimit), r.hits()], [429, true, 1], 'the client still gets the refusal');
+    assert.deepEqual(r.verdict(), { order: [{ held: true }], breaker: ['open', status, COOLDOWN] });
+  });
+}
+
+for (const status of [400, 403, 404, 413, 422]) {
+  test(`native tools answered with a ${status}, and the limits refuse the EMULATE request after them: no failure of the source`, async () => {
+    const r = native({ does: [refusal(status)] });
+    assert.ok((await r.ask({ tools: TOOLS })).localLimit);
+    assert.equal(r.hits(), 1);
+    assert.equal(r.verdict().breaker, 'closed');
+    // And for the order of the legs it is what it is without a second request.
+    const alone = rig({ wire: 'uhp', toolMode: 'uhp', timeoutRetries: 0, does: [refusal(status)] });
+    await alone.ask({ tools: TOOLS });
+    assert.deepEqual(r.verdict(), alone.verdict());
+  });
+}
+
+test('native tools whose key cannot be read, and the limits refuse the EMULATE request: a failure of the source', async () => {
+  const r = native();
+  assert.equal(r.gateway.catalogue.admit(r.id).ok, true); // the day's one request is gone
+  const adapter = r.gateway.adapters.get(r.id);
+  const { authHeaders } = adapter;
+  adapter.authHeaders = () => {
+    adapter.authHeaders = authHeaders;
+    throw Object.assign(new Error('FAKE key cannot be read'), { sourceBroken: true, status: 500 });
+  };
+  assert.ok((await r.ask({ tools: TOOLS })).localLimit);
+  assert.equal(r.hits(), 0);
+  assert.equal(r.verdict().breaker[0], 'open');
+});
+
+test('native tools answered with a 401, and the EMULATE prompt is over maxPromptChars: a failure of the source', async () => {
+  const r = native({ requestsPerDay: 9, maxPromptChars: 10, does: [refusal(401)] });
+  assert.match((await r.ask({ tools: TOOLS })).message, /maxPromptChars/);
+  assert.equal(r.hits(), 1);
+  assert.deepEqual(r.verdict().breaker, ['open', 401, COOLDOWN]);
+});
+
+test('a source that only does not know native tools has not failed when the limits refuse EMULATE', async () => {
+  const r = native({ does: [{ status: 200, body: { id: 'r1', status: 'completed', metadata: { ignored_fields: ['tools'] }, output: [] } }] });
+  assert.ok((await r.ask({ tools: TOOLS })).localLimit);
+  assert.equal(r.hits(), 1);
+  assert.deepEqual(r.verdict(), NOTHING);
+});
+
+/* ---------------------------------------------------------------- the classifier of a virtual model */
+
+/** The usage row of one classifier call to a source that stays silent; `before(r)` runs ahead of it. */
+async function classifierRow(before = () => {}) {
+  const usage = new UsageLog(path.join(dir, `usage-${Object.keys(plays).length}.jsonl`));
+  const r = rig({
+    usage,
+    config: (id) => ({ virtualModels: { 'auto/x': { classifier: `${id}/m`, classifierTimeoutMs: 15_000, tiers: { simple: [`${id}/m`], medium: [`${id}/m`], complex: [`${id}/m`] } } } }),
+  });
+  before(r);
+  await r.gateway.explainRoute('auto/x', 'FAKE prompt');
+  await r.gateway.settleClassifierCalls();
+  return { row: usage.tail(1)[0], hits: r.hits() };
+}
+
+test('a classifier that stayed silent and may not be asked again: what it used is unknown', async () => {
+  const { row, hits } = await classifierRow();
+  assert.deepEqual([row.purpose, row.status, row.requests, hits], ['classifier', 'error', 1, 1]);
+  assert.deepEqual([row.usage, row.cost?.usd ?? null], [null, null]);
+  assert.match(row.usageReason ?? '', /did not answer within its time limit/);
+});
+
+test('a classifier that was refused before it was asked at all says nothing of a usage, as before', async () => {
+  const { row, hits } = await classifierRow((r) => r.gateway.catalogue.admit(r.id));
+  assert.deepEqual([row.purpose, row.requests, hits], ['classifier', 0, 0]);
+  assert.deepEqual([row.usage, row.usageReason], [undefined, undefined]);
 });
