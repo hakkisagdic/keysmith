@@ -31,7 +31,7 @@ async function listen(t, server) {
  * list answers (`ok`, `down`, `hang`, `nolist`). `renews`: what `traycer whoami` puts in the file; without
  * it the program is not there.
  */
-async function fixture(t, { token = FIRST, renews = undefined, adapter = {}, config = {} } = {}) {
+async function fixture(t, { token = FIRST, renews = undefined, renewSeconds = 0, adapter = {}, config = {} } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-keys-'));
   const oldHome = process.env.HOME;
   process.env.HOME = home;
@@ -50,20 +50,23 @@ async function fixture(t, { token = FIRST, renews = undefined, adapter = {}, con
   if (renews !== undefined) {
     fs.writeFileSync(
       path.join(home, '.traycer', 'cli', 'bin', 'traycer'),
-      `#!/bin/sh\necho "$@" >> '${runs}'\n${renews ? `printf '{"token":"${renews}"}' > '${credentials}.new' && mv '${credentials}.new' '${credentials}'` : 'exit 1'}\n`,
+      `#!/bin/sh\necho "$@" >> '${runs}'\nsleep ${renewSeconds}\n${renews ? `printf '{"token":"${renews}"}' > '${credentials}.new' && mv '${credentials}.new' '${credentials}'` : 'exit 1'}\n`,
       { mode: 0o700 },
     );
   }
-  const up = { accepts: token, list: 'ok', models: ['gpt-6', 'claude-x'], seen: [], lists: 0, chats: 0 };
+  const up = { accepts: token, list: 'ok', models: ['gpt-6', 'claude-x'], seen: [], heard: [], lists: 0, chats: 0 };
   const upstream = http.createServer((req, res) => {
     req.resume();
     req.on('end', () => {
       const isList = req.url.endsWith('/models');
       up[isList ? 'lists' : 'chats']++;
       up.seen.push(req.headers.authorization);
+      up.heard.push(req.headers);
       if (isList && up.list === 'hang') return req.socket.destroy();
       if (isList && up.list === 'down') return res.writeHead(503).end('{}');
-      if (req.headers.authorization !== `Bearer ${up.accepts}`) return res.writeHead(401).end('{"error":{"message":"invalid token"}}');
+      const refused = req.headers.authorization !== `Bearer ${up.accepts}`;
+      if (refused) up.onRefusal?.();
+      if (refused) return res.writeHead(401).end('{"error":{"message":"invalid token"}}');
       if (!isList && up.credit === false) return res.writeHead(402).end('{"error":{"message":"You have no inference credits."}}');
       res.writeHead(200, { 'content-type': isList ? 'application/json' : 'text/event-stream' });
       if (isList) return res.end(JSON.stringify(up.list === 'nolist' ? { message: 'try again' } : { data: up.models.map((id) => ({ id, provider: 'meta' })) }));
@@ -135,7 +138,7 @@ test('a credentials file that is gone or half written keeps the key in use', asy
   fs.unlinkSync(credentials);
   assert.equal((await chat()).status, 200);
   assert.ok(up.seen.every((a) => a === `Bearer ${FIRST}`));
-  assert.ok(logs.some((l) => /"traycer".*the key in use stays/.test(l)));
+  assert.ok(logs.some((l) => /"traycer".*what is in use stays/.test(l)));
   write(THIRD);
   up.accepts = THIRD;
   assert.equal((await chat()).status, 200);
@@ -294,3 +297,149 @@ for (const renews of [SECOND, '']) {
     for (const secret of TOKENS) assert.ok(!said.includes(secret));
   });
 }
+
+/* what the first review found */
+
+test('a header file that is empty or gone leaves the header in use, and a new value is taken', async (t) => {
+  const org = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-org-')), 'org-id');
+  t.after(() => fs.rmSync(path.dirname(org), { recursive: true, force: true }));
+  fs.writeFileSync(org, 'org-one');
+  const { chat, gateway, logs, up } = await fixture(t, { adapter: { headers: { 'x-org': `{file:${org}}`, 'x-fixed': 'same' } } });
+  const sent = () => gateway.adapters.get('traycer').headers;
+  assert.equal((await chat()).status, 200);
+  fs.writeFileSync(org, '');
+  await chat();
+  assert.deepEqual(sent(), { 'x-org': 'org-one', 'x-fixed': 'same' });
+  fs.unlinkSync(org);
+  await chat();
+  assert.deepEqual(sent(), { 'x-org': 'org-one', 'x-fixed': 'same' });
+  assert.ok(logs.some((l) => /gives nothing \(header x-org\), what is in use stays/.test(l)));
+  assert.ok(!logs.some((l) => /the new one is in use/.test(l)));
+  fs.writeFileSync(org, 'org-two');
+  await chat();
+  assert.deepEqual(sent(), { 'x-org': 'org-two', 'x-fixed': 'same' });
+  assert.ok(up.heard.at(-1)['x-org'] === 'org-two');
+});
+
+test('a token in the environment does not take the place of the one in use when the file goes', async (t) => {
+  process.env.KS_LIVE_KEYS_TOKEN = THIRD;
+  t.after(() => delete process.env.KS_LIVE_KEYS_TOKEN);
+  const { chat, credentials, up } = await fixture(t, { adapter: { apiKeyEnv: 'KS_LIVE_KEYS_TOKEN' } });
+  fs.unlinkSync(credentials);
+  assert.equal((await chat()).status, 200);
+  assert.equal(up.seen.at(-1), `Bearer ${FIRST}`);
+});
+
+test('no {exec:} command runs because a file changed, for a loaded source or one that waits', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-exec-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const [ran, org, late] = ['ran', 'org', 'late'].map((f) => path.join(dir, f));
+  fs.writeFileSync(org, 'org-one');
+  const exec = `{exec:echo x >> '${ran}'; echo ${FIRST}}`;
+  const { chat, gateway } = await fixture(t, { adapter: { apiKey: exec, headers: { 'x-org': `{file:${org}}` } } });
+  const runs = () => fs.readFileSync(ran, 'utf8').trim().split('\n').length;
+  assert.equal(runs(), 1);
+  fs.writeFileSync(org, 'org-two');
+  assert.equal((await chat()).status, 200);
+  assert.equal(gateway.adapters.get('traycer').headers['x-org'], 'org-two');
+  assert.equal(runs(), 1);
+
+  const waits = { ...gateway.cfg.adapters.traycer, apiKey: `{file:${late}}`, headers: { 'x-org': exec } };
+  gateway.reloadRouting({ ...gateway.cfg, adapters: { ...gateway.cfg.adapters, waits } });
+  assert.match(gateway.loadError('waits'), /./);
+  const before = runs();
+  fs.writeFileSync(late, SECOND);
+  gateway.refreshKeys();
+  assert.equal(runs(), before);
+  assert.equal(gateway.adapters.has('waits'), false);
+});
+
+test('a source that waits for its key loads from the newest config entry, never an older address', async (t) => {
+  const { gateway, write } = await fixture(t, { token: null });
+  const old = gateway.cfg.adapters.traycer;
+  const next = { ...old, baseUrl: 'http://127.0.0.1:9/new', circuitBreaker: { enabled: true, stopAfter: 7 } };
+  gateway.reloadRouting({ ...gateway.cfg, adapters: { traycer: next } });
+  assert.equal(gateway.adapters.has('traycer'), false);
+  write(SECOND);
+  gateway.refreshKeys();
+  assert.equal(gateway.adapters.get('traycer').baseUrl, next.baseUrl);
+  assert.deepEqual(gateway.cfg.adapters.traycer, next);
+  assert.equal(gateway.breakers.settingsFor('traycer').stopAfter, 7);
+});
+
+test('a config entry that names another key file is taken when that file comes; the instance in use follows its own until then', async (t) => {
+  const { credentials, gateway, write } = await fixture(t);
+  const other = `${credentials}.other`;
+  const old = gateway.adapters.get('traycer');
+  const next = { ...gateway.cfg.adapters.traycer, apiKey: `{file:${other}}` };
+  const reload = (entry) => gateway.reloadRouting({ ...gateway.cfg, adapters: { traycer: entry } });
+  const before = gateway.cfg.adapters.traycer;
+  reload(next);
+  write(SECOND);
+  gateway.refreshKeys();
+  assert.equal(gateway.adapters.get('traycer'), old);
+  assert.equal(old._apiKey, SECOND);
+  fs.writeFileSync(other, THIRD);
+  gateway.refreshKeys();
+  assert.equal(gateway.adapters.get('traycer')._apiKey, THIRD);
+
+  // An entry that was taken back does not come alive later, nor does one that was removed.
+  const late = `${credentials}.late`;
+  const inUse = gateway.cfg.adapters.traycer;
+  reload({ ...before, apiKey: `{file:${late}}` });
+  reload(inUse);
+  fs.writeFileSync(late, FIRST);
+  gateway.refreshKeys();
+  assert.equal(gateway.adapters.get('traycer')._apiKey, THIRD);
+  gateway.reloadRouting({ ...gateway.cfg, adapters: {} });
+  fs.writeFileSync(other, FIRST);
+  gateway.refreshKeys();
+  assert.equal(gateway.adapters.size, 0);
+});
+
+test('a refused config entry without a key file does not stop the watch on the file in use', async (t) => {
+  const { gateway, write } = await fixture(t);
+  gateway.reloadRouting({ ...gateway.cfg, adapters: { traycer: { ...gateway.cfg.adapters.traycer, apiKey: '{env:KS_LIVE_KEYS_NOT_SET}' } } });
+  write(SECOND);
+  gateway.refreshKeys();
+  assert.equal(gateway.adapters.get('traycer')._apiKey, SECOND);
+});
+
+test('the request asked again after a 401 carries the headers that changed with the key', async (t) => {
+  const org = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-org-')), 'org-id');
+  t.after(() => fs.rmSync(path.dirname(org), { recursive: true, force: true }));
+  fs.writeFileSync(org, 'org-one');
+  const { chat, up, write } = await fixture(t, { adapter: { headers: { 'x-org': `{file:${org}}` } } });
+  await chat();
+  up.accepts = SECOND;
+  // Both files change while the request is on its way.
+  up.onRefusal = () => {
+    fs.writeFileSync(org, 'org-two');
+    write(SECOND);
+  };
+  assert.equal((await chat()).status, 200);
+  assert.deepEqual(up.heard.slice(-2).map((h) => [h.authorization, h['x-org']]), [[`Bearer ${FIRST}`, 'org-one'], [`Bearer ${SECOND}`, 'org-two']]);
+});
+
+test('a renewal that takes long holds neither the model list nor a client that left', async (t) => {
+  const { gateway, models, ran, up } = await fixture(t, { renews: SECOND, renewSeconds: 5 });
+  await models();
+  up.accepts = SECOND;
+  const adapter = gateway.adapters.get('traycer');
+  const sent = { requests: 0 };
+  const gone = new AbortController();
+  const asked = adapter._meteredFetch(adapter.route('/x'), { method: 'POST', headers: adapter.authHeaders(), signal: gone.signal }, { sent });
+  const t0 = Date.now();
+  while (!ran().length) await new Promise((r) => setTimeout(r, 10));
+  gone.abort(new Error('client left'));
+  await assert.rejects(asked, /client left/);
+  assert.equal(sent.requests, 1, 'the request that was never sent is not counted');
+  const listed = await models('?refresh');
+  assert.ok(Date.now() - t0 < 4_800, 'the list came before the renewal ended');
+  assert.deepEqual(listed.ids, ALL);
+  assert.match(listed.errors[0], /401/);
+  // The renewal went on alone, and its key is taken.
+  await gateway._renewals.values().next().value.done;
+  assert.deepEqual((await models()).errors, []);
+  assert.equal(adapter._apiKey, SECOND);
+});

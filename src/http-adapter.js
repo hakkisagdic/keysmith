@@ -15,6 +15,8 @@ import { OllamaContext, checkModelCheck, isOllama } from './ollama-context.js';
 
 export const DEFAULT_HEALTH_TIMEOUT_MS = 15_000;
 
+/** How long a model listing waits for its source's client to renew a refused key: every other source's list waits with it. */
+const LIST_RENEW_WAIT_MS = 3_000;
 /** How long a failed model listing answers for the next ones, once there is an earlier list to show. */
 const MODELS_RETRY_MS = 30_000;
 
@@ -177,7 +179,7 @@ export class HttpAdapter {
     this.limiter = null; // set by the gateway when a catalogue is configured
     this.modelMap = cfg.modelMap && typeof cfg.modelMap === 'object' && !Array.isArray(cfg.modelMap) ? cfg.modelMap : {};
     this._apiKey = cfg._apiKey ?? null;
-    this._keyBefore = null; // the key `takeKey` replaced: a request already on its way may still carry it
+    this._before = null; // `{ key, headers }`, what `takeKey` replaced: a request already on its way may still carry them
     this.renewKey = null; // set by the gateway: `(refusedKey) => a newer key, or null` (src/live-keys.js)
     this.signIn = null; // what its owner runs to sign in again, when keysmith knows it
     this.loginRefused = null; // `{ at, status }` while the provider answers 401 to this source's key
@@ -401,7 +403,7 @@ export class HttpAdapter {
 
   /** Use another key (and the headers resolved with it) from the next request on: nothing the old one was told holds. */
   takeKey(key, headers) {
-    this._keyBefore = this._apiKey;
+    this._before = { key: this._apiKey, headers: this.headers };
     this._apiKey = key;
     this.headers = headers;
     this.loginRefused = this.outOfCredit = null;
@@ -414,31 +416,59 @@ export class HttpAdapter {
     return this.signIn ? `the provider refuses this sign-in; sign in again (${this.signIn})` : 'the provider refuses this key';
   }
 
-  /** `headers` with the key this adapter put in them replaced by `next`, or null when they carry none of its own. */
-  _withKey(headers, next) {
+  /** The key of this adapter's own that a request's `headers` carry, and the header it is in; null when there is none. */
+  _sentKey(headers) {
     const [name, prefix] = this.wire === 'anthropic' ? ['x-api-key', ''] : ['authorization', 'Bearer '];
-    const sent = [this._apiKey, this._keyBefore].find((k) => k && headers?.[name] === prefix + k);
-    return sent ? { sent, headers: { ...headers, [name]: prefix + next } } : null;
+    const key = [this._apiKey, this._before?.key].find((k) => k && headers?.[name] === prefix + k);
+    return key ? { key, name, prefix } : null;
+  }
+
+  /** A request's `headers` with what this adapter put in them as it has it now: the key, and the headers that changed with it. */
+  _withNewKey(headers, { name, prefix }) {
+    const out = { ...headers };
+    for (const [h, value] of Object.entries(this.headers)) {
+      if (h in out && out[h] === this._before?.headers[h]) out[h] = value;
+    }
+    return { ...out, [name]: prefix + this._apiKey };
+  }
+
+  /** A newer key than the refused one, or null; also null after `waitMs`. Throws, as `fetch` does, once `signal` aborts. */
+  async _renewed(refused, signal, waitMs) {
+    let stop;
+    const stopped = new Promise((resolve) => {
+      stop = () => resolve(null);
+      signal?.addEventListener('abort', stop, { once: true });
+      if (signal?.aborted) stop();
+    });
+    const timer = waitMs ? setTimeout(stop, waitMs) : null;
+    try {
+      const next = await Promise.race([this.renewKey(refused), stopped]);
+      signal?.throwIfAborted();
+      return next;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
+    }
   }
 
   /**
    * `fetch` with this source's own key. A 401 is asked once more when a newer key is there, or its
    * client can renew it; one that stands is remembered in `loginRefused` until the source answers.
    * `before` runs ahead of every request sent. `callersKey`: the request names the caller's own
-   * credential, so a 401 says nothing of this source's.
+   * credential, so a 401 says nothing of this source's. `renewWaitMs`: how long a renewal is waited for;
+   * it goes on without the request.
    */
-  async _fetchWithKey(url, opts, { before = null, callersKey = false } = {}) {
+  async _fetchWithKey(url, opts, { before = null, callersKey = false, renewWaitMs = 0 } = {}) {
     const ask = async (headers) => {
       before?.();
       return fetch(url, { ...opts, headers });
     };
     let res = await ask(opts.headers);
     if (callersKey) return res;
-    const own = res.status === 401 && this.renewKey ? this._withKey(opts.headers, '') : null;
-    const next = own ? await this.renewKey(own.sent) : null;
-    if (next) {
+    const own = res.status === 401 && this.renewKey ? this._sentKey(opts.headers) : null;
+    if (own && (await this._renewed(own.key, opts.signal, renewWaitMs))) {
       await res.body?.cancel().catch(() => {});
-      res = await ask(this._withKey(opts.headers, next).headers);
+      res = await ask(this._withNewKey(opts.headers, own));
     }
     if (res.status === 401) this.loginRefused = { at: Date.now(), status: 401 };
     else if (res.ok) this.loginRefused = null;
@@ -542,7 +572,7 @@ export class HttpAdapter {
     const modelsPath = this.wire === 'traycer' ? '/api/traycer/models' : '/models';
     let res;
     try {
-      res = await this._fetchWithKey(this.route(modelsPath), { headers: { ...this.authHeaders(), ...this.headers }, signal: AbortSignal.timeout(20_000) });
+      res = await this._fetchWithKey(this.route(modelsPath), { headers: { ...this.authHeaders(), ...this.headers }, signal: AbortSignal.timeout(20_000) }, { renewWaitMs: LIST_RENEW_WAIT_MS });
     } catch (e) {
       throw new LlmError(`${this.id}: ${e.message}`, { status: 502, provider: this.id, retriable: true });
     }

@@ -16,7 +16,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { which } from './cli-adapter.js';
-import { expand } from './config.js';
+import { expand, resolveSecret } from './config.js';
 import { agentCleanEnv } from './util.js';
 
 /** How soon a program that did not bring a key the provider takes is asked again. */
@@ -33,6 +33,7 @@ const RENEWERS = new Map([
 ]);
 
 const keyRef = (raw) => raw?.apiKey ?? raw?.key ?? null;
+const headerRefs = (raw) => (raw?.headers && typeof raw.headers === 'object' && !Array.isArray(raw.headers) ? raw.headers : {});
 
 /** The program behind an adapter's key, `{ argv, signIn }`, or null. */
 export function renewerOf(raw) {
@@ -54,8 +55,7 @@ function refFile(ref) {
  * shows as a change.
  */
 export function keyStamp(raw) {
-  const headers = raw?.headers && typeof raw.headers === 'object' ? Object.values(raw.headers) : [];
-  const files = [...new Set([keyRef(raw), ...headers].map(refFile).filter(Boolean))];
+  const files = [...new Set([keyRef(raw), ...Object.values(headerRefs(raw))].map(refFile).filter(Boolean))];
   if (!files.length) return null;
   return files
     .map((f) => {
@@ -67,6 +67,36 @@ export function keyStamp(raw) {
       }
     })
     .join('\n');
+}
+
+/**
+ * What the files behind an adapter's references hold now: `{ key, headers, missing }`. Only files are read:
+ * an `{exec:…}` command runs, and an `{env:…}` or a key's `apiKeyEnv` counts, when the adapter is built. A
+ * file that is gone, empty or half written gives nothing and is named in `missing`: what is in use stays.
+ */
+export function readKeyFiles(raw) {
+  const missing = [];
+  const read = (name, ref) => {
+    if (!refFile(ref)) return null;
+    let value = null;
+    try {
+      value = resolveSecret(ref);
+    } catch {}
+    if (!value) missing.push(name);
+    return value || null;
+  };
+  const key = read('apiKey', keyRef(raw));
+  const headers = {};
+  for (const [name, ref] of Object.entries(headerRefs(raw))) {
+    const value = read(`header ${name}`, ref);
+    if (value) headers[name] = value;
+  }
+  return { key, headers, missing };
+}
+
+/** Whether building the adapter runs a command (`{exec:…}`, a Keychain read): that is never done for a request. */
+export function runsCommand(raw) {
+  return [keyRef(raw), ...Object.values(headerRefs(raw))].some((ref) => typeof ref === 'string' && ref.startsWith('{exec:'));
 }
 
 /** Run a renewer to its end, or for 15 s. Its output names the account, so it is not read. */

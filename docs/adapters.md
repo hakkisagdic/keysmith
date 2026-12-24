@@ -980,8 +980,9 @@ Embeddings are not checked.
 
 `apiKey` is resolved when the gateway loads and never written to a log or a response. The file
 behind a `{file:…}`, `{json:…}` or `{dotenv:…}` (also in `headers`) is looked at before each
-request, and read again when it changed: no restart is needed. A file that is gone or cannot be
-read leaves the key in use. `{env:…}` and `{exec:…}` are read at load only.
+request, and read again when it changed: no restart is needed. A file that is gone, empty or
+half written leaves the key, or the header, in use. `{env:…}`, `{exec:…}` and `apiKeyEnv` are
+read at load only: no command runs because a file changed.
 
 ```
 {env:OPENAI_API_KEY}
@@ -1011,14 +1012,15 @@ A reference that resolves to nothing is a **load error, not a silent skip**: the
 stays out of service, `doctor` names the missing env var, `/v1/models` reports it,
 `GET /v1/keysmith/routes` lists it under `failed_to_load`, the status page shows it, and
 a request to that model answers 503 with the reason. When the reference names a file, the
-adapter loads as soon as that file holds a key.
+adapter loads as soon as that file holds a key, from the newest config entry of its id; one that
+also has an `{exec:…}` reference waits for a config change or a restart.
 
 ### A key the provider refuses
 
 After a `401` the file is looked at once more, and with a newer key the request is sent again. For
 the `traycer` profile's own reference (`~/.traycer/cli/credentials`), whose tokens are short-lived,
 keysmith first runs `traycer whoami` (at most once in 5 minutes; its output is not read), which
-renews the sign-in. No config field names a program to run here. A `401` that stands is shown until
+renews the sign-in (a model list waits for it 3 seconds at most). No config field names a program to run here. A `401` that stands is shown until
 the source answers again: `login-refused` in the panel, `unauthorized` in `doctor`, and the reason
 under `keysmith.errors` in `/v1/models`; for Traycer it says to run `traycer login`. A stop or an
 open breaker that a `401` or `402` caused ends its pause when the key changes: the next request is
