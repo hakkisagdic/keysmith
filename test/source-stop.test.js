@@ -164,8 +164,13 @@ test('a CLI that fails over the request (a wrong model, a prompt too long) does 
     'codex: The \'gpt-nonexistent\' model is not supported when using Codex with a ChatGPT account.', 'opencode: Model not found: nope/none',
     'There\'s an issue with the selected model (nope). It may not exist or you may not have access to it.', 'cli exited 1: error: unknown model "x"',
     'claude: Prompt is too long', 'cli exited 126: /bin/sh: Argument list too long', '{"type":"error","status":400,"error":{"message":"bad"}}',
+    // the name of the model is the caller's text, whatever words it is made of
+    'cli exited 1: error: model temporary-x not found', 'Model not found: capacity/overload-7b', 'The "currently" model is not supported', 'model x is not currently supported',
+    // Claude Code tells the provider's status in its text; it says more than the words around it
+    'API Error: 400 {"type":"error","error":{"message":"input is currently too long"}}', 'API Error: 403 {"type":"error"}', 'claude: API Error: 413 request too large',
   ]) assert.equal(isCliRequestFault(m), true, m);
-  for (const m of ['kiro: internal error', 'agy: ERROR — RESOURCE_EXHAUSTED: quota reached', 'You have exhausted your quota on this model.', 'cli exited 1: no output', 'model x is not available right now', '', null]) {
+  for (const m of ['kiro: internal error', 'agy: ERROR — RESOURCE_EXHAUSTED: quota reached', 'You have exhausted your quota on this model.', 'cli exited 1: no output', 'model x is not available right now', 'model x is temporarily not found',
+    'the model is currently overloaded', 'model x: at capacity, model not found', 'API Error: 401 bad key', 'API Error: 500 {"type":"error"}', 'API Error: 529 overloaded', '', null]) {
     assert.equal(isCliRequestFault(m), false, String(m));
   }
 });

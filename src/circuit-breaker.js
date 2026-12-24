@@ -121,11 +121,16 @@ const REQUEST_FAULT_TEXTS = [
   /\bmodel\b(?! metadata)[^\n]{0,80}\b(?:does not exist|may not exist|not found|is not supported|is not available|is not recogni[sz]ed)\b/i,
   /prompt is too long|context_length_exceeded|maximum context length/i,
   /argument list too long|\bE2BIG\b/i,
-  /"status"\s*:\s*(?:400|413|422)\b/,
 ];
+/** The provider's 4xx, told inside the text: Claude Code's `API Error: 400 {…}`, an error body in JSON. It says more than the words around it. */
+const TOLD_IN_TEXT = /\bAPI Error:?\s*(?:400|403|404|413|422)\b|"status"\s*:\s*(?:400|403|404|413|422)\b/i;
+/** The name of the model in an error text. The caller chose it, so it says nothing about the source ("temporary-x"). */
+const MODEL_NAME = /(\bmodel\b\s*(?:not found)?:?\s*)(?!(?:temporarily|currently)\b)["'`]?[^\s"'`]+["'`]?|["'`][^\s"'`]+["'`](?=\s+model\b)/gi;
 export function isCliRequestFault(message) {
-  const text = String(message ?? '');
-  return !/temporar|currently|right now|at the moment|capacity|overload/i.test(text) && REQUEST_FAULT_TEXTS.some((p) => p.test(text));
+  const text = String(message ?? '').replace(/\bnot currently (?=supported\b)/gi, 'not ');
+  if (TOLD_IN_TEXT.test(text)) return true;
+  if (/temporar|currently|right now|at the moment|capacity|overload/i.test(text.replace(MODEL_NAME, '$1'))) return false;
+  return REQUEST_FAULT_TEXTS.some((p) => p.test(text));
 }
 
 /** What marks an error as keysmith's own refusal, an answer that came and could not be used, or the request's fault (`eventError`). */
