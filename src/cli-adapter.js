@@ -8,7 +8,7 @@ import { mergeReports, sumUsage, unknownUsage, usageOfEvent } from './leg-usage.
 import { getParser, toLines, usageEvent } from './parsers.js';
 import { expand, resolveSecret } from './config.js';
 import { registerSecrets } from './redact.js';
-import { LlmError, flattenMessages, joinArgs, Semaphore, truncate, keepTail, agentCleanEnv, claudeSubscriptionEnv, isClaudeSubscriptionAdapter } from './util.js';
+import { LlmError, PROMPT_TOO_LONG, flattenMessages, joinArgs, Semaphore, truncate, keepTail, agentCleanEnv, claudeSubscriptionEnv, isClaudeSubscriptionAdapter } from './util.js';
 import { checkCreditGuard } from './credit-guard.js';
 import { checkMaxTools, checkToolMode } from './tools/router.js';
 import { checkMedia, hasMedia, mediaPrompt } from './media.js';
@@ -488,7 +488,7 @@ export class CliAdapter {
     if (prompt.length > this.maxPromptChars) {
       throw new LlmError(
         `adapter "${this.id}": prompt is ${prompt.length} chars, over maxPromptChars=${this.maxPromptChars}. Trim history, or raise the cap on this adapter.`,
-        { status: 400, provider: this.id },
+        { status: 400, provider: this.id, ...PROMPT_TOO_LONG },
       );
     }
     const keepSystem = !this.stripSystemPrompt;
@@ -1218,8 +1218,8 @@ export function spawnCli(adapterId, bin, argv, opts) {
     if (e?.code === 'E2BIG') {
       throw Object.assign(new LlmError(`adapter "${adapterId}": the request is longer than a command line can carry (E2BIG) — shorten it, or send it to an HTTP upstream`, {
         status: 400,
-        type: 'invalid_request_error',
         provider: adapterId,
+        ...PROMPT_TOO_LONG,
       }), { legTooSmall: true });
     }
     throw new LlmError(`adapter "${adapterId}": could not start ${path.basename(String(bin))} (${startFailure(e)})`, { status: 502, provider: adapterId });

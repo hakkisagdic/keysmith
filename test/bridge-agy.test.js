@@ -87,6 +87,7 @@ before(async () => {
       // An env value spawn() refuses at once (a NUL): a CLI that cannot be started.
       agyz: agy('mcp', {}, { env: { AGY_BRIDGE_LOG: path.join(dir, 'bridge.jsonl'), STUB_MCP_CACHE: cache, BROKEN: 'x\u0000y' } }),
       agye: agy('emulate'),
+      agyl: agy('auto', {}, { maxPromptChars: 400 }),
       up: { kind: 'http', wire: 'openai', baseUrl: `http://127.0.0.1:${upstream.address().port}/v1`, apiKey: false },
     },
     aliases: { pair: ['agy/m', 'agy1/m'], tripemu: ['agy/m', 'agye/m'], triphttp: ['agy/m', 'up/m'] },
@@ -814,6 +815,25 @@ test('the usage rows and the gateway log: names, counts and short session ids â€
   const written = fs.readFileSync(path.join(dir, 'usage.jsonl'), 'utf8') + '\n' + log.join('\n');
   for (const s of [token, token.slice(0, 16), 'RESULT-MARKER-4f2a', 'Ankara', KEY]) assert.ok(!written.includes(s), `${s.slice(0, 10)}â€¦ in ${written.split('\n').filter((l) => l.includes(s)).slice(0, 3).join('\n')}`);
   assert.ok(rows().some((r) => r.bridge?.session === `ks${run.agent.slice(5, 11)}`));
+});
+
+test('a conversation longer than maxPromptChars says context_length_exceeded, the code on which OpenCode shortens its session and goes on: the bridge, a result it waits for, and a request without tools', async () => {
+  const long = 'x'.repeat(500);
+  const tooLong = async (body) => {
+    const r = await post('/v1/chat/completions', { model: 'agyl/m', ...body });
+    assert.equal(r.status, 400, r.text);
+    const { type, code, message } = json(r).error;
+    assert.match(message, /chars, over maxPromptChars=400/);
+    assert.deepEqual([type, code], ['invalid_request_error', 'context_length_exceeded']);
+  };
+  await tooLong({ messages: [{ role: 'user', content: long }] });
+  await tooLong({ messages: [{ role: 'user', content: long }], tools: TOOLS });
+
+  const asked = { role: 'user', content: 'SCENARIO=one-call too-long' };
+  const first = await post('/v1/chat/completions', { model: 'agyl/m', messages: [asked], tools: TOOLS });
+  assert.equal(first.status, 200, first.text);
+  const { message } = json(first).choices[0];
+  await tooLong({ messages: [asked, message, { role: 'tool', tool_call_id: message.tool_calls[0].id, content: long }], tools: TOOLS });
 });
 
 test('a NUL character in the conversation is a 400 that quotes none of it, before a file is written or a process started: the bridge, EMULATE and the text path alike', async () => {
