@@ -232,10 +232,21 @@ async function roundTrip(face, stream, model, user, textFor = (c) => `RESULT for
 function fakeSession() {
   return { rid: '0123456789ab', server: 'ks012345', token: 'T' + 'OKEN-0123', env: { KEYSMITH_BRIDGE_SOCK: '/run/keysmith/bridge.sock', KEYSMITH_BRIDGE_TOKEN: 'T' + 'OKEN-0123' }, limits: { ...SESSION_DEFAULTS } };
 }
-/** What a driver would start for the fake session, with the machine's own paths written as <NODE>, <SHIM> and <CWD>. */
+/**
+ * What a driver would start for the fake session, with the machine's own paths written as <NODE>, <SHIM> and <CWD>.
+ * A driver hands the gateway's own environment on to its CLI (CLAUDE_CODE_* settings too, as agentCleanEnv and
+ * claudeSubscriptionEnv say), so the plan is made in one that holds nothing of whoever runs this file.
+ */
 function planOf(driver, cfg) {
   const adapter = new CliAdapter(driver.id, { ...cfg, cwd: '/ws/' + driver.id, toolMode: cfg.toolMode === 'off' ? 'off' : 'mcp' });
-  const p = driver.plan(adapter, { session: fakeSession(), model: 'm1', prompt: 'PROMPT' });
+  const callers = process.env;
+  let p;
+  process.env = { PATH: callers.PATH, HOME: callers.HOME };
+  try {
+    p = driver.plan(adapter, { session: fakeSession(), model: 'm1', prompt: 'PROMPT' });
+  } finally {
+    process.env = callers;
+  }
   const norm = (s) => s.split(process.execPath).join('<NODE>').split(SHIM).join('<SHIM>').split(adapter.cwd).join('<CWD>');
   const env = Object.fromEntries(['OPENCODE_CONFIG', 'PWD', 'CLAUDE_CODE_DISABLE_AUTO_MEMORY'].filter((k) => p.env[k] !== undefined).map((k) => [k, norm(p.env[k])]));
   return {

@@ -441,12 +441,18 @@ export class CliAdapter {
     };
   }
 
+  /** The process slots: how many there are, and the runs that hold one or wait for one (src/leg-busy.js). */
+  get slots() {
+    return this._sem;
+  }
+
   /**
    * A process slot (`maxConcurrent`) for an engine that runs the CLI itself; the release function.
-   * A request whose client left while it waited never gets one: its abort already fired.
+   * A request whose client left while it waited never gets one: its abort already fired. `signal` is
+   * also who asks: a slot the gateway keeps for this request (routing.whenBusy "next") is the one it gets.
    */
   async acquire(signal) {
-    const release = await this._sem.acquire();
+    const release = await this._sem.acquire(signal);
     if (signal?.aborted) {
       release();
       throw leftBefore(this.id, 'client disconnected while queued for a free process');

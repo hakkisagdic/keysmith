@@ -1,15 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { HttpAdapter, checkHttpAdapterPolicy } from './http-adapter.js';
-import { CliAdapter, adapterPaused, which } from './cli-adapter.js';
+import { CliAdapter, adapterPaused, leftBefore, which } from './cli-adapter.js';
 import { HTTP_PROFILES, SOURCE_FACTS, isLoopbackUrl, relayProfileFor } from './profiles.js';
-import { LlmError, REQUEST_FAULTS, eventError, routeError, truncate } from './util.js';
+import { LlmError, REQUEST_FAULTS, eventError, firstSlot, routeError, truncate } from './util.js';
 import { CONFIG_MOVED, aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, configStamp, dataPolicyError, isLocalOnlyAlias, resolveSecret } from './config.js';
 import { dataPolicyAllows, dataPolicyRefusal } from './data-policy.js';
 import { headerSecrets, redactSecrets, registerSecrets } from './redact.js';
 import { ThoughtSignatures, limitsFrom } from './thought-signatures.js';
 import { RESERVED_MCP_REASON, adapterReach, aliasDecision, globCanStartWith, isReservedMcpName, requestDecision, scopeText, virtualDecision } from './keys.js';
-import { describeUnsupported, relaysVerbatim, toolEvents, toolPath, toolSkipReason } from './tools/router.js';
+import { describeUnsupported, forcedOverMcp, relaysVerbatim, toolEvents, toolPath, toolSkipReason } from './tools/router.js';
 import { McpBridge } from './bridge/index.js';
 import { CatalogueLimiter, accountClosedError, catalogueSettings, loadCatalogue, noteSourceTokens } from './catalogue.js';
 import { ClosedSources, closedSourceError } from './closed-sources.js';
@@ -18,6 +18,7 @@ import { QuotaHint, sourceVerdict } from './quota-view.js';
 import { CircuitBreakerRegistry, failedHere, failureStatus, isOddModelName, isSourceFailure, MAX_MODEL_NAME, resolveBreakerConfig, retryAfterMs, sourceFailure, stoppedSourceError } from './circuit-breaker.js';
 import { StoppedSources, stoppedSourcesFile } from './stopped-sources.js';
 import { Notifier, resolveNotifyConfig } from './notify.js';
+import { freeLegFirst, legLoad, resolveWhenBusy } from './leg-busy.js';
 import { LegLatency, latencyOrder, orderText, resolveRoutingOrder } from './leg-latency.js';
 import { mergeReports, rowFields, sumUsage, unknownUsage, usageOf, usageOfEvent } from './leg-usage.js';
 import { checkPromptCache } from './prompt-cache.js';
@@ -164,6 +165,10 @@ export class DecisionAdapter {
  */
 export class Gateway {
   #legLatency = new LegLatency();
+  /** Adapter id -> the requests on it now, waiting ones included (#nextLeg). */
+  #requestsOn = new Map();
+  /** Aborted by close(): a request still waiting for the first free account of its pool is refused (#nextLeg). */
+  #stopping = new AbortController();
 
   constructor(cfg, { log = () => {}, usage = null, deferAdapterChecks = false, loadProbe = null, now = null, adapters = null, creditGuard = null, quotaHint = null, closedSources = null, warn = log } = {}) {
     this.cfg = cfg;
@@ -620,6 +625,7 @@ export class Gateway {
 
   /** Stop what the gateway runs on its own: the MCP bridge's sessions (each CLI stopped) and its socket. */
   async close() {
+    this.#stopping.abort();
     await this.toolEngines.mcp?.close?.();
     // A classifier call still reading its reply writes its usage row first (bounded by its timeout).
     await this.settleClassifierCalls();
@@ -2048,6 +2054,10 @@ export class Gateway {
       // Every leg that was asked and failed, in order (_closeLeg), and the leg tried last.
       failed: [],
       last: null,
+      // The adapter this request is counted on now (#nextLeg).
+      on: null,
+      // Gives back the process slot kept for this request, when its leg never took it (#nextLeg).
+      unkeep: null,
     };
     if (Array.isArray(chain.localOnlySkipped)) {
       for (const s of chain.localOnlySkipped) {
@@ -2076,6 +2086,7 @@ export class Gateway {
       }
       throw err;
     } finally {
+      this.#countOn(run, null);
       for (const fn of localHeld.splice(0)) {
         try { fn(); } catch {}
       }
@@ -2117,8 +2128,8 @@ export class Gateway {
   async *_failover(chain, args, run, carried) {
     let lastError = carried;
     let heldBack = null; // a leg the credit guard passed by: the answer only when no other leg had one
-    for (const declared of chain) {
-      const leg = countedLeg(declared);
+    for (let i = 0; i < chain.length; i++) {
+      const leg = countedLeg(await this.#nextLeg(chain, i, run, args));
       const { adapter, model: upstreamModel } = leg;
       // The account of this leg's group was refused during this walk (or an earlier one): an
       // alias/virtual route passes by the rest of the group; a directly named source is served.
@@ -2323,6 +2334,92 @@ export class Gateway {
     return chain.filter((leg) => figures.has(leg)).map((leg) => ({ target: leg.target, ...(figures.get(leg) === Infinity ? { held: true } : { p50Ms: figures.get(leg) }) }));
   }
 
+  /**
+   * The leg a route asks at place `i`, and the request counted on it. routing.whenBusy "next"
+   * (default "wait"): when its process slots are all in use, an equal leg with a free one takes its
+   * place (src/leg-busy.js) — a CLI leg of the same tier, cost class and model, so a request never
+   * moves to another model or to a source that costs more because one is busy. The leg that holds
+   * the conversation (a tool call of the bridge, or the CLI session a run without tools resumes) stays
+   * first. A request counts from here on, not from the start of its process: two that arrive together do
+   * not see the same free slot. With every leg of the pool busy it waits in the line of each, and the
+   * first slot that comes free is its own: kept for `args.signal`, the one the leg asks for it with
+   * (CliAdapter.acquire). It waits for no leg that would be passed by (#passesBy): one whose turn it is
+   * goes to the walk at once, without a slot, and the walk says why it goes on.
+   */
+  async #nextLeg(chain, i, run, args, tools = null) {
+    this.#countOn(run, null);
+    if (run.chainRoute && chain.length > 1 && resolveWhenBusy(this.cfg).whenBusy === 'next') {
+      const due = chain[i];
+      // A leg that names no model runs its CLI's own default, which can be another one on the next: it is in no pool.
+      const poolOf = (leg) => (leg.adapter.slots && leg.model ? JSON.stringify([leg.tier || '', this.#costClass(leg), leg.model]) : null);
+      const pool = poolOf(due);
+      const passed = new Set();
+      await Promise.all(chain.slice(i).map(async (leg) => {
+        if (pool !== null && poolOf(leg) === pool && (await this.#passesBy(leg, run, chain, tools))) passed.add(leg);
+      }));
+      const legOf = (adapter) => (adapter && chain.slice(i).find((leg) => leg.adapter === adapter)) || null;
+      // A run with tools resumes no CLI session, and a CLI that keeps none has nothing to resume.
+      const session = run.known?.upstreamSession && (!tools || tools.spec?.historyOnly) ? run.known.adapter.deref() : null;
+      const legs = freeLegFirst(chain, i, {
+        poolOf,
+        loadOf: (leg) => {
+          if (passed.has(leg)) return leg === due ? -1 : Infinity;
+          const { id, slots } = leg.adapter;
+          return legLoad({ taken: Math.max(slots.taken, this.#requestsOn.get(id) || 0), max: slots.max, awaited: this.toolEngines.mcp?.awaited?.(id) });
+        },
+        first: legOf(session?.resumable && session) || legOf(this.adapters.get(this.toolEngines.mcp?.holderOf?.(tools?.messages, tools?.caller))),
+      });
+      if (legs.length > 1 && !passed.has(legs[0])) {
+        const open = legs.filter((leg) => !passed.has(leg));
+        args.signal ||= new AbortController().signal;
+        const at = await firstSlot(open.map((leg) => leg.adapter.slots), args.signal, this.#stopping.signal);
+        if (at < 0) {
+          const { id } = chain[i].adapter;
+          const err = args.signal.aborted
+            ? leftBefore(id, 'client disconnected while queued for a free process')
+            : Object.assign(new LlmError(`adapter "${id}": keysmith is stopping, and no process was free`, { status: 503, provider: id }), { notAsked: true });
+          throw this._closeLeg(run, chain[i], err, false);
+        }
+        if (at > 0) chain.splice(i, 0, ...chain.splice(chain.indexOf(open[at]), 1));
+        const { slots } = chain[i].adapter;
+        run.unkeep = () => slots.drop(args.signal);
+      }
+    }
+    this.#countOn(run, chain[i].adapter.id);
+    return chain[i];
+  }
+
+  /**
+   * Whether `leg` would be passed by, or refused here before its source is asked, as things stand now: it
+   * cannot carry the request's tools, its account or source is closed, it is paused, over its spend cap,
+   * shut by the circuit breaker or held back by the credit guard. The walk decides that itself when it
+   * comes to the leg, and records it: here no skip is recorded and no breaker probe is taken.
+   */
+  async #passesBy(leg, run, chain, tools) {
+    const { adapter } = leg;
+    const spec = tools?.spec?.historyOnly ? null : tools?.spec;
+    if (spec && (toolPath(adapter, spec, tools.face) === 'skip' || forcedOverMcp(adapter, spec))) return true;
+    if (this.catalogue?.groupClosedUntil(adapter.id) || this.closedError(adapter) || adapterPaused(adapter)) return true;
+    if (this._spendError(adapter, leg.model, run.scope)) return true;
+    if (this.breakers?.active) {
+      const p = this.breakers.peek(adapter.id);
+      const lastResort = run.breakerPick === undefined ? this.#lastResort(chain) : run.breakerPick;
+      if (p.blocked && (p.stopped || lastResort !== adapter.id)) return true;
+    }
+    return (await this.#creditVerdict(adapter))?.ok === false;
+  }
+
+  #countOn(run, id) {
+    const add = (on, n) => this.#requestsOn.set(on, (this.#requestsOn.get(on) || 0) + n);
+    if (id === null) {
+      run.unkeep?.();
+      run.unkeep = null;
+    }
+    if (run.on !== null) add(run.on, -1);
+    if (id !== null) add(id, 1);
+    run.on = id;
+  }
+
   /** What a leg costs, as far as the config, the catalogue and the price table say: legs of two classes never trade places. */
   #costClass({ adapter, model, target }) {
     const raw = own(this.cfg?.adapters, adapter.id) ? this.cfg.adapters[adapter.id] : null;
@@ -2396,15 +2493,8 @@ export class Gateway {
       }
       return err;
     }
-    if (!adapter?.creditGuard || !this.creditGuard) return null;
-    let verdict;
-    try {
-      verdict = await this.creditGuard.check(leg.adapter);
-    } catch (e) {
-      this.log(`kiro credit guard: ${leg.adapter.id}: ${truncate(e?.message || e, 160)} — not held back`);
-      return null;
-    }
-    if (verdict.ok) return null;
+    const verdict = await this.#creditVerdict(adapter);
+    if (!verdict || verdict.ok) return null;
     const err = creditGuardError(leg.adapter, verdict, this.now());
     err.leg = legMetaOf(leg.adapter, leg.model);
     this._skipLeg(run, leg, 'credit_guard', verdict.detail, { ratio: Math.round(verdict.ratio * 1000) / 1000, threshold: verdict.threshold });
@@ -2413,6 +2503,29 @@ export class Gateway {
       run.onVirtual?.(snapshotVirtual(run.virtualState));
     }
     return err;
+  }
+
+  /** What the credit guard says of `adapter` now, or null when it has none or cannot tell. */
+  async #creditVerdict(adapter) {
+    if (!adapter?.creditGuard || !this.creditGuard) return null;
+    try {
+      return await this.creditGuard.check(adapter);
+    } catch (e) {
+      this.log(`kiro credit guard: ${adapter.id}: ${truncate(e?.message || e, 160)} — not held back`);
+      return null;
+    }
+  }
+
+  /** The adapter of `chain` whose cooldown ends first when every leg's breaker is shut, else null; never a stopped one. */
+  #lastResort(chain) {
+    let pick = null;
+    for (const l of chain || []) {
+      const p = this.breakers.peek(l.adapter.id);
+      if (p.stopped && p.blocked) continue;
+      if (!p.blocked) return null;
+      if (!pick || p.endsAt < pick.endsAt) pick = { id: l.adapter.id, endsAt: p.endsAt };
+    }
+    return pick ? pick.id : null;
   }
 
   /**
@@ -2427,20 +2540,7 @@ export class Gateway {
     if (!reg?.active || !leg?.adapter) return null;
     const id = leg.adapter.id;
     if (!reg.settingsFor(id)) return null;
-    if (run.breakerPick === undefined) {
-      let pick = null;
-      let all = true;
-      for (const l of chain || []) {
-        const p = reg.peek(l.adapter.id);
-        if (p.stopped && p.blocked) continue;
-        if (!p.blocked) {
-          all = false;
-          break;
-        }
-        if (!pick || p.endsAt < pick.endsAt) pick = { id: l.adapter.id, endsAt: p.endsAt };
-      }
-      run.breakerPick = all && pick ? pick.id : null;
-    }
+    if (run.breakerPick === undefined) run.breakerPick = this.#lastResort(chain);
     const v = reg.check(id);
     run.tickets.set(id, v.ticket);
     if (v.allow) return null;
@@ -2750,7 +2850,7 @@ export class Gateway {
     // completion after the walk, so it is not "passed by" there.
     const textAllowed = !!spec?.historyOnly || spec?.choice?.mode === 'none';
     for (let i = 0; i < chain.length; i++) {
-      const leg = countedLeg(chain[i]);
+      const leg = countedLeg(await this.#nextLeg(chain, i, run, args, tools));
       // The account of this leg's group was refused: an alias/virtual walk passes by the rest of
       // the group, and an all-closed route answers as a spent day does (402, no retry-after).
       if (run.chainRoute && this.catalogue?.groupClosedUntil(leg.adapter.id)) {

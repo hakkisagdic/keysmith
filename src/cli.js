@@ -1033,6 +1033,7 @@ async function cmdServe(flags) {
     { resolveBreakerConfig },
     { resolveStructuredConfig },
     { resolveRoutingOrder },
+    { resolveWhenBusy },
   ] = await Promise.all([
     import('./task-class.js'),
     import('./keys.js'),
@@ -1043,6 +1044,7 @@ async function cmdServe(flags) {
     import('./circuit-breaker.js'),
     import('./structured-output.js'),
     import('./leg-latency.js'),
+    import('./leg-busy.js'),
   ]);
   if (flags.port) cfg.port = Number(flags.port);
   if (flags.host) cfg.host = flags.host;
@@ -1088,6 +1090,8 @@ async function cmdServe(flags) {
   if (notifyResolved.error) warn(`! ${notifyResolved.error}`);
   const orderResolved = resolveRoutingOrder(cfg);
   if (orderResolved.error) warn(`! ${orderResolved.error}`);
+  const busyResolved = resolveWhenBusy(cfg);
+  if (busyResolved.error) warn(`! ${busyResolved.error}`);
   const structuredResolved = resolveStructuredConfig(cfg?.structuredOutput);
   if (structuredResolved.error) warn(`! structuredOutput: ${structuredResolved.error}`);
   for (const e of resolveTaskClasses(cfg).errors) warn(`! ${e}`);
@@ -1915,6 +1919,7 @@ async function cmdDoctor(flags) {
     { matchesClientRetryText },
     { catalogueLimitLines, catalogueSettings, loadCatalogue },
     { effortProblems },
+    { resolveWhenBusy },
   ] = await Promise.all([
     buildGateway(cfg),
     import('./task-class.js'),
@@ -1935,12 +1940,15 @@ async function cmdDoctor(flags) {
     import('./retry-text.js'),
     import('./catalogue.js'),
     import('./effort.js'),
+    import('./leg-busy.js'),
   ]);
   const rows = [];
   out(`keysmith ${PKG.version} — config ${rel(configPath())}\n`);
   for (const e of guardConfig(cfg).errors) rows.push(['config', 'config error', `guard.${e.key}: ${e.message}`]);
   const orderCfg = resolveRoutingOrder(cfg);
   if (orderCfg.error) rows.push(['config', 'config error', orderCfg.error]);
+  const busyCfg = resolveWhenBusy(cfg);
+  if (busyCfg.error) rows.push(['config', 'config error', busyCfg.error]);
   const breakerCfg = resolveBreakerConfig(cfg?.circuitBreaker, cfg?.adapters);
   if (breakerCfg.error) rows.push(['config', 'config error', `circuitBreaker: ${breakerCfg.error}`]);
   else if (breakerCfg.enabled || Object.values(breakerCfg.adapters).some((a) => a.enabled)) rows.push(['config', 'circuit breaker', `on: ${breakerText(breakerCfg)} (keysmith status shows the open ones)`]);

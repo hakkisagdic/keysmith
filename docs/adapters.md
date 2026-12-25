@@ -1298,6 +1298,66 @@ request that names it), so its speed is unknown until then. A leg written with a
 automatic prompt cache is not tracked: a long conversation can move between two legs of similar speed.
 The `x-keysmith-route` header of an alias lists its legs as declared.
 
+### Several accounts of one CLI: `routing.whenBusy` (off by default)
+
+A CLI source runs `maxConcurrent` processes at a time. By default a request waits for the leg whose
+turn it is: two requests at once on an alias of two accounts both go to the first one, and the
+second account answers only after the first failed.
+
+```sh
+keysmith config set routing.whenBusy next   # default: wait; needs a restart
+```
+
+With `next`, a leg whose process slots are all in use gives its turn to the next equal leg with a
+free one. Legs are equal when they stand one after the other in the same tier and are CLI sources
+of the same cost class with the same model name (so name the model in each leg: one that leaves it to
+its CLI's default is equal to none). With every one busy the request waits in the line of each, in
+the order the requests came, and runs on the first that is free; one still in line when keysmith
+stops gets a `503`. A busy account never sends a request to an HTTP source: the API at the end of
+the chain answers only when the accounts before it failed. After a failure the free account is looked for
+again. A request waits for no account that would be passed by or refused anyway: one that cannot carry
+its tools (a server tool, `toolMode: "off"`, more than `maxTools`), one that is paused, over its spend
+cap, held back by the credit guard, or shut by the circuit breaker. With no other account left it goes
+on to the next leg at once, which can be the API.
+
+What holds a conversation stays: the results of a tool call that went out over the MCP bridge go back
+to the account they came from, and so does an `x-keysmith-session` on a request without tools when its
+CLI keeps sessions (`persistSessions`, off in the `claude` profile). Any other conversation starts from
+its history each time, a tool conversation in EMULATE too, so it may change accounts between two steps.
+
+While the client runs a tool, a bridge conversation holds no process slot, so another request can
+take the slot of its account and the tool's result then waits until that one is done. A new request
+goes to such an account only when no other one is free. With every account in use the result still
+waits in its account's line, and when that takes longer than the CLI's own time limit for a tool
+call the CLI may give the call up. A `maxConcurrent` above the number of new conversations that run
+at once keeps a slot for it.
+
+Two Claude accounts and the API as one model, each account with a directory of its own that Claude
+Code was signed in to once (`CLAUDE_CONFIG_DIR=<directory> claude`, then `/login`):
+
+```json
+{
+  "adapters": {
+    "claude-1": { "env": { "CLAUDE_CONFIG_DIR": "/path/to/account-1" }, "maxConcurrent": 1 },
+    "claude-2": { "env": { "CLAUDE_CONFIG_DIR": "/path/to/account-2" }, "maxConcurrent": 1 },
+    "claude-api": { "kind": "http", "wire": "anthropic", "baseUrl": "https://api.anthropic.com/v1", "apiKey": "{env:ANTHROPIC_API_KEY}" }
+  },
+  "aliases": {
+    "claude-pool": ["claude-1/claude-opus-5-6", "claude-2/claude-opus-5-6", "claude-api/claude-opus-5-6"]
+  },
+  "aliasPolicy": { "claude-pool": { "allowExplicitOnly": true } },
+  "routing": { "whenBusy": "next" },
+  "limits": { "bridge": { "maxSessions": 2, "maxSessionsPerKey": 2 } }
+}
+```
+
+The two account entries show only what differs: `keysmith add claude --as claude-1` writes the rest of
+the `claude` profile into them. The profile is `explicitOnly`, hence `allowExplicitOnly`. Over the
+MCP bridge one key has one open session unless `limits.bridge.maxSessionsPerKey` says more, and a new
+one closes the old: set both limits (by hand, in the config file) to the number of tool conversations
+that run at once. Past them the profile's `toolMode: "auto"` answers through EMULATE on an account; with
+`toolMode: "mcp"` a full bridge is a failure of the account, and the request goes on to the API.
+
 ## Prompt caching (`promptCache`)
 
 On an adapter whose wire is `anthropic`, `"promptCache": { "mode": "on", "ttl": "5m" }` makes keysmith put

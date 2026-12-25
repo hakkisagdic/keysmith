@@ -43,6 +43,7 @@ export const SCHEMA = {
   'structuredOutput.mode': T.oneOf(['off', 'heal']),
   'routing.respectQuota': T.bool,
   'routing.order': T.oneOf(['declared', 'latency']),
+  'routing.whenBusy': T.oneOf(['wait', 'next']),
   'keyflip.url': T.loopbackHttp,
   'circuitBreaker.enabled': T.bool,
   'circuitBreaker.failureThreshold': T.int(),

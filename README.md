@@ -1455,6 +1455,10 @@ With it on, an alias or an `auto/*` virtual model passes a leg by when the panel
 
 `keysmith config set routing.order latency` lets an alias or an `auto/*` virtual model ask its faster legs first: legs with at least 5 answers are sorted by p50, only among consecutive legs of the same tier and the same cost class (local, free, subscription, paid), so the tier order and free-before-paid hold. A leg with fewer answers keeps its declared place. Details and limits: [docs/adapters.md](docs/adapters.md#latency-order-routingorder-off-by-default).
 
+### Several accounts of one CLI: `routing.whenBusy` (off by default)
+
+`keysmith config set routing.whenBusy next` lets an alias or an `auto/*` virtual model of several accounts of one CLI use them side by side: a request that finds the process slots (`maxConcurrent`) of its leg in use goes to the next account with the same model that has a free one; when none has, it waits for the first one that comes free. It never goes to a paid API because of that: an API at the end of the chain answers only when the accounts failed. The config of such a pool: [docs/adapters.md](docs/adapters.md#several-accounts-of-one-cli-routingwhenbusy-off-by-default).
+
 ## Exact response cache
 
 Off unless the config says so. A repeated non-streaming `POST /v1/chat/completions` can be answered from memory, at no upstream cost, when the same caller sends the same request again.

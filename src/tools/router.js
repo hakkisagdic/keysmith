@@ -157,6 +157,11 @@ export function toolSkipReason(adapter, spec, face, { relay = true } = {}) {
   return { reason: 'unsupported_tools', detail: `a CLI takes plain function tools only, not ${describeUnsupported(spec)}` };
 }
 
+/** Whether the request's tool_choice needs a call from a CLI that takes tools over MCP alone, which cannot make a model call one. */
+export function forcedOverMcp(adapter, spec) {
+  return adapter.kind !== 'http' && adapter.toolMode === 'mcp' && ['required', 'named'].includes(spec.choice?.mode);
+}
+
 function tooManyTools(adapter, count, maxTools) {
   return {
     reason: 'too_many_tools',
@@ -193,7 +198,7 @@ export function pickEngine(adapter, spec, mcp, ctx = {}) {
   if (mode === 'emulate') return { engine: 'emulate' };
   const forced = choice === 'required' || choice === 'named';
   if (mode === 'mcp') {
-    if (forced) {
+    if (forcedOverMcp(adapter, spec)) {
       throw new LlmError(`adapter "${adapter.id}" takes tools over MCP (toolMode mcp), which cannot make a model call a tool: tool_choice ${choice} needs toolMode emulate or auto`, {
         status: 400,
         type: 'invalid_request_error',
