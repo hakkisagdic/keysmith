@@ -18,7 +18,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { catalogueSettings, discoveredPath, readDiscovered } from './catalogue.js';
 import { which } from './cli-adapter.js';
-import { DEFAULTS, jsonErrorWithoutText, loadConfig, resolveSecret } from './config.js';
+import { CONFIG_MOVED, DEFAULTS, configStamp, jsonErrorWithoutText, loadConfig, resolveSecret } from './config.js';
 import { ClosedSources } from './closed-sources.js';
 import { canSpend, checkAdapter, kindOf } from './gateway.js';
 import { parseKeys } from './keys.js';
@@ -639,6 +639,7 @@ async function handleTest(args, ctx) {
     const source = typeof args?.source === 'string' ? args.source.trim() : '';
     if (!source) return toolError('source is required');
 
+    const stamp = configStamp(ctx.configFile);
     const cfgRes = readConfigSafe(ctx.configFile);
     if (cfgRes.error) return toolError(cfgRes.error);
     const doc = cfgRes.doc || {};
@@ -729,6 +730,7 @@ async function handleTest(args, ctx) {
       registerSecrets([cred.key]);
       extraLiterals.push(cred.key);
     }
+    if (configStamp(ctx.configFile) !== stamp) return toolError(CONFIG_MOVED, { source });
 
     adapter._apiKey = cred.key;
     const fetchFn = typeof ctx?.fetch === 'function' ? ctx.fetch : globalThis.fetch;

@@ -17,6 +17,11 @@ import { OllamaContext, checkModelCheck, isOllama } from './ollama-context.js';
 
 export const DEFAULT_HEALTH_TIMEOUT_MS = 15_000;
 
+/** How long a model listing waits for its source's client to renew a refused key: every other source's list waits with it. */
+const LIST_RENEW_WAIT_MS = 3_000;
+/** How long a failed model listing answers for the next ones, once there is an earlier list to show. */
+const MODELS_RETRY_MS = 30_000;
+
 const UHP_TOOL_MODES = ['off', 'emulate', 'uhp', 'auto'];
 
 /**
@@ -176,10 +181,17 @@ export class HttpAdapter {
     this.limiter = null; // set by the gateway when a catalogue is configured
     this.modelMap = cfg.modelMap && typeof cfg.modelMap === 'object' && !Array.isArray(cfg.modelMap) ? cfg.modelMap : {};
     this._apiKey = cfg._apiKey ?? null;
+    this.renewKey = null; // set by the gateway: `(refusedKey) => a newer key, or null` (src/live-keys.js)
+    this.signIn = null; // what its owner runs to sign in again, when keysmith knows it
+    this.keyHeld = null; // why the newer key in its file is not taken (Gateway.refreshKeys)
+    this.loginRefused = null; // `{ at, status }` while the provider answers 401 to this source's key
+    this.outOfCredit = null; // the same while it answers 402 to a model request: a model list costs nothing and says nothing of it
     this._declared = cfg.models;
     // Google lists `models/gemini-3.8-flash` and answers to `gemini-3.8-flash`: the listing
     // drops the prefix, so the catalogue, alias checks and requests all use the short id.
     this.stripModelPrefix = typeof cfg.stripModelPrefix === 'string' ? cfg.stripModelPrefix : null;
+    this._lastModels = null; // `{ at, list }`, the last list that was read, however old: never proof that the source works
+    this._modelsFailed = null; // `{ at, err }`, the listing that failed last, until one succeeds
     this._modelCache = null; // same 10-minute shape as CliAdapter's, so /v1/models does not refetch every provider on every poll
     this._traycerModels = null; // Map<modelId, { provider, upstreamModelId, efforts, defaultEffort }>
     this.defaultModel = cfg.defaultModel || null;
@@ -391,6 +403,75 @@ export class HttpAdapter {
     return { ...h, authorization: `Bearer ${this._apiKey}` };
   }
 
+  /** Use another key (and the headers resolved with it) from the next request on: nothing the old one was told holds. */
+  takeKey(key, headers) {
+    this._apiKey = key;
+    this.headers = headers;
+    this.loginRefused = this.outOfCredit = null;
+    this._modelsFailed = null;
+    if (this._modelCache) this._modelCache = { ...this._modelCache, at: 0 };
+  }
+
+  /** What a refused key means for its owner, for a message. */
+  get signInHint() {
+    if (this.keyHeld) return `the provider refuses this key; the newer key in its file is not used, because ${this.keyHeld}: correct the config`;
+    return this.signIn ? `the provider refuses this sign-in; sign in again (${this.signIn})` : 'the provider refuses this key';
+  }
+
+  /** Whether a request's `headers` carry `key`, this adapter's own at the time they were made. */
+  _carries(headers, key) {
+    return !!key && (this.wire === 'anthropic' ? headers['x-api-key'] === key : headers.authorization === `Bearer ${key}`);
+  }
+
+  /** A newer key than the refused one, or null; also null after `waitMs`. Throws, as `fetch` does, once `signal` aborts. */
+  async _renewed(refused, signal, waitMs) {
+    let stop;
+    const stopped = new Promise((resolve) => {
+      stop = () => resolve(null);
+      signal?.addEventListener('abort', stop, { once: true });
+      if (signal?.aborted) stop();
+    });
+    const timer = waitMs ? setTimeout(stop, waitMs) : null;
+    try {
+      const next = await Promise.race([this.renewKey(refused), stopped]);
+      signal?.throwIfAborted();
+      return next;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
+    }
+  }
+
+  /**
+   * `fetch` with this source's own key. A 401 is asked once more when a newer key is there, or its
+   * client can renew it; one that stands is remembered in `loginRefused` until the source answers.
+   * `opts.headers` is a function that makes the request's headers. It is called for each request that is
+   * sent, so the key and the headers of one request are always those the source has at that moment, together.
+   * Headers that are given as an object are sent once.
+   * `send` sends one request in place of `fetch`, and does so for each. `callersKey`: the request names the
+   * caller's own credential, so a 401 says nothing of this source's. `renewWaitMs`: how long a renewal is
+   * waited for; it goes on without the request.
+   */
+  async _fetchWithKey(url, opts, { send = null, callersKey = false, renewWaitMs = 0 } = {}) {
+    const again = typeof opts.headers === 'function';
+    let own = null; // this source's key, when the request sent last carries it
+    const ask = async () => {
+      const headers = again ? opts.headers() : opts.headers;
+      own = this._carries(headers, this._apiKey) ? this._apiKey : null;
+      const o = { ...opts, headers };
+      return send ? send(o) : fetch(url, o);
+    };
+    let res = await ask();
+    if (callersKey) return res;
+    if (res.status === 401 && again && own && this.renewKey && (await this._renewed(own, opts.signal, renewWaitMs))) {
+      await res.body?.cancel().catch(() => {});
+      res = await ask();
+    }
+    if (res.status === 401) this.loginRefused = { at: Date.now(), status: 401 };
+    else if (res.ok) this.loginRefused = null;
+    return res;
+  }
+
   /**
    * The id sent upstream for `model`: its `modelMap` entry, or the model itself. Own entries
    * only — `constructor` or `toString` is a model name like any other, not something every
@@ -465,16 +546,40 @@ export class HttpAdapter {
       this._modelCache = { at: Date.now(), list };
       return list;
     }
+    const failed = this._modelsFailed;
+    if (failed && this._lastModels && Date.now() - failed.at < MODELS_RETRY_MS) throw failed.err;
+    try {
+      const list = await this._listModels();
+      this._modelsFailed = null;
+      this._lastModels = this._modelCache = { at: Date.now(), list };
+      return list;
+    } catch (err) {
+      this._modelsFailed = { at: Date.now(), err };
+      throw err;
+    }
+  }
+
+  /** The last list that was read, `{ at, list }`, or null. For showing the models of a source that fails now. */
+  lastModels() {
+    return this._lastModels;
+  }
+
+  /** The upstream's own model list, read now. */
+  async _listModels() {
     const modelsPath = this.wire === 'traycer' ? '/api/traycer/models' : '/models';
     let res;
     try {
-      res = await fetch(this.route(modelsPath), { headers: { ...this.authHeaders(), ...this.headers }, signal: AbortSignal.timeout(20_000) });
+      res = await this._fetchWithKey(this.route(modelsPath), { headers: () => ({ ...this.authHeaders(), ...this.headers }), signal: AbortSignal.timeout(20_000) }, { renewWaitMs: LIST_RENEW_WAIT_MS });
     } catch (e) {
       throw new LlmError(`${this.id}: ${e.message}`, { status: 502, provider: this.id, retriable: true });
     }
-    if (!res.ok) throw new LlmError(`${this.id}: ${modelsPath} returned ${res.status}`, { status: 502, provider: this.id });
+    if (!res.ok) throw new LlmError(`${this.id}: ${modelsPath} returned ${res.status}${res.status === 401 ? `: ${this.signInHint}` : ''}`, { status: 502, provider: this.id });
     const body = await res.json().catch(() => null);
     if (!body) throw new LlmError(`${this.id}: ${modelsPath} returned no JSON`, { status: 502, provider: this.id });
+    // A 200 without any list (an error told in it) is no empty catalogue: it takes no models away.
+    if (this._lastModels && ![body, body.data, body.models].some(Array.isArray) && !body.backends) {
+      throw new LlmError(`${this.id}: ${modelsPath} returned no model list`, { status: 502, provider: this.id });
+    }
     const strip = (id) => (this.stripModelPrefix && typeof id === 'string' && id.startsWith(this.stripModelPrefix) ? id.slice(this.stripModelPrefix.length) : id);
     const fetched = [];
     const seen = new Set();
@@ -517,7 +622,6 @@ export class HttpAdapter {
         });
       }
       this._traycerModels = map;
-      this._modelCache = { at: Date.now(), list: fetched };
       return fetched;
     }
     if (body.backends && typeof body.backends === 'object' && !Array.isArray(body.backends)) {
@@ -573,7 +677,6 @@ export class HttpAdapter {
       } catch {}
       if (!fetched.length && this.defaultModel) push({ id: this.defaultModel, name: this.defaultModel });
     }
-    this._modelCache = { at: Date.now(), list: fetched };
     return fetched;
   }
 
@@ -611,25 +714,34 @@ export class HttpAdapter {
    * asked. A request it aborts while the connection is still being set up never left: both counts take it back,
    * and the failure is marked `notAsked`. One that our own time limit ends there stays counted: the source did
    * not take the connection in time. That limit can come in through `caller` too (the classifier's, `callerLeft`).
+   * `callersKey`: the request names the caller's own credential. The request sent again after a 401
+   * is counted and taken back like the first, but it is never `notAsked`: the source answered the first.
    */
-  async _meteredFetch(url, opts, { cooldownNeedsLimits = false, sent = null, caller = null } = {}) {
-    opts.signal?.throwIfAborted(); // as `fetch` would, before anything is counted: nothing leaves this machine
-    let admitted = null;
-    if (this.limiter) {
-      admitted = this.limiter.admit(this.id, { cooldownNeedsLimits });
-      if (!admitted.ok) throw admitted.accountClosed ? accountClosedError(this.id, { own: true }) : catalogueLimitError(this.id, admitted);
-    }
-    if (sent) sent.requests++;
-    const request = watchRequest();
-    let res;
-    try {
-      res = await request.run(async () => await fetch(url, opts));
-    } catch (e) {
-      if (!callerLeft(caller) || !request.neverLeft()) throw e;
-      if (sent) sent.requests--;
-      this.limiter?.takeBack(this.id, admitted);
-      throw Object.assign(new LlmError(`${this.id}: ${e?.message || 'client disconnected'}`, { status: 499, provider: this.id }), { notAsked: true });
-    }
+  async _meteredFetch(url, opts, { cooldownNeedsLimits = false, sent = null, caller = null, callersKey = false } = {}) {
+    let answered = false;
+    const send = async (o) => {
+      o.signal?.throwIfAborted(); // as `fetch` would, before anything is counted: nothing leaves this machine
+      let admitted = null;
+      if (this.limiter) {
+        admitted = this.limiter.admit(this.id, { cooldownNeedsLimits });
+        if (!admitted.ok) throw admitted.accountClosed ? accountClosedError(this.id, { own: true }) : catalogueLimitError(this.id, admitted);
+      }
+      if (sent) sent.requests++;
+      const request = watchRequest();
+      try {
+        const res = await request.run(async () => await fetch(url, o));
+        answered = true;
+        return res;
+      } catch (e) {
+        if (!callerLeft(caller) || !request.neverLeft()) throw e;
+        if (sent) sent.requests--;
+        this.limiter?.takeBack(this.id, admitted);
+        throw Object.assign(new LlmError(`${this.id}: ${e?.message || 'client disconnected'}`, { status: 499, provider: this.id }), answered ? {} : { notAsked: true });
+      }
+    };
+    const res = await this._fetchWithKey(url, opts, { send, callersKey });
+    if (!callersKey && res.status === 402) this.outOfCredit = { at: Date.now(), status: 402 };
+    else if (!callersKey && res.ok) this.outOfCredit = null;
     if (res.status === 429 && this.limiter) {
       this.limiter.noteUpstream429(this.id, res.headers?.get?.('retry-after'), { onlyWithLimits: cooldownNeedsLimits });
     }
@@ -658,7 +770,7 @@ export class HttpAdapter {
     const payload = { ...withoutEffortIfSet(this.paramsFor(upstream), outgoing), ...outgoing, model: upstream };
     const admitted = this.ollama ? await this.ollama.admit(upstream, payload, { signal, waitMs: this.timeoutMs }) : null;
     const res = await this._relayFetch(this.route('/chat/completions'), {
-      headers: { 'content-type': 'application/json', ...this.authHeaders(), ...this.headers },
+      headers: () => ({ 'content-type': 'application/json', ...this.authHeaders(), ...this.headers }),
       body: JSON.stringify(payload),
     }, { signal, stream: body.stream === true, sent });
     noteRateLimits(this.id, upstream, res.headers, { status: res.status });
@@ -755,7 +867,7 @@ export class HttpAdapter {
     this.assertModelAllowed(body.model, upstream);
     const allowed = pickMessagesRelayFields(body);
     const res = await this._relayFetch(this.route('/messages'), {
-      headers: this._anthropicRelayHeaders(beta),
+      headers: () => this._anthropicRelayHeaders(beta),
       // The client's own fields win over `modelParams`, as on the chat relay.
       body: JSON.stringify(this._cached({ ...this.paramsFor(upstream), ...allowed, model: upstream }, upstream)),
     }, { signal, stream: body.stream === true, sent });
@@ -909,14 +1021,14 @@ export class HttpAdapter {
           ? '/messages'
           : '/chat/completions';
     const extraHeaders = isTraycer && isAnthropic ? { 'anthropic-version': '2023-06-01' } : {};
-    const requestHeaders = {
+    const requestHeaders = () => ({
       'content-type': 'application/json',
       accept: 'text/event-stream',
       ...this.authHeaders({ traceparent: trace?.traceparent, tracestate: trace?.tracestate, idempotencyKey }),
       ...extraHeaders,
       ...this.headers,
       ...(withMedia ? this.mediaHeaders : {}),
-    };
+    });
     const admitted = this.ollama ? await this.ollama.admit(effectiveModel, payload, { signal, waitMs: timeoutMs || this.timeoutMs }) : null;
     // The same request on every attempt: the body is built once, before retry can happen.
     const requestBody = JSON.stringify(isAnthropic && !isTraycer ? this._cached(payload, effectiveModel) : payload);

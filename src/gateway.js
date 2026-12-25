@@ -4,7 +4,7 @@ import { HttpAdapter, checkHttpAdapterPolicy } from './http-adapter.js';
 import { CliAdapter, adapterPaused, which } from './cli-adapter.js';
 import { HTTP_PROFILES, SOURCE_FACTS, isLoopbackUrl, relayProfileFor } from './profiles.js';
 import { LlmError, REQUEST_FAULTS, eventError, routeError, truncate } from './util.js';
-import { aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, dataPolicyError, isLocalOnlyAlias, resolveSecret } from './config.js';
+import { CONFIG_MOVED, aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, configStamp, dataPolicyError, isLocalOnlyAlias, resolveSecret } from './config.js';
 import { dataPolicyAllows, dataPolicyRefusal } from './data-policy.js';
 import { headerSecrets, redactSecrets, registerSecrets } from './redact.js';
 import { ThoughtSignatures, limitsFrom } from './thought-signatures.js';
@@ -42,6 +42,7 @@ import {
   validateVirtualModels,
 } from './virtual-models.js';
 import { kindOf, own } from './util.js';
+import { RENEW_GAP_MS, keyStamp, readKeyFiles, renewerOf, runRenewer, runsCommand } from './live-keys.js';
 
 export { kindOf, own };
 
@@ -57,7 +58,7 @@ function changedAdapterFields(previous, next) {
 function reloadBuildError(id, error, fields) {
   // Constructor errors can quote values from the rejected block, including credentials.
   const message = error.message || '';
-  if (message === RESERVED_MCP_REASON) return message;
+  if (message === RESERVED_MCP_REASON || message === CONFIG_MOVED) return message;
   if (/^(apiKey reference:|no credentials\b|header )/.test(message)) return 'could not resolve adapter credentials';
   const prefix = `adapter "${id}": `;
   const field = message.startsWith(prefix) && message.slice(prefix.length).match(/^[\w]+/)?.[0];
@@ -166,6 +167,8 @@ export class Gateway {
 
   constructor(cfg, { log = () => {}, usage = null, deferAdapterChecks = false, loadProbe = null, now = null, adapters = null, creditGuard = null, quotaHint = null, closedSources = null, warn = log } = {}) {
     this.cfg = cfg;
+    // Which state of its file `cfg` holds, `{ path, stamp }`; the server that follows the file keeps it up to date.
+    this.configFile = typeof cfg?._stamp === 'string' ? { path: cfg._path, stamp: cfg._stamp } : null;
     this.usage = usage;
     this.loadProbe = typeof loadProbe === 'function' ? loadProbe : defaultLoadProbe;
     this.now = typeof now === 'function' ? now : () => Date.now();
@@ -210,6 +213,14 @@ export class Gateway {
     this.loadErrors = Object.create(null); // adapter id -> why it never constructed; doctor and /status must say so
     this._brokenKeys = new Set(); // the ones of loadErrors whose key could not be read
     this._failedReloadBlocks = new Map();
+    // Adapter id -> `{ raw, stamp }`: the entry it was built from, and what the files of its references
+    // looked like then. The second map holds the entries that could not be built for want of their key.
+    this._keyWatch = new Map();
+    this._waitingKeys = new Map();
+    this._adaptersRefused = false; // the newest config's `adapters` is no object: what it says of any source is not known
+    this.syncConfig = null; // set by the server: take the config file as it is now; false when it cannot be read
+    this.onSourceLoaded = null; // set by the server: a waiting entry was built, maybe over an instance with another address
+    this._renewals = new Map(); // a client that keeps such a file -> its last run (src/live-keys.js)
     this.sessions = new Map(); // x-keysmith-session id -> {adapter instance, upstream session}
     this.inFlight = 0;
     // Upstream URL -> the one thought-signature store every adapter on it shares, so a
@@ -285,7 +296,34 @@ export class Gateway {
     }) : null;
   }
 
-  _buildAdapter(id, raw, { reloading = false } = {}) {
+  /** Whether the config file is another one than the one the entries in use were read from. */
+  configMoved() {
+    return !!this.configFile && configStamp(this.configFile.path) !== this.configFile.stamp;
+  }
+
+  /**
+   * Build an adapter and watch the files of its key. One that cannot be built leaves the watch of the instance in use alone.
+   *
+   * A command behind a key can take seconds. When the config was saved by then, what was read may belong to
+   * the new entry, so nothing is built from the old one: the server reads the new config next.
+   */
+  _buildAdapter(id, raw, opts) {
+    const stamp = configObject(raw) && kindOf(raw) !== 'cli' ? keyStamp(raw) : null;
+    this._waitingKeys.delete(id);
+    if (this.configMoved()) throw new Error(CONFIG_MOVED);
+    try {
+      const adapter = this._constructAdapter(id, raw, opts);
+      if (this.configMoved()) throw new Error(CONFIG_MOVED);
+      if (stamp) this._keyWatch.set(id, { raw, stamp });
+      else this._keyWatch.delete(id);
+      return adapter;
+    } catch (e) {
+      if (stamp && e.sourceBroken) this._waitingKeys.set(id, { raw, stamp });
+      throw e;
+    }
+  }
+
+  _constructAdapter(id, raw, { reloading = false } = {}) {
     if (isReservedMcpName(id)) throw new Error(RESERVED_MCP_REASON);
     if (!configObject(raw)) throw new Error('adapter config must be an object');
     const prepared = prepareAdapter(id, raw);
@@ -306,7 +344,111 @@ export class Gateway {
     if (prepared.thoughtSignatures) prepared._signatureStore = this._signatureStore(prepared);
     const adapter = new HttpAdapter(id, prepared, { warnPromptCache: !reloading });
     adapter.limiter = this.catalogue;
+    adapter.signIn = renewerOf(raw)?.signIn ?? null;
+    adapter.renewKey = (refused) => this._renewKey(adapter, raw, refused);
     return adapter;
+  }
+
+  /**
+   * Take the keys that changed in their files since they were read (src/live-keys.js): one `stat` per
+   * file. A source that is loaded keeps its instance and all it knows. A config entry that could not be
+   * built for want of its key is built when its file changed. The server calls this before every request.
+   *
+   * A key and the entry it is for are often changed together, so the config is looked at after the key was
+   * read, and the instance takes the key only while the newest entry of its id is the one it was built from.
+   */
+  refreshKeys() {
+    const changed = [];
+    for (const [id, watch] of this._keyWatch) {
+      if (!this.adapters.has(id)) {
+        this._keyWatch.delete(id);
+        continue;
+      }
+      const stamp = keyStamp(watch.raw);
+      if (stamp !== watch.stamp) changed.push({ id, watch, stamp, now: readKeyFiles(watch.raw) });
+    }
+    if (!changed.length && ![...this._waitingKeys.values()].some((w) => keyStamp(w.raw) !== w.stamp)) return;
+    const known = (this.syncConfig ? this.syncConfig() : !this.configMoved()) && !this._adaptersRefused;
+    for (const { id, watch, stamp, now } of changed) {
+      if (this._keyWatch.get(id) !== watch || !this.adapters.has(id)) continue; // built anew, with its key, or removed
+      const live = this.adapters.get(id);
+      if (!known || this._failedReloadBlocks.has(id) || !isDeepStrictEqual(this.cfg.adapters?.[id], watch.raw)) {
+        live.keyHeld = known ? 'its newest config entry is refused' : 'the config cannot be read';
+        if (watch.held !== stamp) this.log(`adapter ${JSON.stringify(id)}: a file of its key changed; the key in use stays, because ${live.keyHeld}`);
+        watch.held = stamp;
+        continue;
+      }
+      watch.stamp = stamp;
+      live.keyHeld = null;
+      this._takeKeys(live, now);
+    }
+    if (!known) return;
+    for (const [id, waiting] of [...this._waitingKeys]) {
+      const stamp = keyStamp(waiting.raw);
+      if (stamp === waiting.stamp) continue;
+      waiting.stamp = stamp;
+      if (!runsCommand(waiting.raw)) this._loadWaiting(id, waiting.raw);
+    }
+  }
+
+  _takeKeys(live, now) {
+    const name = JSON.stringify(live.id);
+    const key = now.key ?? live._apiKey;
+    const headers = { ...live.headers, ...now.headers };
+    if (now.missing.length) this.log(`adapter ${name}: a file of its key changed and gives nothing (${now.missing.join(', ')}), what is in use stays`);
+    if (key === live._apiKey && isDeepStrictEqual(headers, live.headers)) return;
+    registerSecrets([key]);
+    registerSecrets(headerSecrets(headers));
+    if (live.takeKey) live.takeKey(key, headers);
+    else Object.assign(live, { _apiKey: key, headers });
+    this.breakers.keyChanged(live.id);
+    this.log(`adapter ${name}: its key changed, the new one is in use`);
+  }
+
+  /** Build a config entry that waited for its key: the newest one of its id, also over an instance built from an older. */
+  _loadWaiting(id, raw) {
+    const name = JSON.stringify(id);
+    const live = this.adapters.has(id);
+    try {
+      const adapter = this._buildAdapter(id, raw, { reloading: true });
+      this.adapters.set(id, adapter);
+      (this.cfg.adapters ??= {})[id] = raw;
+      this._failedReloadBlocks.delete(id);
+      delete this.loadErrors[id];
+      this._brokenKeys.delete(id);
+      this._reloadBreaker(this.cfg, this.log); // the entry's own circuitBreaker
+      this.breakers.keyChanged(id, { anyStatus: true });
+      this.onSourceLoaded?.();
+      this.log(`adapter ${name} loaded: its key can be read now`);
+    } catch (e) {
+      const why = reloadBuildError(id, e, Object.keys(raw));
+      if (!live) this.loadErrors[id] = why;
+      this.log(`adapter ${name} still does not load: ${why}`);
+    }
+  }
+
+  /**
+   * A newer key than `refused`, which the provider answered 401 to, or null. The file may have one
+   * already; if not, the client that keeps it is run once for everyone who waits, and not again for
+   * RENEW_GAP_MS. An instance that is no longer the source's gets none: its address may be the old one.
+   */
+  async _renewKey(adapter, raw, refused) {
+    const newer = () => {
+      this.refreshKeys();
+      return this.adapters.get(adapter.id) === adapter && adapter._apiKey !== refused ? adapter._apiKey : null;
+    };
+    const there = newer();
+    const renewer = renewerOf(raw);
+    if (there || !renewer) return there;
+    let run = this._renewals.get(renewer);
+    if (!run || this.now() - run.at >= RENEW_GAP_MS) {
+      run = { at: this.now(), done: runRenewer(renewer) };
+      this._renewals.set(renewer, run);
+      const ok = await run.done;
+      this.log(`adapter ${JSON.stringify(adapter.id)}: its key was refused (401); ${renewer.argv.at(-1)} of its own client ${ok ? 'ran' : 'failed'}`);
+    }
+    await run.done;
+    return newer();
   }
 
   _ensureBridge() {
@@ -356,8 +498,10 @@ export class Gateway {
     const next = Object.hasOwn(disk, 'adapters') ? disk.adapters : {};
     if (!configObject(next)) {
       log('adapters reload refused: adapters must be an object');
+      this._adaptersRefused = true;
       return false;
     }
+    this._adaptersRefused = false;
     const previous = this.cfg.adapters ?? {};
     const effective = new Map(Object.entries(previous));
     let changed = false;
@@ -365,6 +509,7 @@ export class Gateway {
       if (own(next, id) || typeof previous[id]?.complete === 'function') continue;
       effective.delete(id);
       this.adapters.delete(id);
+      this._waitingKeys.delete(id);
       delete this.loadErrors[id];
       log(`adapter ${JSON.stringify(id)} removed`);
       changed = true;
@@ -372,6 +517,7 @@ export class Gateway {
     for (const id of this._failedReloadBlocks.keys()) {
       if (!own(next, id)) {
         this._failedReloadBlocks.delete(id);
+        this._waitingKeys.delete(id);
         delete this.loadErrors[id];
       }
     }
@@ -380,6 +526,7 @@ export class Gateway {
     for (const [id, raw] of Object.entries(next)) {
       const prior = own(previous, id) ? previous[id] : undefined;
       if (typeof prior?.complete === 'function') continue;
+      this._waitingKeys.delete(id); // whatever waited, this entry is the newest
       if (this.adapters.has(id) && isDeepStrictEqual(prior, raw)) {
         this._failedReloadBlocks.delete(id);
         continue;
@@ -396,6 +543,7 @@ export class Gateway {
         else if (cacheOnly) {
           live.promptCache = checkPromptCache(id, raw.promptCache);
           adapter = live;
+          if (this._keyWatch.has(id)) this._keyWatch.get(id).raw = raw;
         } else if (resolveBreakerConfig(null, { [id]: raw }).error) error = 'invalid circuitBreaker';
         else adapter = this._buildAdapter(id, raw, { reloading: true });
       } catch (e) {
@@ -1129,7 +1277,7 @@ export class Gateway {
     for (const [id, msg] of Object.entries(this.loadErrors)) if (this.adapterVisible(id, scope)) errors.push(`${id}: configured but did not load — ${msg}`);
     await Promise.all(
       this.publicAdapters.filter((a) => a.kind !== 'decision' && this.adapterVisible(a.id, scope) && dataPolicyAllows(this.cfg, a.id, dataPolicies)).map(async (a) => {
-        if (refresh) a._modelCache = null;
+        if (refresh) a._modelCache = a._modelsFailed = null;
         if (a.kind === 'cli' && a._isOpencode && !a._versionProbed) {
           a._versionProbed = true;
           const ver = await a.checkVersion?.();
@@ -1138,8 +1286,7 @@ export class Gateway {
             this.log(`adapter "${a.id}": ${ver.warning}`);
           }
         }
-        try {
-          const list = await a.models();
+        const add = (list, more = {}) => {
           const entry = (id, m, extra = {}) => ({
             id: `${a.id}/${id}`,
             object: 'model',
@@ -1155,6 +1302,7 @@ export class Gateway {
               note: m.note || null,
               ...(a.takesEffort && effortsOf(m).length ? { efforts: effortsOf(m) } : {}),
               ...extra,
+              ...more,
             },
           });
           for (const m of list) {
@@ -1170,8 +1318,16 @@ export class Gateway {
               models.push(entry(id, m, { effort: level, name: m.name ? `${m.name} (effort ${level})` : null }));
             }
           }
+        };
+        try {
+          add(await a.models());
+          if (a.outOfCredit) errors.push(`${a.id}: listed, but the provider answered its last model request with 402: it asks for credit or payment`);
         } catch (e) {
-          errors.push(redactSecrets(`${a.id}: ${e.message}`));
+          const reason = redactSecrets(`${a.id}: ${e.message}`);
+          errors.push(reason);
+          // One failed reading takes no model away: the last list stays, each entry marked as old.
+          const last = a.lastModels?.();
+          if (last) add(last.list, { stale: { since: new Date(last.at).toISOString(), reason } });
         }
       }),
     );

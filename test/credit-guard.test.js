@@ -972,6 +972,7 @@ test('runKiroUsage fails at ~stallMs with scrubbed first stderr line on login pr
     const timeoutMs = 30_000;
     const promptStallMs = 1200;
     const silentStallMs = 200;
+    const EARLY_MS = 5; // a timer may fire a moment before the clock says so
     let t0 = Date.now();
     await assert.rejects(
       () =>
@@ -1013,7 +1014,7 @@ test('runKiroUsage fails at ~stallMs with scrubbed first stderr line on login pr
       },
     );
     const elapsed1 = Date.now() - t0;
-    assert.ok(elapsed1 >= promptStallMs && elapsed1 < timeoutMs, `login prompt hang took ${elapsed1} ms (expected [${promptStallMs}, ${timeoutMs}))`);
+    assert.ok(elapsed1 >= promptStallMs - EARLY_MS && elapsed1 < timeoutMs, `login prompt hang took ${elapsed1} ms (expected [${promptStallMs}, ${timeoutMs}))`);
 
     let t1 = Date.now();
     await assert.rejects(
@@ -1038,7 +1039,7 @@ test('runKiroUsage fails at ~stallMs with scrubbed first stderr line on login pr
       },
     );
     const elapsed2 = Date.now() - t1;
-    assert.ok(elapsed2 >= silentStallMs && elapsed2 < timeoutMs, `silent hang took ${elapsed2} ms (expected [${silentStallMs}, ${timeoutMs}))`);
+    assert.ok(elapsed2 >= silentStallMs - EARLY_MS && elapsed2 < timeoutMs, `silent hang took ${elapsed2} ms (expected [${silentStallMs}, ${timeoutMs}))`);
 
     await Promise.all(closes);
     await waitFor(() => pids.every(pidGone), { message: 'stalled children exited' });

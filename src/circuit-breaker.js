@@ -549,6 +549,24 @@ export class CircuitBreakerRegistry {
     this._tell('caller_keeps_asking', id, s, { ...(label ? { label } : {}), count: a.times.length });
   }
 
+  /**
+   * `id` has another key: what the old one was refused for says nothing of it. A breaker or a stop that a
+   * refused key made (the last status was 401 or 402, or `anyStatus`: its key could not be read) ends its
+   * pause, so that the next request is its probe. One made by an outage of the source stays.
+   */
+  keyChanged(id, { anyStatus = false } = {}) {
+    this._sync();
+    const s = this.states.get(id);
+    if (!s || s.state === 'closed' || !(anyStatus || [401, 402].includes(s.lastStatus))) return;
+    s.openUntil = this.now();
+    s.probe = false; // one that is out was sent with the old key
+    s.probeId = 0;
+    if (!s.stop) return;
+    s.stop.until = s.openUntil;
+    this._save(id);
+    this.log(`circuit breaker: ${id} has a new key, the next request is its probe`);
+  }
+
   /** State per adapter that has one: names, counters and times only (no error text). */
   snapshot() {
     this._sync();
