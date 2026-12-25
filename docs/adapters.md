@@ -985,8 +985,11 @@ Embeddings are not checked.
 
 `apiKey` is resolved when the gateway loads and never written to a log or a response. The file
 behind a `{file:…}`, `{json:…}` or `{dotenv:…}` (also in `headers`) is looked at before each
-request, and read again when it changed: no restart is needed. A file that is gone, empty or
-half written leaves the key, or the header, in use. `{env:…}`, `{exec:…}` and `apiKeyEnv` are
+request, and read again when it changed: no restart is needed. A file that is gone or empty,
+or a store in it that does not parse, leaves the key, or the header, in use. A key file that is written in
+place can be read half written; the rest is taken at the next request, so replace it with a rename where
+you can. While the config cannot be read, or its newest entry for the source is refused and names another
+address, the key in use stays too: a new key goes to no other address than its own entry's. `{env:…}`, `{exec:…}` and `apiKeyEnv` are
 read at load only: no command runs because a file changed.
 
 ```

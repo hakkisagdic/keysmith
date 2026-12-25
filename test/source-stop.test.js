@@ -749,6 +749,7 @@ test('a request longer than a command line is a 400 of its own and no failure of
     const x = await r.ask('cli/m', { body: { messages } });
     assert.equal(x.status, 400, x.text.slice(0, 300));
     assert.match(x.json.error.message, /longer than a command line can carry \(E2BIG\)/);
+    assert.equal(x.json.error.code, 'context_length_exceeded');
   }
   assert.equal((await r.ask('long', { body: { messages } })).json.choices[0].message.content, 'from b');
   assert.equal(failuresOf(r, 'cli'), 0);

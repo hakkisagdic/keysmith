@@ -195,6 +195,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
   let lastFailedMtimeMs = 0;
   let lastFailedSize = 0;
   let lastFailedIno = 0;
+  let routed = true; // the config file last taken went through to the gateway
+  let current = true; // the config file is the one that did, not one that cannot be read
   if (cfgFile) {
     try {
       const st = fs.statSync(cfgFile);
@@ -288,12 +290,19 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
   }
 
   function reloadKeys(force = false) {
+    const changed = readConfig(force);
     gateway?.refreshKeys?.();
+    return changed;
+  }
+
+  function readConfig(force) {
     let st = null;
     try {
       if (cfgFile) {
+        current = false;
         st = fs.statSync(cfgFile);
         if (!force && st.mtimeMs === lastMtimeMs && st.size === lastSize && st.ino === lastIno) {
+          current = routed;
           return false;
         }
         const disk = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
@@ -305,6 +314,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
         lastFailedMtimeMs = 0;
         lastFailedSize = 0;
         lastFailedIno = 0;
+        routed = false;
         reloadStructuredOutput(disk);
         if (gateway?.reloadRouting?.(disk, (m) => logRoutingReload(redactSecrets(m)))) {
           if (gateway.cfg !== cfg) {
@@ -313,6 +323,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
           }
           responseCache?.clear();
         }
+        routed = current = true;
         reloadSpendLimits(disk);
         if (disk && typeof disk === 'object' && !Array.isArray(disk)) {
           const nextAuth = disk.auth && typeof disk.auth === 'object' && !Array.isArray(disk.auth)
@@ -388,6 +399,11 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
   const responseCache = cacheResolved.enabled
     ? new ResponseCache({ maxEntries: cacheResolved.maxEntries, ttlMs: cacheResolved.ttlSeconds * 1000, now })
     : null;
+  gateway.onSourceLoaded = () => responseCache?.clear();
+  gateway.syncConfig = () => {
+    readConfig(false);
+    return current;
+  };
   let structuredResolved = resolveStructuredConfig(cfg?.structuredOutput);
   if (structuredResolved.error) log(`structuredOutput: ${structuredResolved.error}`);
   const startedAt = Date.now();

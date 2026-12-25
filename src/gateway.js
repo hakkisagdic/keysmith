@@ -42,7 +42,7 @@ import {
   validateVirtualModels,
 } from './virtual-models.js';
 import { kindOf, own } from './util.js';
-import { RENEW_GAP_MS, keyStamp, readKeyFiles, renewerOf, runRenewer, runsCommand } from './live-keys.js';
+import { RENEW_GAP_MS, keyStamp, readKeyFiles, renewerOf, runRenewer, runsCommand, sameAddress } from './live-keys.js';
 
 export { kindOf, own };
 
@@ -215,6 +215,9 @@ export class Gateway {
     // looked like then. The second map holds the entries that could not be built for want of their key.
     this._keyWatch = new Map();
     this._waitingKeys = new Map();
+    this._adaptersRefused = false; // the newest config's `adapters` is no object: what it says of any source is not known
+    this.syncConfig = null; // set by the server: take the config file as it is now; false when it cannot be read
+    this.onSourceLoaded = null; // set by the server: a waiting entry was built, maybe over an instance with another address
     this._renewals = new Map(); // a client that keeps such a file -> its last run (src/live-keys.js)
     this.sessions = new Map(); // x-keysmith-session id -> {adapter instance, upstream session}
     this.inFlight = 0;
@@ -336,17 +339,34 @@ export class Gateway {
    * Take the keys that changed in their files since they were read (src/live-keys.js): one `stat` per
    * file. A source that is loaded keeps its instance and all it knows. A config entry that could not be
    * built for want of its key is built when its file changed. The server calls this before every request.
+   *
+   * A key and the address it is for are often changed together, so the config is looked at after the key
+   * was read, and the instance takes the key only while the newest entry of its id has its address.
    */
   refreshKeys() {
+    const changed = [];
     for (const [id, watch] of this._keyWatch) {
-      const live = this.adapters.get(id);
-      const stamp = live && keyStamp(watch.raw);
-      if (!live) this._keyWatch.delete(id);
-      else if (stamp !== watch.stamp) {
-        watch.stamp = stamp;
-        this._takeKeys(live, watch.raw);
+      if (!this.adapters.has(id)) {
+        this._keyWatch.delete(id);
+        continue;
       }
+      const stamp = keyStamp(watch.raw);
+      if (stamp !== watch.stamp) changed.push({ id, watch, stamp, now: readKeyFiles(watch.raw) });
     }
+    if (!changed.length && ![...this._waitingKeys.values()].some((w) => keyStamp(w.raw) !== w.stamp)) return;
+    const known = (this.syncConfig?.() ?? true) && !this._adaptersRefused;
+    for (const { id, watch, stamp, now } of changed) {
+      if (this._keyWatch.get(id) !== watch || !this.adapters.has(id)) continue; // built anew, with its key, or removed
+      const newest = this._failedReloadBlocks.has(id) ? this._failedReloadBlocks.get(id) : this.cfg.adapters?.[id];
+      if (!known || !sameAddress(watch.raw, newest)) {
+        if (watch.held !== stamp) this.log(`adapter ${JSON.stringify(id)}: a file of its key changed; the key in use stays, because the config ${known ? 'has another address for it' : 'cannot be read'}`);
+        watch.held = stamp;
+        continue;
+      }
+      watch.stamp = stamp;
+      this._takeKeys(this.adapters.get(id), now);
+    }
+    if (!known) return;
     for (const [id, waiting] of [...this._waitingKeys]) {
       const stamp = keyStamp(waiting.raw);
       if (stamp === waiting.stamp) continue;
@@ -355,9 +375,8 @@ export class Gateway {
     }
   }
 
-  _takeKeys(live, raw) {
+  _takeKeys(live, now) {
     const name = JSON.stringify(live.id);
-    const now = readKeyFiles(raw);
     const key = now.key ?? live._apiKey;
     const headers = { ...live.headers, ...now.headers };
     if (now.missing.length) this.log(`adapter ${name}: a file of its key changed and gives nothing (${now.missing.join(', ')}), what is in use stays`);
@@ -383,6 +402,7 @@ export class Gateway {
       this._brokenKeys.delete(id);
       this._reloadBreaker(this.cfg, this.log); // the entry's own circuitBreaker
       this.breakers.keyChanged(id, { anyStatus: true });
+      this.onSourceLoaded?.();
       this.log(`adapter ${name} loaded: its key can be read now`);
     } catch (e) {
       const why = reloadBuildError(id, e, Object.keys(raw));
@@ -394,12 +414,12 @@ export class Gateway {
   /**
    * A newer key than `refused`, which the provider answered 401 to, or null. The file may have one
    * already; if not, the client that keeps it is run once for everyone who waits, and not again for
-   * RENEW_GAP_MS.
+   * RENEW_GAP_MS. An instance that is no longer the source's gets none: its address may be the old one.
    */
   async _renewKey(adapter, raw, refused) {
     const newer = () => {
       this.refreshKeys();
-      return adapter._apiKey !== refused ? adapter._apiKey : null;
+      return this.adapters.get(adapter.id) === adapter && adapter._apiKey !== refused ? adapter._apiKey : null;
     };
     const there = newer();
     const renewer = renewerOf(raw);
@@ -462,8 +482,10 @@ export class Gateway {
     const next = Object.hasOwn(disk, 'adapters') ? disk.adapters : {};
     if (!configObject(next)) {
       log('adapters reload refused: adapters must be an object');
+      this._adaptersRefused = true;
       return false;
     }
+    this._adaptersRefused = false;
     const previous = this.cfg.adapters ?? {};
     const effective = new Map(Object.entries(previous));
     let changed = false;

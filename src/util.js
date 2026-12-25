@@ -170,6 +170,12 @@ export class LlmError extends Error {
 }
 
 /**
+ * What a 400 for a conversation that does not fit says beside its message, as OpenAI's own does. A client that
+ * keeps a conversation (OpenCode) shortens it and goes on when it reads this code, and stops when it does not.
+ */
+export const PROMPT_TOO_LONG = Object.freeze({ type: 'invalid_request_error', code: 'context_length_exceeded' });
+
+/**
  * Of a route's failures, the one to answer with. Failover moves on after a 429 or a 503,
  * and the leg it moves on to can refuse for a reason of its own (a 400, a missing key); that
  * refusal only happened because the first leg backed off, so a client that sees it gives up

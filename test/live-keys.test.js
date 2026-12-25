@@ -443,3 +443,104 @@ test('a renewal that takes long holds neither the model list nor a client that l
   assert.deepEqual((await models()).errors, []);
   assert.equal(adapter._apiKey, SECOND);
 });
+
+/** A config file on disk that the gateway's server follows, and a second upstream that notes the keys it is sent. */
+async function withConfigFile(t) {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-cfg-')), 'config.json');
+  t.after(() => fs.rmSync(path.dirname(file), { recursive: true, force: true }));
+  const f = await fixture(t, { config: { _path: file } });
+  const save = (entry) => fs.writeFileSync(file, typeof entry === 'string' ? entry : JSON.stringify({ auth: { enabled: false }, adapters: { traycer: entry } }));
+  const entry = f.cfg.adapters.traycer;
+  const heard = [];
+  const other = await listen(t, http.createServer((req, res) => {
+    heard.push(req.headers.authorization);
+    req.resume().on('end', () => {
+      const list = req.url.endsWith('/models');
+      res.writeHead(200, { 'content-type': list ? 'application/json' : 'text/event-stream' });
+      res.end(list ? '{"data":[{"id":"gpt-6","provider":"meta"}]}' : `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+    });
+  }));
+  save(entry);
+  await f.chat();
+  return { ...f, entry, heard, moved: { ...entry, baseUrl: other }, save };
+}
+const bearer = (key) => `Bearer ${key}`;
+
+test('a new address and its key, written while a request is on its way: each address hears its own key only', async (t) => {
+  for (const secondRequest of [true, false]) {
+    await t.test(secondRequest ? 'another request comes in between' : 'no other request', async (t) => {
+      const { chat, heard, moved, save, up, write } = await withConfigFile(t);
+      up.accepts = 'none';
+      let other;
+      up.onRefusal = () => {
+        up.onRefusal = null;
+        save(moved);
+        write(SECOND);
+        if (secondRequest) other = chat();
+      };
+      assert.equal((await chat()).status, 401);
+      if (secondRequest) assert.equal((await other).status, 200);
+      assert.equal((await chat()).status, 200);
+      assert.deepEqual([...new Set(up.seen)], [bearer(FIRST)]);
+      assert.deepEqual([...new Set(heard)], [bearer(SECOND)]);
+    });
+  }
+});
+
+test('while the newest config entry is refused or cannot be read, the instance in use takes no key meant for another address', async (t) => {
+  const { chat, entry, gateway, heard, logs, moved, save, up, write } = await withConfigFile(t);
+  const states = {
+    'an entry with a new address and a bad field': { ...moved, streamUsage: 'yes' },
+    'an entry without an address': { ...moved, baseUrl: undefined },
+    'a config that is not JSON': '{"adapters": {"traycer"',
+    'adapters that are no object': '{"auth":{"enabled":false},"adapters":[]}',
+  };
+  for (const [name, state] of Object.entries(states)) {
+    write(FIRST);
+    save(entry);
+    await chat();
+    save(state);
+    write(SECOND);
+    for (let i = 0; i < 2; i++) await chat();
+    assert.deepEqual([...new Set(up.seen)], [bearer(FIRST)], name);
+  }
+  assert.equal(gateway.adapters.get('traycer')._apiKey, FIRST);
+  assert.ok(logs.filter((l) => /a file of its key changed/.test(l)).length <= 4, 'said once per change, not per request');
+
+  // The address in use, with a field that is still refused: its key is taken. So is it once the entry is whole.
+  save({ ...entry, streamUsage: 'yes' });
+  up.accepts = SECOND;
+  write(SECOND);
+  assert.equal((await chat()).status, 200);
+  save({ ...moved, streamUsage: 'yes' });
+  write(THIRD);
+  await chat();
+  save(moved);
+  assert.equal((await chat()).status, 200);
+  assert.deepEqual([...new Set(up.seen)], [bearer(FIRST), bearer(SECOND)]);
+  assert.deepEqual([...new Set(heard)], [bearer(THIRD)]);
+});
+
+test('an instance that was replaced or removed is given no newer key', async (t) => {
+  const { gateway, write } = await fixture(t);
+  const old = gateway.adapters.get('traycer');
+  write(SECOND);
+  assert.equal(await old.renewKey(FIRST), SECOND);
+  gateway.reloadRouting({ ...gateway.cfg, adapters: { traycer: { ...gateway.cfg.adapters.traycer, baseUrl: 'http://127.0.0.1:9/new' } } });
+  write(THIRD);
+  for (const refused of [FIRST, SECOND]) assert.equal(await old.renewKey(refused), null);
+  assert.equal(old._apiKey, SECOND);
+  assert.equal(gateway.adapters.get('traycer')._apiKey, THIRD);
+});
+
+test('answers kept from the old address go when a waiting entry with a new one loads', async (t) => {
+  const { credentials, gateway } = await fixture(t);
+  let changed = 0;
+  gateway.onSourceLoaded = () => changed++;
+  const other = `${credentials}.other`;
+  gateway.reloadRouting({ ...gateway.cfg, adapters: { traycer: { ...gateway.cfg.adapters.traycer, baseUrl: 'http://127.0.0.1:9/new', apiKey: `{file:${other}}` } } });
+  fs.writeFileSync(other, SECOND);
+  gateway.refreshKeys();
+  assert.equal(gateway.adapters.get('traycer').baseUrl, 'http://127.0.0.1:9/new');
+  assert.equal(changed, 1);
+});

@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { LlmError, truncate } from '../util.js';
+import { LlmError, PROMPT_TOO_LONG, truncate } from '../util.js';
 import { OPENCODE_FREE_TIER } from '../cli-adapter.js';
 import { dataDir, expand } from '../config.js';
 import { kindOf, lessUsage, mergeReports, sumUsage, unknownUsage, usageOfEvent } from '../leg-usage.js';
@@ -269,7 +269,7 @@ export class McpBridge {
     adapter.ready();
     const prompt = renderPrompt({ spec: null, messages: o.messages });
     if (prompt.length > adapter.maxPromptChars) {
-      throw bridgeError(adapter, 'prompt_too_long', 400, `adapter "${adapter.id}": the conversation is ${prompt.length} chars, over maxPromptChars=${adapter.maxPromptChars}. Trim history, or raise the cap on this adapter.`, { noFallback: true });
+      throw bridgeError(adapter, 'prompt_too_long', 400, `adapter "${adapter.id}": the conversation is ${prompt.length} chars, over maxPromptChars=${adapter.maxPromptChars}. Trim history, or raise the cap on this adapter.`, { noFallback: true, tooLong: true });
     }
     try {
       await this.start();
@@ -333,7 +333,7 @@ export class McpBridge {
   async *_attach(adapter, driver, s, results, o) {
     const size = results.reduce((n, r) => n + r.text.length, 0);
     if (size > adapter.maxPromptChars) {
-      throw bridgeError(adapter, 'result_too_long', 400, `adapter "${adapter.id}": the tool result${results.length > 1 ? 's are' : ' is'} ${size} chars, over maxPromptChars=${adapter.maxPromptChars}`, { noFallback: true });
+      throw bridgeError(adapter, 'result_too_long', 400, `adapter "${adapter.id}": the tool result${results.length > 1 ? 's are' : ' is'} ${size} chars, over maxPromptChars=${adapter.maxPromptChars}`, { noFallback: true, tooLong: true });
     }
     // The CLI's own ceiling on one result (driver.resultMax): past it Claude Code gives its model a
     // preview and leaves the rest in a file, whatever maxPromptChars says.
@@ -653,8 +653,8 @@ function count(v, fallback) {
  * of the route does either: gateway._toolWalk), what the turn spent (`usage`), and the provider's own
  * status when the CLI told it (`upstreamStatus`, marked as eventError in src/util.js marks it).
  */
-function bridgeError(adapter, reason, status, message, { noFallback = false, routeEnd = false, usage = null, retriable = false, upstreamStatus = null } = {}) {
-  const e = new LlmError(message, { status, provider: adapter.id, retriable });
+function bridgeError(adapter, reason, status, message, { noFallback = false, routeEnd = false, usage = null, retriable = false, upstreamStatus = null, tooLong = false } = {}) {
+  const e = new LlmError(message, { status, provider: adapter.id, retriable, ...(tooLong ? PROMPT_TOO_LONG : {}) });
   e.fallbackReason = reason;
   if (noFallback) e.noFallback = true;
   if (routeEnd) e.routeEnd = true;

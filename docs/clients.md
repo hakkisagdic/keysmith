@@ -116,7 +116,7 @@ itself, works — just keep the alias's first leg HTTP or you will pay the 16k-t
 prompt twice. `limits.maxConcurrent` is the brake that stops that from becoming a fork
 bomb; a `timeoutMs` is what kills a wedged generation.
 
-## opencode (and Traycer, which shares its store)
+## opencode (and Traycer, which runs it)
 
 ```jsonc
 // ~/.config/opencode/opencode.jsonc
@@ -126,19 +126,35 @@ bomb; a `timeoutMs` is what kills a wedged generation.
       "npm": "@ai-sdk/openai-compatible",
       "name": "keysmith",
       "options": { "baseURL": "http://127.0.0.1:8787/v1", "headers": { "Authorization": "Bearer ks_…" } },
-      "models": { "cmd/gpt-5": { "limit": { "context": 200000, "output": 8192 } }, "cheap": {} }
+      "models": { "agy/gemini-4-argon-high": { "limit": { "context": 50000, "output": 8192 } }, "cheap": {} }
     }
   },
   "model": "keysmith/cheap"
 }
 ```
 
-`~/.local/share/opencode/auth.json` is the other option (and the form keysmith itself
-reads as a `{json:…#…}` secret reference). Both the standalone CLI and Traycer's managed
-`opencode serve` read this one store; Traycer only needs the launch arg
-(`~/.traycer/host/config/provider-overrides.json` → `"opencode.terminalAgentArgs":
-"--model keysmith/cheap"`). A running `opencode serve` keeps the old model list until it
-restarts.
+`~/.local/share/opencode/auth.json` is the other place for the key (and the form keysmith itself
+reads as a `{json:…#…}` secret reference). A running `opencode serve` keeps the old model list until it
+restarts. Run against a gateway with a stand-in for agy, OpenCode 1.19.6 and 2.6.7 both read this entry,
+with the key in either place, and 1.19.6 finished a tool call through the MCP bridge and through EMULATE.
+
+`limit.context` is in tokens. A CLI source takes `maxPromptChars` characters (200000 unless you set
+it), about 50000 tokens of English and fewer of Turkish or of code. With a larger `context` OpenCode
+finds out by a refusal: a `400` with `code: "context_length_exceeded"`, on which it shortens the session
+and goes on. To give a session more room raise both, up to what one command line can carry.
+
+**Traycer** reaches keysmith through its OpenCode provider: in **Settings › Providers › OpenCode › Model
+Providers**, **Add custom provider** takes an id (`keysmith`), the base URL, the key or headers, and at
+least one model. Then pick OpenCode and the `keysmith/…` model in the composer. Traycer's own
+**Antigravity** provider runs agy without keysmith; it takes no base URL. Traycer CLI 1.5.4's own notes say
+where this is kept: a `provider` block in your OpenCode config, the file above. So:
+
+- What else writes that file (another tool, a dotfiles sync, a restored backup) can take the entry out.
+  Keep `keysmith` in the copy those tools write from.
+- Traycer counts an entry as its editable custom provider only with `"npm": "@ai-sdk/openai-compatible"` and at
+  least one model in the `provider` block. Leave it in that form; OpenCode 2 reads it as well.
+- Launch arguments (`--model keysmith/cheap`) are not in that file. They are Traycer's, in
+  `~/.traycer/host/config/provider-overrides.json`, and **Reset OpenCode settings** drops them.
 
 In the reverse direction — exposing your Traycer subscription's 32 cloud models or a live Traycer peer agent *through* Keysmith — attach the built-in `traycer` HTTP profile (`keysmith add traycer`, reads `{json:~/.traycer/cli/credentials#token}`) or the `traycer-cli` CLI profile. Any UHP client can also discover the gateway at `GET /.well-known/uhp` (or `GET /v1/uhp`) and inspect the attached `traycer` harness at `GET /v1/harnesses/traycer`.
 
