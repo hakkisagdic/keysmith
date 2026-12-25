@@ -205,6 +205,14 @@ test('"next" never changes the model, the tier or a request that names its sourc
   assert.deepEqual(await Promise.all(held), ['a', 'a', 'a', 'b']);
 });
 
+test('"next" leaves a leg that names no model where it is: two CLIs\' defaults are not one model', async () => {
+  const s = stubs(['a', 'b'], { aliases: { bare: ['a', 'b'] } });
+  const held = [s.ask('bare'), s.ask('bare')];
+  await until(() => s.load.a + s.load.b === 2, 'both asked');
+  s.release();
+  assert.deepEqual(await Promise.all(held), ['a', 'a']);
+});
+
 test('"next" fills the slots of an account before it moves on', async () => {
   const s = stubs(['a', 'b'], { aliases: { pool: ['a/m', 'b/m'] } }, { a: { max: 2 } });
   const held = [s.ask('pool'), s.ask('pool'), s.ask('pool')];

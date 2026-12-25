@@ -1223,8 +1223,8 @@ keysmith config set routing.whenBusy next   # default: wait; needs a restart
 
 With `next`, a leg whose process slots are all in use gives its turn to the next equal leg with a
 free one. Legs are equal when they stand one after the other in the same tier and are CLI sources
-of the same cost class with the same model name. With every one busy the request waits for the least
-loaded. A busy account never sends a request to an HTTP source: the API at the end of the chain
+of the same cost class with the same model name (so name the model in each leg: one that leaves it to
+its CLI's default is equal to none). With every one busy the request waits for the least loaded. A busy account never sends a request to an HTTP source: the API at the end of the chain
 answers only when the accounts before it failed. After a failure the free account is looked for
 again. What holds a conversation stays: an `x-keysmith-session`, and the results of a tool call that
 went out over the MCP bridge, go back to the account they came from. (A tool conversation in EMULATE
@@ -1253,7 +1253,8 @@ The two account entries show only what differs: `keysmith add claude --as claude
 the `claude` profile into them. The profile is `explicitOnly`, hence `allowExplicitOnly`. Over the
 MCP bridge one key has one open session unless `limits.bridge.maxSessionsPerKey` says more, and a new
 one closes the old: set both limits (by hand, in the config file) to the number of tool conversations
-that run at once.
+that run at once. Past them the profile's `toolMode: "auto"` answers through EMULATE on an account; with
+`toolMode: "mcp"` a full bridge is a failure of the account, and the request goes on to the API.
 
 ## Prompt caching (`promptCache`)
 

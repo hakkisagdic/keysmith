@@ -2171,7 +2171,8 @@ export class Gateway {
       const session = run.known?.upstreamSession ? run.known.adapter.deref() : null;
       const holder = session || this.adapters.get(this.toolEngines.mcp?.holderOf?.(tools?.messages, tools?.caller)) || null;
       freeLegFirst(chain, i, {
-        poolOf: (leg) => (leg.adapter.slots ? JSON.stringify([leg.tier || '', this.#costClass(leg), leg.model]) : null),
+        // A leg that names no model runs its CLI's own default, which can be another one on the next: it is in no pool.
+        poolOf: (leg) => (leg.adapter.slots && leg.model ? JSON.stringify([leg.tier || '', this.#costClass(leg), leg.model]) : null),
         loadOf: ({ adapter }) => Math.max(adapter.slots.taken, this.#requestsOn.get(adapter.id) || 0) / adapter.slots.max,
         first: holder && chain.slice(i).find((leg) => leg.adapter === holder),
       });
