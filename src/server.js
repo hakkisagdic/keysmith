@@ -32,6 +32,7 @@ import { createBatchHandler, isBatchRoute } from './batch-http.js';
 import { DailyQuota, MinuteLimiter, overCapMessage, overMinuteMessage, overTokensMessage, rowTokens } from './quota.js';
 import { isAccountRefusal, noteSourceTokens } from './catalogue.js';
 import { requestEffort } from './effort.js';
+import { applyTaskClass } from './task-class.js';
 import { creditGuardLines, creditGuardRows, recentSkips, skipLines } from './failover-report.js';
 import { TAIL_RING_MAX, RECENT_STATUSES, UsageLog, computeCost, credentialAccount, entryFilter, fmtUsd, parseFilterNumber, parseSpendCaps, parseSpendWindow, parseTag, sentModel, utcMonth } from './usage.js';
 import { formatPrometheus, PROMETHEUS_CONTENT_TYPE } from './metrics.js';
@@ -1602,8 +1603,18 @@ function wantsResponseCache(req) {
   return typeof h === 'string' && h.trim().toLowerCase() === 'use';
 }
 
+/** The routes a task class answers on, and the spelling of an effort there (null: the request takes none). */
+const TASK_CLASS_FACES = { '/v1/chat/completions': 'openai', '/v1/messages': 'anthropic', '/v1/messages/count_tokens': null, '/v1/responses': 'responses' };
+
 async function readModelBody(req, res, { route, gateway, guard, scope, usage, keyPolicy }) {
-  const { body, dataPolicies } = readDataPolicy(await readJson(req), keyPolicy);
+  const { body: sent, dataPolicies } = readDataPolicy(await readJson(req), keyPolicy);
+  // A task class names the model before anything reads it: the key's scope, the guard and the route see the class's.
+  const face = TASK_CLASS_FACES[route];
+  const { body, taskClass } = face === undefined ? { body: sent, taskClass: null } : applyTaskClass(sent, req.headers['x-keysmith-tag'], gateway?.cfg, face);
+  if (taskClass) {
+    req._taskClass = taskClass;
+    res.setHeader('x-keysmith-class', taskClass.name);
+  }
   return { body: guardRequestBody(body, { guard, req, res, route, gateway, scope, usage }), dataPolicies };
 }
 
@@ -1700,7 +1711,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
       }
     }
     reserveBudget?.({ requested, chain, estArgs: { messages, maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens }, tools });
-    const { text, reasoning, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, structured, virtual: vRoute, finishReason, ...asked } = await gateway.collect({ model: requested, messages, session: publicId, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens, temperature: body.temperature, includeReasoning: !!body.include_reasoning, scope, dataPolicies, tools, effort, harnessId: upstreamHarness, trace, holdSpend, ...(structuredSpec ? { structured: structuredSpec } : {}), onVirtual, onSkip: meta.onSkip });
+    const { text, reasoning, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, structured, virtual: vRoute, finishReason, ...asked } = await gateway.collect({ model: requested, messages, session: publicId, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens, temperature: body.temperature, includeReasoning: !!body.include_reasoning, scope, dataPolicies, tools, effort, effortOnHttp: !!req._taskClass, harnessId: upstreamHarness, trace, holdSpend, ...(structuredSpec ? { structured: structuredSpec } : {}), onVirtual, onSkip: meta.onSkip });
     if (vRoute) onVirtual(vRoute);
     keepLegs(meta, asked);
     if (relayed) {
@@ -1739,7 +1750,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
 
   reserveBudget?.({ requested, chain, estArgs: { messages, maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens }, tools });
   out.newFace = () => (meta.face = out.face = new OpenaiChatStream(res, { id, model: requested, created, includeUsage: !!body.stream_options?.include_usage, legacy, keepaliveMs, lazy: !!tools }));
-  const events = await held(gateway.complete({ model: requested, messages, session: publicId, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens, temperature: body.temperature, includeReasoning: !!body.include_reasoning, scope, dataPolicies, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
+  const events = await held(gateway.complete({ model: requested, messages, session: publicId, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxCompletionTokens: body.max_completion_tokens, temperature: body.temperature, includeReasoning: !!body.include_reasoning, scope, dataPolicies, tools, effort, effortOnHttp: !!req._taskClass, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
   if (meta.virtual?.chosen && !res.headersSent) res.setHeader('x-keysmith-route', meta.virtual.chosen);
   if (res.headersSent && !out.face) {
     // An HTTP leg is answering verbatim, and not with a stream — its status, its headers, its bytes —
@@ -1862,7 +1873,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
   // The Messages API defaults to a single JSON reply; SSE only when asked.
   reserveBudget?.({ requested, chain, estArgs: { messages, maxTokens: body.max_tokens }, tools });
   if (!stream) {
-    const { text, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, virtual: vRoute, finishReason, ...asked } = await gateway.collect({ model: requested, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, scope, dataPolicies, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
+    const { text, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, relayed, virtual: vRoute, finishReason, ...asked } = await gateway.collect({ model: requested, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, scope, dataPolicies, tools, effort, effortOnHttp: !!req._taskClass, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
     if (vRoute) onVirtual(vRoute);
     keepLegs(meta, asked);
     if (relayed) {
@@ -1889,7 +1900,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
     return;
   }
   out.newFace = () => (meta.face = out.face = new AnthropicStream(res, { id, model: requested, keepaliveMs, lazy: relayable }));
-  const events = await held(gateway.complete({ model: requested, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, scope, dataPolicies, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
+  const events = await held(gateway.complete({ model: requested, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, scope, dataPolicies, tools, effort, effortOnHttp: !!req._taskClass, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
   if (res.headersSent && !out.face) {
     // An anthropic-wire leg is answering verbatim, and not with a stream — its status, its headers, its
     // bytes — and writes its own usage row: what is left here is waiting for it to finish.
@@ -2150,7 +2161,7 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
     if (v?.skipped?.length) meta.skipped = v.skipped;
   };
   if (!stream) {
-    const { text, effort: ran, session: sid, retries, cutAt, toolCalls, structured, virtual: vRoute, finishReason, ...asked } = await gateway.collect({ model: requestedModel, messages, session, caller, signal: abortSignal(req, res), maxTokens: effectiveBody.max_tokens, maxOutputTokens: effectiveBody.max_output_tokens, scope, dataPolicies, effort, harnessId: upstreamHarness, trace, holdSpend, ...(structuredSpec ? { structured: structuredSpec } : {}), onVirtual, onSkip: meta.onSkip });
+    const { text, effort: ran, session: sid, retries, cutAt, toolCalls, structured, virtual: vRoute, finishReason, ...asked } = await gateway.collect({ model: requestedModel, messages, session, caller, signal: abortSignal(req, res), maxTokens: effectiveBody.max_tokens, maxOutputTokens: effectiveBody.max_output_tokens, scope, dataPolicies, effort, effortOnHttp: !!req._taskClass, harnessId: upstreamHarness, trace, holdSpend, ...(structuredSpec ? { structured: structuredSpec } : {}), onVirtual, onSkip: meta.onSkip });
     if (vRoute) onVirtual(vRoute);
     keepLegs(meta, asked);
     if (toolCalls.length) throw noResponsesToolCalls();
@@ -2172,7 +2183,7 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
     });
     return;
   }
-  const events = await held(gateway.complete({ model: requestedModel, messages, session, caller, signal: abortSignal(req, res), maxTokens: effectiveBody.max_tokens, maxOutputTokens: effectiveBody.max_output_tokens, scope, dataPolicies, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
+  const events = await held(gateway.complete({ model: requestedModel, messages, session, caller, signal: abortSignal(req, res), maxTokens: effectiveBody.max_tokens, maxOutputTokens: effectiveBody.max_output_tokens, scope, dataPolicies, effort, effortOnHttp: !!req._taskClass, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
   startSse(res, 'text/event-stream');
   // The same writer as the tool faces: created_at on every response object, a sequence_number on
   // every event, the message item closed before response.completed, and a failure that is an
@@ -2238,7 +2249,7 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
     if (v?.skipped?.length) meta.skipped = v.skipped;
   };
   if (!stream) {
-    const { text, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, virtual: vRoute, finishReason, ...asked } = await gateway.collect({ model: body.model, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxOutputTokens: body.max_output_tokens, scope, dataPolicies, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
+    const { text, effort: ran, session: sid, retries, cutAt, toolCalls, toolMode, fallback, bridge, virtual: vRoute, finishReason, ...asked } = await gateway.collect({ model: body.model, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxOutputTokens: body.max_output_tokens, scope, dataPolicies, tools, effort, effortOnHttp: !!req._taskClass, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip });
     if (vRoute) onVirtual(vRoute);
     keepLegs(meta, asked);
     const calls = toolCalls.map((c) => faceCall(c, 'responses'));
@@ -2260,7 +2271,7 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
     });
     return;
   }
-  const events = await held(gateway.complete({ model: body.model, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxOutputTokens: body.max_output_tokens, scope, dataPolicies, tools, effort, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
+  const events = await held(gateway.complete({ model: body.model, messages, session, caller, signal: abortSignal(req, res), maxTokens: body.max_tokens, maxOutputTokens: body.max_output_tokens, scope, dataPolicies, tools, effort, effortOnHttp: !!req._taskClass, harnessId: upstreamHarness, trace, holdSpend, onVirtual, onSkip: meta.onSkip }), holdMs);
   startSse(res, 'text/event-stream', out.mode ? { 'x-keysmith-mode': out.mode } : {});
   const face = new ResponsesStream(res, { id, model: body.model, created, request, keepaliveMs });
   meta.face = face;
@@ -3175,6 +3186,7 @@ function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
     bytesIn,
     bytesOut,
     ...(tag ? { tag } : {}),
+    ...(req?._taskClass ? { taskClass: { ...req._taskClass } } : {}),
     ...(catInfo ? { source: catInfo.source, ...(catInfo.tier ? { sourceTier: catInfo.tier } : {}) } : {}),
   }, { price });
 

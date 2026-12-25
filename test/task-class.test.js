@@ -1,0 +1,185 @@
+/** taskClasses: a label (`x-keysmith-tag`) picks the model and the effort of a request, on every face, from one table. */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { after, before, test } from 'node:test';
+import { Gateway } from '../src/gateway.js';
+import { createServer } from '../src/server.js';
+import { applyTaskClass, resolveTaskClasses } from '../src/task-class.js';
+import { UsageLog } from '../src/usage.js';
+import { runCli } from './run-cli.js';
+
+const KEY = 'ks_test_class_00000000000000000000';
+const NARROW = 'ks_test_class_narrow_0000000000000';
+const messages = [{ role: 'user', content: 'hello' }];
+/** The table of docs/adapters.md, on fake sources. */
+const taskClasses = {
+  classify: { model: 'cheap', effort: 'none' },
+  summarize: { model: 'cheap', effort: 'low' },
+  translate: { model: 'cheap', effort: 'low' },
+  'review-light': { model: 'claude/mid', effort: 'medium' },
+  'review-strict': { model: 'claude/big', effort: 'high' },
+  code: { model: 'code', effort: 'medium' },
+  plan: { model: 'claude/big', effort: 'xhigh' },
+  judge: { model: 'claude/mid' },
+};
+let dir, upstream, gateway, server, base, usageLog, cfg;
+const got = [];
+
+before(async () => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-class-'));
+  upstream = http.createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    const body = JSON.parse(raw || '{}'); // doctor asks with a GET
+    got.push({ url: req.url, body });
+    if (body.stream && !req.url.endsWith('/messages')) {
+      res.setHeader('content-type', 'text/event-stream');
+      return res.end('data: {"id":"c","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+    }
+    res.setHeader('content-type', 'application/json');
+    if (req.url.endsWith('/count_tokens')) return res.end('{"input_tokens":7}');
+    res.end(JSON.stringify(req.url.endsWith('/messages')
+      ? { id: 'm', type: 'message', role: 'assistant', model: body.model, content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 3, output_tokens: 1 } }
+      : { id: 'c', model: body.model, choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 1 } }));
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${upstream.address().port}/v1`;
+  cfg = {
+    auth: { enabled: true, keys: [KEY, { key: NARROW, allow: ['small/*', 'alias:cheap'] }] },
+    adapters: {
+      small: { kind: 'http', wire: 'openai', baseUrl, apiKey: false, models: ['s', 'c'], modelParams: { c: { reasoning_effort: 'high', top_p: 0.5 } } },
+      claude: { kind: 'http', wire: 'anthropic', baseUrl, apiKey: false, models: ['mid', 'big'] },
+    },
+    aliases: { cheap: ['small/s'], code: ['small/c'] },
+    taskClasses,
+  };
+  gateway = new Gateway(cfg, { log: () => {} });
+  usageLog = new UsageLog(path.join(dir, 'usage.jsonl'));
+  server = createServer(gateway, cfg, { usage: usageLog, log: () => {} });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  base = `http://127.0.0.1:${server.address().port}`;
+});
+after(async () => {
+  await gateway.close();
+  await new Promise((r) => server.close(r));
+  await new Promise((r) => upstream.close(r));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+async function ask(route, tag, body, key = KEY) {
+  got.length = 0;
+  const res = await fetch(base + route, { method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', ...(tag ? { 'x-keysmith-tag': tag } : {}) }, body: JSON.stringify(body) });
+  return { status: res.status, taskClass: res.headers.get('x-keysmith-class'), text: await res.text(), sent: got.map((g) => g.body) };
+}
+const effortOf = (b) => b.reasoning_effort ?? b.output_config?.effort ?? null;
+
+test('every class of the table reaches its model at its effort, whatever model the client named', async () => {
+  const models = { cheap: 's', code: 'c', 'claude/mid': 'mid', 'claude/big': 'big' };
+  for (const [name, c] of Object.entries(taskClasses)) {
+    const r = await ask('/v1/chat/completions', name, { model: 'small/other', messages });
+    assert.equal(r.status, 200, `${name}: ${r.text}`);
+    assert.equal(r.taskClass, name);
+    assert.deepEqual(r.sent.map((b) => [b.model, effortOf(b)]), [[models[c.model], c.effort ?? null]], name);
+    const row = usageLog.tail(1)[0];
+    assert.equal(row.tag, name);
+    assert.deepEqual(row.taskClass, { name, ...(c.effort ? { effort: c.effort } : {}) });
+    assert.equal(row.model, c.model);
+  }
+});
+
+test('the Messages and the Responses face carry the effort in their own spelling; count_tokens takes the model only', async () => {
+  const m = await ask('/v1/messages', 'review-strict', { model: 'x', max_tokens: 50, output_config: { format: { type: 'json_schema', schema: {} } }, tools: [{ name: 't', input_schema: { type: 'object' } }], messages });
+  assert.equal(m.status, 200, m.text);
+  assert.equal(m.sent[0].model, 'big');
+  assert.deepEqual(m.sent[0].output_config, { format: { type: 'json_schema', schema: {} }, effort: 'high' });
+  const r = await ask('/v1/responses', 'summarize', { model: 'x', input: 'hello' });
+  assert.equal(r.status, 200, r.text);
+  assert.deepEqual(r.sent.map((b) => [b.model, effortOf(b)]), [['s', 'low']]);
+  const c = await ask('/v1/messages/count_tokens', 'plan', { model: 'x', messages });
+  assert.equal(c.text, '{"input_tokens":7}');
+  assert.equal(c.sent[0].model, 'big');
+  assert.equal(c.sent[0].output_config, undefined);
+});
+
+test('an effort the request chose itself stays', async () => {
+  assert.equal(effortOf((await ask('/v1/chat/completions', 'summarize', { model: 'x', reasoning_effort: 'high', messages })).sent[0]), 'high');
+  assert.equal(effortOf((await ask('/v1/messages', 'plan', { model: 'x', max_tokens: 5, output_config: { effort: 'low' }, messages })).sent[0]), 'low');
+  for (const body of [{ reasoning: { effort: 'high' } }, { google: { thinking_config: { thinking_budget: 0 } } }, { extra_body: { google: { thinking_config: {} } } }]) {
+    assert.equal('reasoning_effort' in applyTaskClass(body, 'summarize', cfg, 'openai').body, false, JSON.stringify(body));
+  }
+  assert.deepEqual(applyTaskClass({ reasoning: { summary: 'auto' } }, 'summarize', cfg, 'responses').body.reasoning, { summary: 'auto', effort: 'low' });
+});
+
+test('the class wins over modelParams, with tools and without; a request of no class keeps the effort of modelParams', async () => {
+  const tools = [{ type: 'function', function: { name: 't', parameters: { type: 'object', properties: {} } } }];
+  for (const extra of [{}, { tools }]) {
+    const r = await ask('/v1/chat/completions', 'code', { model: 'x', messages, ...extra });
+    assert.equal(r.status, 200, r.text);
+    assert.deepEqual([r.sent[0].model, r.sent[0].reasoning_effort, r.sent[0].top_p], ['c', 'medium', 0.5]);
+  }
+  const plain = await ask('/v1/chat/completions', null, { model: 'small/c', reasoning_effort: 'low', messages });
+  assert.equal(plain.sent[0].reasoning_effort, 'high', 'as before: keysmith writes the body of a plain completion');
+});
+
+test('a streamed agent step with tools (opencode, a header per model): the class\'s model and effort go upstream, tools as they came', async () => {
+  const tools = [{ type: 'function', function: { name: 'edit', parameters: { type: 'object', properties: { file: { type: 'string' } } } } }];
+  const r = await ask('/v1/chat/completions', 'code', { model: 'code', stream: true, stream_options: { include_usage: true }, tools, tool_choice: 'auto', messages });
+  assert.equal(r.status, 200, r.text);
+  assert.match(r.text, /data: /);
+  assert.deepEqual([r.sent[0].model, r.sent[0].reasoning_effort, r.sent[0].stream, r.sent[0].tools], ['c', 'medium', true, tools]);
+});
+
+test('no label, a label that is no class, a label that names an object\'s own property: the request as it came', async () => {
+  for (const tag of [null, 'nightly', 'constructor', '__proto__', 'not a label']) {
+    const r = await ask('/v1/chat/completions', tag, { model: 'small/s', messages });
+    assert.equal(r.status, 200);
+    assert.equal(r.taskClass, null);
+    assert.deepEqual([r.sent[0].model, effortOf(r.sent[0])], ['s', null]);
+    assert.equal('taskClass' in usageLog.tail(1)[0], false);
+  }
+  const body = { model: 'm' };
+  assert.equal(applyTaskClass(body, 'code', {}, 'openai').body, body);
+});
+
+test('a key reaches a class only when its scope reaches the class\'s model', async () => {
+  assert.equal((await ask('/v1/chat/completions', 'summarize', { model: 'claude/big', messages }, NARROW)).status, 200);
+  const r = await ask('/v1/chat/completions', 'plan', { model: 'small/s', messages }, NARROW);
+  assert.equal(r.status, 403);
+  assert.deepEqual(r.sent, []);
+});
+
+test('an entry that is not what it must be is left out and named', () => {
+  const { classes, errors } = resolveTaskClasses({ taskClasses: { ok: { model: ' a ', note: 'n' }, 'two words': { model: 'a' }, list: [], bare: {}, eff: { model: 'a', effort: 'very high' }, typo: { model: 'a', efort: 'low' } } });
+  assert.deepEqual([...classes], [['ok', { model: 'a', effort: null }]]);
+  assert.equal(errors.length, 5);
+  assert.match(errors.join('\n'), /"typo": unknown field "efort"/);
+  assert.match(resolveTaskClasses({ taskClasses: [] }).errors[0], /must be an object/);
+  assert.deepEqual(resolveTaskClasses({}), { classes: new Map(), errors: [] });
+});
+
+test('the CLI: route classes, route explain --tag, doctor', async () => {
+  const file = path.join(dir, 'config.json');
+  const env = { PATH: process.env.PATH, HOME: dir, KEYSMITH_CONFIG: file, KEYSMITH_DATA: dir };
+  const write = (extra) => fs.writeFileSync(file, JSON.stringify({ ...cfg, auth: { enabled: false }, taskClasses: { ...taskClasses, ...extra } }), { mode: 0o600 });
+  write({});
+  const list = await runCli(['route', 'classes'], { env });
+  assert.equal(list.status, 0, list.stderr);
+  assert.match(list.stdout, /^plan +claude\/big +xhigh$/m);
+  assert.deepEqual(JSON.parse((await runCli(['route', 'classes', '--json'], { env })).stdout).classes.code, { model: 'code', effort: 'medium' });
+  for (const [name, c] of Object.entries(taskClasses).filter(([, c]) => !c.model.includes('/'))) {
+    const e = await runCli(['route', 'explain', '--tag', name, 'fix', 'the', 'parser'], { env });
+    assert.match(e.stdout, new RegExp(`^class: +${name}  \\(model ${c.model}, effort ${c.effort}\\)$`, 'm'), e.stderr);
+    assert.match(e.stdout, /^prompt: +"fix the parser"$/m);
+    assert.match(e.stdout, /^chosen: +small\//m);
+  }
+  const none = await runCli(['route', 'explain', '--tag', 'nightly', 'x'], { env });
+  assert.notEqual(none.status, 0);
+  assert.match(none.stderr, /no task class "nightly": classify, summarize/);
+  write({ lost: { model: 'nowhere/m' }, bad: { model: '' } });
+  const doctor = (await runCli(['doctor'], { env })).stdout;
+  assert.match(doctor, /config error.*taskClasses "bad": model must name/);
+  assert.match(doctor, /task class warning.*taskClasses "lost".*nowhere/);
+});

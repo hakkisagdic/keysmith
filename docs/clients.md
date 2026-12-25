@@ -76,6 +76,9 @@ export ANTHROPIC_API_KEY="$KEYSMITH_KEY"             # or ANTHROPIC_AUTH_TOKEN
 claude -p "summarise this repo in three lines"
 ```
 
+A session that is one kind of work can name its [task class](adapters.md#task-classes-taskclasses):
+`export ANTHROPIC_CUSTOM_HEADERS='x-keysmith-tag: code'`.
+
 keysmith's `/v1/messages` is a real Messages-shaped surface (SSE `message_start` …
 `message_stop`), so the CLI is happy. Note what you lose: the CLI will send its own tool
 definitions, and a **CLI** adapter cannot hand `tool_calls` back — point these clients at
@@ -132,6 +135,21 @@ bomb; a `timeoutMs` is what kills a wedged generation.
   "model": "keysmith/cheap"
 }
 ```
+
+With [task classes](adapters.md#task-classes-taskclasses) in keysmith's config, give opencode one model
+entry for each class: `headers` on a model is sent with that model's requests only, so an agent that
+runs on `keysmith/code` gets the model and the effort of the class `code`, and the table stays in
+keysmith:
+
+```jsonc
+"models": {
+  "code": { "headers": { "x-keysmith-tag": "code" }, "limit": { "context": 200000, "output": 32000 } },
+  "plan": { "headers": { "x-keysmith-tag": "plan" }, "limit": { "context": 200000, "output": 32000 } }
+}
+```
+
+(`options.baseURL` and a model's `headers` are read off opencode 1.19.6's config types,
+`@opencode-ai/sdk`; not run live with task classes.)
 
 `~/.local/share/opencode/auth.json` is the other option (and the form keysmith itself
 reads as a `{json:…#…}` secret reference). Both the standalone CLI and Traycer's managed

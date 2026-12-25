@@ -1044,6 +1044,52 @@ Then work out the four facts that matter, in this order:
 Write what you learned into the profile's `note` and `provenance` fields — the next
 person to run this against a new version of that CLI is probably you, in six months.
 
+## Task classes (`taskClasses`)
+
+One table says which model, at which effort, does which kind of work; a client only says what kind
+of work it is. The client names the class in the `x-keysmith-tag` header, the tag the usage log
+already records:
+
+```json
+{
+  "taskClasses": {
+    "classify":      { "model": "cheap",             "effort": "low" },
+    "summarize":     { "model": "cheap",             "effort": "low" },
+    "translate":     { "model": "cheap",             "effort": "low" },
+    "review-light":  { "model": "claude-api/claude-sonnet-5-6", "effort": "medium" },
+    "review-strict": { "model": "claude-pool",       "effort": "high" },
+    "code":          { "model": "claude-pool",       "effort": "medium" },
+    "plan":          { "model": "claude-pool",       "effort": "xhigh", "note": "architecture, long plans" },
+    "judge":         { "model": "claude-api/claude-sonnet-5-6", "effort": "medium" }
+  }
+}
+```
+
+```sh
+curl -s localhost:8787/v1/chat/completions -H "authorization: Bearer $KEY" -H 'content-type: application/json' \
+  -H 'x-keysmith-tag: summarize' -d '{"model":"any","messages":[{"role":"user","content":"…"}]}'
+```
+
+- `model` is anything a request can name: an alias (a failover chain),
+  an `auto/*` virtual model, or `<adapter>/<model>`. It takes the
+  place of the request's `model`, on `/v1/chat/completions`, `/v1/messages`, `/v1/responses` and
+  `/v1/messages/count_tokens`. Everything after that is as if the client had named it: a key's
+  scope, the caps, failover.
+- `effort` is used when the request chose none itself. It goes out in the spelling of the API
+  (`reasoning_effort`, `reasoning.effort`, `output_config.effort`), to CLI sources and to HTTP ones,
+  and wins over an effort in `modelParams`. A level a CLI model does not take is refused by that leg
+  and the next one is asked; an HTTP provider answers a level it does not know in its own way. Leave
+  `effort` out for models that have none.
+- A tag that is no class, a request without one, and a config without `taskClasses` run as before.
+- The answer has `x-keysmith-class`, the usage row `taskClass` (`{name, effort}`, the effort the class
+  gave) beside `tag`, `model` and `cost`: `keysmith usage --tail 20 --tag code`.
+- keysmith does not guess the class. For work whose kind the client does not know, point it at a
+  virtual model with [`rules`](#virtual-models-virtualmodels): they cost no model call.
+
+`keysmith route classes` prints the table, `keysmith route explain --tag code "<prompt>"` shows where a
+class goes without asking it, and `keysmith doctor` names an entry that is not used and a class whose
+model nothing serves. A changed table needs a restart.
+
 ## Virtual Models (`virtualModels`)
 
 A virtual model (such as `auto/text` or `auto/vision`) is a single model identifier that

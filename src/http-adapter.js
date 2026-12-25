@@ -847,7 +847,8 @@ export class HttpAdapter {
     // own token-limit field is sent under its own name (`max_completion_tokens` stays
     // `max_completion_tokens`, `max_tokens` stays `max_tokens`) and `temperature` only when
     // the client sent one, never translating one into another.
-    const payload = { ...this.paramsFor(effectiveModel) };
+    // An effort asked for wins over one in `modelParams`, as the client's does on the relay.
+    const payload = { ...(effort && !isUhp && !isTraycer ? withoutEffortIfSet(this.paramsFor(effectiveModel), { reasoning_effort: effort }) : this.paramsFor(effectiveModel)) };
     const anthropicMaxTokens = maxTokens || maxCompletionTokens || maxOutputTokens || payload.max_tokens || 4096;
     if (isUhp) {
       Object.assign(
@@ -877,7 +878,7 @@ export class HttpAdapter {
         stream: true,
         messages: anthropicMessages,
         ...(system?.content ? { system: system.content } : {}),
-        ...(effort ? { output_config: { effort } } : {}),
+        ...(effort ? { output_config: { ...payload.output_config, effort } } : {}),
       });
     } else {
       if (maxCompletionTokens && !maxTokens) delete payload.max_tokens;
