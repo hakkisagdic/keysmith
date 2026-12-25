@@ -1773,6 +1773,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
   let ran = null;
   let sid = null;
   let errMessage = null;
+  let errCode = null;
   let retries = 0;
   let cutAt = null;
   let toolMode = null;
@@ -1804,6 +1805,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
       sid = evt.id;
     } else if (evt.type === 'error') {
       errMessage = redactSecrets(evt.message);
+      errCode = codeOf(evt);
     } else if (evt.type === 'done') {
       finishReason = evt.finishReason || null;
       break;
@@ -1813,7 +1815,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
   // closing chunk as an extra field — unknown keys are ignored by every client,
   // and `x-keysmith-session` is still set on non-streaming responses. An error the
   // engine reported after the answer began replaces that chunk with the error frame.
-  face.finish({ usage: meta.usage, keysmith: sid ? { session: sid, resumed: !!publicId } : null, error: errMessage, finishReason });
+  face.finish({ usage: meta.usage, keysmith: sid ? { session: sid, resumed: !!publicId } : null, error: errMessage, code: errCode, finishReason });
   meta.done = true;
   record(usage, {
     model: requested,
@@ -1922,6 +1924,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
   // id — use stream=false (or /v1/chat/completions) when you need to continue a CLI thread.
   let ran = null;
   let errMessage = null;
+  let errCode = null;
   let retries = 0;
   let cutAt = null;
   let toolMode = null;
@@ -1941,13 +1944,13 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
     else if (evt.type === 'delta') face.text(evt.text);
     else if (evt.type === 'tool_call') face.toolCall(faceCall(evt, 'anthropic'));
     else if (evt.type === 'tool_mode') [toolMode, fallback, bridge] = [evt.mode || null, evt.fallback || null, evt.bridge || null];
-    else if (evt.type === 'error') errMessage = redactSecrets(evt.message); // written to the client below
+    else if (evt.type === 'error') [errMessage, errCode] = [redactSecrets(evt.message), codeOf(evt)]; // written to the client below
     else if (evt.type === 'done') {
       finishReason = evt.finishReason || null;
       break;
     }
   }
-  face.finish({ usage: meta.usage, error: errMessage, finishReason });
+  face.finish({ usage: meta.usage, error: errMessage, code: errCode, finishReason });
   meta.done = true;
   record(usage, {
     model: requested,
@@ -2200,6 +2203,7 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
   let ran = null;
   let sid = null;
   let errMessage = null;
+  let errCode = null;
   let retries = 0;
   let cutAt = null;
   for await (const evt of events) {
@@ -2212,14 +2216,14 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
       full += evt.text;
       face.text(evt.text);
     } else if (evt.type === 'tool_call') throw noResponsesToolCalls();
-    else if (evt.type === 'error') errMessage = redactSecrets(evt.message); // written to the client below
+    else if (evt.type === 'error') [errMessage, errCode] = [redactSecrets(evt.message), codeOf(evt)]; // written to the client below
     else if (evt.type === 'done') {
       finishReason = evt.finishReason || null;
       break;
     }
   }
   if (!errMessage) onStore(responsesResult({ id, model: requestedModel, text: full, usage: meta.usage, created, finishReason }), sid);
-  face.finish({ usage: meta.usage, error: errMessage, finishReason });
+  face.finish({ usage: meta.usage, error: errMessage, code: errCode, finishReason });
   meta.done = true;
   record(usage, {
     model: requestedModel,
@@ -2283,6 +2287,7 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
   let ran = null;
   let sid = null;
   let errMessage = null;
+  let errCode = null;
   let retries = 0;
   let cutAt = null;
   let toolMode = null;
@@ -2298,13 +2303,13 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
     else if (evt.type === 'delta') face.text(evt.text);
     else if (evt.type === 'tool_call') face.toolCall(faceCall(evt, 'responses'));
     else if (evt.type === 'tool_mode') [toolMode, fallback, bridge] = [evt.mode || null, evt.fallback || null, evt.bridge || null];
-    else if (evt.type === 'error') errMessage = redactSecrets(evt.message); // written to the client below
+    else if (evt.type === 'error') [errMessage, errCode] = [redactSecrets(evt.message), codeOf(evt)]; // written to the client below
     else if (evt.type === 'done') {
       finishReason = evt.finishReason || null;
       break;
     }
   }
-  face.finish({ usage: meta.usage, error: errMessage, finishReason });
+  face.finish({ usage: meta.usage, error: errMessage, code: errCode, finishReason });
   if (!errMessage && onStore) onStore(face.final, sid);
   meta.done = true;
   record(usage, {
@@ -2786,6 +2791,9 @@ function refusedRelay(adapter, upstream, text) {
 
 /** How much of a provider's error message a relay's usage row keeps. */
 const RELAYED_ERROR_MAX = 500;
+
+/** The `code` an error event of the engine names (`context_length_exceeded`), for the frame its client gets, or null. */
+const codeOf = (evt) => (typeof evt.code === 'string' && evt.code ? evt.code : null);
 
 /**
  * The provider's own error inside a 200 answer a relay passed on, for the usage row: an

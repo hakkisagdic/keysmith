@@ -75,6 +75,12 @@ async function fixture(t, { token = FIRST, renews = undefined, renewSeconds = 0,
       const refused = req.headers.authorization !== `Bearer ${up.accepts}`;
       if (refused) up.onRefusal?.();
       if (refused) return res.writeHead(401).end('{"error":{"message":"invalid token"}}');
+      if (!isList && up.onChat) {
+        up.onChat();
+        up.credit = true;
+        if (up.next) up.accepts = up.next;
+        return res.writeHead(402).end('{"error":{"message":"You have no inference credits."}}');
+      }
       if (!isList && up.credit === false) return res.writeHead(402).end('{"error":{"message":"You have no inference credits."}}');
       res.writeHead(200, { 'content-type': isList ? 'application/json' : 'text/event-stream' });
       if (isList) return res.end(JSON.stringify(up.list === 'nolist' ? { message: 'try again' } : { data: up.models.map((id) => ({ id, provider: 'meta' })) }));
@@ -926,4 +932,75 @@ test('a source whose own headers name another credential is not asked again over
   assert.equal((await chat()).status, 401);
   assert.equal(up.chats, 1);
   assert.deepEqual(ran(), []);
+});
+
+test('a 402 for the old key, after the source got another one, is asked again with that one and holds nothing back', async (t) => {
+  for (const what of ['key', 'header']) {
+    await t.test(`another ${what}`, async (t) => {
+      const f = await twoFiles(t, { wire: 'openai' });
+      f.gateway.breakers.configure({ ...f.gateway.breakers.config, enabled: true, stopAfter: 1 });
+      await f.models();
+      f.up.heard.length = 0;
+      f.up.credit = false;
+      f.up.onChat = () => {
+        f.up.onChat = null;
+        if (what === 'key') {
+          f.write(SECOND);
+          f.up.next = SECOND;
+        } else f.writeOrg('org-two');
+        f.gateway.refreshKeys();
+      };
+      assert.equal((await f.chat()).status, 200);
+      assert.deepEqual(setsOf(f.up.heard), [[FIRST, 'org-one'], what === 'key' ? [SECOND, 'org-one'] : [FIRST, 'org-two']]);
+      assert.equal(f.gateway.adapters.get('traycer').outOfCredit, null);
+      assert.equal((await f.chat()).status, 200);
+      // One for the key in use stands, and is not asked again.
+      f.up.credit = false;
+      f.up.heard.length = 0;
+      assert.equal((await f.chat()).status, 502);
+      assert.equal(f.up.heard.length, 1);
+    });
+  }
+});
+
+test('a new key opens a source that the catalogue closed over the account of the old one', async (t) => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-catalogue-')), 'catalogue.json');
+  t.after(() => fs.rmSync(path.dirname(file), { recursive: true, force: true }));
+  fs.writeFileSync(file, JSON.stringify({ version: 1, sources: [{ id: 'traycer', reach: { keysmith: 'traycer' }, group: 'g', limits: {}, models: [] }] }));
+  const { chat, up, write } = await fixture(t, { config: { catalogue: file } });
+  up.credit = false;
+  assert.notEqual((await chat()).status, 200);
+  up.credit = true;
+  const { chats } = up;
+  assert.equal((await chat()).status, 402);
+  assert.equal(up.chats, chats, 'refused here');
+  up.accepts = SECOND;
+  write(SECOND);
+  assert.equal((await chat()).status, 200);
+});
+
+test('a config that breaks while the gateway starts keeps out only the sources whose key is read then', async (t) => {
+  const { cfg, credentials, entry, moved, save } = await withConfigFile(t);
+  const breaks = { ...moved, apiKey: `{exec:echo '{' > '${cfg._path}'; echo tok-slow}` };
+  const cli = { kind: 'cli', bin: 'sh', args: ['-c', 'echo hi'], models: ['m'], env: { KEY: entry.apiKey } };
+  save(several({ breaks, traycer: entry, literal: { ...entry, apiKey: 'sk-of-its-own' }, open: { ...entry, apiKey: false }, cli }));
+  const gateway = new Gateway(loadConfig({ path: cfg._path }));
+  assert.deepEqual([...gateway.adapters.keys()], ['literal', 'open', 'cli']);
+  // What the CLI's key file holds now may be for another entry.
+  assert.throws(() => gateway.adapters.get('cli')._resolvedEnv(), /config entry/);
+  assert.ok(fs.existsSync(credentials));
+});
+
+test('a config written in place with its size and its mtime kept is another one', async (t) => {
+  const { cfg, entry, save } = await withConfigFile(t);
+  save({ ...entry, contextWindow: 1000 });
+  const at = new Date(1_700_000_000_000); // a whole number of ms, which can be put back exactly
+  fs.utimesSync(cfg._path, at, at);
+  const loaded = loadConfig({ path: cfg._path });
+  const { size, mtimeMs } = fs.statSync(cfg._path);
+  await new Promise((r) => setTimeout(r, 20));
+  save({ ...entry, contextWindow: 2000 });
+  fs.utimesSync(cfg._path, at, at);
+  assert.deepEqual([fs.statSync(cfg._path).size, fs.statSync(cfg._path).mtimeMs], [size, mtimeMs]);
+  assert.equal(configMoved(loaded), true);
 });

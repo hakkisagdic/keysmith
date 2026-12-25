@@ -156,13 +156,14 @@ export const agyDriver = {
     });
     // An argv agy could never be given is refused before the session's file is written.
     refuseNul(adapter.id, argv);
+    const env = bridgeEnv(adapter); // before any file: a run that is refused over its secrets writes none
     adapter._ensureCwd();
     const file = this.agentFile(adapter, session);
     writePrivate(file, this.agentText(session));
     try {
       return await spawnGroup(adapter, {
         argv,
-        env: bridgeEnv(adapter),
+        env,
         stdinText: adapter.promptVia === 'stdin' ? prompt : null,
         parser: 'agy-stream-json',
         parserOpts: { perStepUsage: true },

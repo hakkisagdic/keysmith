@@ -63,6 +63,7 @@ export const CLAUDE_RESULT_CEILING = 500_000;
  * `resultMax(adapter)` the longest one result it takes whole (null: maxPromptChars alone).
  */
 function fileDriver({ id, parser, parserOpts = {}, usageAtEnd = false, prefix, harnessTools = [], batch = 'serial', settleMs = 0, files, vars = () => ({}), env = (adapter) => bridgeEnv(adapter), toolMeta = () => null, resultMax = () => null }) {
+  const planned = new WeakMap(); // session -> its files, so that its end needs no secret of the adapter's
   return {
     id,
     parser,
@@ -103,6 +104,7 @@ function fileDriver({ id, parser, parserOpts = {}, usageAtEnd = false, prefix, h
       // A session's effort is its own, from its first turn to its last (index.js: another one is another session).
       effortIn(adapter.id, 'bridge.args', adapter.bridge.args, session.effort);
       const written = this.files(adapter, session);
+      planned.set(session, written.map(({ file }) => file));
       const argv = joinArgs(adapter.bridge.args, {
         model: model || '',
         effort: session.effort || '',
@@ -142,7 +144,7 @@ function fileDriver({ id, parser, parserOpts = {}, usageAtEnd = false, prefix, h
     },
 
     cleanup(adapter, session) {
-      for (const { file } of this.files(adapter, session)) rm(file);
+      for (const file of planned.get(session) ?? this.files(adapter, session).map((f) => f.file)) rm(file);
     },
 
     /** Session files of keysmith's naming older than `olderThanMs` that no live session in `keep` (server names) owns. */
