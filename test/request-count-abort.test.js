@@ -122,7 +122,7 @@ test('a request sent again with a new key after a 401 is counted, and taken back
     return keys.length === 1 ? Promise.resolve(new Response('{}', { status: 401 })) : real(u, o);
   };
   const sent = { requests: 0 };
-  const e = await adapter._meteredFetch(url, { method: 'POST', headers: adapter.authHeaders(), body: '{}', signal: gone.signal }, { sent, caller: gone.signal }).then(() => null, (err) => err);
+  const e = await adapter._meteredFetch(url, { method: 'POST', headers: () => adapter.authHeaders(), body: '{}', signal: gone.signal }, { sent, caller: gone.signal }).then(() => null, (err) => err);
   assert.match(e.message, /client disconnected/);
   assert.equal(e.notAsked, undefined, 'the source answered the first request');
   assert.deepEqual(keys, ['Bearer old', 'Bearer new']);
