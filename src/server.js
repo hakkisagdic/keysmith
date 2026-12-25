@@ -21,7 +21,7 @@ import { redactSecrets, registerSecrets } from './redact.js';
 import { frameError, pickChatRelayFields, streamError, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
 import { hasEvent, isBodiless, readAnswerType, withoutMark } from './answer-type.js';
 import { toolPath } from './tools/router.js';
-import { isLocalOnlyAlias } from './config.js';
+import { configStamp, isLocalOnlyAlias, stampOf } from './config.js';
 import { dataPolicyAllows, dataPolicyRefusal, readDataPolicy } from './data-policy.js';
 import { failureOf, legMetaOf, scopeError } from './gateway.js';
 import { handleDecision, handleDecisionModels } from './decision-route.js';
@@ -189,22 +189,13 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
   registerSecrets(cfg.auth?.keys);
 
   const cfgFile = typeof cfg?._path === 'string' && cfg._path ? cfg._path : null;
-  let lastMtimeMs = 0;
-  let lastSize = 0;
-  let lastIno = 0;
-  let lastFailedMtimeMs = 0;
-  let lastFailedSize = 0;
-  let lastFailedIno = 0;
+  // The state of the file that `cfg` was read from, not the one it is in now: building the gateway can take
+  // seconds, and what was saved meanwhile is read before the first request.
+  const taken = cfgFile ? { path: cfgFile, stamp: typeof cfg._stamp === 'string' ? cfg._stamp : configStamp(cfgFile) } : null;
+  if (gateway && taken) gateway.configFile = taken;
+  let lastFailed = null;
   let routed = true; // the config file last taken went through to the gateway
   let current = true; // the config file is the one that did, not one that cannot be read
-  if (cfgFile) {
-    try {
-      const st = fs.statSync(cfgFile);
-      lastMtimeMs = st.mtimeMs;
-      lastSize = st.size;
-      lastIno = st.ino;
-    } catch {}
-  }
 
   function reloadStructuredOutput(disk) {
     if (!disk || typeof disk !== 'object' || Array.isArray(disk)) return;
@@ -290,8 +281,17 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
   }
 
   function reloadKeys(force = false) {
-    const changed = readConfig(force);
+    const changed = followConfig(force);
     gateway?.refreshKeys?.();
+    return changed;
+  }
+
+  const behind = () => !!taken && configStamp(taken.path) !== taken.stamp;
+
+  /** Read the config again if it changed, and once more when it was saved while that one was being taken: a command behind a key can take seconds. */
+  function followConfig(force) {
+    let changed = readConfig(force);
+    for (let n = 0; n < 3 && current && behind(); n++) changed = readConfig(false) || changed;
     return changed;
   }
 
@@ -301,19 +301,15 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
       if (cfgFile) {
         current = false;
         st = fs.statSync(cfgFile);
-        if (!force && st.mtimeMs === lastMtimeMs && st.size === lastSize && st.ino === lastIno) {
+        if (!force && stampOf(st) === taken.stamp) {
           current = routed;
           return false;
         }
         const disk = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
         // Valid JSON that is no config (`null`, `[]`, a string): kept out like invalid JSON, and said.
         if (!disk || typeof disk !== 'object' || Array.isArray(disk)) throw new Error('the config is not a JSON object; the previous one stays in use');
-        lastMtimeMs = st.mtimeMs;
-        lastSize = st.size;
-        lastIno = st.ino;
-        lastFailedMtimeMs = 0;
-        lastFailedSize = 0;
-        lastFailedIno = 0;
+        taken.stamp = stampOf(st);
+        lastFailed = null;
         routed = false;
         reloadStructuredOutput(disk);
         if (gateway?.reloadRouting?.(disk, (m) => logRoutingReload(redactSecrets(m)))) {
@@ -353,17 +349,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
       keyWarnings = authOn ? scopeWarnings(cfg, keys) : [];
       return true;
     } catch (e) {
-      const sameFailedStamp =
-        st &&
-        st.mtimeMs === lastFailedMtimeMs &&
-        st.size === lastFailedSize &&
-        st.ino === lastFailedIno;
-      if (!sameFailedStamp) {
-        if (st) {
-          lastFailedMtimeMs = st.mtimeMs;
-          lastFailedSize = st.size;
-          lastFailedIno = st.ino;
-        }
+      if (!st || stampOf(st) !== lastFailed) {
+        if (st) lastFailed = stampOf(st);
         log(`auth.keys reload failed: ${e.message || e}`);
       }
       return false;
@@ -401,8 +388,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
     : null;
   gateway.onSourceLoaded = () => responseCache?.clear();
   gateway.syncConfig = () => {
-    readConfig(false);
-    return current;
+    followConfig(false);
+    return current && !behind();
   };
   let structuredResolved = resolveStructuredConfig(cfg?.structuredOutput);
   if (structuredResolved.error) log(`structuredOutput: ${structuredResolved.error}`);

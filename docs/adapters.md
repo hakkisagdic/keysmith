@@ -988,9 +988,13 @@ behind a `{file:…}`, `{json:…}` or `{dotenv:…}` (also in `headers`) is loo
 request, and read again when it changed: no restart is needed. A file that is gone or empty,
 or a store in it that does not parse, leaves the key, or the header, in use. A key file that is written in
 place can be read half written; the rest is taken at the next request, so replace it with a rename where
-you can. While the config cannot be read, or its newest entry for the source is refused and names another
-address, the key in use stays too: a new key goes to no other address than its own entry's. `{env:…}`, `{exec:…}` and `apiKeyEnv` are
-read at load only: no command runs because a file changed.
+you can. The key in use also stays while the config cannot be read, or while the newest entry of the source
+is refused, for whatever field: a changed key is taken for the entry the source runs with and no other.
+Correct the entry, and the key is taken at the next request. When a key changes together with the address it
+is for, save the config first, or put the new key in a new file: a key that is written first is the old
+entry's until the config is saved. `{env:…}`, `{exec:…}` and `apiKeyEnv` are read at load only: no command
+runs because a file changed. A config that is saved while such a command runs is read again before the next
+request.
 
 ```
 {env:OPENAI_API_KEY}

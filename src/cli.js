@@ -2403,7 +2403,7 @@ async function cmdDiscover(flags) {
   const id = flags._[0];
   if (!id) fail('usage: keysmith discover <adapterId>');
   const cfg = await loadOrFail();
-  const [{ resolveSecret }, { catalogueSettings, discoveredPath, freeModels, writeDiscovered }] = await Promise.all([
+  const [{ CONFIG_MOVED, configMoved, resolveSecret }, { catalogueSettings, discoveredPath, freeModels, writeDiscovered }] = await Promise.all([
     import('./config.js'),
     import('./catalogue.js'),
   ]);
@@ -2416,6 +2416,7 @@ async function cmdDiscover(flags) {
   if (priceUrl) return await discoverFromPriceTable(id, priceUrl);
   const key = resolveSecret(raw.apiKey ?? raw.key ?? null);
   if (key) registerSecrets([key]);
+  if (configMoved(cfg)) fail(`${id}: ${CONFIG_MOVED}`);
   const url = String(raw.baseUrl).replace(/\/+$/, '') + '/models';
   const headers = { accept: 'application/json' };
   if (key) headers.authorization = `Bearer ${key}`;

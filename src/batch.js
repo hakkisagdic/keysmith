@@ -20,7 +20,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { dataDir } from './config.js';
+import { CONFIG_MOVED, configMoved, dataDir } from './config.js';
 import { HttpAdapter } from './http-adapter.js';
 import { prepareAdapter } from './gateway.js';
 import { isKeyExpired, parseKeys, requestDecision } from './keys.js';
@@ -207,6 +207,7 @@ export function batchAdapter(cfg, id) {
   }
   let prepared;
   try { prepared = prepareAdapter(id, raw); } catch (e) { throw new BatchError(`adapter "${id}": ${e.message}`); }
+  if (configMoved(cfg)) throw new BatchError(`adapter "${id}": ${CONFIG_MOVED}`);
   registerSecrets([prepared._apiKey]);
   registerSecrets(headerSecrets(prepared.headers));
   registerSecrets(headerSecrets(prepared.mediaHeaders));

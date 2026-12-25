@@ -8,9 +8,15 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { batchAdapter } from '../src/batch.js';
+import { configMoved, loadConfig, saveConfig } from '../src/config.js';
 import { Gateway } from '../src/gateway.js';
+import { registerTools } from '../src/mcp-read.js';
 import { createServer } from '../src/server.js';
 import { sourcesJson, statusJson } from '../src/ui/screens-read.js';
+
+let sourceTest;
+registerTools((tool) => tool.name === 'keysmith_test' && (sourceTest = tool.handler));
 
 const TOKENS = ['tok-live-keys-first-0001', 'tok-live-keys-second-0002', 'tok-live-keys-third-0003'];
 const [FIRST, SECOND, THIRD] = TOKENS;
@@ -367,7 +373,7 @@ test('a source that waits for its key loads from the newest config entry, never 
   assert.equal(gateway.breakers.settingsFor('traycer').stopAfter, 7);
 });
 
-test('a config entry that names another key file is taken when that file comes; the instance in use follows its own until then', async (t) => {
+test('a config entry that names another key file is taken when that file comes; the instance in use keeps its key until then', async (t) => {
   const { credentials, gateway, write } = await fixture(t);
   const other = `${credentials}.other`;
   const old = gateway.adapters.get('traycer');
@@ -378,7 +384,7 @@ test('a config entry that names another key file is taken when that file comes; 
   write(SECOND);
   gateway.refreshKeys();
   assert.equal(gateway.adapters.get('traycer'), old);
-  assert.equal(old._apiKey, SECOND);
+  assert.equal(old._apiKey, FIRST);
   fs.writeFileSync(other, THIRD);
   gateway.refreshKeys();
   assert.equal(gateway.adapters.get('traycer')._apiKey, THIRD);
@@ -397,10 +403,15 @@ test('a config entry that names another key file is taken when that file comes; 
   assert.equal(gateway.adapters.size, 0);
 });
 
-test('a refused config entry without a key file does not stop the watch on the file in use', async (t) => {
+test('a refused config entry without a key file holds the key in use only until it is taken back', async (t) => {
   const { gateway, write } = await fixture(t);
-  gateway.reloadRouting({ ...gateway.cfg, adapters: { traycer: { ...gateway.cfg.adapters.traycer, apiKey: '{env:KS_LIVE_KEYS_NOT_SET}' } } });
+  const entry = gateway.cfg.adapters.traycer;
+  gateway.reloadRouting({ ...gateway.cfg, adapters: { traycer: { ...entry, apiKey: '{env:KS_LIVE_KEYS_NOT_SET}' } } });
   write(SECOND);
+  gateway.refreshKeys();
+  assert.equal(gateway.adapters.get('traycer')._apiKey, FIRST);
+  // A changed promptCache alone keeps the instance: it goes on following its file.
+  gateway.reloadRouting({ ...gateway.cfg, adapters: { traycer: { ...entry, promptCache: { mode: 'on' } } } });
   gateway.refreshKeys();
   assert.equal(gateway.adapters.get('traycer')._apiKey, SECOND);
 });
@@ -507,10 +518,12 @@ test('while the newest config entry is refused or cannot be read, the instance i
   assert.equal(gateway.adapters.get('traycer')._apiKey, FIRST);
   assert.ok(logs.filter((l) => /a file of its key changed/.test(l)).length <= 4, 'said once per change, not per request');
 
-  // The address in use, with a field that is still refused: its key is taken. So is it once the entry is whole.
-  save({ ...entry, streamUsage: 'yes' });
+  // An entry that is refused for another field holds it too. Each key is taken once its entry is whole.
   up.accepts = SECOND;
+  save({ ...entry, streamUsage: 'yes' });
   write(SECOND);
+  assert.equal((await chat()).status, 401);
+  save(entry);
   assert.equal((await chat()).status, 200);
   save({ ...moved, streamUsage: 'yes' });
   write(THIRD);
@@ -543,4 +556,224 @@ test('answers kept from the old address go when a waiting entry with a new one l
   gateway.refreshKeys();
   assert.equal(gateway.adapters.get('traycer').baseUrl, 'http://127.0.0.1:9/new');
   assert.equal(changed, 1);
+});
+
+/** The fixture's config file with more than one source in it. */
+const several = (adapters) => JSON.stringify({ auth: { enabled: false }, adapters });
+
+test('a key file that the config now gives to another source goes to that source only', async (t) => {
+  const { chat, credentials, entry, heard, moved, save, up, write } = await withConfigFile(t);
+  const dotenv = `${credentials}.env`;
+  const changes = {
+    'another file, not there yet': [entry, { ...entry, apiKey: `{file:${credentials}.missing}` }, entry.apiKey, write],
+    'another name in the same store': [
+      { ...entry, apiKey: `{dotenv:${dotenv}#ONE}` },
+      { ...entry, apiKey: `{dotenv:${dotenv}#TWO}` },
+      `{dotenv:${dotenv}#ONE}`,
+      (value) => fs.writeFileSync(dotenv, `ONE=${value}\n`),
+    ],
+    'the account it is for, with a field that is refused': [entry, { ...entry, headers: { 'x-org': 'two' }, streamUsage: 'yes' }, entry.apiKey, write],
+  };
+  for (const [name, [before, after, reference, put]] of Object.entries(changes)) {
+    await t.test(name, async () => {
+      put(FIRST);
+      save(before);
+      assert.equal((await chat()).status, 200);
+      up.seen.length = heard.length = 0;
+      save(several({ traycer: after, second: { ...moved, apiKey: reference } }));
+      put(SECOND);
+      for (let i = 0; i < 2; i++) await chat();
+      assert.equal((await chat('second/gpt-6')).status, 200);
+      assert.deepEqual([...new Set(up.seen)], [bearer(FIRST)]);
+      assert.deepEqual([...new Set(heard)], [bearer(SECOND)]);
+    });
+  }
+});
+
+/**
+ * Sources of which one's key comes from a command, and that command saves a new config (`traycer` at the
+ * second upstream) and its key: what a save does that falls into the seconds such a command takes.
+ */
+async function savedMeanwhile(t, { first }) {
+  const f = await withConfigFile(t);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-saved-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const [ran, next, key] = ['ran', 'next.json', 'key.json'].map((n) => path.join(dir, n));
+  const slow = { ...f.moved, apiKey: `{exec:echo x >> '${ran}'; [ -e '${next}' ] && mv '${next}' '${f.cfg._path}' && mv '${key}' '${f.credentials}'; echo tok-slow}` };
+  const sources = (traycer) => several(first ? { slow, traycer } : { traycer, slow });
+  fs.writeFileSync(next, sources(f.moved));
+  fs.writeFileSync(key, JSON.stringify({ token: SECOND }));
+  f.up.seen.length = f.heard.length = 0;
+  const heardApart = () => {
+    assert.deepEqual([...new Set(f.up.seen)].filter((h) => h !== bearer(FIRST)), []);
+    assert.deepEqual([...new Set(f.heard)], [bearer(SECOND)]);
+  };
+  return { ...f, heardApart, ran: () => fs.readFileSync(ran, 'utf8').trim().split('\n').length, sources };
+}
+const ask = async (url, model = 'traycer/gpt-6') => {
+  const res = await fetch(`${url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hello' }] }) });
+  await res.text();
+  return res.status;
+};
+
+for (const first of [true, false]) {
+  const when = first ? 'before' : 'after';
+  test(`a config saved while the gateway starts, ${when} a source was built, is read before the first request`, async (t) => {
+    const { cfg, entry, heardApart, ran, save, sources } = await savedMeanwhile(t, { first });
+    save(sources(entry));
+    const started = loadConfig({ path: cfg._path });
+    const url = await listen(t, createServer(new Gateway(started), started));
+    assert.equal(await ask(url), 200);
+    heardApart();
+    assert.ok(ran() <= 2, 'the command is not run for every request');
+  });
+
+  test(`a config saved while another one is taken, ${when} a source was built, is read before the request goes on`, async (t) => {
+    const { chat, entry, heardApart, save, sources } = await savedMeanwhile(t, { first });
+    save(sources({ ...entry, contextWindow: 1000 }));
+    assert.equal((await chat()).status, 200);
+    heardApart();
+  });
+}
+
+test('a config that a command behind a key saves: the new address is used at once, and what was read for the old entry is not', async (t) => {
+  const { cfg, chat, credentials, entry, heard, moved, save, up, write } = await withConfigFile(t);
+  const next = `${cfg._path}.next`;
+  const ran = `${credentials}.ran`;
+  const saves = { ...moved, apiKey: `{exec:[ -e '${next}' ] && mv '${next}' '${cfg._path}'; echo tok-slow}` };
+  const counts = { ...moved, apiKey: `{exec:echo x >> '${ran}'; echo tok-slow}` };
+  const swapped = () => fs.writeFileSync(next, several({ saves, traycer: moved }));
+
+  // The address alone changes, the key does not.
+  swapped();
+  up.seen.length = heard.length = 0;
+  save(several({ saves, traycer: entry }));
+  assert.equal((await chat()).status, 200);
+  assert.deepEqual([up.seen, [...new Set(heard)]], [[], [bearer(FIRST)]]);
+
+  // Without a server to read the new one, nothing is built from the old one, and no further command runs.
+  swapped();
+  save(several({ saves, traycer: entry, counts }));
+  const gateway = new Gateway(loadConfig({ path: cfg._path }));
+  assert.equal(gateway.adapters.size, 0);
+  for (const id of ['saves', 'traycer', 'counts']) assert.match(gateway.loadError(id), /config changed/);
+  assert.equal(fs.existsSync(ran), false);
+
+  // One that saves the config each time it runs: the config is never the newest, so no changed key is taken.
+  const restless = { ...moved, apiKey: `{exec:echo ' ' >> '${cfg._path}'; echo tok-slow}` };
+  save(several({ traycer: entry }));
+  await chat();
+  up.seen.length = 0;
+  save(several({ traycer: entry, restless }));
+  write(SECOND);
+  await chat();
+  assert.deepEqual([...new Set(up.seen)], [bearer(FIRST)]);
+});
+
+test('a config saved between the look at its file and the read shows as a change', async (t) => {
+  const { cfg, moved, save } = await withConfigFile(t);
+  const read = fs.readFileSync;
+  const spy = t.mock.method(fs, 'readFileSync', (file, ...rest) => {
+    const text = read(file, ...rest);
+    if (file === cfg._path) save(moved);
+    return text;
+  });
+  const loaded = loadConfig({ path: cfg._path });
+  spy.mock.restore();
+  assert.equal(configMoved(loaded), true);
+  assert.equal(configMoved(loadConfig({ path: cfg._path })), false);
+});
+
+test('a config that changes after it was looked at: neither the source in use nor one that waits takes the key that came with it', async (t) => {
+  const { chat, credentials, entry, gateway, heard, moved, save, up, write } = await withConfigFile(t);
+  const look = gateway.syncConfig;
+  const onceAfterLook = (then) => {
+    gateway.syncConfig = () => {
+      const known = look();
+      gateway.syncConfig = look;
+      then();
+      return known;
+    };
+  };
+  write(SECOND);
+  onceAfterLook(() => (save(moved), write(THIRD)));
+  await chat();
+  await chat();
+  assert.deepEqual([...new Set(up.seen)], [bearer(FIRST), bearer(SECOND)]);
+  assert.deepEqual([...new Set(heard)], [bearer(THIRD)]);
+
+  up.seen.length = heard.length = 0;
+  const late = `${credentials}.late`;
+  save({ ...entry, apiKey: `{file:${late}}` });
+  await chat();
+  fs.writeFileSync(late, SECOND);
+  onceAfterLook(() => {
+    save({ ...moved, apiKey: `{file:${late}}` });
+    fs.writeFileSync(late, FIRST);
+  });
+  await chat();
+  await chat();
+  assert.deepEqual(up.seen, []);
+  assert.deepEqual([...new Set(heard)], [bearer(THIRD), bearer(FIRST)]);
+});
+
+test('without a server, a gateway takes a changed key only while its config file stands', async (t) => {
+  const { cfg, entry, moved, save, write } = await withConfigFile(t);
+  const gateway = new Gateway(loadConfig({ path: cfg._path }));
+  const adapter = gateway.adapters.get('traycer');
+  write(SECOND);
+  assert.equal(await adapter.renewKey(FIRST), SECOND);
+  save(moved);
+  write(THIRD);
+  assert.equal(await adapter.renewKey(SECOND), null);
+  assert.equal(adapter._apiKey, SECOND);
+
+  // What this process saved itself is the config it holds.
+  save(entry);
+  const own = loadConfig({ path: cfg._path });
+  own.port = 9999;
+  saveConfig(own);
+  assert.equal(configMoved(own), false);
+  assert.ok(!fs.readFileSync(cfg._path, 'utf8').includes('_stamp'));
+  assert.equal(new Gateway(own).adapters.get('traycer')._apiKey, THIRD);
+});
+
+test('a key read by a command goes nowhere when the config changed meanwhile: batch, discover, the source test', async (t) => {
+  const { cfg, entry, moved, save, up } = await withConfigFile(t);
+  const next = `${cfg._path}.next`;
+  const swap = `{exec:mv '${next}' '${cfg._path}'; echo ${SECOND}}`;
+  const ready = (raw) => {
+    save(JSON.stringify({ auth: { enabled: false }, discovery: { enabled: true }, adapters: { traycer: { ...entry, apiKey: swap, ...raw } } }));
+    fs.writeFileSync(next, several({ traycer: moved }));
+    up.seen.length = 0;
+  };
+  ready({ wire: 'anthropic' });
+  assert.throws(() => batchAdapter(loadConfig({ path: cfg._path }), 'traycer'), /config changed/);
+
+  ready();
+  const tested = await sourceTest({ source: 'traycer' }, { configFile: cfg._path });
+  assert.match(JSON.stringify(tested), /config changed/);
+  assert.deepEqual(up.seen, []);
+
+  ready({ wire: 'openai' });
+  const child = spawn(process.execPath, [new URL('../src/cli.js', import.meta.url).pathname, 'discover', 'traycer'], { env: { ...process.env, KEYSMITH_CONFIG: cfg._path, KEYSMITH_DATA: path.dirname(cfg._path) } });
+  let said = '';
+  for (const s of [child.stdout, child.stderr]) s.on('data', (d) => (said += d));
+  assert.notEqual((await once(child, 'exit'))[0], 0);
+  assert.match(said, /config changed/);
+  assert.deepEqual(up.seen, []);
+});
+
+test('a key that is held back is said where the refused sign-in is shown', async (t) => {
+  const { chat, entry, gateway, models, save, up, write } = await withConfigFile(t);
+  save({ ...entry, streamUsage: 'yes' });
+  write(SECOND);
+  up.accepts = SECOND;
+  assert.equal((await chat()).status, 401);
+  assert.match((await models('?refresh')).errors.join('\n'), /newer key .* config/);
+  assert.match(JSON.stringify(statusJson({ gateway, cfg: gateway.cfg, startedAt: Date.now() })), /ayar/);
+  save(entry);
+  assert.equal((await chat()).status, 200);
+  assert.deepEqual((await models('?refresh')).errors, []);
+  assert.doesNotMatch(gateway.adapters.get('traycer').signInHint, /config/);
 });

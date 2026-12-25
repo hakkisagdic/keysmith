@@ -12,6 +12,7 @@ function refusedAccount(id, adapter) {
 }
 
 function loginText(id, adapter) {
+  if (adapter.keyHeld) return `${id} anahtarı reddedildi; dosyasındaki yeni anahtar, ayar dosyasındaki son değişiklik okunamadığı ya da geçersiz olduğu için kullanılmıyor: ayarı düzeltin`;
   return adapter.signIn
     ? `${id} girişi reddedildi, yeniden giriş gerekli: Terminal'de ${adapter.signIn}`
     : `${id} anahtarı reddedildi (401): anahtarı yenileyin`;

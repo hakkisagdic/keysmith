@@ -184,6 +184,7 @@ export class HttpAdapter {
     this._before = null; // `{ key, headers }`, what `takeKey` replaced: a request already on its way may still carry them
     this.renewKey = null; // set by the gateway: `(refusedKey) => a newer key, or null` (src/live-keys.js)
     this.signIn = null; // what its owner runs to sign in again, when keysmith knows it
+    this.keyHeld = null; // why the newer key in its file is not taken (Gateway.refreshKeys)
     this.loginRefused = null; // `{ at, status }` while the provider answers 401 to this source's key
     this.outOfCredit = null; // the same while it answers 402 to a model request: a model list costs nothing and says nothing of it
     this._declared = cfg.models;
@@ -415,6 +416,7 @@ export class HttpAdapter {
 
   /** What a refused key means for its owner, for a message. */
   get signInHint() {
+    if (this.keyHeld) return `the provider refuses this key; the newer key in its file is not used, because ${this.keyHeld}: correct the config`;
     return this.signIn ? `the provider refuses this sign-in; sign in again (${this.signIn})` : 'the provider refuses this key';
   }
 

@@ -15,7 +15,6 @@
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import { isDeepStrictEqual } from 'node:util';
 import { which } from './cli-adapter.js';
 import { expand, resolveSecret } from './config.js';
 import { agentCleanEnv } from './util.js';
@@ -93,14 +92,6 @@ export function readKeyFiles(raw) {
     if (value) headers[name] = value;
   }
   return { key, headers, missing };
-}
-
-/** The fields of an HTTP source's config entry that say where its key goes. */
-const ADDRESS_FIELDS = ['kind', 'wire', 'baseUrl', 'url', 'health', 'healthPath', 'live', 'liveUrl'];
-
-/** Whether two config entries of one id send their key to the same place. */
-export function sameAddress(a, b) {
-  return !!a && !!b && typeof b === 'object' && ADDRESS_FIELDS.every((f) => isDeepStrictEqual(a[f], b[f]));
 }
 
 /** Whether building the adapter runs a command (`{exec:…}`, a Keychain read): that is never done for a request. */

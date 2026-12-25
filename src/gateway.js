@@ -4,7 +4,7 @@ import { HttpAdapter, checkHttpAdapterPolicy } from './http-adapter.js';
 import { CliAdapter, adapterPaused, which } from './cli-adapter.js';
 import { HTTP_PROFILES, SOURCE_FACTS, isLoopbackUrl, relayProfileFor } from './profiles.js';
 import { LlmError, REQUEST_FAULTS, eventError, routeError, truncate } from './util.js';
-import { aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, dataPolicyError, isLocalOnlyAlias, resolveSecret } from './config.js';
+import { CONFIG_MOVED, aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, configStamp, dataPolicyError, isLocalOnlyAlias, resolveSecret } from './config.js';
 import { dataPolicyAllows, dataPolicyRefusal } from './data-policy.js';
 import { headerSecrets, redactSecrets, registerSecrets } from './redact.js';
 import { ThoughtSignatures, limitsFrom } from './thought-signatures.js';
@@ -42,7 +42,7 @@ import {
   validateVirtualModels,
 } from './virtual-models.js';
 import { kindOf, own } from './util.js';
-import { RENEW_GAP_MS, keyStamp, readKeyFiles, renewerOf, runRenewer, runsCommand, sameAddress } from './live-keys.js';
+import { RENEW_GAP_MS, keyStamp, readKeyFiles, renewerOf, runRenewer, runsCommand } from './live-keys.js';
 
 export { kindOf, own };
 
@@ -58,7 +58,7 @@ function changedAdapterFields(previous, next) {
 function reloadBuildError(id, error, fields) {
   // Constructor errors can quote values from the rejected block, including credentials.
   const message = error.message || '';
-  if (message === RESERVED_MCP_REASON) return message;
+  if (message === RESERVED_MCP_REASON || message === CONFIG_MOVED) return message;
   if (/^(apiKey reference:|no credentials\b|header )/.test(message)) return 'could not resolve adapter credentials';
   const prefix = `adapter "${id}": `;
   const field = message.startsWith(prefix) && message.slice(prefix.length).match(/^[\w]+/)?.[0];
@@ -167,6 +167,8 @@ export class Gateway {
 
   constructor(cfg, { log = () => {}, usage = null, deferAdapterChecks = false, loadProbe = null, now = null, adapters = null, creditGuard = null, quotaHint = null, closedSources = null, warn = log } = {}) {
     this.cfg = cfg;
+    // Which state of its file `cfg` holds, `{ path, stamp }`; the server that follows the file keeps it up to date.
+    this.configFile = typeof cfg?._stamp === 'string' ? { path: cfg._path, stamp: cfg._stamp } : null;
     this.usage = usage;
     this.loadProbe = typeof loadProbe === 'function' ? loadProbe : defaultLoadProbe;
     this.now = typeof now === 'function' ? now : () => Date.now();
@@ -294,12 +296,24 @@ export class Gateway {
     }) : null;
   }
 
-  /** Build an adapter and watch the files of its key. One that cannot be built leaves the watch of the instance in use alone. */
+  /** Whether the config file is another one than the one the entries in use were read from. */
+  configMoved() {
+    return !!this.configFile && configStamp(this.configFile.path) !== this.configFile.stamp;
+  }
+
+  /**
+   * Build an adapter and watch the files of its key. One that cannot be built leaves the watch of the instance in use alone.
+   *
+   * A command behind a key can take seconds. When the config was saved by then, what was read may belong to
+   * the new entry, so nothing is built from the old one: the server reads the new config next.
+   */
   _buildAdapter(id, raw, opts) {
     const stamp = configObject(raw) && kindOf(raw) !== 'cli' ? keyStamp(raw) : null;
     this._waitingKeys.delete(id);
+    if (this.configMoved()) throw new Error(CONFIG_MOVED);
     try {
       const adapter = this._constructAdapter(id, raw, opts);
+      if (this.configMoved()) throw new Error(CONFIG_MOVED);
       if (stamp) this._keyWatch.set(id, { raw, stamp });
       else this._keyWatch.delete(id);
       return adapter;
@@ -340,8 +354,8 @@ export class Gateway {
    * file. A source that is loaded keeps its instance and all it knows. A config entry that could not be
    * built for want of its key is built when its file changed. The server calls this before every request.
    *
-   * A key and the address it is for are often changed together, so the config is looked at after the key
-   * was read, and the instance takes the key only while the newest entry of its id has its address.
+   * A key and the entry it is for are often changed together, so the config is looked at after the key was
+   * read, and the instance takes the key only while the newest entry of its id is the one it was built from.
    */
   refreshKeys() {
     const changed = [];
@@ -354,17 +368,19 @@ export class Gateway {
       if (stamp !== watch.stamp) changed.push({ id, watch, stamp, now: readKeyFiles(watch.raw) });
     }
     if (!changed.length && ![...this._waitingKeys.values()].some((w) => keyStamp(w.raw) !== w.stamp)) return;
-    const known = (this.syncConfig?.() ?? true) && !this._adaptersRefused;
+    const known = (this.syncConfig ? this.syncConfig() : !this.configMoved()) && !this._adaptersRefused;
     for (const { id, watch, stamp, now } of changed) {
       if (this._keyWatch.get(id) !== watch || !this.adapters.has(id)) continue; // built anew, with its key, or removed
-      const newest = this._failedReloadBlocks.has(id) ? this._failedReloadBlocks.get(id) : this.cfg.adapters?.[id];
-      if (!known || !sameAddress(watch.raw, newest)) {
-        if (watch.held !== stamp) this.log(`adapter ${JSON.stringify(id)}: a file of its key changed; the key in use stays, because the config ${known ? 'has another address for it' : 'cannot be read'}`);
+      const live = this.adapters.get(id);
+      if (!known || this._failedReloadBlocks.has(id) || !isDeepStrictEqual(this.cfg.adapters?.[id], watch.raw)) {
+        live.keyHeld = known ? 'its newest config entry is refused' : 'the config cannot be read';
+        if (watch.held !== stamp) this.log(`adapter ${JSON.stringify(id)}: a file of its key changed; the key in use stays, because ${live.keyHeld}`);
         watch.held = stamp;
         continue;
       }
       watch.stamp = stamp;
-      this._takeKeys(this.adapters.get(id), now);
+      live.keyHeld = null;
+      this._takeKeys(live, now);
     }
     if (!known) return;
     for (const [id, waiting] of [...this._waitingKeys]) {
@@ -527,6 +543,7 @@ export class Gateway {
         else if (cacheOnly) {
           live.promptCache = checkPromptCache(id, raw.promptCache);
           adapter = live;
+          if (this._keyWatch.has(id)) this._keyWatch.get(id).raw = raw;
         } else if (resolveBreakerConfig(null, { [id]: raw }).error) error = 'invalid circuitBreaker';
         else adapter = this._buildAdapter(id, raw, { reloading: true });
       } catch (e) {
