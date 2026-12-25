@@ -54,8 +54,11 @@ function refFile(ref) {
  * an earlier one, or null when it has none. Take it before the files are read: a write in between then
  * shows as a change.
  */
-export function keyStamp(raw) {
-  const files = [...new Set([keyRef(raw), ...Object.values(headerRefs(raw))].map(refFile).filter(Boolean))];
+export const keyStamp = (raw) => stampOfRefs([keyRef(raw), ...Object.values(headerRefs(raw))]);
+
+/** The same for any list of references. */
+export function stampOfRefs(refs) {
+  const files = [...new Set(refs.map(refFile).filter(Boolean))];
   if (!files.length) return null;
   return files
     .map((f) => {

@@ -308,14 +308,18 @@ export class Gateway {
    * the new entry, so nothing is built from the old one: the server reads the new config next.
    */
   _buildAdapter(id, raw, opts) {
-    const stamp = configObject(raw) && kindOf(raw) !== 'cli' ? keyStamp(raw) : null;
+    const cli = configObject(raw) && kindOf(raw) === 'cli';
+    const stamp = configObject(raw) && !cli ? keyStamp(raw) : null;
     this._waitingKeys.delete(id);
     if (this.configMoved()) throw new Error(CONFIG_MOVED);
     try {
       const adapter = this._constructAdapter(id, raw, opts);
+      // Its secrets are read when a run starts; what their files look like now belongs to this entry.
+      if (cli) adapter._envHeld = { digest: null, stamp: adapter._envStamp() };
       if (this.configMoved()) throw new Error(CONFIG_MOVED);
       if (stamp) this._keyWatch.set(id, { raw, stamp });
       else this._keyWatch.delete(id);
+      if (cli) adapter.entryInUse = () => this._configKnown() && this.adapters.get(id) === adapter && this._entryStands(id, raw);
       return adapter;
     } catch (e) {
       if (stamp && e.sourceBroken) this._waitingKeys.set(id, { raw, stamp });
@@ -368,11 +372,11 @@ export class Gateway {
       if (stamp !== watch.stamp) changed.push({ id, watch, stamp, now: readKeyFiles(watch.raw) });
     }
     if (!changed.length && ![...this._waitingKeys.values()].some((w) => keyStamp(w.raw) !== w.stamp)) return;
-    const known = (this.syncConfig ? this.syncConfig() : !this.configMoved()) && !this._adaptersRefused;
+    const known = this._configKnown();
     for (const { id, watch, stamp, now } of changed) {
       if (this._keyWatch.get(id) !== watch || !this.adapters.has(id)) continue; // built anew, with its key, or removed
       const live = this.adapters.get(id);
-      if (!known || this._failedReloadBlocks.has(id) || !isDeepStrictEqual(this.cfg.adapters?.[id], watch.raw)) {
+      if (!known || !this._entryStands(id, watch.raw)) {
         live.keyHeld = known ? 'its newest config entry is refused' : 'the config cannot be read';
         if (watch.held !== stamp) this.log(`adapter ${JSON.stringify(id)}: a file of its key changed; the key in use stays, because ${live.keyHeld}`);
         watch.held = stamp;
@@ -389,6 +393,16 @@ export class Gateway {
       waiting.stamp = stamp;
       if (!runsCommand(waiting.raw)) this._loadWaiting(id, waiting.raw);
     }
+  }
+
+  /** Whether the config in use is the newest one, after a look at its file. */
+  _configKnown() {
+    return (this.syncConfig ? this.syncConfig() : !this.configMoved()) && !this._adaptersRefused;
+  }
+
+  /** Whether `raw` is the newest entry of its id: no later one was refused. */
+  _entryStands(id, raw) {
+    return !this._failedReloadBlocks.has(id) && isDeepStrictEqual(this.cfg.adapters?.[id], raw);
   }
 
   _takeKeys(live, now) {
