@@ -113,6 +113,20 @@ test('an effort the request chose itself stays', async () => {
   assert.deepEqual(applyTaskClass({ reasoning: { summary: 'auto' } }, 'summarize', cfg, 'responses').body.reasoning, { summary: 'auto', effort: 'low' });
 });
 
+test('a thinking budget, or thinking switched off, gets no effort of the class beside it', async () => {
+  const tools = [{ type: 'function', function: { name: 't', parameters: { type: 'object', properties: {} } } }];
+  for (const own of [{ reasoning: { max_tokens: 2000 } }, { reasoning: { enabled: false } }, { thinking: { type: 'disabled' } }]) {
+    const r = await ask('/v1/chat/completions', 'summarize', { model: 'x', messages, tools, ...own });
+    assert.equal(r.status, 200, r.text);
+    const [[field, value]] = Object.entries(own);
+    assert.deepEqual([r.sent[0].model, r.sent[0].reasoning_effort, r.sent[0][field]], ['s', undefined, value]);
+    assert.deepEqual(usageLog.tail(1)[0].taskClass, { name: 'summarize' });
+  }
+  const off = { model: 'x', max_tokens: 5, thinking: { type: 'disabled' }, messages, tools: [{ name: 't', input_schema: { type: 'object' } }] };
+  assert.deepEqual((await ask('/v1/messages', 'plan', off)).sent[0].output_config, undefined);
+  assert.deepEqual((await ask('/v1/messages', 'review-strict', off)).sent[0].output_config, { effort: 'high' });
+});
+
 test('the class wins over modelParams, with tools and without; a request of no class keeps the effort of modelParams', async () => {
   const tools = [{ type: 'function', function: { name: 't', parameters: { type: 'object', properties: {} } } }];
   for (const extra of [{}, { tools }]) {
@@ -169,11 +183,11 @@ test('the CLI: route classes, route explain --tag, doctor', async () => {
   assert.equal(list.status, 0, list.stderr);
   assert.match(list.stdout, /^plan +claude\/big +xhigh$/m);
   assert.deepEqual(JSON.parse((await runCli(['route', 'classes', '--json'], { env })).stdout).classes.code, { model: 'code', effort: 'medium' });
-  for (const [name, c] of Object.entries(taskClasses).filter(([, c]) => !c.model.includes('/'))) {
+  for (const [name, c] of Object.entries(taskClasses)) {
     const e = await runCli(['route', 'explain', '--tag', name, 'fix', 'the', 'parser'], { env });
-    assert.match(e.stdout, new RegExp(`^class: +${name}  \\(model ${c.model}, effort ${c.effort}\\)$`, 'm'), e.stderr);
+    assert.match(e.stdout, new RegExp(`^class: +${name}  \\(model ${c.model}, effort ${c.effort || "the request's, or none"}\\)$`, 'm'), e.stderr);
     assert.match(e.stdout, /^prompt: +"fix the parser"$/m);
-    assert.match(e.stdout, /^chosen: +small\//m);
+    assert.match(e.stdout, new RegExp(`^chosen: +${{ cheap: 'small/s', code: 'small/c' }[c.model] || c.model}$`, 'm'));
   }
   const none = await runCli(['route', 'explain', '--tag', 'nightly', 'x'], { env });
   assert.notEqual(none.status, 0);

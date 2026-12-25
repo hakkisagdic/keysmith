@@ -1773,7 +1773,11 @@ async function cmdRoute(flags) {
   ]);
   // The samples are the running gateway's; this process has none.
   const legs = resolveRoutingOrder(cfg).order === 'latency' ? await liveLegLatency(cfg, readPid()) : null;
-  const explanation = await gateway.explainRoute(taskClass?.model ?? targetName, prompt, { orderMs: orderMsFrom(legs || []) });
+  // A class can name one source, which has no route to explain: where it goes is what it names.
+  const direct = taskClass && !gateway.isVirtualModel(taskClass.model) && !own(cfg.aliases, taskClass.model) ? gateway.resolve(taskClass.model)[0] : null;
+  const explanation = direct
+    ? { kind: 'source', prompt, chosen: direct.target, adapter: direct.adapter.id, model: direct.model, fallbacks: [], dryRun: true }
+    : await gateway.explainRoute(taskClass?.model ?? targetName, prompt, { orderMs: orderMsFrom(legs || []) });
   // The classifier call writes its usage row once its reply has ended.
   await gateway.settleClassifierCalls();
   if (flags.json || flags.format === 'json') {
@@ -1781,7 +1785,7 @@ async function cmdRoute(flags) {
     return;
   }
   if (taskClass) out(`class:         ${taskClass.name}  (model ${taskClass.model}, effort ${taskClass.effort || "the request's, or none"})`);
-  out(formatRouteExplain(explanation));
+  out(direct ? `prompt:        ${JSON.stringify(prompt)}\nchosen:        ${direct.target}\nfallbacks:     (none)` : formatRouteExplain(explanation));
 }
 
 /** The task classes of the config: what `x-keysmith-tag` picks (src/task-class.js). */

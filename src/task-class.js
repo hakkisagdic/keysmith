@@ -42,18 +42,25 @@ export function applyTaskClass(body, label, cfg, face) {
   const c = name && isObj(body) ? resolveTaskClasses(cfg).classes.get(name) : null;
   if (!c) return { body, taskClass: null };
   const out = { ...body, model: c.model };
-  const effort = c.effort && face && !choosesEffort(body, face) ? c.effort : null;
+  const effort = c.effort && face && !choosesEffort(body, face, c.effort) ? c.effort : null;
   if (effort && face === 'anthropic') out.output_config = { ...body.output_config, effort };
   else if (effort && face === 'responses') out.reasoning = { ...body.reasoning, effort };
   else if (effort) out.reasoning_effort = effort;
   return { body: out, taskClass: { name, ...(effort ? { effort } : {}) } };
 }
 
-/** Whether the request chose its effort itself, in any spelling its face has (Google's thinking_config too). One that is malformed is left for requestEffort to refuse. */
-function choosesEffort(body, face) {
+/**
+ * Whether the request chose its effort itself, in any spelling its face has (Google's
+ * thinking_config too), or chose what no effort goes beside: a provider answers 400 to a
+ * `reasoning` with a token budget, or to thinking switched off, next to an effort (the Messages API
+ * only from `xhigh` up). One that is malformed is left for requestEffort to refuse.
+ */
+function choosesEffort(body, face, effort) {
   const holds = (v) => v != null && (!isObj(v) || v.effort != null);
-  if (face === 'anthropic') return holds(body.output_config);
-  if (body.reasoning_effort != null || holds(body.reasoning)) return true;
+  const off = body.thinking?.type === 'disabled';
+  if (face === 'anthropic') return holds(body.output_config) || (off && (effort === 'xhigh' || effort === 'max'));
+  if (body.reasoning_effort != null || holds(body.reasoning) || off) return true;
+  if (body.reasoning?.max_tokens != null || body.reasoning?.enabled === false) return true;
   return [body.extra_body?.google, body.google].some((g) => isObj(g) && g.thinking_config != null);
 }
 

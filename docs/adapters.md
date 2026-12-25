@@ -1077,9 +1077,12 @@ curl -s localhost:8787/v1/chat/completions -H "authorization: Bearer $KEY" -H 'c
   scope, the caps, failover.
 - `effort` is used when the request chose none itself. It goes out in the spelling of the API
   (`reasoning_effort`, `reasoning.effort`, `output_config.effort`), to CLI sources and to HTTP ones,
-  and wins over an effort in `modelParams`. A level a CLI model does not take is refused by that leg
-  and the next one is asked; an HTTP provider answers a level it does not know in its own way. Leave
-  `effort` out for models that have none.
+  and wins over an effort in `modelParams`. A request that set a thinking budget
+  (`reasoning: {max_tokens}`, Google's `thinking_config`) or switched its thinking off keeps that, and
+  no effort goes beside it (on `/v1/messages`, none from `xhigh` up beside `thinking: {type:
+  "disabled"}`). A level a CLI model does not take is refused by that leg: an alias asks its next one, an
+  `auto/*` virtual model ends there with the 400. An HTTP provider answers a level it does not know in
+  its own way. Leave `effort` out for models that have none.
 - A tag that is no class, a request without one, and a config without `taskClasses` run as before.
 - The answer has `x-keysmith-class`, the usage row `taskClass` (`{name, effort}`, the effort the class
   gave) beside `tag`, `model` and `cost`: `keysmith usage --tail 20 --tag code`.
@@ -1088,7 +1091,7 @@ curl -s localhost:8787/v1/chat/completions -H "authorization: Bearer $KEY" -H 'c
 
 `keysmith route classes` prints the table, `keysmith route explain --tag code "<prompt>"` shows where a
 class goes without asking it, and `keysmith doctor` names an entry that is not used and a class whose
-model nothing serves. A changed table needs a restart.
+model names no alias or source that is there. A changed table needs a restart.
 
 ## Virtual Models (`virtualModels`)
 
