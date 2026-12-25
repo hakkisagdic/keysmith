@@ -854,6 +854,7 @@ test('claude: an entry whose maxPromptChars is over Claude Code\'s 500,000-char 
   const b2 = await c2.ask();
   assert.equal(b2.r.status, 400, b2.r.text);
   assert.match(JSON.parse(b2.r.text).error.message, /a tool result is 550007 chars, over the 500000 that claude gives its model whole in one result .*raising maxPromptChars does not move it/);
+  assert.equal(JSON.parse(b2.r.text).error.code, null, 'a shorter conversation does not help, so no code that asks for one');
   assert.equal(rowsOf('ccw/m').at(-1).failure, 'result_too_long');
   assert.ok(!eventsOf(s2.pid).some((e) => e.event === 'spilled' || e.event === 'result'), 'Claude Code never had it');
   // The same session takes the result trimmed.

@@ -4,12 +4,12 @@ import { HttpAdapter, checkHttpAdapterPolicy } from './http-adapter.js';
 import { CliAdapter, adapterPaused, leftBefore, which } from './cli-adapter.js';
 import { HTTP_PROFILES, SOURCE_FACTS, isLoopbackUrl, relayProfileFor } from './profiles.js';
 import { LlmError, REQUEST_FAULTS, eventError, firstSlot, routeError, truncate } from './util.js';
-import { aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, dataPolicyError, isLocalOnlyAlias, resolveSecret } from './config.js';
+import { CONFIG_MOVED, aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, configStamp, dataPolicyError, isLocalOnlyAlias, resolveSecret } from './config.js';
 import { dataPolicyAllows, dataPolicyRefusal } from './data-policy.js';
 import { headerSecrets, redactSecrets, registerSecrets } from './redact.js';
 import { ThoughtSignatures, limitsFrom } from './thought-signatures.js';
 import { RESERVED_MCP_REASON, adapterReach, aliasDecision, globCanStartWith, isReservedMcpName, requestDecision, scopeText, virtualDecision } from './keys.js';
-import { describeUnsupported, relaysVerbatim, toolEvents, toolPath, toolSkipReason } from './tools/router.js';
+import { describeUnsupported, forcedOverMcp, relaysVerbatim, toolEvents, toolPath, toolSkipReason } from './tools/router.js';
 import { McpBridge } from './bridge/index.js';
 import { CatalogueLimiter, accountClosedError, catalogueSettings, loadCatalogue, noteSourceTokens } from './catalogue.js';
 import { ClosedSources, closedSourceError } from './closed-sources.js';
@@ -43,6 +43,7 @@ import {
   validateVirtualModels,
 } from './virtual-models.js';
 import { kindOf, own } from './util.js';
+import { RENEW_GAP_MS, keyStamp, readKeyFiles, renewerOf, runRenewer, runsCommand } from './live-keys.js';
 
 export { kindOf, own };
 
@@ -58,7 +59,7 @@ function changedAdapterFields(previous, next) {
 function reloadBuildError(id, error, fields) {
   // Constructor errors can quote values from the rejected block, including credentials.
   const message = error.message || '';
-  if (message === RESERVED_MCP_REASON) return message;
+  if (message === RESERVED_MCP_REASON || message === CONFIG_MOVED) return message;
   if (/^(apiKey reference:|no credentials\b|header )/.test(message)) return 'could not resolve adapter credentials';
   const prefix = `adapter "${id}": `;
   const field = message.startsWith(prefix) && message.slice(prefix.length).match(/^[\w]+/)?.[0];
@@ -171,6 +172,8 @@ export class Gateway {
 
   constructor(cfg, { log = () => {}, usage = null, deferAdapterChecks = false, loadProbe = null, now = null, adapters = null, creditGuard = null, quotaHint = null, closedSources = null, warn = log } = {}) {
     this.cfg = cfg;
+    // Which state of its file `cfg` holds, `{ path, stamp }`; the server that follows the file keeps it up to date.
+    this.configFile = typeof cfg?._stamp === 'string' ? { path: cfg._path, stamp: cfg._stamp } : null;
     this.usage = usage;
     this.loadProbe = typeof loadProbe === 'function' ? loadProbe : defaultLoadProbe;
     this.now = typeof now === 'function' ? now : () => Date.now();
@@ -215,6 +218,14 @@ export class Gateway {
     this.loadErrors = Object.create(null); // adapter id -> why it never constructed; doctor and /status must say so
     this._brokenKeys = new Set(); // the ones of loadErrors whose key could not be read
     this._failedReloadBlocks = new Map();
+    // Adapter id -> `{ raw, stamp }`: the entry it was built from, and what the files of its references
+    // looked like then. The second map holds the entries that could not be built for want of their key.
+    this._keyWatch = new Map();
+    this._waitingKeys = new Map();
+    this._adaptersRefused = false; // the newest config's `adapters` is no object: what it says of any source is not known
+    this.syncConfig = null; // set by the server: take the config file as it is now; false when it cannot be read
+    this.onSourceLoaded = null; // set by the server: a waiting entry was built, maybe over an instance with another address
+    this._renewals = new Map(); // a client that keeps such a file -> its last run (src/live-keys.js)
     this.sessions = new Map(); // x-keysmith-session id -> {adapter instance, upstream session}
     this.inFlight = 0;
     // Upstream URL -> the one thought-signature store every adapter on it shares, so a
@@ -290,7 +301,38 @@ export class Gateway {
     }) : null;
   }
 
-  _buildAdapter(id, raw, { reloading = false } = {}) {
+  /** Whether the config file is another one than the one the entries in use were read from. */
+  configMoved() {
+    return !!this.configFile && configStamp(this.configFile.path) !== this.configFile.stamp;
+  }
+
+  /**
+   * Build an adapter and watch the files of its key. One that cannot be built leaves the watch of the instance in use alone.
+   *
+   * A command behind a key can take seconds. When the config was saved by then, what was read may belong to
+   * the new entry, so nothing is built from the old one: the server reads the new config next.
+   */
+  _buildAdapter(id, raw, opts) {
+    const cli = configObject(raw) && kindOf(raw) === 'cli';
+    const stamp = configObject(raw) && !cli ? keyStamp(raw) : null;
+    this._waitingKeys.delete(id);
+    if (this.configMoved()) throw new Error(CONFIG_MOVED);
+    try {
+      const adapter = this._constructAdapter(id, raw, opts);
+      // Its secrets are read when a run starts; what their files look like now belongs to this entry.
+      if (cli) adapter._envHeld = { digest: null, stamp: adapter._envStamp() };
+      if (this.configMoved()) throw new Error(CONFIG_MOVED);
+      if (stamp) this._keyWatch.set(id, { raw, stamp });
+      else this._keyWatch.delete(id);
+      if (cli) adapter.entryInUse = () => this._configKnown() && this.adapters.get(id) === adapter && this._entryStands(id, raw);
+      return adapter;
+    } catch (e) {
+      if (stamp && e.sourceBroken) this._waitingKeys.set(id, { raw, stamp });
+      throw e;
+    }
+  }
+
+  _constructAdapter(id, raw, { reloading = false } = {}) {
     if (isReservedMcpName(id)) throw new Error(RESERVED_MCP_REASON);
     if (!configObject(raw)) throw new Error('adapter config must be an object');
     const prepared = prepareAdapter(id, raw);
@@ -311,7 +353,121 @@ export class Gateway {
     if (prepared.thoughtSignatures) prepared._signatureStore = this._signatureStore(prepared);
     const adapter = new HttpAdapter(id, prepared, { warnPromptCache: !reloading });
     adapter.limiter = this.catalogue;
+    adapter.signIn = renewerOf(raw)?.signIn ?? null;
+    adapter.renewKey = (refused) => this._renewKey(adapter, raw, refused);
     return adapter;
+  }
+
+  /**
+   * Take the keys that changed in their files since they were read (src/live-keys.js): one `stat` per
+   * file. A source that is loaded keeps its instance and all it knows. A config entry that could not be
+   * built for want of its key is built when its file changed. The server calls this before every request.
+   *
+   * A key and the entry it is for are often changed together, so the config is looked at after the key was
+   * read, and the instance takes the key only while the newest entry of its id is the one it was built from.
+   */
+  refreshKeys() {
+    const changed = [];
+    for (const [id, watch] of this._keyWatch) {
+      if (!this.adapters.has(id)) {
+        this._keyWatch.delete(id);
+        continue;
+      }
+      const stamp = keyStamp(watch.raw);
+      if (stamp !== watch.stamp) changed.push({ id, watch, stamp, now: readKeyFiles(watch.raw) });
+    }
+    if (!changed.length && ![...this._waitingKeys.values()].some((w) => keyStamp(w.raw) !== w.stamp)) return;
+    const known = this._configKnown();
+    for (const { id, watch, stamp, now } of changed) {
+      if (this._keyWatch.get(id) !== watch || !this.adapters.has(id)) continue; // built anew, with its key, or removed
+      const live = this.adapters.get(id);
+      if (!known || !this._entryStands(id, watch.raw)) {
+        live.keyHeld = known ? 'its newest config entry is refused' : 'the config cannot be read';
+        if (watch.held !== stamp) this.log(`adapter ${JSON.stringify(id)}: a file of its key changed; the key in use stays, because ${live.keyHeld}`);
+        watch.held = stamp;
+        continue;
+      }
+      watch.stamp = stamp;
+      live.keyHeld = null;
+      this._takeKeys(live, now);
+    }
+    if (!known) return;
+    for (const [id, waiting] of [...this._waitingKeys]) {
+      const stamp = keyStamp(waiting.raw);
+      if (stamp === waiting.stamp) continue;
+      waiting.stamp = stamp;
+      if (!runsCommand(waiting.raw)) this._loadWaiting(id, waiting.raw);
+    }
+  }
+
+  /** Whether the config in use is the newest one, after a look at its file. */
+  _configKnown() {
+    return (this.syncConfig ? this.syncConfig() : !this.configMoved()) && !this._adaptersRefused;
+  }
+
+  /** Whether `raw` is the newest entry of its id: no later one was refused. */
+  _entryStands(id, raw) {
+    return !this._failedReloadBlocks.has(id) && isDeepStrictEqual(this.cfg.adapters?.[id], raw);
+  }
+
+  _takeKeys(live, now) {
+    const name = JSON.stringify(live.id);
+    const key = now.key ?? live._apiKey;
+    const headers = { ...live.headers, ...now.headers };
+    if (now.missing.length) this.log(`adapter ${name}: a file of its key changed and gives nothing (${now.missing.join(', ')}), what is in use stays`);
+    if (key === live._apiKey && isDeepStrictEqual(headers, live.headers)) return;
+    registerSecrets([key]);
+    registerSecrets(headerSecrets(headers));
+    if (live.takeKey) live.takeKey(key, headers);
+    else Object.assign(live, { _apiKey: key, headers });
+    this.breakers.keyChanged(live.id);
+    this.log(`adapter ${name}: its key changed, the new one is in use`);
+  }
+
+  /** Build a config entry that waited for its key: the newest one of its id, also over an instance built from an older. */
+  _loadWaiting(id, raw) {
+    const name = JSON.stringify(id);
+    const live = this.adapters.has(id);
+    try {
+      const adapter = this._buildAdapter(id, raw, { reloading: true });
+      this.adapters.set(id, adapter);
+      (this.cfg.adapters ??= {})[id] = raw;
+      this._failedReloadBlocks.delete(id);
+      delete this.loadErrors[id];
+      this._brokenKeys.delete(id);
+      this._reloadBreaker(this.cfg, this.log); // the entry's own circuitBreaker
+      this.breakers.keyChanged(id, { anyStatus: true });
+      this.onSourceLoaded?.();
+      this.log(`adapter ${name} loaded: its key can be read now`);
+    } catch (e) {
+      const why = reloadBuildError(id, e, Object.keys(raw));
+      if (!live) this.loadErrors[id] = why;
+      this.log(`adapter ${name} still does not load: ${why}`);
+    }
+  }
+
+  /**
+   * A newer key than `refused`, which the provider answered 401 to, or null. The file may have one
+   * already; if not, the client that keeps it is run once for everyone who waits, and not again for
+   * RENEW_GAP_MS. An instance that is no longer the source's gets none: its address may be the old one.
+   */
+  async _renewKey(adapter, raw, refused) {
+    const newer = () => {
+      this.refreshKeys();
+      return this.adapters.get(adapter.id) === adapter && adapter._apiKey !== refused ? adapter._apiKey : null;
+    };
+    const there = newer();
+    const renewer = renewerOf(raw);
+    if (there || !renewer) return there;
+    let run = this._renewals.get(renewer);
+    if (!run || this.now() - run.at >= RENEW_GAP_MS) {
+      run = { at: this.now(), done: runRenewer(renewer) };
+      this._renewals.set(renewer, run);
+      const ok = await run.done;
+      this.log(`adapter ${JSON.stringify(adapter.id)}: its key was refused (401); ${renewer.argv.at(-1)} of its own client ${ok ? 'ran' : 'failed'}`);
+    }
+    await run.done;
+    return newer();
   }
 
   _ensureBridge() {
@@ -361,8 +517,10 @@ export class Gateway {
     const next = Object.hasOwn(disk, 'adapters') ? disk.adapters : {};
     if (!configObject(next)) {
       log('adapters reload refused: adapters must be an object');
+      this._adaptersRefused = true;
       return false;
     }
+    this._adaptersRefused = false;
     const previous = this.cfg.adapters ?? {};
     const effective = new Map(Object.entries(previous));
     let changed = false;
@@ -370,6 +528,7 @@ export class Gateway {
       if (own(next, id) || typeof previous[id]?.complete === 'function') continue;
       effective.delete(id);
       this.adapters.delete(id);
+      this._waitingKeys.delete(id);
       delete this.loadErrors[id];
       log(`adapter ${JSON.stringify(id)} removed`);
       changed = true;
@@ -377,6 +536,7 @@ export class Gateway {
     for (const id of this._failedReloadBlocks.keys()) {
       if (!own(next, id)) {
         this._failedReloadBlocks.delete(id);
+        this._waitingKeys.delete(id);
         delete this.loadErrors[id];
       }
     }
@@ -385,6 +545,7 @@ export class Gateway {
     for (const [id, raw] of Object.entries(next)) {
       const prior = own(previous, id) ? previous[id] : undefined;
       if (typeof prior?.complete === 'function') continue;
+      this._waitingKeys.delete(id); // whatever waited, this entry is the newest
       if (this.adapters.has(id) && isDeepStrictEqual(prior, raw)) {
         this._failedReloadBlocks.delete(id);
         continue;
@@ -401,6 +562,7 @@ export class Gateway {
         else if (cacheOnly) {
           live.promptCache = checkPromptCache(id, raw.promptCache);
           adapter = live;
+          if (this._keyWatch.has(id)) this._keyWatch.get(id).raw = raw;
         } else if (resolveBreakerConfig(null, { [id]: raw }).error) error = 'invalid circuitBreaker';
         else adapter = this._buildAdapter(id, raw, { reloading: true });
       } catch (e) {
@@ -1135,7 +1297,7 @@ export class Gateway {
     for (const [id, msg] of Object.entries(this.loadErrors)) if (this.adapterVisible(id, scope)) errors.push(`${id}: configured but did not load — ${msg}`);
     await Promise.all(
       this.publicAdapters.filter((a) => a.kind !== 'decision' && this.adapterVisible(a.id, scope) && dataPolicyAllows(this.cfg, a.id, dataPolicies)).map(async (a) => {
-        if (refresh) a._modelCache = null;
+        if (refresh) a._modelCache = a._modelsFailed = null;
         if (a.kind === 'cli' && a._isOpencode && !a._versionProbed) {
           a._versionProbed = true;
           const ver = await a.checkVersion?.();
@@ -1144,8 +1306,7 @@ export class Gateway {
             this.log(`adapter "${a.id}": ${ver.warning}`);
           }
         }
-        try {
-          const list = await a.models();
+        const add = (list, more = {}) => {
           const entry = (id, m, extra = {}) => ({
             id: `${a.id}/${id}`,
             object: 'model',
@@ -1161,6 +1322,7 @@ export class Gateway {
               note: m.note || null,
               ...(a.takesEffort && effortsOf(m).length ? { efforts: effortsOf(m) } : {}),
               ...extra,
+              ...more,
             },
           });
           for (const m of list) {
@@ -1176,8 +1338,16 @@ export class Gateway {
               models.push(entry(id, m, { effort: level, name: m.name ? `${m.name} (effort ${level})` : null }));
             }
           }
+        };
+        try {
+          add(await a.models());
+          if (a.outOfCredit) errors.push(`${a.id}: listed, but the provider answered its last model request with 402: it asks for credit or payment`);
         } catch (e) {
-          errors.push(redactSecrets(`${a.id}: ${e.message}`));
+          const reason = redactSecrets(`${a.id}: ${e.message}`);
+          errors.push(reason);
+          // One failed reading takes no model away: the last list stays, each entry marked as old.
+          const last = a.lastModels?.();
+          if (last) add(last.list, { stale: { since: new Date(last.at).toISOString(), reason } });
         }
       }),
     );
@@ -2168,25 +2338,40 @@ export class Gateway {
    * (default "wait"): when its process slots are all in use, an equal leg with a free one takes its
    * place (src/leg-busy.js) — a CLI leg of the same tier, cost class and model, so a request never
    * moves to another model or to a source that costs more because one is busy. The leg that holds
-   * the conversation (a CLI session, a tool call of the bridge) stays first. A request counts from
-   * here on, not from the start of its process: two that arrive together do not see the same free slot.
-   * With every leg of the pool busy it waits in the line of each, and the first slot that comes free is
-   * its own: kept for `args.signal`, the one the leg asks for it with (CliAdapter.acquire).
+   * the conversation (a tool call of the bridge, or the CLI session a run without tools resumes) stays
+   * first. A request counts from here on, not from the start of its process: two that arrive together do
+   * not see the same free slot. With every leg of the pool busy it waits in the line of each, and the
+   * first slot that comes free is its own: kept for `args.signal`, the one the leg asks for it with
+   * (CliAdapter.acquire). It waits for no leg that would be passed by (#passesBy): one whose turn it is
+   * goes to the walk at once, without a slot, and the walk says why it goes on.
    */
   async #nextLeg(chain, i, run, args, tools = null) {
     this.#countOn(run, null);
     if (run.chainRoute && chain.length > 1 && resolveWhenBusy(this.cfg).whenBusy === 'next') {
-      const session = run.known?.upstreamSession ? run.known.adapter.deref() : null;
-      const holder = session || this.adapters.get(this.toolEngines.mcp?.holderOf?.(tools?.messages, tools?.caller)) || null;
+      const due = chain[i];
+      // A leg that names no model runs its CLI's own default, which can be another one on the next: it is in no pool.
+      const poolOf = (leg) => (leg.adapter.slots && leg.model ? JSON.stringify([leg.tier || '', this.#costClass(leg), leg.model]) : null);
+      const pool = poolOf(due);
+      const passed = new Set();
+      await Promise.all(chain.slice(i).map(async (leg) => {
+        if (pool !== null && poolOf(leg) === pool && (await this.#passesBy(leg, run, chain, tools))) passed.add(leg);
+      }));
+      const legOf = (adapter) => (adapter && chain.slice(i).find((leg) => leg.adapter === adapter)) || null;
+      // A run with tools resumes no CLI session, and a CLI that keeps none has nothing to resume.
+      const session = run.known?.upstreamSession && (!tools || tools.spec?.historyOnly) ? run.known.adapter.deref() : null;
       const legs = freeLegFirst(chain, i, {
-        // A leg that names no model runs its CLI's own default, which can be another one on the next: it is in no pool.
-        poolOf: (leg) => (leg.adapter.slots && leg.model ? JSON.stringify([leg.tier || '', this.#costClass(leg), leg.model]) : null),
-        loadOf: ({ adapter: { id, slots } }) => legLoad({ taken: Math.max(slots.taken, this.#requestsOn.get(id) || 0), max: slots.max, awaited: this.toolEngines.mcp?.awaited?.(id) }),
-        first: holder && chain.slice(i).find((leg) => leg.adapter === holder),
+        poolOf,
+        loadOf: (leg) => {
+          if (passed.has(leg)) return leg === due ? -1 : Infinity;
+          const { id, slots } = leg.adapter;
+          return legLoad({ taken: Math.max(slots.taken, this.#requestsOn.get(id) || 0), max: slots.max, awaited: this.toolEngines.mcp?.awaited?.(id) });
+        },
+        first: legOf(session?.resumable && session) || legOf(this.adapters.get(this.toolEngines.mcp?.holderOf?.(tools?.messages, tools?.caller))),
       });
-      if (legs.length > 1) {
+      if (legs.length > 1 && !passed.has(legs[0])) {
+        const open = legs.filter((leg) => !passed.has(leg));
         args.signal ||= new AbortController().signal;
-        const at = await firstSlot(legs.map((leg) => leg.adapter.slots), args.signal, this.#stopping.signal);
+        const at = await firstSlot(open.map((leg) => leg.adapter.slots), args.signal, this.#stopping.signal);
         if (at < 0) {
           const { id } = chain[i].adapter;
           const err = args.signal.aborted
@@ -2194,13 +2379,33 @@ export class Gateway {
             : Object.assign(new LlmError(`adapter "${id}": keysmith is stopping, and no process was free`, { status: 503, provider: id }), { notAsked: true });
           throw this._closeLeg(run, chain[i], err, false);
         }
-        if (at > 0) chain.splice(i, 0, ...chain.splice(i + at, 1));
+        if (at > 0) chain.splice(i, 0, ...chain.splice(chain.indexOf(open[at]), 1));
         const { slots } = chain[i].adapter;
         run.unkeep = () => slots.drop(args.signal);
       }
     }
     this.#countOn(run, chain[i].adapter.id);
     return chain[i];
+  }
+
+  /**
+   * Whether `leg` would be passed by, or refused here before its source is asked, as things stand now: it
+   * cannot carry the request's tools, its account or source is closed, it is paused, over its spend cap,
+   * shut by the circuit breaker or held back by the credit guard. The walk decides that itself when it
+   * comes to the leg, and records it: here no skip is recorded and no breaker probe is taken.
+   */
+  async #passesBy(leg, run, chain, tools) {
+    const { adapter } = leg;
+    const spec = tools?.spec?.historyOnly ? null : tools?.spec;
+    if (spec && (toolPath(adapter, spec, tools.face) === 'skip' || forcedOverMcp(adapter, spec))) return true;
+    if (this.catalogue?.groupClosedUntil(adapter.id) || this.closedError(adapter) || adapterPaused(adapter)) return true;
+    if (this._spendError(adapter, leg.model, run.scope)) return true;
+    if (this.breakers?.active) {
+      const p = this.breakers.peek(adapter.id);
+      const lastResort = run.breakerPick === undefined ? this.#lastResort(chain) : run.breakerPick;
+      if (p.blocked && (p.stopped || lastResort !== adapter.id)) return true;
+    }
+    return (await this.#creditVerdict(adapter))?.ok === false;
   }
 
   #countOn(run, id) {
@@ -2287,15 +2492,8 @@ export class Gateway {
       }
       return err;
     }
-    if (!adapter?.creditGuard || !this.creditGuard) return null;
-    let verdict;
-    try {
-      verdict = await this.creditGuard.check(leg.adapter);
-    } catch (e) {
-      this.log(`kiro credit guard: ${leg.adapter.id}: ${truncate(e?.message || e, 160)} — not held back`);
-      return null;
-    }
-    if (verdict.ok) return null;
+    const verdict = await this.#creditVerdict(adapter);
+    if (!verdict || verdict.ok) return null;
     const err = creditGuardError(leg.adapter, verdict, this.now());
     err.leg = legMetaOf(leg.adapter, leg.model);
     this._skipLeg(run, leg, 'credit_guard', verdict.detail, { ratio: Math.round(verdict.ratio * 1000) / 1000, threshold: verdict.threshold });
@@ -2304,6 +2502,29 @@ export class Gateway {
       run.onVirtual?.(snapshotVirtual(run.virtualState));
     }
     return err;
+  }
+
+  /** What the credit guard says of `adapter` now, or null when it has none or cannot tell. */
+  async #creditVerdict(adapter) {
+    if (!adapter?.creditGuard || !this.creditGuard) return null;
+    try {
+      return await this.creditGuard.check(adapter);
+    } catch (e) {
+      this.log(`kiro credit guard: ${adapter.id}: ${truncate(e?.message || e, 160)} — not held back`);
+      return null;
+    }
+  }
+
+  /** The adapter of `chain` whose cooldown ends first when every leg's breaker is shut, else null; never a stopped one. */
+  #lastResort(chain) {
+    let pick = null;
+    for (const l of chain || []) {
+      const p = this.breakers.peek(l.adapter.id);
+      if (p.stopped && p.blocked) continue;
+      if (!p.blocked) return null;
+      if (!pick || p.endsAt < pick.endsAt) pick = { id: l.adapter.id, endsAt: p.endsAt };
+    }
+    return pick ? pick.id : null;
   }
 
   /**
@@ -2318,20 +2539,7 @@ export class Gateway {
     if (!reg?.active || !leg?.adapter) return null;
     const id = leg.adapter.id;
     if (!reg.settingsFor(id)) return null;
-    if (run.breakerPick === undefined) {
-      let pick = null;
-      let all = true;
-      for (const l of chain || []) {
-        const p = reg.peek(l.adapter.id);
-        if (p.stopped && p.blocked) continue;
-        if (!p.blocked) {
-          all = false;
-          break;
-        }
-        if (!pick || p.endsAt < pick.endsAt) pick = { id: l.adapter.id, endsAt: p.endsAt };
-      }
-      run.breakerPick = all && pick ? pick.id : null;
-    }
+    if (run.breakerPick === undefined) run.breakerPick = this.#lastResort(chain);
     const v = reg.check(id);
     run.tickets.set(id, v.ticket);
     if (v.allow) return null;

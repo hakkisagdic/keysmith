@@ -189,6 +189,30 @@ export function configExists() {
   return fs.existsSync(configPath());
 }
 
+/** What a file's `stat` says of its content, as one text to compare with an earlier one. */
+export const stampOf = (st) => `${st.ino}:${st.size}:${st.mtimeMs}`;
+
+/** `stampOf` the config file at `p` as it is now, or why it cannot be looked at. */
+export function configStamp(p) {
+  try {
+    return stampOf(fs.statSync(p));
+  } catch (e) {
+    return e.code || 'unreadable';
+  }
+}
+
+/** Remember on `cfg` which state of its file it holds. Not enumerable: it is no setting, and is never saved. */
+function holds(cfg, stamp) {
+  Object.defineProperty(cfg, '_stamp', { value: stamp, writable: true, configurable: true });
+}
+
+export const CONFIG_MOVED = 'the config changed while its key was read; try again';
+
+/** Whether the file `cfg` was loaded from is another one by now. */
+export function configMoved(cfg) {
+  return typeof cfg?._stamp === 'string' && configStamp(cfg._path) !== cfg._stamp;
+}
+
 /**
  * `mint: false` is for commands that only read (`key list`, `key who-can`): they say there
  * is no key rather than writing one into the config.
@@ -196,6 +220,7 @@ export function configExists() {
 export function loadConfig({ path: customPath = null, file = null, mint = true } = {}) {
   const p = customPath || file || configPath();
   if (!fs.existsSync(p)) return structuredClone(DEFAULTS);
+  const stamp = configStamp(p); // before the read: a save in between then shows as a change
   let raw;
   try {
     raw = JSON.parse(fs.readFileSync(p, 'utf8'));
@@ -209,6 +234,7 @@ export function loadConfig({ path: customPath = null, file = null, mint = true }
   if (!isObj(cfg.auth)) cfg.auth = { enabled: true, keys: [] };
   cfg.auth.enabled = cfg.auth.enabled === false ? false : true;
   cfg._path = p;
+  holds(cfg, stamp);
   // A key with a scope is an object ({ key, label, allow, deny }); registerSecrets takes both forms.
   registerSecrets(cfg.auth?.keys);
   // A gateway that listens on a tunnel must not be keyless; refuse silently-defaulting.
@@ -242,7 +268,9 @@ export function saveConfig(cfg) {
   try {
     fs.writeFileSync(tmp, JSON.stringify(out, null, 2) + '\n', { mode: 0o600 });
     try { fs.chmodSync(tmp, 0o600); } catch {}
+    const stamp = configStamp(tmp); // a rename keeps it
     fs.renameSync(tmp, p);
+    holds(cfg, stamp);
     try { fs.chmodSync(p, 0o600); } catch {}
   } catch (e) {
     try { fs.unlinkSync(tmp); } catch {}

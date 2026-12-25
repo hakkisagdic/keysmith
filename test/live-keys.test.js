@@ -1,0 +1,929 @@
+// A key that changes while the gateway runs, and a source whose model list fails for a moment: Traycer
+// writes a new token to its credentials file every so often, and `traycer/*` went missing each time.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import './own-data.js';
+import { batchAdapter } from '../src/batch.js';
+import { configMoved, loadConfig, saveConfig } from '../src/config.js';
+import { Gateway } from '../src/gateway.js';
+import { registerTools } from '../src/mcp-read.js';
+import { createServer } from '../src/server.js';
+import { sourcesJson, statusJson } from '../src/ui/screens-read.js';
+
+let sourceTest;
+registerTools((tool) => tool.name === 'keysmith_test' && (sourceTest = tool.handler));
+
+const TOKENS = ['tok-live-keys-first-0001', 'tok-live-keys-second-0002', 'tok-live-keys-third-0003'];
+const [FIRST, SECOND, THIRD] = TOKENS;
+
+async function listen(t, server) {
+  t.after(async () => {
+    const closed = new Promise((resolve) => server.close(resolve));
+    server.closeAllConnections();
+    await closed;
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+/**
+ * A gateway with one source, `traycer`, whose key is in `credentials` under a home folder of its own, as
+ * Traycer's client keeps it. `up.accepts` is the token the provider takes now, `up.list` how its model
+ * list answers (`ok`, `down`, `hang`, `nolist`). `renews`: what `traycer whoami` puts in the file; without
+ * it the program is not there.
+ */
+async function fixture(t, { token = FIRST, renews = undefined, renewSeconds = 0, adapter = {}, config = {} } = {}) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-keys-'));
+  const oldHome = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => {
+    process.env.HOME = oldHome;
+    return fs.promises.rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+  });
+  const credentials = path.join(home, '.traycer', 'cli', 'credentials');
+  fs.mkdirSync(path.join(home, '.traycer', 'cli', 'bin'), { recursive: true });
+  const write = (value) => {
+    fs.writeFileSync(`${credentials}.tmp`, JSON.stringify({ token: value, refreshToken: 'r' }), { mode: 0o600 });
+    fs.renameSync(`${credentials}.tmp`, credentials);
+  };
+  if (token) write(token);
+  const runs = path.join(home, 'runs');
+  if (renews !== undefined) {
+    fs.writeFileSync(
+      path.join(home, '.traycer', 'cli', 'bin', 'traycer'),
+      `#!/bin/sh\necho "$@" >> '${runs}'\nsleep ${renewSeconds}\n${renews ? `printf '{"token":"${renews}"}' > '${credentials}.new' && mv '${credentials}.new' '${credentials}'` : 'exit 1'}\n`,
+      { mode: 0o700 },
+    );
+  }
+  const up = { accepts: token, list: 'ok', models: ['gpt-6', 'claude-x'], seen: [], heard: [], lists: 0, chats: 0 };
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      const isList = req.url.endsWith('/models');
+      up[isList ? 'lists' : 'chats']++;
+      up.seen.push(req.headers.authorization);
+      up.heard.push(req.headers);
+      if (!isList && up.silent) return up.silent(); // no answer at all
+      if (isList && up.list === 'hang') return req.socket.destroy();
+      if (isList && up.list === 'down') return res.writeHead(503).end('{}');
+      const refused = req.headers.authorization !== `Bearer ${up.accepts}`;
+      if (refused) up.onRefusal?.();
+      if (refused) return res.writeHead(401).end('{"error":{"message":"invalid token"}}');
+      if (!isList && up.credit === false) return res.writeHead(402).end('{"error":{"message":"You have no inference credits."}}');
+      res.writeHead(200, { 'content-type': isList ? 'application/json' : 'text/event-stream' });
+      if (isList) return res.end(JSON.stringify(up.list === 'nolist' ? { message: 'try again' } : { data: up.models.map((id) => ({ id, provider: 'meta' })) }));
+      res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+    });
+  });
+  const cfg = {
+    auth: { enabled: false },
+    ...config,
+    adapters: { traycer: { kind: 'http', wire: 'traycer', baseUrl: await listen(t, upstream), apiKey: '{json:~/.traycer/cli/credentials#token}', ...adapter } },
+  };
+  const logs = [];
+  const clock = { now: Date.now() };
+  const gateway = new Gateway(cfg, { log: (m) => logs.push(m), now: () => clock.now });
+  const url = await listen(t, createServer(gateway, cfg, { log: (m) => logs.push(m) }));
+  const models = async (query = '') => {
+    const body = await (await fetch(`${url}/v1/models${query}`)).json();
+    return { ids: body.data.map((m) => m.id), data: body.data, errors: body.keysmith?.errors || [] };
+  };
+  const chat = async (model = 'traycer/gpt-6') => {
+    const res = await fetch(`${url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hello' }] }),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+  t.after(() => {
+    const said = logs.join('\n');
+    for (const secret of TOKENS) assert.ok(!said.includes(secret), 'no token in the log');
+  });
+  const ran = () => (fs.existsSync(runs) ? fs.readFileSync(runs, 'utf8').trim().split('\n') : []);
+  return { cfg, chat, clock, credentials, gateway, logs, models, ran, up, url, write };
+}
+
+const ALL = ['traycer/claude-x', 'traycer/gpt-6'];
+
+test('a token renewed in its file is sent from the next request on, without a restart', async (t) => {
+  const { chat, gateway, logs, models, up, write } = await fixture(t);
+  assert.equal((await chat()).status, 200);
+  const adapter = gateway.adapters.get('traycer');
+
+  write(SECOND);
+  up.accepts = SECOND;
+  const answer = await chat();
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.equal(up.seen.at(-1), `Bearer ${SECOND}`);
+  assert.deepEqual((await models()).ids, ALL);
+  assert.equal(gateway.adapters.get('traycer'), adapter, 'the source keeps its state: no new instance');
+  assert.equal(logs.filter((l) => /"traycer".*key changed/.test(l)).length, 1);
+});
+
+test('a source that did not load for want of its file loads when the file is there', async (t) => {
+  const { chat, gateway, models, up, write } = await fixture(t, { token: null });
+  assert.match(gateway.loadError('traycer'), /no credentials/);
+  assert.equal((await chat()).status, 503);
+
+  up.accepts = SECOND;
+  write(SECOND);
+  assert.deepEqual(await models().then((m) => [m.ids, m.errors]), [ALL, []]);
+  assert.equal(gateway.loadError('traycer'), undefined);
+  assert.equal((await chat()).status, 200);
+});
+
+test('a credentials file that is gone or half written keeps the key in use', async (t) => {
+  const { chat, credentials, logs, up, write } = await fixture(t);
+  fs.writeFileSync(credentials, `{"token": "${SECOND}`);
+  assert.equal((await chat()).status, 200);
+  fs.unlinkSync(credentials);
+  assert.equal((await chat()).status, 200);
+  assert.ok(up.seen.every((a) => a === `Bearer ${FIRST}`));
+  assert.ok(logs.some((l) => /"traycer".*what is in use stays/.test(l)));
+  write(THIRD);
+  up.accepts = THIRD;
+  assert.equal((await chat()).status, 200);
+});
+
+for (const list of ['hang', 'down', 'nolist']) {
+  test(`one failed model list (${list}) does not take the models away: they are marked, and the reason is said`, async (t) => {
+    const { gateway, models, up } = await fixture(t);
+    assert.deepEqual((await models()).ids, ALL);
+
+    up.list = list;
+    const failed = await models('?refresh');
+    assert.deepEqual(failed.ids, ALL);
+    assert.ok(failed.data.every((m) => m.keysmith.stale?.since && m.keysmith.stale.reason), 'each is marked as an old reading');
+    assert.equal(failed.errors.length, 1);
+    assert.match(failed.errors[0], /^traycer: /);
+
+    // The source is not asked again on every poll while it is down.
+    const asked = up.lists;
+    assert.deepEqual((await models()).ids, ALL);
+    assert.equal(up.lists, asked);
+
+    up.list = 'ok';
+    up.models = ['gpt-6'];
+    const back = await models('?refresh');
+    assert.deepEqual([back.ids, back.errors], [['traycer/gpt-6'], []]);
+    assert.ok(!back.data[0].keysmith.stale);
+    assert.deepEqual(gateway.adapters.get('traycer').lastModels().list.map((m) => m.id), ['gpt-6']);
+  });
+}
+
+test('a list the provider empties is empty: only a failure falls back to the last one', async (t) => {
+  const { models, up } = await fixture(t);
+  await models();
+  up.models = [];
+  assert.deepEqual(await models('?refresh').then((m) => [m.ids, m.errors]), [[], []]);
+});
+
+test('a refused sign-in is shown with what to do, by the model list and the panel, until a key works', async (t) => {
+  const { cfg, chat, gateway, models, up, write } = await fixture(t, { renews: '' });
+  const startedAt = Date.now();
+  const health = () => sourcesJson({ gateway, cfg }).sources[0].health;
+  const accountErrors = () => statusJson({ gateway, cfg, usage: null, startedAt }).accountErrors;
+  await models();
+  assert.equal(health().state, 'ok');
+
+  up.accepts = SECOND;
+  const refused = await models('?refresh');
+  assert.deepEqual(refused.ids, ALL);
+  assert.match(refused.errors[0], /returned 401.*sign in again \(traycer login\)/);
+  assert.equal(health().state, 'login-refused');
+  assert.match(health().detail, /girişi reddedildi, yeniden giriş gerekli.*traycer login/);
+  assert.deepEqual(accountErrors(), [{ adapter: 'traycer', why: health().detail }]);
+  assert.equal((await chat()).status, 401);
+
+  write(SECOND);
+  assert.equal((await chat()).status, 200);
+  assert.equal(health().state, 'ok');
+  assert.deepEqual(accountErrors(), []);
+});
+
+test('a source that lists its models and answers 402 to every request says so until it answers one', async (t) => {
+  const { cfg, chat, gateway, models, up } = await fixture(t);
+  const health = () => sourcesJson({ gateway, cfg }).sources[0].health;
+  up.credit = false;
+  assert.deepEqual((await models()).errors, []);
+  assert.notEqual((await chat()).status, 200);
+  const listed = await models('?refresh');
+  assert.deepEqual(listed.ids, ALL);
+  assert.match(listed.errors[0], /^traycer: listed, but .*402.*credit/);
+  assert.equal(health().state, 'no-credit');
+  assert.match(health().detail, /kredi ya da ödeme istiyor/);
+  assert.equal(statusJson({ gateway, cfg, usage: null, startedAt: Date.now() }).accountErrors.length, 1);
+
+  up.credit = true;
+  assert.equal((await chat()).status, 200);
+  assert.deepEqual((await models()).errors, []);
+  assert.equal(health().state, 'ok');
+});
+
+test('a token that ran out is renewed by its own client, and the request goes on', async (t) => {
+  const { chat, ran, up } = await fixture(t, { renews: SECOND, config: { circuitBreaker: { enabled: true, stopAfter: 1 } } });
+  assert.equal((await chat()).status, 200);
+  up.accepts = SECOND;
+  const answers = await Promise.all([chat(), chat(), chat()]);
+  assert.deepEqual(answers.map((a) => a.status), [200, 200, 200]);
+  assert.deepEqual(ran(), ['whoami'], 'one run for all that wait');
+});
+
+test('a client that cannot renew the token is not run for every request', async (t) => {
+  const { chat, clock, ran, up } = await fixture(t, { renews: '' });
+  up.accepts = SECOND;
+  for (let i = 0; i < 3; i++) assert.equal((await chat()).status, 401);
+  assert.equal(ran().length, 1);
+  clock.now += 5 * 60_000;
+  await chat();
+  assert.equal(ran().length, 2);
+});
+
+test('no program is run for a key that is not in Traycer’s own file', async (t) => {
+  const { chat, credentials, ran, up } = await fixture(t, { renews: SECOND, adapter: { apiKey: '{json:~/.traycer/cli/../cli/credentials#token}' } });
+  assert.ok(fs.existsSync(credentials));
+  up.accepts = SECOND;
+  assert.equal((await chat()).status, 401);
+  assert.deepEqual(ran(), []);
+});
+
+test('a source stopped over a refused key is asked again as soon as the key changed', async (t) => {
+  const { chat, gateway, up, write } = await fixture(t, { config: { circuitBreaker: { enabled: true, stopAfter: 2 } } });
+  up.accepts = SECOND;
+  assert.equal((await chat()).status, 401);
+  assert.equal((await chat()).status, 401);
+  assert.equal((await chat()).status, 424);
+  assert.equal(gateway.breakers.peek('traycer').blocked, true);
+
+  // A new key that is refused too: one probe, then stopped again.
+  write(THIRD);
+  assert.equal((await chat()).status, 401);
+  assert.equal((await chat()).status, 424);
+
+  write(SECOND);
+  assert.equal((await chat()).status, 200);
+  assert.equal(gateway.breakers.peek('traycer').state, 'closed');
+});
+
+test('a source stopped over its own outage stays stopped when its key changes', async (t) => {
+  const { gateway, models, write } = await fixture(t, { config: { circuitBreaker: { enabled: true, stopAfter: 1 } } });
+  gateway.breakers.recordFailure('traycer', { status: 502 });
+  write(SECOND);
+  await models();
+  assert.equal(gateway.breakers.peek('traycer').blocked, true);
+});
+
+test('a source stopped because its file was missing is asked when it loads', async (t) => {
+  const { chat, up, write } = await fixture(t, { token: null, config: { circuitBreaker: { enabled: true, stopAfter: 1 } } });
+  assert.equal((await chat()).status, 503);
+  assert.equal((await chat()).status, 424);
+  up.accepts = FIRST;
+  write(FIRST);
+  assert.equal((await chat()).status, 200);
+});
+
+for (const renews of [SECOND, '']) {
+  test(`doctor asks a source whose token ran out ${renews ? 'again after its client renewed it' : 'and says how to sign in again'}`, async (t) => {
+    const { cfg, ran, up } = await fixture(t, { renews });
+    up.accepts = SECOND;
+    const file = path.join(process.env.HOME, 'config.json');
+    fs.writeFileSync(file, JSON.stringify(cfg), { mode: 0o600 });
+    const env = { ...process.env, KEYSMITH_CONFIG: file, KEYSMITH_DATA: path.join(process.env.HOME, 'data') };
+    const child = spawn(process.execPath, [new URL('../src/cli.js', import.meta.url).pathname, 'doctor'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let said = '';
+    for (const s of [child.stdout, child.stderr]) s.on('data', (d) => (said += d));
+    await once(child, 'close');
+    assert.match(said, renews ? /✓ traycer\s+ok/ : /✗ traycer\s+unauthorized\s+HTTP 401 .*sign in again \(traycer login\)/);
+    assert.deepEqual(ran(), ['whoami']);
+    for (const secret of TOKENS) assert.ok(!said.includes(secret));
+  });
+}
+
+/* what the first review found */
+
+test('a header file that is empty or gone leaves the header in use, and a new value is taken', async (t) => {
+  const org = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-org-')), 'org-id');
+  t.after(() => fs.rmSync(path.dirname(org), { recursive: true, force: true }));
+  fs.writeFileSync(org, 'org-one');
+  const { chat, gateway, logs, up } = await fixture(t, { adapter: { headers: { 'x-org': `{file:${org}}`, 'x-fixed': 'same' } } });
+  const sent = () => gateway.adapters.get('traycer').headers;
+  assert.equal((await chat()).status, 200);
+  fs.writeFileSync(org, '');
+  await chat();
+  assert.deepEqual(sent(), { 'x-org': 'org-one', 'x-fixed': 'same' });
+  fs.unlinkSync(org);
+  await chat();
+  assert.deepEqual(sent(), { 'x-org': 'org-one', 'x-fixed': 'same' });
+  assert.ok(logs.some((l) => /gives nothing \(header x-org\), what is in use stays/.test(l)));
+  assert.ok(!logs.some((l) => /the new one is in use/.test(l)));
+  fs.writeFileSync(org, 'org-two');
+  await chat();
+  assert.deepEqual(sent(), { 'x-org': 'org-two', 'x-fixed': 'same' });
+  assert.ok(up.heard.at(-1)['x-org'] === 'org-two');
+});
+
+test('a token in the environment does not take the place of the one in use when the file goes', async (t) => {
+  process.env.KS_LIVE_KEYS_TOKEN = THIRD;
+  t.after(() => delete process.env.KS_LIVE_KEYS_TOKEN);
+  const { chat, credentials, up } = await fixture(t, { adapter: { apiKeyEnv: 'KS_LIVE_KEYS_TOKEN' } });
+  fs.unlinkSync(credentials);
+  assert.equal((await chat()).status, 200);
+  assert.equal(up.seen.at(-1), `Bearer ${FIRST}`);
+});
+
+test('no {exec:} command runs because a file changed, for a loaded source or one that waits', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-exec-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const [ran, org, late] = ['ran', 'org', 'late'].map((f) => path.join(dir, f));
+  fs.writeFileSync(org, 'org-one');
+  const exec = `{exec:echo x >> '${ran}'; echo ${FIRST}}`;
+  const { chat, gateway } = await fixture(t, { adapter: { apiKey: exec, headers: { 'x-org': `{file:${org}}` } } });
+  const runs = () => fs.readFileSync(ran, 'utf8').trim().split('\n').length;
+  assert.equal(runs(), 1);
+  fs.writeFileSync(org, 'org-two');
+  assert.equal((await chat()).status, 200);
+  assert.equal(gateway.adapters.get('traycer').headers['x-org'], 'org-two');
+  assert.equal(runs(), 1);
+
+  const waits = { ...gateway.cfg.adapters.traycer, apiKey: `{file:${late}}`, headers: { 'x-org': exec } };
+  gateway.reloadRouting({ ...gateway.cfg, adapters: { ...gateway.cfg.adapters, waits } });
+  assert.match(gateway.loadError('waits'), /./);
+  const before = runs();
+  fs.writeFileSync(late, SECOND);
+  gateway.refreshKeys();
+  assert.equal(runs(), before);
+  assert.equal(gateway.adapters.has('waits'), false);
+});
+
+test('a source that waits for its key loads from the newest config entry, never an older address', async (t) => {
+  const { gateway, write } = await fixture(t, { token: null });
+  const old = gateway.cfg.adapters.traycer;
+  const next = { ...old, baseUrl: 'http://127.0.0.1:9/new', circuitBreaker: { enabled: true, stopAfter: 7 } };
+  gateway.reloadRouting({ ...gateway.cfg, adapters: { traycer: next } });
+  assert.equal(gateway.adapters.has('traycer'), false);
+  write(SECOND);
+  gateway.refreshKeys();
+  assert.equal(gateway.adapters.get('traycer').baseUrl, next.baseUrl);
+  assert.deepEqual(gateway.cfg.adapters.traycer, next);
+  assert.equal(gateway.breakers.settingsFor('traycer').stopAfter, 7);
+});
+
+test('a config entry that names another key file is taken when that file comes; the instance in use keeps its key until then', async (t) => {
+  const { credentials, gateway, write } = await fixture(t);
+  const other = `${credentials}.other`;
+  const old = gateway.adapters.get('traycer');
+  const next = { ...gateway.cfg.adapters.traycer, apiKey: `{file:${other}}` };
+  const reload = (entry) => gateway.reloadRouting({ ...gateway.cfg, adapters: { traycer: entry } });
+  const before = gateway.cfg.adapters.traycer;
+  reload(next);
+  write(SECOND);
+  gateway.refreshKeys();
+  assert.equal(gateway.adapters.get('traycer'), old);
+  assert.equal(old._apiKey, FIRST);
+  fs.writeFileSync(other, THIRD);
+  gateway.refreshKeys();
+  assert.equal(gateway.adapters.get('traycer')._apiKey, THIRD);
+
+  // An entry that was taken back does not come alive later, nor does one that was removed.
+  const late = `${credentials}.late`;
+  const inUse = gateway.cfg.adapters.traycer;
+  reload({ ...before, apiKey: `{file:${late}}` });
+  reload(inUse);
+  fs.writeFileSync(late, FIRST);
+  gateway.refreshKeys();
+  assert.equal(gateway.adapters.get('traycer')._apiKey, THIRD);
+  gateway.reloadRouting({ ...gateway.cfg, adapters: {} });
+  fs.writeFileSync(other, FIRST);
+  gateway.refreshKeys();
+  assert.equal(gateway.adapters.size, 0);
+});
+
+test('a refused config entry without a key file holds the key in use only until it is taken back', async (t) => {
+  const { gateway, write } = await fixture(t);
+  const entry = gateway.cfg.adapters.traycer;
+  gateway.reloadRouting({ ...gateway.cfg, adapters: { traycer: { ...entry, apiKey: '{env:KS_LIVE_KEYS_NOT_SET}' } } });
+  write(SECOND);
+  gateway.refreshKeys();
+  assert.equal(gateway.adapters.get('traycer')._apiKey, FIRST);
+  // A changed promptCache alone keeps the instance: it goes on following its file.
+  gateway.reloadRouting({ ...gateway.cfg, adapters: { traycer: { ...entry, promptCache: { mode: 'on' } } } });
+  gateway.refreshKeys();
+  assert.equal(gateway.adapters.get('traycer')._apiKey, SECOND);
+});
+
+test('the request asked again after a 401 carries the headers that changed with the key', async (t) => {
+  const org = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-org-')), 'org-id');
+  t.after(() => fs.rmSync(path.dirname(org), { recursive: true, force: true }));
+  fs.writeFileSync(org, 'org-one');
+  const { chat, up, write } = await fixture(t, { adapter: { headers: { 'x-org': `{file:${org}}` } } });
+  await chat();
+  up.accepts = SECOND;
+  // Both files change while the request is on its way.
+  up.onRefusal = () => {
+    fs.writeFileSync(org, 'org-two');
+    write(SECOND);
+  };
+  assert.equal((await chat()).status, 200);
+  assert.deepEqual(up.heard.slice(-2).map((h) => [h.authorization, h['x-org']]), [[`Bearer ${FIRST}`, 'org-one'], [`Bearer ${SECOND}`, 'org-two']]);
+});
+
+test('a renewal that takes long holds neither the model list nor a client that left', async (t) => {
+  const { gateway, models, ran, up } = await fixture(t, { renews: SECOND, renewSeconds: 5 });
+  await models();
+  up.accepts = SECOND;
+  const adapter = gateway.adapters.get('traycer');
+  const sent = { requests: 0 };
+  const gone = new AbortController();
+  const asked = adapter._meteredFetch(adapter.route('/x'), { method: 'POST', headers: () => adapter.authHeaders(), signal: gone.signal }, { sent });
+  const t0 = Date.now();
+  while (!ran().length) await new Promise((r) => setTimeout(r, 10));
+  gone.abort(new Error('client left'));
+  await assert.rejects(asked, /client left/);
+  assert.equal(sent.requests, 1, 'the request that was never sent is not counted');
+  const listed = await models('?refresh');
+  assert.ok(Date.now() - t0 < 4_800, 'the list came before the renewal ended');
+  assert.deepEqual(listed.ids, ALL);
+  assert.match(listed.errors[0], /401/);
+  // The renewal went on alone, and its key is taken.
+  await gateway._renewals.values().next().value.done;
+  assert.deepEqual((await models()).errors, []);
+  assert.equal(adapter._apiKey, SECOND);
+});
+
+/** A config file on disk that the gateway's server follows, and a second upstream that notes the keys it is sent. */
+async function withConfigFile(t) {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-cfg-')), 'config.json');
+  t.after(() => fs.rmSync(path.dirname(file), { recursive: true, force: true }));
+  const f = await fixture(t, { config: { _path: file } });
+  const save = (entry) => fs.writeFileSync(file, typeof entry === 'string' ? entry : JSON.stringify({ auth: { enabled: false }, adapters: { traycer: entry } }));
+  const entry = f.cfg.adapters.traycer;
+  const heard = [];
+  const other = await listen(t, http.createServer((req, res) => {
+    heard.push(req.headers.authorization);
+    req.resume().on('end', () => {
+      const list = req.url.endsWith('/models');
+      res.writeHead(200, { 'content-type': list ? 'application/json' : 'text/event-stream' });
+      res.end(list ? '{"data":[{"id":"gpt-6","provider":"meta"}]}' : `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+    });
+  }));
+  save(entry);
+  await f.chat();
+  return { ...f, entry, heard, moved: { ...entry, baseUrl: other }, save };
+}
+const bearer = (key) => `Bearer ${key}`;
+
+test('a new address and its key, written while a request is on its way: each address hears its own key only', async (t) => {
+  for (const secondRequest of [true, false]) {
+    await t.test(secondRequest ? 'another request comes in between' : 'no other request', async (t) => {
+      const { chat, heard, moved, save, up, write } = await withConfigFile(t);
+      up.accepts = 'none';
+      let other;
+      up.onRefusal = () => {
+        up.onRefusal = null;
+        save(moved);
+        write(SECOND);
+        if (secondRequest) other = chat();
+      };
+      assert.equal((await chat()).status, 401);
+      if (secondRequest) assert.equal((await other).status, 200);
+      assert.equal((await chat()).status, 200);
+      assert.deepEqual([...new Set(up.seen)], [bearer(FIRST)]);
+      assert.deepEqual([...new Set(heard)], [bearer(SECOND)]);
+    });
+  }
+});
+
+test('while the newest config entry is refused or cannot be read, the instance in use takes no key meant for another address', async (t) => {
+  const { chat, entry, gateway, heard, logs, moved, save, up, write } = await withConfigFile(t);
+  const states = {
+    'an entry with a new address and a bad field': { ...moved, streamUsage: 'yes' },
+    'an entry without an address': { ...moved, baseUrl: undefined },
+    'a config that is not JSON': '{"adapters": {"traycer"',
+    'adapters that are no object': '{"auth":{"enabled":false},"adapters":[]}',
+  };
+  for (const [name, state] of Object.entries(states)) {
+    write(FIRST);
+    save(entry);
+    await chat();
+    save(state);
+    write(SECOND);
+    for (let i = 0; i < 2; i++) await chat();
+    assert.deepEqual([...new Set(up.seen)], [bearer(FIRST)], name);
+  }
+  assert.equal(gateway.adapters.get('traycer')._apiKey, FIRST);
+  assert.ok(logs.filter((l) => /a file of its key changed/.test(l)).length <= 4, 'said once per change, not per request');
+
+  // An entry that is refused for another field holds it too. Each key is taken once its entry is whole.
+  up.accepts = SECOND;
+  save({ ...entry, streamUsage: 'yes' });
+  write(SECOND);
+  assert.equal((await chat()).status, 401);
+  save(entry);
+  assert.equal((await chat()).status, 200);
+  save({ ...moved, streamUsage: 'yes' });
+  write(THIRD);
+  await chat();
+  save(moved);
+  assert.equal((await chat()).status, 200);
+  assert.deepEqual([...new Set(up.seen)], [bearer(FIRST), bearer(SECOND)]);
+  assert.deepEqual([...new Set(heard)], [bearer(THIRD)]);
+});
+
+test('an instance that was replaced or removed is given no newer key', async (t) => {
+  const { gateway, write } = await fixture(t);
+  const old = gateway.adapters.get('traycer');
+  write(SECOND);
+  assert.equal(await old.renewKey(FIRST), SECOND);
+  gateway.reloadRouting({ ...gateway.cfg, adapters: { traycer: { ...gateway.cfg.adapters.traycer, baseUrl: 'http://127.0.0.1:9/new' } } });
+  write(THIRD);
+  for (const refused of [FIRST, SECOND]) assert.equal(await old.renewKey(refused), null);
+  assert.equal(old._apiKey, SECOND);
+  assert.equal(gateway.adapters.get('traycer')._apiKey, THIRD);
+});
+
+test('answers kept from the old address go when a waiting entry with a new one loads', async (t) => {
+  const { credentials, gateway } = await fixture(t);
+  let changed = 0;
+  gateway.onSourceLoaded = () => changed++;
+  const other = `${credentials}.other`;
+  gateway.reloadRouting({ ...gateway.cfg, adapters: { traycer: { ...gateway.cfg.adapters.traycer, baseUrl: 'http://127.0.0.1:9/new', apiKey: `{file:${other}}` } } });
+  fs.writeFileSync(other, SECOND);
+  gateway.refreshKeys();
+  assert.equal(gateway.adapters.get('traycer').baseUrl, 'http://127.0.0.1:9/new');
+  assert.equal(changed, 1);
+});
+
+/** The fixture's config file with more than one source in it. */
+const several = (adapters) => JSON.stringify({ auth: { enabled: false }, adapters });
+
+test('a key file that the config now gives to another source goes to that source only', async (t) => {
+  const { chat, credentials, entry, heard, moved, save, up, write } = await withConfigFile(t);
+  const dotenv = `${credentials}.env`;
+  const changes = {
+    'another file, not there yet': [entry, { ...entry, apiKey: `{file:${credentials}.missing}` }, entry.apiKey, write],
+    'another name in the same store': [
+      { ...entry, apiKey: `{dotenv:${dotenv}#ONE}` },
+      { ...entry, apiKey: `{dotenv:${dotenv}#TWO}` },
+      `{dotenv:${dotenv}#ONE}`,
+      (value) => fs.writeFileSync(dotenv, `ONE=${value}\n`),
+    ],
+    'the account it is for, with a field that is refused': [entry, { ...entry, headers: { 'x-org': 'two' }, streamUsage: 'yes' }, entry.apiKey, write],
+  };
+  for (const [name, [before, after, reference, put]] of Object.entries(changes)) {
+    await t.test(name, async () => {
+      put(FIRST);
+      save(before);
+      assert.equal((await chat()).status, 200);
+      up.seen.length = heard.length = 0;
+      save(several({ traycer: after, second: { ...moved, apiKey: reference } }));
+      put(SECOND);
+      for (let i = 0; i < 2; i++) await chat();
+      assert.equal((await chat('second/gpt-6')).status, 200);
+      assert.deepEqual([...new Set(up.seen)], [bearer(FIRST)]);
+      assert.deepEqual([...new Set(heard)], [bearer(SECOND)]);
+    });
+  }
+});
+
+/**
+ * Sources of which one's key comes from a command, and that command saves a new config (`traycer` at the
+ * second upstream) and its key: what a save does that falls into the seconds such a command takes.
+ */
+async function savedMeanwhile(t, { first }) {
+  const f = await withConfigFile(t);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-saved-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const [ran, next, key] = ['ran', 'next.json', 'key.json'].map((n) => path.join(dir, n));
+  const slow = { ...f.moved, apiKey: `{exec:echo x >> '${ran}'; [ -e '${next}' ] && mv '${next}' '${f.cfg._path}' && mv '${key}' '${f.credentials}'; echo tok-slow}` };
+  const sources = (traycer) => several(first ? { slow, traycer } : { traycer, slow });
+  fs.writeFileSync(next, sources(f.moved));
+  fs.writeFileSync(key, JSON.stringify({ token: SECOND }));
+  f.up.seen.length = f.heard.length = 0;
+  const heardApart = () => {
+    assert.deepEqual([...new Set(f.up.seen)].filter((h) => h !== bearer(FIRST)), []);
+    assert.deepEqual([...new Set(f.heard)], [bearer(SECOND)]);
+  };
+  return { ...f, heardApart, ran: () => fs.readFileSync(ran, 'utf8').trim().split('\n').length, sources };
+}
+const ask = async (url, model = 'traycer/gpt-6') => {
+  const res = await fetch(`${url}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hello' }] }) });
+  await res.text();
+  return res.status;
+};
+
+for (const first of [true, false]) {
+  const when = first ? 'before' : 'after';
+  test(`a config saved while the gateway starts, ${when} a source was built, is read before the first request`, async (t) => {
+    const { cfg, entry, heardApart, ran, save, sources } = await savedMeanwhile(t, { first });
+    save(sources(entry));
+    const started = loadConfig({ path: cfg._path });
+    const url = await listen(t, createServer(new Gateway(started), started));
+    assert.equal(await ask(url), 200);
+    heardApart();
+    assert.ok(ran() <= 2, 'the command is not run for every request');
+  });
+
+  test(`a config saved while another one is taken, ${when} a source was built, is read before the request goes on`, async (t) => {
+    const { chat, entry, heardApart, save, sources } = await savedMeanwhile(t, { first });
+    save(sources({ ...entry, contextWindow: 1000 }));
+    assert.equal((await chat()).status, 200);
+    heardApart();
+  });
+}
+
+test('a config that a command behind a key saves: the new address is used at once, and what was read for the old entry is not', async (t) => {
+  const { cfg, chat, credentials, entry, heard, moved, save, up, write } = await withConfigFile(t);
+  const next = `${cfg._path}.next`;
+  const ran = `${credentials}.ran`;
+  const saves = { ...moved, apiKey: `{exec:[ -e '${next}' ] && mv '${next}' '${cfg._path}'; echo tok-slow}` };
+  const counts = { ...moved, apiKey: `{exec:echo x >> '${ran}'; echo tok-slow}` };
+  const swapped = () => fs.writeFileSync(next, several({ saves, traycer: moved }));
+
+  // The address alone changes, the key does not.
+  swapped();
+  up.seen.length = heard.length = 0;
+  save(several({ saves, traycer: entry }));
+  assert.equal((await chat()).status, 200);
+  assert.deepEqual([up.seen, [...new Set(heard)]], [[], [bearer(FIRST)]]);
+
+  // Without a server to read the new one, nothing is built from the old one, and no further command runs.
+  swapped();
+  save(several({ saves, traycer: entry, counts }));
+  const gateway = new Gateway(loadConfig({ path: cfg._path }));
+  assert.equal(gateway.adapters.size, 0);
+  for (const id of ['saves', 'traycer', 'counts']) assert.match(gateway.loadError(id), /config changed/);
+  assert.equal(fs.existsSync(ran), false);
+
+  // One that saves the config each time it runs: the config is never the newest, so no changed key is taken.
+  const restless = { ...moved, apiKey: `{exec:echo ' ' >> '${cfg._path}'; echo tok-slow}` };
+  save(several({ traycer: entry }));
+  await chat();
+  up.seen.length = 0;
+  save(several({ traycer: entry, restless }));
+  write(SECOND);
+  await chat();
+  assert.deepEqual([...new Set(up.seen)], [bearer(FIRST)]);
+});
+
+test('a config saved between the look at its file and the read shows as a change', async (t) => {
+  const { cfg, moved, save } = await withConfigFile(t);
+  const read = fs.readFileSync;
+  const spy = t.mock.method(fs, 'readFileSync', (file, ...rest) => {
+    const text = read(file, ...rest);
+    if (file === cfg._path) save(moved);
+    return text;
+  });
+  const loaded = loadConfig({ path: cfg._path });
+  spy.mock.restore();
+  assert.equal(configMoved(loaded), true);
+  assert.equal(configMoved(loadConfig({ path: cfg._path })), false);
+});
+
+test('a config that changes after it was looked at: neither the source in use nor one that waits takes the key that came with it', async (t) => {
+  const { chat, credentials, entry, gateway, heard, moved, save, up, write } = await withConfigFile(t);
+  const look = gateway.syncConfig;
+  const onceAfterLook = (then) => {
+    gateway.syncConfig = () => {
+      const known = look();
+      gateway.syncConfig = look;
+      then();
+      return known;
+    };
+  };
+  write(SECOND);
+  onceAfterLook(() => (save(moved), write(THIRD)));
+  await chat();
+  await chat();
+  assert.deepEqual([...new Set(up.seen)], [bearer(FIRST), bearer(SECOND)]);
+  assert.deepEqual([...new Set(heard)], [bearer(THIRD)]);
+
+  up.seen.length = heard.length = 0;
+  const late = `${credentials}.late`;
+  save({ ...entry, apiKey: `{file:${late}}` });
+  await chat();
+  fs.writeFileSync(late, SECOND);
+  onceAfterLook(() => {
+    save({ ...moved, apiKey: `{file:${late}}` });
+    fs.writeFileSync(late, FIRST);
+  });
+  await chat();
+  await chat();
+  assert.deepEqual(up.seen, []);
+  assert.deepEqual([...new Set(heard)], [bearer(THIRD), bearer(FIRST)]);
+});
+
+test('without a server, a gateway takes a changed key only while its config file stands', async (t) => {
+  const { cfg, entry, moved, save, write } = await withConfigFile(t);
+  const gateway = new Gateway(loadConfig({ path: cfg._path }));
+  const adapter = gateway.adapters.get('traycer');
+  write(SECOND);
+  assert.equal(await adapter.renewKey(FIRST), SECOND);
+  save(moved);
+  write(THIRD);
+  assert.equal(await adapter.renewKey(SECOND), null);
+  assert.equal(adapter._apiKey, SECOND);
+
+  // What this process saved itself is the config it holds.
+  save(entry);
+  const own = loadConfig({ path: cfg._path });
+  own.port = 9999;
+  saveConfig(own);
+  assert.equal(configMoved(own), false);
+  assert.ok(!fs.readFileSync(cfg._path, 'utf8').includes('_stamp'));
+  assert.equal(new Gateway(own).adapters.get('traycer')._apiKey, THIRD);
+});
+
+test('a key read by a command goes nowhere when the config changed meanwhile: batch, discover, the source test', async (t) => {
+  const { cfg, entry, moved, save, up } = await withConfigFile(t);
+  const next = `${cfg._path}.next`;
+  const swap = `{exec:mv '${next}' '${cfg._path}'; echo ${SECOND}}`;
+  const ready = (raw) => {
+    save(JSON.stringify({ auth: { enabled: false }, discovery: { enabled: true }, adapters: { traycer: { ...entry, apiKey: swap, ...raw } } }));
+    fs.writeFileSync(next, several({ traycer: moved }));
+    up.seen.length = 0;
+  };
+  ready({ wire: 'anthropic' });
+  assert.throws(() => batchAdapter(loadConfig({ path: cfg._path }), 'traycer'), /config changed/);
+
+  ready();
+  const tested = await sourceTest({ source: 'traycer' }, { configFile: cfg._path });
+  assert.match(JSON.stringify(tested), /config changed/);
+  assert.deepEqual(up.seen, []);
+
+  ready({ wire: 'openai' });
+  const child = spawn(process.execPath, [new URL('../src/cli.js', import.meta.url).pathname, 'discover', 'traycer'], { env: { ...process.env, KEYSMITH_CONFIG: cfg._path, KEYSMITH_DATA: path.dirname(cfg._path) } });
+  let said = '';
+  for (const s of [child.stdout, child.stderr]) s.on('data', (d) => (said += d));
+  assert.notEqual((await once(child, 'exit'))[0], 0);
+  assert.match(said, /config changed/);
+  assert.deepEqual(up.seen, []);
+});
+
+test('a key that is held back is said where the refused sign-in is shown', async (t) => {
+  const { chat, entry, gateway, models, save, up, write } = await withConfigFile(t);
+  save({ ...entry, streamUsage: 'yes' });
+  write(SECOND);
+  up.accepts = SECOND;
+  assert.equal((await chat()).status, 401);
+  assert.match((await models('?refresh')).errors.join('\n'), /newer key .* config/);
+  assert.match(JSON.stringify(statusJson({ gateway, cfg: gateway.cfg, startedAt: Date.now() })), /ayar/);
+  save(entry);
+  assert.equal((await chat()).status, 200);
+  assert.deepEqual((await models('?refresh')).errors, []);
+  assert.doesNotMatch(gateway.adapters.get('traycer').signInHint, /config/);
+});
+
+/**
+ * Every way a request reaches an HTTP source: the source's wire, and what the client asks. The address, the
+ * key and the headers of one request come from one state of its source, whatever changes while it is on its way.
+ */
+const text = [{ role: 'user', content: 'hello' }];
+const WAYS = {
+  'a translated answer': ['openai', '/v1/chat/completions', { messages: text }],
+  'a translated answer, streamed': ['openai', '/v1/chat/completions', { messages: text, stream: true }],
+  'a chat relay with tools': ['openai', '/v1/chat/completions', { messages: text, tools: [{ type: 'function', function: { name: 'f', parameters: { type: 'object' } } }] }],
+  'a chat relay with tools, streamed': ['openai', '/v1/chat/completions', { messages: text, stream: true, tools: [{ type: 'function', function: { name: 'f', parameters: { type: 'object' } } }] }],
+  'a Messages relay': ['anthropic', '/v1/messages', { max_tokens: 9, messages: text, tools: [{ name: 'f', input_schema: { type: 'object' } }] }],
+  'a Messages relay, streamed': ['anthropic', '/v1/messages', { max_tokens: 9, stream: true, messages: text, tools: [{ name: 'f', input_schema: { type: 'object' } }] }],
+  'a translated Anthropic answer': ['anthropic', '/v1/chat/completions', { messages: text }],
+  responses: ['uhp', '/v1/responses', { input: 'hello' }],
+  'Traycer’s own wire': ['traycer', '/v1/chat/completions', { messages: text }],
+  embeddings: ['openai', '/v1/embeddings', { input: 'hello' }],
+  'the model list': ['openai', '/v1/models?refresh', null],
+};
+/** `[key, account header]` of the requests an upstream heard. */
+const setsOf = (heard) => heard.map((h) => [h['x-api-key'] ?? h.authorization?.replace('Bearer ', ''), h['x-org']]);
+
+async function twoFiles(t, { wire, org = 'org-one', ...rest }) {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-sets-')), 'org');
+  t.after(() => fs.rmSync(path.dirname(file), { recursive: true, force: true }));
+  if (org) fs.writeFileSync(file, org);
+  const f = await fixture(t, { adapter: { wire, headers: { 'x-org': `{file:${file}}` }, ...rest } });
+  const go = async (route, body, model = 'traycer/gpt-6') => {
+    const res = await fetch(f.url + route, body && { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model, ...body }) });
+    await res.text();
+  };
+  return { ...f, file, go, writeOrg: (value) => fs.writeFileSync(file, value) };
+}
+
+for (const [way, [wire, route, body]] of Object.entries(WAYS)) {
+  test(`${way}: a request asked again carries the key and the headers of one state of its source`, async (t) => {
+    const changes = {
+      'the header, then the key, each seen on its own': ['org-one', ({ gateway, write, writeOrg }) => {
+        writeOrg('org-two');
+        gateway.refreshKeys();
+        write(SECOND);
+      }],
+      'the header twice, then the key': ['org-one', ({ gateway, write, writeOrg }) => {
+        for (const org of ['org-1.5', 'org-two']) {
+          writeOrg(org);
+          gateway.refreshKeys();
+        }
+        write(SECOND);
+      }],
+      'a header whose file was not there before': [null, ({ write, writeOrg }) => {
+        writeOrg('org-two');
+        write(SECOND);
+      }],
+      'both seen before the refusal arrives': ['org-one', ({ gateway, write, writeOrg }) => {
+        writeOrg('org-two');
+        write(SECOND);
+        gateway.refreshKeys();
+      }],
+    };
+    for (const [name, [org, change]] of Object.entries(changes)) {
+      await t.test(name, async (t) => {
+        const f = await twoFiles(t, { wire, org });
+        await f.models();
+        f.up.heard.length = 0;
+        f.up.accepts = SECOND;
+        f.up.onRefusal = () => {
+          f.up.onRefusal = null;
+          change(f);
+        };
+        await f.go(route, body);
+        assert.deepEqual(setsOf(f.up.heard), [[FIRST, org ?? undefined], [SECOND, 'org-two']]);
+      });
+    }
+  });
+}
+
+test('a request asked again because the source was silent carries one state of it too', async (t) => {
+  const f = await twoFiles(t, { wire: 'openai', timeoutMs: 300, timeoutRetries: 1 });
+  await f.models();
+  f.up.heard.length = 0;
+  f.up.silent = () => {
+    f.up.silent = null;
+    f.writeOrg('org-two');
+    f.gateway.refreshKeys();
+    f.write(SECOND);
+    f.gateway.refreshKeys();
+    f.up.accepts = SECOND;
+  };
+  await f.go('/v1/chat/completions', { messages: text });
+  assert.deepEqual(setsOf(f.up.heard), [[FIRST, 'org-one'], [SECOND, 'org-two']]);
+});
+
+test('a request that goes on to a second source sends each address its own key and headers, also when that source moves meanwhile', async (t) => {
+  for (const moves of [false, true]) {
+    await t.test(moves ? 'the second source moves' : 'its key changes', async (t) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-legs-'));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const put = (name, value) => fs.writeFileSync(path.join(dir, name), value);
+      const heard = { a: [], b: [], c: [] };
+      let onFirst;
+      const urls = {};
+      for (const id of Object.keys(heard)) {
+        urls[id] = await listen(t, http.createServer((req, res) => {
+          req.resume().on('end', () => {
+            if (req.url.endsWith('/models')) return res.writeHead(200, { 'content-type': 'application/json' }).end('{"data":[{"id":"m"}]}');
+            heard[id].push(req.headers);
+            if (id === 'a') {
+              onFirst();
+              return res.writeHead(500).end('{}');
+            }
+            if (id === 'b' && req.headers.authorization === 'Bearer b-1') return res.writeHead(401).end('{}');
+            res.writeHead(200, { 'content-type': 'text/event-stream' });
+            res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+          });
+        }));
+      }
+      for (const id of ['a', 'b']) {
+        put(`${id}-key`, `${id}-1`);
+        put(`${id}-org`, `${id}-org-1`);
+      }
+      const source = (id, url) => ({ kind: 'http', wire: 'openai', baseUrl: url, apiKey: `{file:${path.join(dir, `${id}-key`)}}`, headers: { 'x-org': `{file:${path.join(dir, `${id}-org`)}}` } });
+      const file = path.join(dir, 'config.json');
+      const save = (b) => fs.writeFileSync(file, JSON.stringify({ auth: { enabled: false }, adapters: { a: source('a', urls.a), b: source('b', b) }, aliases: { both: ['a/m', 'b/m'] } }));
+      save(urls.b);
+      const cfg = loadConfig({ path: file });
+      const url = await listen(t, createServer(new Gateway(cfg), cfg));
+      onFirst = () => {
+        if (moves) save(urls.c);
+        put('b-org', 'b-org-2');
+        if (moves) put('b-key', 'c-1');
+        else put('b-key', 'b-2');
+      };
+      await ask(url, 'both');
+      await ask(url, 'both');
+      const unique = (list) => [...new Set(setsOf(list).map(String))];
+      assert.deepEqual(unique(heard.a), ['a-1,a-org-1']);
+      assert.deepEqual(unique(heard.b), moves ? ['b-1,b-org-1'] : ['b-1,b-org-1', 'b-2,b-org-2']);
+      assert.deepEqual(unique(heard.c), moves ? ['c-1,b-org-2'] : []);
+    });
+  }
+});
+
+test('a source whose own headers name another credential is not asked again over its key', async (t) => {
+  const { chat, ran, up } = await fixture(t, { renews: SECOND, adapter: { headers: { authorization: 'Bearer of-its-own' } } });
+  assert.equal((await chat()).status, 401);
+  assert.equal(up.chats, 1);
+  assert.deepEqual(ran(), []);
+});

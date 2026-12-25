@@ -21,7 +21,7 @@ import { redactSecrets, registerSecrets } from './redact.js';
 import { frameError, pickChatRelayFields, streamError, upstreamError, upstreamIdFromHeaders } from './http-adapter.js';
 import { hasEvent, isBodiless, readAnswerType, withoutMark } from './answer-type.js';
 import { toolPath } from './tools/router.js';
-import { isLocalOnlyAlias } from './config.js';
+import { configStamp, isLocalOnlyAlias, stampOf } from './config.js';
 import { dataPolicyAllows, dataPolicyRefusal, readDataPolicy } from './data-policy.js';
 import { failureOf, legMetaOf, scopeError } from './gateway.js';
 import { handleDecision, handleDecisionModels } from './decision-route.js';
@@ -189,20 +189,13 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
   registerSecrets(cfg.auth?.keys);
 
   const cfgFile = typeof cfg?._path === 'string' && cfg._path ? cfg._path : null;
-  let lastMtimeMs = 0;
-  let lastSize = 0;
-  let lastIno = 0;
-  let lastFailedMtimeMs = 0;
-  let lastFailedSize = 0;
-  let lastFailedIno = 0;
-  if (cfgFile) {
-    try {
-      const st = fs.statSync(cfgFile);
-      lastMtimeMs = st.mtimeMs;
-      lastSize = st.size;
-      lastIno = st.ino;
-    } catch {}
-  }
+  // The state of the file that `cfg` was read from, not the one it is in now: building the gateway can take
+  // seconds, and what was saved meanwhile is read before the first request.
+  const taken = cfgFile ? { path: cfgFile, stamp: typeof cfg._stamp === 'string' ? cfg._stamp : configStamp(cfgFile) } : null;
+  if (gateway && taken) gateway.configFile = taken;
+  let lastFailed = null;
+  let routed = true; // the config file last taken went through to the gateway
+  let current = true; // the config file is the one that did, not one that cannot be read
 
   function reloadStructuredOutput(disk) {
     if (!disk || typeof disk !== 'object' || Array.isArray(disk)) return;
@@ -288,22 +281,36 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
   }
 
   function reloadKeys(force = false) {
+    const changed = followConfig(force);
+    gateway?.refreshKeys?.();
+    return changed;
+  }
+
+  const behind = () => !!taken && configStamp(taken.path) !== taken.stamp;
+
+  /** Read the config again if it changed, and once more when it was saved while that one was being taken: a command behind a key can take seconds. */
+  function followConfig(force) {
+    let changed = readConfig(force);
+    for (let n = 0; n < 3 && current && behind(); n++) changed = readConfig(false) || changed;
+    return changed;
+  }
+
+  function readConfig(force) {
     let st = null;
     try {
       if (cfgFile) {
+        current = false;
         st = fs.statSync(cfgFile);
-        if (!force && st.mtimeMs === lastMtimeMs && st.size === lastSize && st.ino === lastIno) {
+        if (!force && stampOf(st) === taken.stamp) {
+          current = routed;
           return false;
         }
         const disk = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
         // Valid JSON that is no config (`null`, `[]`, a string): kept out like invalid JSON, and said.
         if (!disk || typeof disk !== 'object' || Array.isArray(disk)) throw new Error('the config is not a JSON object; the previous one stays in use');
-        lastMtimeMs = st.mtimeMs;
-        lastSize = st.size;
-        lastIno = st.ino;
-        lastFailedMtimeMs = 0;
-        lastFailedSize = 0;
-        lastFailedIno = 0;
+        taken.stamp = stampOf(st);
+        lastFailed = null;
+        routed = false;
         reloadStructuredOutput(disk);
         if (gateway?.reloadRouting?.(disk, (m) => logRoutingReload(redactSecrets(m)))) {
           if (gateway.cfg !== cfg) {
@@ -312,6 +319,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
           }
           responseCache?.clear();
         }
+        routed = current = true;
         reloadSpendLimits(disk);
         if (disk && typeof disk === 'object' && !Array.isArray(disk)) {
           const nextAuth = disk.auth && typeof disk.auth === 'object' && !Array.isArray(disk.auth)
@@ -341,17 +349,8 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
       keyWarnings = authOn ? scopeWarnings(cfg, keys) : [];
       return true;
     } catch (e) {
-      const sameFailedStamp =
-        st &&
-        st.mtimeMs === lastFailedMtimeMs &&
-        st.size === lastFailedSize &&
-        st.ino === lastFailedIno;
-      if (!sameFailedStamp) {
-        if (st) {
-          lastFailedMtimeMs = st.mtimeMs;
-          lastFailedSize = st.size;
-          lastFailedIno = st.ino;
-        }
+      if (!st || stampOf(st) !== lastFailed) {
+        if (st) lastFailed = stampOf(st);
         log(`auth.keys reload failed: ${e.message || e}`);
       }
       return false;
@@ -387,6 +386,11 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
   const responseCache = cacheResolved.enabled
     ? new ResponseCache({ maxEntries: cacheResolved.maxEntries, ttlMs: cacheResolved.ttlSeconds * 1000, now })
     : null;
+  gateway.onSourceLoaded = () => responseCache?.clear();
+  gateway.syncConfig = () => {
+    followConfig(false);
+    return current && !behind();
+  };
   let structuredResolved = resolveStructuredConfig(cfg?.structuredOutput);
   if (structuredResolved.error) log(`structuredOutput: ${structuredResolved.error}`);
   const startedAt = Date.now();
@@ -907,16 +911,17 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
       const message = redactSecrets(e.message || String(e));
       const meta = res._keysmith;
       const errProvider = status === 403 || status === 404 ? null : (e?.provider || null);
+      const errCode = e instanceof LlmError ? (e.code ?? null) : null;
       let pendingErrBody = null;
       if (res.headersSent) {
         // A stream that already started must be closed politely, in its face's own error frame
         // (an OpenAI error chunk and [DONE]; an Anthropic `error` event), or clients hang waiting
         // for a terminator that never comes — or take what came so far for the whole answer.
         if (meta?.face && !res.writableEnded) {
-          meta.face.fail(message, e.type || 'upstream_error');
+          meta.face.fail(message, e.type || 'upstream_error', errCode);
         } else {
           if ((res.getHeader('content-type') || '').includes('text/event-stream')) {
-            res.write(`data: ${JSON.stringify({ error: { message: `keysmith: ${message}`, type: e.type || 'upstream_error' } })}\n\n`);
+            res.write(`data: ${JSON.stringify({ error: { message: `keysmith: ${message}`, type: e.type || 'upstream_error', ...(errCode ? { code: errCode } : {}) } })}\n\n`);
             res.write('data: [DONE]\n\n');
           }
           res.end();
@@ -926,7 +931,6 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
         if (e?.limitHeader) res.setHeader('x-keysmith-limit', String(e.limitHeader));
         // A provider's "retry after N s" is for the client's backoff: pass it on.
         if (e?.retryAfter && !e.noRetryAfter) res.setHeader('retry-after', String(e.retryAfter));
-        const errCode = e instanceof LlmError ? (e.code ?? null) : null;
         pendingErrBody = JSON.stringify(errorBody(message, e instanceof LlmError ? e.type : 'internal_error', status, errProvider, faceName, errCode));
       }
       if (meta && !meta.done) {
@@ -2355,10 +2359,10 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
     // locally), and its 429/cooldown only holds a source that names catalogue limits.
     r = await adapter._meteredFetch(`${adapter.baseUrl}/embeddings`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', ...adapter.authHeaders(), ...adapter.headers },
+      headers: () => ({ 'content-type': 'application/json', ...adapter.authHeaders(), ...adapter.headers }),
       body: JSON.stringify({ ...body, model: sent }),
       signal: AbortSignal.timeout(adapter.timeoutMs),
-    }, { cooldownNeedsLimits: true, sent: leg.sent });
+    }, { cooldownNeedsLimits: true, sent: leg.sent, callersKey: !!body.api_key });
     noteRateLimits(adapterId, sent || upstreamModel || null, r.headers, { status: r.status });
     text = await r.text();
   } catch (e) {
@@ -2786,10 +2790,9 @@ function extractRelayedError(rawText) {
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
     const e = frameError(obj);
     if (!e) return null;
-    if (typeof e !== 'object') return streamError(String(e), e);
     const message = typeof e.message === 'string' && e.message ? e.message : JSON.stringify(e);
     const code = typeof e.code === 'string' && e.code ? e.code : typeof e.type === 'string' && e.type !== 'error' && e.type ? e.type : null;
-    return streamError(code && !message.includes(code) ? `${code}: ${message}` : message, e);
+    return streamError(code && !message.includes(code) ? `${code}: ${message}` : message, e, obj);
   };
   const parse = (data) => {
     try {

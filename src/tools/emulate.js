@@ -1,7 +1,7 @@
 import { mergeReports, sumUsage, unknownUsage, usageOf, usageOfEvent } from '../leg-usage.js';
 import { usageEvent } from '../parsers.js';
 import { randomBytes } from 'node:crypto';
-import { LlmError, eventError, truncate } from '../util.js';
+import { LlmError, PROMPT_TOO_LONG, eventError, truncate } from '../util.js';
 import { validateCall } from './jsonschema.js';
 import { isPlainObject } from './model.js';
 
@@ -276,6 +276,7 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
     throw new LlmError(`adapter "${adapter.id}": the tool prompt (the conversation, its tool results and the tool schemas) is ${prompt.length} chars, over maxPromptChars=${adapter.maxPromptChars}. Trim history, or raise the cap on this adapter.`, {
       status: 400,
       provider: adapter.id,
+      ...PROMPT_TOO_LONG,
     });
   }
   const release = await adapter.acquire(signal);

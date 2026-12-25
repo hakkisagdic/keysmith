@@ -1,5 +1,5 @@
 import { accessSync, constants as fsConstants, statSync, lstatSync, mkdirSync, realpathSync, rmSync, readFileSync, readdirSync, writeFileSync, renameSync, chmodSync } from 'node:fs';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,8 +7,9 @@ import { spawn, execFileSync } from 'node:child_process';
 import { mergeReports, sumUsage, unknownUsage, usageOfEvent } from './leg-usage.js';
 import { getParser, toLines, usageEvent } from './parsers.js';
 import { expand, resolveSecret } from './config.js';
+import { stampOfRefs } from './live-keys.js';
 import { registerSecrets } from './redact.js';
-import { LlmError, flattenMessages, joinArgs, Semaphore, truncate, keepTail, agentCleanEnv, claudeSubscriptionEnv, isClaudeSubscriptionAdapter } from './util.js';
+import { LlmError, PROMPT_TOO_LONG, flattenMessages, joinArgs, Semaphore, truncate, keepTail, agentCleanEnv, claudeSubscriptionEnv, isClaudeSubscriptionAdapter } from './util.js';
 import { checkCreditGuard } from './credit-guard.js';
 import { checkMaxTools, checkToolMode } from './tools/router.js';
 import { checkMedia, hasMedia, mediaPrompt } from './media.js';
@@ -20,6 +21,9 @@ import { credentialAccount } from './usage.js';
 export function leftBefore(id, why = 'client disconnected') {
   return Object.assign(new LlmError(`adapter "${id}": ${why}`, { status: 499, provider: id }), { notAsked: true });
 }
+
+/** Under which a CLI's secrets are digested, to tell a changed one without keeping it. */
+const DIGEST_KEY = randomBytes(32);
 
 /**
  * Run a coding CLI once per request and turn its stdout into a chat completion.
@@ -494,7 +498,7 @@ export class CliAdapter {
     if (prompt.length > this.maxPromptChars) {
       throw new LlmError(
         `adapter "${this.id}": prompt is ${prompt.length} chars, over maxPromptChars=${this.maxPromptChars}. Trim history, or raise the cap on this adapter.`,
-        { status: 400, provider: this.id },
+        { status: 400, provider: this.id, ...PROMPT_TOO_LONG },
       );
     }
     const keepSystem = !this.stripSystemPrompt;
@@ -763,6 +767,8 @@ export class CliAdapter {
    */
   _resolvedEnv() {
     const out = {};
+    const read = [];
+    const stamp = this._envStamp(); // before the read: a write in between then shows as a change
     for (const [name, value] of Object.entries(this.env || {})) {
       if (typeof value !== 'string' || !/^\{\w+:[\s\S]*\}$/.test(value)) {
         out[name] = value;
@@ -777,8 +783,32 @@ export class CliAdapter {
       }
       registerSecrets([resolved]);
       out[name] = resolved;
+      read.push([name, resolved]);
     }
+    if (read.length) this._checkEntry(read, stamp);
     return out;
+  }
+
+  _envStamp() {
+    return stampOfRefs(Object.values(this.env || {}));
+  }
+
+  /**
+   * A secret belongs to the config entry that names it now, and this instance may run an older one: the
+   * newest is refused, the config cannot be read, or the run waited while the source was built anew. It
+   * then goes on with the secrets it had (`entryInUse`, set by the gateway, is asked after they were read),
+   * and a changed one starts no run. Only a digest of them is kept, under a key of this process.
+   */
+  _checkEntry(read, stamp) {
+    if (!this.entryInUse) return;
+    const digest = createHmac('sha256', DIGEST_KEY).update(JSON.stringify(read)).digest('hex');
+    if (this.entryInUse()) {
+      this._envHeld = { digest, stamp };
+      return;
+    }
+    const commands = Object.values(this.env).some((v) => typeof v === 'string' && v.startsWith('{exec:'));
+    if (digest === this._envHeld?.digest || (!commands && this._envStamp() === this._envHeld?.stamp)) return;
+    throw new LlmError(`adapter "${this.id}": a secret in its env changed, and the config entry it runs with is not the newest one: correct the config, or ask again`, { status: 503, provider: this.id, retriable: true });
   }
 
   /**
@@ -1214,21 +1244,38 @@ export function createExclusiveScratchDir(adapterId, workspaceCwd, prefix = 'req
  * may hold a prompt (design §5). So a NUL in the argv is a 400 here, before anything starts, and
  * any other error spawn() throws at once is reported by its code (startFailure), never its text.
  * E2BIG is the request's size and not the CLI's fault: a 400 as well, and a leg that takes its prompt
- * another way may still answer (`legTooSmall`).
+ * another way may still answer (`legTooSmall`). Unless the environment alone is too long: then no request
+ * starts this CLI, however short, and its own setup is at fault (`sourceBroken`).
  */
 export function spawnCli(adapterId, bin, argv, opts) {
   refuseNul(adapterId, argv);
   try {
     return spawn(bin, argv, opts);
   } catch (e) {
+    if (e?.code === 'E2BIG' && envTooLong(opts?.env)) {
+      throw Object.assign(new LlmError(`adapter "${adapterId}": the environment of ${path.basename(String(bin))} is longer than a process can be given (E2BIG), whatever the request — shorten the values in this adapter's env, or the gateway's own environment`, {
+        status: 500,
+        provider: adapterId,
+      }), { sourceBroken: true });
+    }
     if (e?.code === 'E2BIG') {
       throw Object.assign(new LlmError(`adapter "${adapterId}": the request is longer than a command line can carry (E2BIG) — shorten it, or send it to an HTTP upstream`, {
         status: 400,
-        type: 'invalid_request_error',
         provider: adapterId,
+        ...PROMPT_TOO_LONG,
       }), { legTooSmall: true });
     }
     throw new LlmError(`adapter "${adapterId}": could not start ${path.basename(String(bin))} (${startFailure(e)})`, { status: 502, provider: adapterId });
+  }
+}
+
+/** Whether `env` alone is too long to start a process: it shares its limit with the argv, so it is tried with a command that does nothing. */
+function envTooLong(env) {
+  try {
+    spawn('/bin/sh', ['-c', ':'], { env, stdio: 'ignore' }).on('error', () => {}).unref();
+    return false;
+  } catch (e) {
+    return e?.code === 'E2BIG';
   }
 }
 

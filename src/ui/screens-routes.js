@@ -31,7 +31,7 @@ function masked(value, redact) {
   return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, masked(v, redact)]));
 }
 
-/** `open`, `disabled`, `breaker` (open or probing), `load-error` or `missing`: what the leg's source is in now. */
+/** `open`, `disabled`, `breaker` (open or probing), `load-error`, `login-refused`, `no-credit` or `missing`: what the leg's source is in now. */
 function legState(row) {
   if (!row) return 'missing';
   const { state } = row.health;
@@ -209,7 +209,7 @@ export const ROUTES_CSS = `
 
 /** Inside the shell's IIFE: uses its `el`, `n`, `table`, `main`, `csrf`, `load`, and `lab`, `sourceButton` of the other screens. */
 export const ROUTES_JS = `
-var routeNotice=null,LEG_STATES={open:'açık',disabled:'kapalı',breaker:'devre açık','load-error':'yüklenemedi',missing:'kaynak yok'};
+var routeNotice=null,LEG_STATES={open:'açık',disabled:'kapalı',breaker:'devre açık','load-error':'yüklenemedi','login-refused':'giriş reddedildi','no-credit':'kredi istiyor',missing:'kaynak yok'};
 function routePost(path,body){return fetch('/ui/api/routes/'+path,{method:'POST',credentials:'same-origin',headers:{'content-type':'application/json','x-csrf-token':csrf},body:JSON.stringify(body)}).then(function(r){return r.json().then(function(j){return{ok:r.ok,json:j}})})}
 function routeBadge(parent,cls,text){parent.append(document.createTextNode(' '),el('span','badge'+cls,text))}
 function legItem(l){

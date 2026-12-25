@@ -10,6 +10,7 @@ import { Gateway } from '../src/gateway.js';
 import { freeLegFirst, legLoad, resolveWhenBusy } from '../src/leg-busy.js';
 import { CLI_PROFILES } from '../src/profiles.js';
 import { createServer } from '../src/server.js';
+import { UsageLog } from '../src/usage.js';
 import { Semaphore, firstSlot } from '../src/util.js';
 import { HANG_GUARD_MS, runCli } from './run-cli.js';
 
@@ -33,7 +34,7 @@ const poll = setInterval(() => {
     process.exit(1);
   }
   say({ type: 'assistant', message: { id: 'msg_1', role: 'assistant', content: [{ type: 'text', text: account }], usage } });
-  say({ type: 'result', subtype: 'success', is_error: false, result: account, usage });
+  say({ type: 'result', subtype: 'success', is_error: false, result: account, session_id: 'sess-' + account, usage });
 }, 10);
 `;
 
@@ -61,13 +62,25 @@ const until = async (ok, what) => {
   }
 };
 
-/** A gateway with `accounts` Claude Code sources and the API behind them, as docs/adapters.md writes the pool. */
-async function pool(t, { whenBusy, accounts = 2, spent = [], maxConcurrent = 1, paused = [] } = {}) {
+/** What `promise` gives, or a failure that says what never came. */
+const settled = async (promise, what) => {
+  let done = false;
+  const end = () => { done = true; };
+  promise.then(end, end);
+  await until(() => done, what);
+  return promise;
+};
+
+/** A gateway with `accounts` Claude Code sources and the API behind them, as docs/adapters.md writes the pool. `fields` are each account's. */
+async function pool(t, { whenBusy, accounts = 2, spent = [], maxConcurrent = 1, paused = [], fields = {}, circuitBreaker = null } = {}) {
   const at = fs.mkdtempSync(path.join(dir, 'pool-'));
   const ids = Array.from({ length: accounts }, (_, i) => `claude-${i + 1}`);
+  const pause = (id) => fs.writeFileSync(path.join(at, `pause-${id}`), '');
   for (const id of spent) fs.writeFileSync(path.join(at, `spent-${id}`), '');
+  for (const id of paused) pause(id);
   const cfg = {
     auth: { enabled: false },
+    ...(circuitBreaker ? { circuitBreaker } : {}),
     adapters: {
       ...Object.fromEntries(ids.map((id) => [id, {
         ...structuredClone(CLI_PROFILES.claude),
@@ -77,7 +90,8 @@ async function pool(t, { whenBusy, accounts = 2, spent = [], maxConcurrent = 1, 
         models: ['m'],
         maxConcurrent,
         timeoutMs: HANG_GUARD_MS,
-        ...(paused.includes(id) ? { pauseFile: path.join(dir, 'claude') } : {}),
+        pauseFile: path.join(at, `pause-${id}`),
+        ...fields,
       }])),
       'claude-api': { kind: 'http', wire: 'anthropic', baseUrl: `http://127.0.0.1:${api.address().port}/v1`, apiKey: false, models: ['m'] },
     },
@@ -108,6 +122,8 @@ async function pool(t, { whenBusy, accounts = 2, spent = [], maxConcurrent = 1, 
     },
     starts: () => (fs.existsSync(path.join(at, 'starts')) ? fs.readFileSync(path.join(at, 'starts'), 'utf8').trim().split('\n') : []),
     go: (id) => fs.writeFileSync(path.join(at, id ? `go-${id}` : 'go'), ''),
+    hold: (id) => fs.rmSync(path.join(at, `go-${id}`)),
+    pause,
     taken: (id) => gateway.adapters.get(id).slots.taken,
   };
 }
@@ -187,6 +203,66 @@ test('"next": the slot of an account that is passed by is free again before the 
   assert.deepEqual(await Promise.all(answers), ['claude-2', 'claude-2']);
   assert.deepEqual([p.taken('claude-1'), p.taken('claude-2')], [0, 0]);
 });
+
+const tool = (name) => ({ name, input_schema: { type: 'object', properties: {} } });
+
+for (const [what, fields, extra] of [
+  ['a server tool', {}, { tools: [{ type: 'web_search_20250305', name: 'web_search' }] }],
+  ['tools, with toolMode off', { toolMode: 'off' }, { tools: [tool('one')] }],
+  ['more tools than maxTools', { maxTools: 1 }, { tools: [tool('one'), tool('two')] }],
+  ['a call that has to be made, with toolMode mcp', { toolMode: 'mcp' }, { tools: [tool('one')], tool_choice: { type: 'any' } }],
+]) {
+  test(`"next": a request no account can take waits for none of them: ${what}`, async (t) => {
+    const p = await pool(t, { whenBusy: 'next', fields });
+    const answers = [p.ask(), p.ask()];
+    await until(() => p.starts().length === 2, 'two runs at once');
+    assert.equal(await settled(p.ask(extra), 'the answer of the API'), 'api');
+    assert.deepEqual([p.taken('claude-1'), p.taken('claude-2'), p.starts().length, apiCalls], [1, 1, 2, 1], 'with both accounts still at work');
+    p.go();
+    assert.deepEqual((await Promise.all(answers)).sort(), ['claude-1', 'claude-2']);
+  });
+}
+
+for (const [what, shut] of [
+  ['paused', (p, id) => p.pause(id)],
+  ['shut by the circuit breaker', (p, id) => p.gateway.breakers.recordFailure(id, { status: 503 })],
+]) {
+  test(`"next": a request waits for no account that is ${what}`, async (t) => {
+    const p = await pool(t, { whenBusy: 'next', circuitBreaker: { enabled: true, failureThreshold: 1, cooldownMs: 3_600_000 } });
+    const answers = [p.ask(), p.ask()];
+    await until(() => p.starts().length === 2, 'two runs at once');
+    shut(p, 'claude-1');
+    const third = p.ask();
+    await until(() => p.taken('claude-2') === 2, 'the third waits for the other account');
+    assert.equal(p.taken('claude-1'), 1, 'and only for that one');
+    shut(p, 'claude-2');
+    assert.equal(await settled(p.ask(), 'the answer of the API'), 'api');
+    assert.deepEqual([p.taken('claude-1'), p.taken('claude-2'), p.starts().length, apiCalls], [1, 2, 2, 1], 'with both accounts still at work');
+    p.go();
+    await Promise.all([...answers, third]);
+  });
+}
+
+for (const [what, fields, extra, account] of [
+  ['one its CLI does not keep binds a request to no account', {}, {}, 'claude-2'],
+  ['one its CLI keeps is waited for', { persistSessions: true }, {}, 'claude-1'],
+  ['a request with tools resumes none, so it waits for none', { persistSessions: true }, { tools: [tool('one')], tool_choice: { type: 'none' } }, 'claude-2'],
+]) {
+  test(`"next", x-keysmith-session: ${what}`, async (t) => {
+    const p = await pool(t, { whenBusy: 'next', fields });
+    p.go('claude-1');
+    assert.equal(await p.ask({ session: 'S' }), 'claude-1');
+    p.hold('claude-1');
+    const busy = p.ask();
+    await until(() => p.starts().length === 2, 'claude-1 at work again');
+    assert.equal(p.starts()[1], 'claude-1');
+    const second = p.ask({ session: 'S', ...extra });
+    await until(() => p.taken(account) === (account === 'claude-1' ? 2 : 1), `the second turn on ${account}`);
+    p.go();
+    assert.deepEqual(await Promise.all([busy, second]), ['claude-1', account]);
+    assert.equal(apiCalls, 0);
+  });
+}
 
 test('"next": an account whose limit is spent hands over to the next account, and the API answers only when none is left', async (t) => {
   const one = await pool(t, { whenBusy: 'next', spent: ['claude-1'] });
@@ -285,6 +361,28 @@ test('"next": the line is fair: who came first is first, whether it asked for th
   assert.deepEqual({ ...s.load }, { a: 0, b: 0 });
 });
 
+for (const [what, refuse] of [
+  ['held back by the credit guard', ({ gateway }) => {
+    for (const id of ['a', 'b']) gateway.adapters.get(id).creditGuard = { kind: 'kiro', threshold: 0.9 };
+    gateway.creditGuard = { check: async () => ({ ok: false, ratio: 1, threshold: 0.9, detail: 'a made-up reading' }) };
+  }],
+  ['over its spend cap', ({ gateway }) => {
+    const over = { usd: 1, since: '2026-01-01', until: '2026-02-01' };
+    gateway.cfg.limits = { spend: { a: over, b: over } };
+    gateway.usage = new UsageLog(path.join(fs.mkdtempSync(path.join(dir, 'usage-')), 'usage.jsonl'));
+  }],
+]) {
+  test(`"next": a request waits for no account that is ${what}`, async () => {
+    const s = stubs(['a', 'b', 'api'], { aliases: { pool: ['a/m', 'b/m', 'api/m'] } });
+    refuse(s);
+    const ends = await Promise.all([s.slots.a.acquire(), s.slots.b.acquire()]);
+    s.release();
+    assert.equal(await settled(s.ask('pool'), 'the answer of the API'), 'api');
+    assert.deepEqual([s.load.a, s.load.b], [1, 1], 'with both accounts still at work');
+    for (const end of ends) end();
+  });
+}
+
 test('firstSlot: one slot, one owner, and no line kept', async () => {
   const [a, b] = [new Semaphore(1), new Semaphore(1)];
   const owner = () => new AbortController();
@@ -350,7 +448,7 @@ test('legLoad: a free slot is a free slot, unless a tool result will come back f
   assert.ok(0 < one && one < two && two < 1);
 });
 
-/** Two Claude Code sources over the MCP bridge (the real one, with a stub CLI) as one model. */
+/** Two Claude Code sources over the MCP bridge (the real one, with a stub CLI) as one model, and a third outside it that answers in text and keeps its sessions. */
 async function bridgePool(t) {
   const at = fs.mkdtempSync(path.join(os.tmpdir(), 'ksbb-'));
   t.after(() => fs.rmSync(at, { recursive: true, force: true }));
@@ -368,7 +466,7 @@ async function bridgePool(t) {
   });
   const cfg = {
     limits: { bridge: { socket: path.join(at, 'b.sock'), maxSessions: 2, maxSessionsPerKey: 2 } },
-    adapters: { one: account('one'), two: account('two') },
+    adapters: { one: account('one'), two: account('two'), other: { ...account('other'), toolMode: 'off', persistSessions: true } },
     aliases: { pool: ['one/m', 'two/m'] },
     aliasPolicy: { pool: { allowExplicitOnly: true } },
     routing: { whenBusy: 'next' },
@@ -381,8 +479,8 @@ async function bridgePool(t) {
     await new Promise((r) => server.close(r));
   });
   const tools = [{ type: 'function', function: { name: 'get_weather', parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] } } }];
-  const ask = async (messages, signal = undefined) => {
-    const res = await fetch(`http://127.0.0.1:${server.address().port}/v1/chat/completions`, { method: 'POST', signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'pool', tools, messages }) });
+  const ask = async (messages, signal = undefined, extra = {}) => {
+    const res = await fetch(`http://127.0.0.1:${server.address().port}/v1/chat/completions`, { method: 'POST', signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'pool', tools, messages, ...extra }) });
     const text = await res.text();
     assert.equal(res.status, 200, text);
     return JSON.parse(text).choices[0].message;
@@ -408,6 +506,17 @@ test('"next": the results of a tool call go back to the account that made it, th
   assert.deepEqual([starts('one'), starts('two')], [1, 1], 'two conversations, two accounts');
   // One after the other: when the second comes, the account of the first is free again.
   for (const [n, history] of conversations.entries()) assert.match((await ask(history)).content, new RegExp(`sunny ${n + 1}`));
+  assert.deepEqual([starts('one'), starts('two')], [1, 1], 'no conversation started again on another account');
+});
+
+test('"next": the results of a tool call go back to their account also when the same x-keysmith-session had a text turn elsewhere', async (t) => {
+  const { gateway, ask, upToCall, starts } = await bridgePool(t);
+  const [first, second] = [await upToCall(1), await upToCall(2)];
+  assert.deepEqual([starts('one'), starts('two')], [1, 1], 'two conversations, two accounts');
+  await ask([{ role: 'user', content: 'hello' }], undefined, { model: 'other/m', tools: undefined, session: 'S' });
+  assert.deepEqual([...gateway.sessions.values()].map((s) => s.target), ['other/m']);
+  assert.match((await ask(first)).content, /sunny 1/, 'account one is free again');
+  assert.match((await ask(second, undefined, { session: 'S' })).content, /sunny 2/);
   assert.deepEqual([starts('one'), starts('two')], [1, 1], 'no conversation started again on another account');
 });
 

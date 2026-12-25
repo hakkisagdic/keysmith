@@ -983,7 +983,18 @@ Embeddings are not checked.
 
 ## Secret references
 
-`apiKey` is resolved when the gateway loads and never written to a log or a response:
+`apiKey` is resolved when the gateway loads and never written to a log or a response. The file
+behind a `{file:…}`, `{json:…}` or `{dotenv:…}` (also in `headers`) is looked at before each
+request, and read again when it changed: no restart is needed. A file that is gone or empty,
+or a store in it that does not parse, leaves the key, or the header, in use. A key file that is written in
+place can be read half written; the rest is taken at the next request, so replace it with a rename where
+you can. The key in use also stays while the config cannot be read, or while the newest entry of the source
+is refused, for whatever field: a changed key is taken for the entry the source runs with and no other.
+Correct the entry, and the key is taken at the next request. When a key changes together with the address it
+is for, put the new key in a new file and name that file in the entry with the new address: the two then
+change in one save. With one file for both, a request that comes between the two writes pairs the old with the new. `{env:…}`, `{exec:…}` and `apiKeyEnv` are read at load only: no command
+runs because a file changed. A config that is saved while such a command runs is read again before the next
+request.
 
 ```
 {env:OPENAI_API_KEY}
@@ -1008,11 +1019,38 @@ loads, so it comes out of every log line, usage row, error body and page as
 
 `env` values of a CLI adapter are references too, but are resolved later: when each child is
 spawned, not at load (see the `env` field above).
+They are read for the newest config entry of the source. While that entry is refused or the config cannot be
+read, the source goes on running with the values it had; once one of them changed, a request answers 503 until
+the config is corrected.
 
 A reference that resolves to nothing is a **load error, not a silent skip**: the adapter
 stays out of service, `doctor` names the missing env var, `/v1/models` reports it,
 `GET /v1/keysmith/routes` lists it under `failed_to_load`, the status page shows it, and
-a request to that model answers 503 with the reason.
+a request to that model answers 503 with the reason. When the reference names a file, the
+adapter loads as soon as that file holds a key, from the newest config entry of its id; one that
+also has an `{exec:…}` reference waits for a config change or a restart.
+
+### A key the provider refuses
+
+After a `401` the file is looked at once more, and with a newer key the request is sent again. For
+the `traycer` profile's own reference (`~/.traycer/cli/credentials`), whose tokens are short-lived,
+keysmith first runs `traycer whoami` (at most once in 5 minutes; its output is not read), which
+renews the sign-in (a model list waits for it 3 seconds at most). No config field names a program to run here. A `401` that stands is shown until
+the source answers again: `login-refused` in the panel, `unauthorized` in `doctor`, and the reason
+under `keysmith.errors` in `/v1/models`; for Traycer it says to run `traycer login`. A stop or an
+open breaker that a `401` or `402` caused ends its pause when the key changes: the next request is
+its probe.
+
+A `402` to a model request is shown the same way (`no-credit` in the panel, a line in
+`keysmith.errors`) until one is answered: Traycer's free plan lists its models and answers none
+of them without inference credits.
+
+### A model list that cannot be read
+
+When an HTTP source's model list fails (a timeout, an error, a `200` without a list), its models stay
+in `/v1/models` from the last list that was read, each with `keysmith.stale`: `{ "since", "reason" }`,
+and the reason is in `keysmith.errors`. The source is asked again after 30 seconds, or at once with
+`?refresh`. An empty list is taken as it is.
 
 ## Adding a CLI nobody ships a profile for
 
@@ -1228,9 +1266,15 @@ its CLI's default is equal to none). With every one busy the request waits in th
 the order the requests came, and runs on the first that is free; one still in line when keysmith
 stops gets a `503`. A busy account never sends a request to an HTTP source: the API at the end of
 the chain answers only when the accounts before it failed. After a failure the free account is looked for
-again. What holds a conversation stays: an `x-keysmith-session`, and the results of a tool call that
-went out over the MCP bridge, go back to the account they came from. (A tool conversation in EMULATE
-starts from its history each time, so it may change accounts between two steps.)
+again. A request waits for no account that would be passed by or refused anyway: one that cannot carry
+its tools (a server tool, `toolMode: "off"`, more than `maxTools`), one that is paused, over its spend
+cap, held back by the credit guard, or shut by the circuit breaker. With no other account left it goes
+on to the next leg at once, which can be the API.
+
+What holds a conversation stays: the results of a tool call that went out over the MCP bridge go back
+to the account they came from, and so does an `x-keysmith-session` on a request without tools when its
+CLI keeps sessions (`persistSessions`, off in the `claude` profile). Any other conversation starts from
+its history each time, a tool conversation in EMULATE too, so it may change accounts between two steps.
 
 While the client runs a tool, a bridge conversation holds no process slot, so another request can
 take the slot of its account and the tool's result then waits until that one is done. A new request

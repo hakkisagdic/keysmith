@@ -213,11 +213,11 @@ export class OpenaiChatStream {
     this._end('data: [DONE]\n\n');
   }
 
-  /** A stream that failed after it started: an error frame and [DONE], which is how an OpenAI SDK learns of it. */
-  fail(message, type = 'upstream_error') {
+  /** A stream that failed after it started: an error frame (with the error's `code`, if it has one) and [DONE], which is how an OpenAI SDK learns of it. */
+  fail(message, type = 'upstream_error', code = null) {
     if (this.detached) return;
     // An error frame is no part of an answer: it goes out without an opening chunk in front.
-    this._write({ error: { message: `keysmith: ${message}`, type } });
+    this._write({ error: { message: `keysmith: ${message}`, type, ...(code ? { code } : {}) } });
     this._end('data: [DONE]\n\n');
   }
 
@@ -356,9 +356,9 @@ export class AnthropicStream {
   }
 
   /** A stream that failed after it started: an `error` event, the one an Anthropic SDK raises on. */
-  fail(message, type = 'api_error') {
+  fail(message, type = 'api_error', code = null) {
     if (this.detached) return;
-    this._event('error', { type: 'error', error: { type, message: `keysmith: ${message}` } });
+    this._event('error', { type: 'error', error: { type, message: `keysmith: ${message}`, ...(code ? { code } : {}) } });
     this.ka?.stop();
     this.res.end();
   }
@@ -501,12 +501,12 @@ export class ResponsesStream {
     this._end();
   }
 
-  /** A stream that failed after it started: an `error` event, then response.failed. */
-  fail(message, type = 'upstream_error') {
+  /** A stream that failed after it started: an `error` event, then response.failed, both with the error's `code`; without one, its type and server_error. */
+  fail(message, type = 'upstream_error', code = null) {
     if (this.ended) return;
     const text = `keysmith: ${message}`;
-    this._event('error', { code: type, message: text, param: null });
-    this._event('response.failed', { response: this._response('failed', { output: this.output, error: { code: 'server_error', message: text } }) });
+    this._event('error', { code: code || type, message: text, param: null });
+    this._event('response.failed', { response: this._response('failed', { output: this.output, error: { code: code || 'server_error', message: text } }) });
     this._end();
   }
 

@@ -103,6 +103,33 @@ for (const [name, [wire, ask]] of Object.entries(WAYS)) {
   });
 }
 
+test('a request sent again with a new key after a 401 is counted, and taken back when its caller leaves before it left', async (t) => {
+  const gone = new AbortController();
+  const url = `${await mutePeer(t, () => gone.abort(new Error('client disconnected')))}/chat/completions`;
+  const adapter = new HttpAdapter('a', { wire: 'openai', baseUrl: 'http://127.0.0.1:9/v1', _apiKey: 'old', models: ['m'] });
+  const entry = { limits: { requestsPerMinute: 5, requestsPerDay: 5 }, models: new Map() };
+  adapter.limiter = new CatalogueLimiter({ catalogue: { get: () => new Map([['a', entry]]) } });
+  adapter.renewKey = async () => {
+    adapter.takeKey('new', adapter.headers);
+    return 'new';
+  };
+  // The first answer is a stub, so that only the second request waits for its connection.
+  const real = globalThis.fetch;
+  t.after(() => { globalThis.fetch = real; });
+  const keys = [];
+  globalThis.fetch = (u, o) => {
+    keys.push(o.headers.authorization);
+    return keys.length === 1 ? Promise.resolve(new Response('{}', { status: 401 })) : real(u, o);
+  };
+  const sent = { requests: 0 };
+  const e = await adapter._meteredFetch(url, { method: 'POST', headers: () => adapter.authHeaders(), body: '{}', signal: gone.signal }, { sent, caller: gone.signal }).then(() => null, (err) => err);
+  assert.match(e.message, /client disconnected/);
+  assert.equal(e.notAsked, undefined, 'the source answered the first request');
+  assert.deepEqual(keys, ['Bearer old', 'Bearer new']);
+  const s = adapter.limiter._st('a');
+  assert.deepEqual([sent.requests, s.minute.length, s.dayCount], [1, 1, 1]);
+});
+
 test('the gateway: a caller that leaves while the connection is set up leaves no leg that was asked, and no failure', async (t) => {
   const gone = new AbortController();
   const baseUrl = await mutePeer(t, () => gone.abort(new Error('client disconnected')));
