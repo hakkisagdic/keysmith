@@ -201,9 +201,9 @@ export class OpenaiChatStream {
    * as fail() writes them, the way the Anthropic face writes its `error` event. `finishReason`:
    * an answer without calls that the provider cut closes with length or content_filter.
    */
-  finish({ usage = null, keysmith = null, error = null, finishReason = 'stop' } = {}) {
+  finish({ usage = null, keysmith = null, error = null, code = null, finishReason = 'stop' } = {}) {
     if (this.detached) return;
-    if (error) return this.fail(error);
+    if (error) return this.fail(error, undefined, code);
     const closing = this._chunk({}, !this.calls ? cutReason(finishReason) || 'stop' : this.legacy ? FINISH_FUNCTION_CALL : FINISH_TOOL_CALLS);
     if (keysmith) closing.keysmith = keysmith;
     this._data(closing);
@@ -336,13 +336,13 @@ export class AnthropicStream {
   }
 
   /** Close what is open; an error event (when the answer broke after it started); message_delta with the stop reason; message_stop. */
-  finish({ usage = null, error = null, finishReason = 'stop' } = {}) {
+  finish({ usage = null, error = null, code = null, finishReason = 'stop' } = {}) {
     if (this.detached) return;
     if (!this.blocks) {
       this._start({ type: 'text', text: '' });
       this.textOpen = true;
     }
-    if (error) this._event('error', { type: 'error', error: { type: 'overloaded_error', message: error } });
+    if (error) this._event('error', { type: 'error', error: { type: 'overloaded_error', message: error, ...(code ? { code } : {}) } });
     this._closeText();
     const stop = error ? 'error' : this.calls ? 'tool_use' : messagesStopReason(finishReason);
     // The whole usage, not the output count alone: a CLI reports its tokens when its run (or turn)
@@ -491,8 +491,8 @@ export class ResponsesStream {
    * content_filter) ends with response.incomplete and its incomplete_details instead.
    * `final` is the closing response object, for the response store.
    */
-  finish({ usage = null, error = null, finishReason = 'stop' } = {}) {
-    if (error) return this.fail(error);
+  finish({ usage = null, error = null, code = null, finishReason = 'stop' } = {}) {
+    if (error) return this.fail(error, undefined, code);
     const incomplete = this.calls ? null : responsesIncomplete(finishReason);
     const status = incomplete ? 'incomplete' : 'completed';
     this._closeText(status);

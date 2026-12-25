@@ -410,3 +410,30 @@ test('which sources are Ollama, and what modelCheck may be', () => {
   for (const bad of [[], [''], {}, 5, [1]]) assert.throws(() => checkModelCheck('x', bad), /modelCheck must be a command/);
   assert.throws(() => new HttpAdapter('groq', { baseUrl: 'https://api.example.com/v1', modelCheck: ['a'] }), /not Ollama/);
 });
+
+test('K2: a cut that shows only after text went out names its code in the error frame of every face', async (t) => {
+  const code = 'context_length_exceeded';
+  const frames = (text) => text.split('\n').filter((l) => l.startsWith('data: {')).map((l) => JSON.parse(l.slice(6)));
+  const input = LONG;
+  const faces = {
+    chat: ['/v1/chat/completions', { messages: user(input) }, (f) => [f.error?.code]],
+    messages: ['/v1/messages', { messages: user(input), max_tokens: 9 }, (f) => [f.type === 'error' && f.error.code]],
+    responses: ['/v1/responses', { input, store: false }, (f) => [f.type === 'error' && f.code, f.type === 'response.failed' && f.response.error.code]],
+    'responses with tools': ['/v1/responses', { input, store: false, tools: [{ type: 'function', name: 'look', parameters: { type: 'object', properties: {} } }] }, (f) => [f.type === 'error' && f.code, f.type === 'response.failed' && f.response.error.code]],
+  };
+  for (const [face, [route, body, codes]] of Object.entries(faces)) {
+    state.show = null;
+    state.promptTokens = 1538;
+    gateway.adapters.get('ollama').ollama.contexts.clear();
+    // No HTTP source on this wire takes a Responses request's tools: the engine's events are given.
+    const engine = body.tools && t.mock.method(gateway, 'complete', async function* () {
+      yield { type: 'delta', text: 'ANSWER' };
+      yield { type: 'error', message: 'read only 1538 tokens', code };
+    });
+    const r = await chat({ stream: true, ...body }, route);
+    engine?.mock.restore();
+    assert.match(r.text, /read only 1538 tokens/, face);
+    assert.deepEqual(frames(r.text).flatMap(codes).filter(Boolean), face.startsWith('responses') ? [code, code] : [code], face);
+    assert.match(r.text, /ANSWER/, `${face}: the text went out before`);
+  }
+});
