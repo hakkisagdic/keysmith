@@ -707,11 +707,16 @@ export class CliAdapter {
       : `${this.id} reported no token counts for this run (parser ${this.parser})`;
   }
 
-  _ensureCwd() {
+  _makeCwd() {
     if (!this._ownsCwd) return;
     try {
       mkdirSync(this.cwd, { recursive: true, mode: 0o700 });
     } catch {}
+  }
+
+  _ensureCwd() {
+    if (!this._ownsCwd) return;
+    this._makeCwd();
     for (const [rel, content] of Object.entries(this.workspaceFiles || {})) {
       const file = path.join(this.cwd, rel);
       let current = null;
@@ -735,7 +740,7 @@ export class CliAdapter {
   }
 
   _sessionScratchDir(key) {
-    this._ensureCwd();
+    this._makeCwd(); // its files are written when the run starts
     const root = ensureScratchRoot(this.id, this.cwd);
     const digest = createHash('sha256').update(String(key)).digest('hex').slice(0, 24);
     const dir = path.join(root, `sess-${this.id}-${digest}`);
@@ -802,7 +807,8 @@ export class CliAdapter {
     }
     const commands = Object.values(this.env).some((v) => typeof v === 'string' && v.startsWith('{exec:'));
     if (digest === this._envHeld?.digest || (!commands && this._envStamp() === this._envHeld?.stamp)) return;
-    throw new LlmError(`adapter "${this.id}": a secret in its env changed, and the config entry it runs with is not the newest one: correct the config, or ask again`, { status: 503, provider: this.id, retriable: true });
+    const why = this._envHeld?.digest || !commands ? 'a secret in its env changed' : 'a secret in its env comes from a command that has not run for this entry yet';
+    throw new LlmError(`adapter "${this.id}": ${why}, and the config entry it runs with is not the newest one: correct the config, or ask again`, { status: 503, provider: this.id, retriable: true });
   }
 
   /**
@@ -822,8 +828,7 @@ export class CliAdapter {
    * strips `ANTHROPIC_*`, `CLAUDE_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, and
    * `CLAUDE_CODE_USE_BEDROCK|VERTEX|FOUNDRY|MANTLE` after merging `this._resolvedEnv()`.
    */
-  _childEnv(runCwd = this.cwd) {
-    const env = this._resolvedEnv();
+  _childEnv(runCwd = this.cwd, env = this._resolvedEnv()) {
     if (!this._ownsOpencodeWorkspace) {
       const out = { ...agentCleanEnv(), PWD: runCwd, ...env };
       return this._isClaudeSubscription ? claudeSubscriptionEnv(out) : out;
@@ -857,8 +862,9 @@ export class CliAdapter {
   }
 
   _spawn({ args, stdin = null, timeoutMs }) {
+    const secrets = this._resolvedEnv(); // first: a run that is refused over them writes no file of its entry
     this._ensureCwd();
-    const child = spawnCli(this.id, which(this.bin) || this.bin, args, { cwd: this.cwd, env: this._childEnv(this.cwd), detached: true, stdio: [stdin != null ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+    const child = spawnCli(this.id, which(this.bin) || this.bin, args, { cwd: this.cwd, env: this._childEnv(this.cwd, secrets), detached: true, stdio: [stdin != null ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
     if (stdin != null) {
       child.stdin.on('error', () => {});
       child.stdin.end(stdin);
@@ -881,6 +887,7 @@ export class CliAdapter {
   }
 
   async _spawnStream({ args, stdin, timeoutMs, signal, scratchDir = null, model = null }) {
+    const secrets = this._resolvedEnv(); // first, as in _spawn
     this._ensureCwd();
     let runCwd = this.cwd;
     let cleanupCwd = null;
@@ -919,7 +926,7 @@ export class CliAdapter {
     }
     let child;
     try {
-      const childEnv = this._childEnv(runCwd);
+      const childEnv = this._childEnv(runCwd, secrets);
       if (this._ownsOpencodeWorkspace) {
         await preflightOpencodePermissions(this, { runCwd, childEnv, mode: 'text', argv: args, signal });
       }

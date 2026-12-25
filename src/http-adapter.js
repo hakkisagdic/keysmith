@@ -448,6 +448,8 @@ export class HttpAdapter {
    * `opts.headers` is a function that makes the request's headers. It is called for each request that is
    * sent, so the key and the headers of one request are always those the source has at that moment, together.
    * Headers that are given as an object are sent once.
+   * A 402 is asked once more when the source got another key or header while the request was on its way: it is
+   * the old account that has no credit.
    * `send` sends one request in place of `fetch`, and does so for each. `callersKey`: the request names the
    * caller's own credential, so a 401 says nothing of this source's. `renewWaitMs`: how long a renewal is
    * waited for; it goes on without the request.
@@ -455,15 +457,19 @@ export class HttpAdapter {
   async _fetchWithKey(url, opts, { send = null, callersKey = false, renewWaitMs = 0 } = {}) {
     const again = typeof opts.headers === 'function';
     let own = null; // this source's key, when the request sent last carries it
+    let headersThen = null;
     const ask = async () => {
       const headers = again ? opts.headers() : opts.headers;
       own = this._carries(headers, this._apiKey) ? this._apiKey : null;
+      headersThen = this.headers;
       const o = { ...opts, headers };
       return send ? send(o) : fetch(url, o);
     };
     let res = await ask();
     if (callersKey) return res;
-    if (res.status === 401 && again && own && this.renewKey && (await this._renewed(own, opts.signal, renewWaitMs))) {
+    const stale = again && own && (res.status === 401 ? this.renewKey && (await this._renewed(own, opts.signal, renewWaitMs))
+      : res.status === 402 && (own !== this._apiKey || headersThen !== this.headers));
+    if (stale) {
       await res.body?.cancel().catch(() => {});
       res = await ask();
     }

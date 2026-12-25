@@ -42,7 +42,7 @@ import {
   validateVirtualModels,
 } from './virtual-models.js';
 import { kindOf, own } from './util.js';
-import { RENEW_GAP_MS, keyStamp, readKeyFiles, renewerOf, runRenewer, runsCommand } from './live-keys.js';
+import { RENEW_GAP_MS, keyStamp, readKeyFiles, readsSecret, renewerOf, runRenewer, runsCommand } from './live-keys.js';
 
 export { kindOf, own };
 
@@ -305,18 +305,23 @@ export class Gateway {
    * Build an adapter and watch the files of its key. One that cannot be built leaves the watch of the instance in use alone.
    *
    * A command behind a key can take seconds. When the config was saved by then, what was read may belong to
-   * the new entry, so nothing is built from the old one: the server reads the new config next.
+   * the new entry, so nothing is built from the old one: the server reads the new config next. An entry that
+   * reads nothing while it is built (no key, a literal, `{env:…}`, a CLI) is whole in itself, and is built.
    */
   _buildAdapter(id, raw, opts) {
     const cli = configObject(raw) && kindOf(raw) === 'cli';
     const stamp = configObject(raw) && !cli ? keyStamp(raw) : null;
+    const reads = configObject(raw) && !cli && readsSecret(raw);
     this._waitingKeys.delete(id);
-    if (this.configMoved()) throw new Error(CONFIG_MOVED);
+    if (reads && this.configMoved()) throw new Error(CONFIG_MOVED);
     try {
       const adapter = this._constructAdapter(id, raw, opts);
-      // Its secrets are read when a run starts; what their files look like now belongs to this entry.
-      if (cli) adapter._envHeld = { digest: null, stamp: adapter._envStamp() };
-      if (this.configMoved()) throw new Error(CONFIG_MOVED);
+      if (reads && this.configMoved()) throw new Error(CONFIG_MOVED);
+      if (cli) {
+        // Its secrets are read when a run starts; what their files look like now belongs to this entry, if the config still stands.
+        const files = adapter._envStamp();
+        adapter._envHeld = { digest: null, stamp: this.configMoved() ? 'unknown' : files };
+      }
       if (stamp) this._keyWatch.set(id, { raw, stamp });
       else this._keyWatch.delete(id);
       if (cli) adapter.entryInUse = () => this._configKnown() && this.adapters.get(id) === adapter && this._entryStands(id, raw);
@@ -371,8 +376,11 @@ export class Gateway {
       const stamp = keyStamp(watch.raw);
       if (stamp !== watch.stamp) changed.push({ id, watch, stamp, now: readKeyFiles(watch.raw) });
     }
-    if (!changed.length && ![...this._waitingKeys.values()].some((w) => keyStamp(w.raw) !== w.stamp)) return;
+    // A CLI reads its own when it runs. Which state of their files belongs to its entry is noted here, also when it does not run for long.
+    const envs = [...this.adapters.values()].filter((a) => a.entryInUse && a._envHeld).map((a) => ({ a, stamp: a._envStamp() })).filter(({ a, stamp }) => stamp !== a._envHeld.stamp);
+    if (!changed.length && !envs.length && ![...this._waitingKeys.values()].some((w) => keyStamp(w.raw) !== w.stamp)) return;
     const known = this._configKnown();
+    for (const { a, stamp } of envs) if (known && a.entryInUse()) a._envHeld = { ...a._envHeld, stamp };
     for (const { id, watch, stamp, now } of changed) {
       if (this._keyWatch.get(id) !== watch || !this.adapters.has(id)) continue; // built anew, with its key, or removed
       const live = this.adapters.get(id);
@@ -416,6 +424,7 @@ export class Gateway {
     if (live.takeKey) live.takeKey(key, headers);
     else Object.assign(live, { _apiKey: key, headers });
     this.breakers.keyChanged(live.id);
+    this.catalogue?.accountChanged(live.id);
     this.log(`adapter ${name}: its key changed, the new one is in use`);
   }
 
@@ -432,6 +441,7 @@ export class Gateway {
       this._brokenKeys.delete(id);
       this._reloadBreaker(this.cfg, this.log); // the entry's own circuitBreaker
       this.breakers.keyChanged(id, { anyStatus: true });
+      this.catalogue?.accountChanged(id);
       this.onSourceLoaded?.();
       this.log(`adapter ${name} loaded: its key can be read now`);
     } catch (e) {
@@ -644,7 +654,13 @@ export class Gateway {
         }
       }
       if (adapter.kind !== 'cli' || typeof adapter.probe !== 'function') continue;
-      const res = await adapter.probe();
+      let res;
+      try {
+        res = await adapter.probe();
+      } catch (e) {
+        // A check that cannot run (a secret in its `env` that is not there now) is said; it stops neither the others nor the start.
+        res = { versionWarning: `could not be checked: ${e.message}` };
+      }
       if (res.workspaceWarning) {
         const line = `adapter "${adapter.id}": ${res.workspaceWarning}`;
         warnings.push(line);

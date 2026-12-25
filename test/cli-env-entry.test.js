@@ -5,8 +5,12 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import './own-data.js';
+import { agyDriver } from '../src/bridge/agy.js';
+import { opencodeDriver } from '../src/bridge/clis.js';
 import { bridgeEnv } from '../src/bridge/proc.js';
 import { loadConfig } from '../src/config.js';
+import { runKiroUsage } from '../src/credit-guard.js';
 import { Gateway } from '../src/gateway.js';
 import { createServer } from '../src/server.js';
 
@@ -149,4 +153,73 @@ test('a key written while the one before it is read counts as changed', async (t
   save('{');
   assert.equal((await chat()).status, 503);
   assert.deepEqual(runs(), [`A ${FIRST}`]);
+});
+
+test('a key renewed while the config stood goes on after it broke, also when nothing ran in between', async (t) => {
+  const { chat, gateway, runs, save, write } = await fixture(t);
+  assert.equal((await chat()).status, 200);
+  write(SECOND);
+  gateway.refreshKeys(); // what a request for any other source does
+  save('{');
+  assert.equal((await chat()).status, 200);
+  assert.deepEqual(runs(), [`A ${FIRST}`, `A ${SECOND}`]);
+  write(THIRD);
+  gateway.refreshKeys();
+  assert.equal((await chat()).status, 503);
+});
+
+test('a command that never ran for its entry says so, and not that its secret changed', async (t) => {
+  const { chat, save } = await fixture(t, { secret: (file) => `{exec:cat '${file}'}` });
+  save('{');
+  const { status, text } = await chat();
+  assert.equal(status, 503);
+  assert.match(text, /comes from a command that has not run for this entry yet/);
+  assert.doesNotMatch(text, /changed/);
+});
+
+test('a refused run writes no workspace file of its old entry', async (t) => {
+  const { dir, entry, gateway, moved, save, write } = await fixture(t);
+  const file = path.join(dir, 'work', 'conf.json');
+  save({ tool: { ...entry, workspaceFiles: { 'conf.json': 'A' } } });
+  gateway.syncConfig();
+  const old = gateway.adapters.get('tool');
+  save({ tool: { ...moved, workspaceFiles: { 'conf.json': 'B' } } });
+  gateway.syncConfig();
+  write(SECOND);
+  gateway.adapters.get('tool')._ensureCwd();
+  assert.equal(fs.readFileSync(file, 'utf8'), 'B');
+  await assert.rejects(async () => {
+    for await (const _ of old.complete({ model: 'm', messages: [{ role: 'user', content: 'hello' }], sessionKey: 'k' })) { /* to its end */ }
+  }, /config entry/);
+  assert.throws(() => old._spawn({ args: [], timeoutMs: 1000 }), /config entry/);
+  const session = { rid: 'r1', limits: { sessionMaxMs: 1000 }, server: 'ks1' };
+  await assert.rejects(agyDriver.spawn(Object.assign(Object.create(old), { bridge: { args: ['{agent}'] } }), { session, model: 'm', prompt: 'p' }), /config entry/);
+  await assert.rejects(runKiroUsage(old), /config entry/);
+  old._sessionScratchDir('k');
+  assert.equal(fs.readFileSync(file, 'utf8'), 'B');
+});
+
+test('a start is not ended by the check of a CLI whose secret cannot be told to be its own', async (t) => {
+  const { gateway, save, write } = await fixture(t);
+  gateway.adapters.get('tool').verifiedVersion = '1.0.0';
+  save('{');
+  write(SECOND);
+  const warnings = await gateway.checkAdapters();
+  assert.match(warnings.join('\n'), /adapter "tool": could not be checked/);
+});
+
+test('the files of an opencode bridge session go when it ends, also after its entry was replaced', async (t) => {
+  const { gateway, moved, save, write } = await fixture(t);
+  const old = Object.assign(gateway.adapters.get('tool'), { bridge: { driver: 'opencode', args: ['{agent}'] } });
+  const session = { rid: 'r1', server: 'ks1', env: {}, limits: { toolResultTimeoutMs: 1000, sessionMaxMs: 1000 } };
+  const { files } = opencodeDriver.plan(old, { session, model: 'm', prompt: 'p' });
+  for (const { file, content } of files) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content);
+  }
+  save({ tool: moved });
+  gateway.syncConfig();
+  write(SECOND);
+  opencodeDriver.cleanup(old, session);
+  assert.deepEqual(files.map(({ file }) => fs.existsSync(file)), [false]);
 });

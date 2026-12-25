@@ -237,6 +237,7 @@ export function runKiroUsage(
     if (!binToSpawn || (spawnImpl === spawn && !resolved.found)) {
       return reject(notFoundErr());
     }
+    const secrets = adapter._resolvedEnv?.(); // before any file is written, as for a run (cli-adapter.js _spawn)
     try {
       adapter._ensureCwd?.();
     } catch {}
@@ -246,7 +247,7 @@ export function runKiroUsage(
     } catch {
       cwd = os.homedir();
     }
-    const env = typeof adapter._childEnv === 'function' ? adapter._childEnv(cwd) : process.env;
+    const env = typeof adapter._childEnv === 'function' ? adapter._childEnv(cwd, secrets) : process.env;
     let child;
     try {
       child = spawnImpl(binToSpawn, kiroUsageArgs(adapter), { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });

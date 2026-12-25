@@ -102,6 +102,11 @@ export function runsCommand(raw) {
   return [keyRef(raw), ...Object.values(headerRefs(raw))].some((ref) => typeof ref === 'string' && ref.startsWith('{exec:'));
 }
 
+/** Whether building the adapter reads something that can change while the gateway runs: a file, or what a command prints. */
+export function readsSecret(raw) {
+  return runsCommand(raw) || keyStamp(raw) !== null;
+}
+
 /** Run a renewer to its end, or for 15 s. Its output names the account, so it is not read. */
 export function runRenewer({ argv: [bin, ...args] }, { timeoutMs = RENEW_TIMEOUT_MS } = {}) {
   const prog = which(expand(bin));

@@ -189,8 +189,8 @@ export function configExists() {
   return fs.existsSync(configPath());
 }
 
-/** What a file's `stat` says of its content, as one text to compare with an earlier one. */
-export const stampOf = (st) => `${st.ino}:${st.size}:${st.mtimeMs}`;
+/** What a file's `stat` says of its content, as one text to compare with an earlier one. `ctimeMs` tells a write whose mtime was put back. */
+export const stampOf = (st) => `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
 
 /** `stampOf` the config file at `p` as it is now, or why it cannot be looked at. */
 export function configStamp(p) {
@@ -199,6 +199,18 @@ export function configStamp(p) {
   } catch (e) {
     return e.code || 'unreadable';
   }
+}
+
+/**
+ * The stamp of the file at `p` that was `written` under another name and renamed: a rename may change its ctime
+ * and nothing else. Any other difference is a later write, which has to show as a change.
+ */
+function stampAfterRename(p, written) {
+  try {
+    const st = fs.statSync(p);
+    if (['ino', 'size', 'mtimeMs'].every((k) => st[k] === written[k])) return stampOf(st);
+  } catch {}
+  return stampOf(written);
 }
 
 /** Remember on `cfg` which state of its file it holds. Not enumerable: it is no setting, and is never saved. */
@@ -268,10 +280,10 @@ export function saveConfig(cfg) {
   try {
     fs.writeFileSync(tmp, JSON.stringify(out, null, 2) + '\n', { mode: 0o600 });
     try { fs.chmodSync(tmp, 0o600); } catch {}
-    const stamp = configStamp(tmp); // a rename keeps it
+    const written = fs.statSync(tmp);
     fs.renameSync(tmp, p);
-    holds(cfg, stamp);
     try { fs.chmodSync(p, 0o600); } catch {}
+    holds(cfg, stampAfterRename(p, written));
   } catch (e) {
     try { fs.unlinkSync(tmp); } catch {}
     throw e;
