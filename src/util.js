@@ -276,21 +276,65 @@ export class Semaphore {
     this.max = max;
     this.active = 0;
     this.waiters = [];
+    this.kept = new Map();
   }
-  async acquire() {
-    if (this.active < this.max) {
-      this.active++;
-      return () => this._release();
+  /** The runs that hold a slot or wait for one. */
+  get taken() {
+    return this.active + this.waiters.length;
+  }
+  /** A slot, and the function that gives it back. `owner` gets the one kept for it, when there is one (firstSlot). */
+  async acquire(owner = null) {
+    const kept = this.kept.get(owner);
+    if (kept) {
+      this.kept.delete(owner);
+      return kept;
     }
-    await new Promise((resolve) => this.waiters.push(resolve));
-    this.active++;
+    // A waiter counts from the moment it is woken: nobody finds its slot free before it runs on.
+    if (this.active < this.max) this.active++;
+    else await new Promise((resolve) => this.waiters.push(() => { this.active++; resolve(); }));
     return () => this._release();
+  }
+  /** Gives back the slot kept for `owner`, when its acquire() never came for it. */
+  drop(owner) {
+    const kept = this.kept.get(owner);
+    this.kept.delete(owner);
+    kept?.();
   }
   _release() {
     this.active--;
     const next = this.waiters.shift();
     if (next) next();
   }
+}
+
+/**
+ * The index of the first of `sems` with a free slot, which is taken and kept for `owner` (an
+ * AbortSignal: its acquire(owner) gets it, drop(owner) gives it back). With none free it waits in the
+ * line of each one, in turn with whoever else waits there, and leaves the other lines when one is
+ * its own. -1, out of every line, when `owner` or `stop` is aborted first.
+ */
+export async function firstSlot(sems, owner, stop = null) {
+  const take = (at) => {
+    sems[at].active++;
+    sems[at].kept.set(owner, () => sems[at]._release());
+    return at;
+  };
+  const free = sems.findIndex((s) => s.active < s.max);
+  if (free >= 0) return take(free);
+  if (owner.aborted || stop?.aborted) return -1;
+  return new Promise((resolve) => {
+    const end = (at) => {
+      sems.forEach((s, i) => { s.waiters = s.waiters.filter((w) => w !== lines[i]); });
+      owner.removeEventListener('abort', quit);
+      stop?.removeEventListener('abort', quit);
+      resolve(at);
+    };
+    const quit = () => end(-1);
+    const lines = sems.map((s, i) => () => end(take(i)));
+    sems.forEach((s, i) => s.waiters.push(lines[i]));
+    owner.addEventListener('abort', quit);
+    stop?.addEventListener('abort', quit);
+  });
 }
 
 /** `name` is an entry of `obj` itself, not something every object inherits (`constructor`, `toString`). */

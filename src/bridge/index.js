@@ -168,6 +168,11 @@ export class McpBridge {
     return s && s.caller === caller ? s.adapterId : null;
   }
 
+  /** The sessions of adapter `id` that wait for a tool result: they hold no process slot now, and will ask for one. */
+  awaited(id) {
+    return [...this.hub.sessions.values()].filter((s) => s.adapterId === id && s.state === 'waiting').length;
+  }
+
   /**
    * Which session a request belongs to: `{ kind: 'attach', session, results }` (it continues a
    * waiting session: `results` one `{ id, text, isError }` for each call out, in their order),

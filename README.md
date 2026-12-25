@@ -1453,7 +1453,7 @@ With it on, an alias or an `auto/*` virtual model passes a leg by when the panel
 
 ### Several accounts of one CLI: `routing.whenBusy` (off by default)
 
-`keysmith config set routing.whenBusy next` lets an alias or an `auto/*` virtual model of several accounts of one CLI use them side by side: a request that finds the process slots (`maxConcurrent`) of its leg in use goes to the next account with the same model that has a free one, and waits when none has. It never goes to a paid API because of that: an API at the end of the chain answers only when the accounts failed. The config of such a pool: [docs/adapters.md](docs/adapters.md#several-accounts-of-one-cli-routingwhenbusy-off-by-default).
+`keysmith config set routing.whenBusy next` lets an alias or an `auto/*` virtual model of several accounts of one CLI use them side by side: a request that finds the process slots (`maxConcurrent`) of its leg in use goes to the next account with the same model that has a free one; when none has, it waits for the first one that comes free. It never goes to a paid API because of that: an API at the end of the chain answers only when the accounts failed. The config of such a pool: [docs/adapters.md](docs/adapters.md#several-accounts-of-one-cli-routingwhenbusy-off-by-default).
 
 ## Exact response cache
 
