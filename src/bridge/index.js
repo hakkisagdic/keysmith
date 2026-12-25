@@ -162,6 +162,12 @@ export class McpBridge {
     return { ok: true };
   }
 
+  /** The id of the adapter whose session handed `caller` the calls this conversation ends in the results of, or null. */
+  holderOf(messages, caller = '') {
+    const s = this.hub.sessionForCall(continuation(messages)?.ids.at(-1));
+    return s && s.caller === caller ? s.adapterId : null;
+  }
+
   /**
    * Which session a request belongs to: `{ kind: 'attach', session, results }` (it continues a
    * waiting session: `results` one `{ id, text, isError }` for each call out, in their order),

@@ -437,6 +437,11 @@ export class CliAdapter {
     };
   }
 
+  /** The runs that hold or wait for a process slot, and how many slots there are (src/leg-busy.js). */
+  get slots() {
+    return { taken: this._sem.active + this._sem.waiters.length, max: this._sem.max };
+  }
+
   /**
    * A process slot (`maxConcurrent`) for an engine that runs the CLI itself; the release function.
    * A request whose client left while it waited never gets one: its abort already fired.

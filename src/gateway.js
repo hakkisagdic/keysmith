@@ -18,6 +18,7 @@ import { QuotaHint, sourceVerdict } from './quota-view.js';
 import { CircuitBreakerRegistry, failedHere, failureStatus, isOddModelName, isSourceFailure, MAX_MODEL_NAME, resolveBreakerConfig, retryAfterMs, sourceFailure, stoppedSourceError } from './circuit-breaker.js';
 import { StoppedSources, stoppedSourcesFile } from './stopped-sources.js';
 import { Notifier, resolveNotifyConfig } from './notify.js';
+import { freeLegFirst, resolveWhenBusy } from './leg-busy.js';
 import { LegLatency, latencyOrder, orderText, resolveRoutingOrder } from './leg-latency.js';
 import { mergeReports, rowFields, sumUsage, unknownUsage, usageOf, usageOfEvent } from './leg-usage.js';
 import { checkPromptCache } from './prompt-cache.js';
@@ -163,6 +164,8 @@ export class DecisionAdapter {
  */
 export class Gateway {
   #legLatency = new LegLatency();
+  /** Adapter id -> the requests on it now, waiting ones included (#nextLeg). */
+  #requestsOn = new Map();
 
   constructor(cfg, { log = () => {}, usage = null, deferAdapterChecks = false, loadProbe = null, now = null, adapters = null, creditGuard = null, quotaHint = null, closedSources = null, warn = log } = {}) {
     this.cfg = cfg;
@@ -1877,6 +1880,8 @@ export class Gateway {
       // Every leg that was asked and failed, in order (_closeLeg), and the leg tried last.
       failed: [],
       last: null,
+      // The adapter this request is counted on now (#nextLeg).
+      on: null,
     };
     if (Array.isArray(chain.localOnlySkipped)) {
       for (const s of chain.localOnlySkipped) {
@@ -1905,6 +1910,7 @@ export class Gateway {
       }
       throw err;
     } finally {
+      this.#countOn(run, null);
       for (const fn of localHeld.splice(0)) {
         try { fn(); } catch {}
       }
@@ -1946,8 +1952,8 @@ export class Gateway {
   async *_failover(chain, args, run, carried) {
     let lastError = carried;
     let heldBack = null; // a leg the credit guard passed by: the answer only when no other leg had one
-    for (const declared of chain) {
-      const leg = countedLeg(declared);
+    for (let i = 0; i < chain.length; i++) {
+      const leg = countedLeg(this.#nextLeg(chain, i, run));
       const { adapter, model: upstreamModel } = leg;
       // The account of this leg's group was refused during this walk (or an earlier one): an
       // alias/virtual route passes by the rest of the group; a directly named source is served.
@@ -2150,6 +2156,35 @@ export class Gateway {
       });
     }
     return chain.filter((leg) => figures.has(leg)).map((leg) => ({ target: leg.target, ...(figures.get(leg) === Infinity ? { held: true } : { p50Ms: figures.get(leg) }) }));
+  }
+
+  /**
+   * The leg a route asks at place `i`, and the request counted on it. routing.whenBusy "next"
+   * (default "wait"): when its process slots are all in use, an equal leg with a free one takes its
+   * place (src/leg-busy.js) — a CLI leg of the same tier, cost class and model, so a request never
+   * moves to another model or to a source that costs more because one is busy. The leg that holds
+   * the conversation (a CLI session, a tool call of the bridge) stays first. A request counts from
+   * here on, not from the start of its process: two that arrive together do not see the same free slot.
+   */
+  #nextLeg(chain, i, run, tools = null) {
+    if (run.chainRoute && chain.length > 1 && resolveWhenBusy(this.cfg).whenBusy === 'next') {
+      const session = run.known?.upstreamSession ? run.known.adapter.deref() : null;
+      const holder = session || this.adapters.get(this.toolEngines.mcp?.holderOf?.(tools?.messages, tools?.caller)) || null;
+      freeLegFirst(chain, i, {
+        poolOf: (leg) => (leg.adapter.slots ? JSON.stringify([leg.tier || '', this.#costClass(leg), leg.model]) : null),
+        loadOf: ({ adapter }) => Math.max(adapter.slots.taken, this.#requestsOn.get(adapter.id) || 0) / adapter.slots.max,
+        first: holder && chain.slice(i).find((leg) => leg.adapter === holder),
+      });
+    }
+    this.#countOn(run, chain[i].adapter.id);
+    return chain[i];
+  }
+
+  #countOn(run, id) {
+    const add = (on, n) => this.#requestsOn.set(on, (this.#requestsOn.get(on) || 0) + n);
+    if (run.on !== null) add(run.on, -1);
+    if (id !== null) add(id, 1);
+    run.on = id;
   }
 
   /** What a leg costs, as far as the config, the catalogue and the price table say: legs of two classes never trade places. */
@@ -2579,7 +2614,7 @@ export class Gateway {
     // completion after the walk, so it is not "passed by" there.
     const textAllowed = !!spec?.historyOnly || spec?.choice?.mode === 'none';
     for (let i = 0; i < chain.length; i++) {
-      const leg = countedLeg(chain[i]);
+      const leg = countedLeg(this.#nextLeg(chain, i, run, tools));
       // The account of this leg's group was refused: an alias/virtual walk passes by the rest of
       // the group, and an all-closed route answers as a spent day does (402, no retry-after).
       if (run.chainRoute && this.catalogue?.groupClosedUntil(leg.adapter.id)) {
