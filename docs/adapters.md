@@ -1019,6 +1019,9 @@ loads, so it comes out of every log line, usage row, error body and page as
 
 `env` values of a CLI adapter are references too, but are resolved later: when each child is
 spawned, not at load (see the `env` field above).
+They are read for the newest config entry of the source. While that entry is refused or the config cannot be
+read, the source goes on running with the values it had; once one of them changed, a request answers 503 until
+the config is corrected.
 
 A reference that resolves to nothing is a **load error, not a silent skip**: the adapter
 stays out of service, `doctor` names the missing env var, `/v1/models` reports it,
