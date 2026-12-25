@@ -1238,13 +1238,20 @@ export function createExclusiveScratchDir(adapterId, workspaceCwd, prefix = 'req
  * may hold a prompt (design §5). So a NUL in the argv is a 400 here, before anything starts, and
  * any other error spawn() throws at once is reported by its code (startFailure), never its text.
  * E2BIG is the request's size and not the CLI's fault: a 400 as well, and a leg that takes its prompt
- * another way may still answer (`legTooSmall`).
+ * another way may still answer (`legTooSmall`). Unless the environment alone is too long: then no request
+ * starts this CLI, however short, and its own setup is at fault (`sourceBroken`).
  */
 export function spawnCli(adapterId, bin, argv, opts) {
   refuseNul(adapterId, argv);
   try {
     return spawn(bin, argv, opts);
   } catch (e) {
+    if (e?.code === 'E2BIG' && envTooLong(opts?.env)) {
+      throw Object.assign(new LlmError(`adapter "${adapterId}": the environment of ${path.basename(String(bin))} is longer than a process can be given (E2BIG), whatever the request — shorten the values in this adapter's env, or the gateway's own environment`, {
+        status: 500,
+        provider: adapterId,
+      }), { sourceBroken: true });
+    }
     if (e?.code === 'E2BIG') {
       throw Object.assign(new LlmError(`adapter "${adapterId}": the request is longer than a command line can carry (E2BIG) — shorten it, or send it to an HTTP upstream`, {
         status: 400,
@@ -1253,6 +1260,16 @@ export function spawnCli(adapterId, bin, argv, opts) {
       }), { legTooSmall: true });
     }
     throw new LlmError(`adapter "${adapterId}": could not start ${path.basename(String(bin))} (${startFailure(e)})`, { status: 502, provider: adapterId });
+  }
+}
+
+/** Whether `env` alone is too long to start a process: it shares its limit with the argv, so it is tried with a command that does nothing. */
+function envTooLong(env) {
+  try {
+    spawn('/bin/sh', ['-c', ':'], { env, stdio: 'ignore' }).on('error', () => {}).unref();
+    return false;
+  } catch (e) {
+    return e?.code === 'E2BIG';
   }
 }
 

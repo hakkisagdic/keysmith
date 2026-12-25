@@ -141,7 +141,9 @@ with the key in either place, and 1.19.6 finished a tool call through the MCP br
 `limit.context` is in tokens. A CLI source takes `maxPromptChars` characters (200000 unless you set
 it), about 50000 tokens of English and fewer of Turkish or of code. With a larger `context` OpenCode
 finds out by a refusal: a `400` with `code: "context_length_exceeded"`, on which it shortens the session
-and goes on. To give a session more room raise both, up to what one command line can carry.
+and goes on. A streamed request that is refused only after `limits.streamHoldMs` (10 s; it waited for a free
+process) has its `200` by then, and the same code is in the error frame of its stream. To give a session more
+room raise both, up to what one command line can carry.
 
 **Traycer** reaches keysmith through its OpenCode provider: in **Settings › Providers › OpenCode › Model
 Providers**, **Add custom provider** takes an id (`keysmith`), the base URL, the key or headers, and at

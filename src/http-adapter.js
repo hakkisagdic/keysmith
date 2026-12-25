@@ -1482,14 +1482,14 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
       yield { type: 'done', finishReason: clientCalls.length ? 'tool_calls' : uhpFinish(resp) };
       return;
     } else if (type === 'response.failed' || type === 'error') {
-      const errObj = d.response?.error || d.error;
-      const msg = typeof errObj === 'string' ? errObj : errObj?.message || 'uhp stream error';
+      const errObj = frameError(d.response) || frameError(d);
+      const msg = errObj?.message || 'uhp stream error';
       const uEvt = usageEvent(d.response, { dialect: 'openai', reportsCost }) ?? usageEvent(d, { dialect: 'openai', reportsCost });
       if (uEvt && !usageSent) {
         usageSent = true;
         yield uEvt;
       }
-      yield streamError(msg, errObj);
+      yield streamError(msg, errObj, d.response, d);
       yield { type: 'done', finishReason: 'stop' };
       return;
     }
@@ -1507,20 +1507,32 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
   yield { type: 'done', finishReason: clientCalls.length ? 'tool_calls' : 'stop' };
 }
 
-/** The error a frame (or a JSON body) carries: its `error`, or the frame itself when that is the error object. Null for any other. */
+/** The error a frame (or a JSON body) carries, as an object: its `error`, or the frame itself when that is the error object. Null for any other. */
 export function frameError(d) {
-  return d?.error || (d?.type === 'error' || d?.object === 'error' ? d : null);
+  const error = d?.error || (d?.type === 'error' || d?.object === 'error' ? d : null);
+  return !error || typeof error === 'object' ? error : plainError(error, d);
 }
+
+/** An error that is no object, as one: told in words, by its number, or only flagged (`true`), with its text in the `message` beside it. */
+function plainError(error, beside) {
+  const text = typeof error !== 'string' && typeof beside?.message === 'string' ? beside.message : '';
+  return { message: text || String(error), ...(typeof error === 'number' ? { code: error } : {}) };
+}
+
+/** The HTTP status that `o` names in its own fields, from `least` on. */
+const statusIn = (o, least) => [o?.status, o?.status_code, o?.code].map(Number).find((n) => n >= least && n < 600);
 
 /**
  * An error the upstream put in its answer. `requestFault`: it is about the request (what an HTTP 400,
  * 413 or 422 says), so it is no failure of the leg. A number the error carries decides; without one,
  * only a type or code that names the request does, never one that names the key or the account.
- * That number goes along as `upstreamStatus`: a 404 here is what a 404 answer is.
+ * That number goes along as `upstreamStatus`: a 404 here is what a 404 answer is. `beside`: the objects the
+ * error stands in, nearest first; their number or code is read when the error itself has none.
  */
-export function streamError(message, err) {
-  const number = [err?.status, err?.status_code, err?.code].map(Number).find((n) => n >= 100 && n < 600);
-  const code = String(err?.code ?? '');
+export function streamError(message, err, ...beside) {
+  // Beside an error a 200 is the answer's status, not the error's.
+  const number = statusIn(err, 100) ?? beside.map((o) => statusIn(o, 400)).find(Boolean);
+  const code = String([err, ...beside].map((o) => o?.code).find((c) => c != null) ?? '');
   const about = number ? REQUEST_FAULTS.has(number)
     : ['request_too_large', 'context_length_exceeded'].some((x) => x === err?.type || x === code)
       || (err?.type === 'invalid_request_error' && !/key|auth|permission|quota|billing|limit|model/i.test(code));
@@ -1543,11 +1555,11 @@ function* eventsFromUhpResponse(resp, { expectTools = false, adapter = null } = 
   }
   if (resp.id) yield { type: 'session', id: resp.id };
   if (resp.status === 'failed' || resp.error) {
-    const errObj = resp.error;
-    const msg = typeof errObj === 'string' ? errObj : errObj?.message || 'uhp response failed';
+    const errObj = frameError(resp);
+    const msg = errObj?.message || 'uhp response failed';
     const uEvt = usageEvent(resp, { dialect: 'openai', reportsCost });
     if (uEvt) yield uEvt;
-    yield streamError(msg, errObj);
+    yield streamError(msg, errObj, resp);
     yield { type: 'done', finishReason: 'stop' };
     return;
   }
@@ -1765,7 +1777,7 @@ async function* parseOpenaiStream(body, { reportsCost = false } = {}) {
     // Redacted here, at the source: a provider that rejects its key mid-stream quotes it, and
     // this message is written to clients, logs and the usage log further on.
     const failed = frameError(d);
-    if (failed) yield streamError(typeof failed === 'string' ? failed : failed.message || JSON.stringify(failed), failed);
+    if (failed) yield streamError(failed.message || JSON.stringify(failed), failed, d);
   }
   yield { type: 'done', finishReason };
 }
@@ -1814,7 +1826,7 @@ async function* parseAnthropicStream(body, { reportsCost = false } = {}) {
       case 'error': {
         const said = usageEvent(d, { dialect: 'anthropic', reportsCost });
         if (said) yield said;
-        yield streamError(d.error?.message || 'anthropic stream error', d.error);
+        yield streamError(d.error?.message || 'anthropic stream error', d.error, d);
         break;
       }
       case 'message_stop':
@@ -1831,7 +1843,7 @@ async function* parseAnthropicStream(body, { reportsCost = false } = {}) {
  * A frame of a wire whose events name themselves in `type` (Anthropic, UHP) as its object, null for one that is none.
  * An error is often not the wire's own (a proxy's): the line `event: error` says it, whatever `type` the data has
  * (the error's own, `overloaded_error`), or an `error` in data without a type. It gets the type `error`. One that has
- * no `error` is the error itself, and one told in words becomes an object with a `message`.
+ * no `error` is the error itself, and one that is no object becomes one with a `message` (`plainError`).
  */
 function typedFrame({ event, data }) {
   let d;
@@ -1846,7 +1858,7 @@ function typedFrame({ event, data }) {
   if (object?.type && !named) return object;
   const error = object?.error || (named ? d ?? data : null);
   if (!error && !named) return object;
-  return { ...object, type: 'error', error: typeof error === 'object' ? error : { message: String(error) } };
+  return { ...object, type: 'error', error: typeof error === 'object' ? error : plainError(error, object) };
 }
 
 /** The value of `field` in one event's lines, which end in LF or CRLF. */
