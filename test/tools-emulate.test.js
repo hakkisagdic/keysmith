@@ -255,6 +255,7 @@ test('a client that left is a 499, and a prompt over maxPromptChars a 400 before
   const big = await drive(emu(dir, { maxPromptChars: 500 }), { spec: spec(), messages: ask('one-call') });
   assert.equal(big.error?.status, 400);
   assert.match(big.error.message, /the tool prompt .* is \d+ chars, over maxPromptChars=500/);
+  assert.deepEqual([big.error.type, big.error.code], ['invalid_request_error', 'context_length_exceeded']);
   assert.equal(runs(dir).length, 0);
 });
 
