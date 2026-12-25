@@ -745,6 +745,7 @@ test('Responses, streamed: quiet while an engine buffers gets keepalive comments
   assert.ok(!kinds.includes('response.completed'));
   assert.match(broken.at(-2).data.message, /^keysmith: the engine broke after the call/);
   assert.equal(broken.at(-1).data.response.status, 'failed');
+  assert.deepEqual([broken.at(-2).data.code, broken.at(-1).data.response.error.code], ['upstream_error', 'server_error'], 'an error without a code of its own');
   assert.throws(() => responsesAccumulate(broken), /stream error/);
 });
 

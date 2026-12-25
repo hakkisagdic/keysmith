@@ -907,16 +907,17 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
       const message = redactSecrets(e.message || String(e));
       const meta = res._keysmith;
       const errProvider = status === 403 || status === 404 ? null : (e?.provider || null);
+      const errCode = e instanceof LlmError ? (e.code ?? null) : null;
       let pendingErrBody = null;
       if (res.headersSent) {
         // A stream that already started must be closed politely, in its face's own error frame
         // (an OpenAI error chunk and [DONE]; an Anthropic `error` event), or clients hang waiting
         // for a terminator that never comes — or take what came so far for the whole answer.
         if (meta?.face && !res.writableEnded) {
-          meta.face.fail(message, e.type || 'upstream_error');
+          meta.face.fail(message, e.type || 'upstream_error', errCode);
         } else {
           if ((res.getHeader('content-type') || '').includes('text/event-stream')) {
-            res.write(`data: ${JSON.stringify({ error: { message: `keysmith: ${message}`, type: e.type || 'upstream_error' } })}\n\n`);
+            res.write(`data: ${JSON.stringify({ error: { message: `keysmith: ${message}`, type: e.type || 'upstream_error', ...(errCode ? { code: errCode } : {}) } })}\n\n`);
             res.write('data: [DONE]\n\n');
           }
           res.end();
@@ -926,7 +927,6 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
         if (e?.limitHeader) res.setHeader('x-keysmith-limit', String(e.limitHeader));
         // A provider's "retry after N s" is for the client's backoff: pass it on.
         if (e?.retryAfter && !e.noRetryAfter) res.setHeader('retry-after', String(e.retryAfter));
-        const errCode = e instanceof LlmError ? (e.code ?? null) : null;
         pendingErrBody = JSON.stringify(errorBody(message, e instanceof LlmError ? e.type : 'internal_error', status, errProvider, faceName, errCode));
       }
       if (meta && !meta.done) {
@@ -2786,10 +2786,9 @@ function extractRelayedError(rawText) {
     if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
     const e = frameError(obj);
     if (!e) return null;
-    if (typeof e !== 'object') return streamError(String(e), e);
     const message = typeof e.message === 'string' && e.message ? e.message : JSON.stringify(e);
     const code = typeof e.code === 'string' && e.code ? e.code : typeof e.type === 'string' && e.type !== 'error' && e.type ? e.type : null;
-    return streamError(code && !message.includes(code) ? `${code}: ${message}` : message, e);
+    return streamError(code && !message.includes(code) ? `${code}: ${message}` : message, e, obj);
   };
   const parse = (data) => {
     try {

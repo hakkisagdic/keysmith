@@ -646,7 +646,7 @@ test('an error inside a 200 answer counts as the same one with a status would, o
     'emulated tools': ['emu', () => r.ask('emu/m', { body: { tools: TOOLS } })],
   };
   for (const [way, [id, send]] of Object.entries(ways)) {
-    for (const [error, counts] of [
+    for (const [error, counts, beside] of [
       [{ type: 'invalid_request_error', code: 'context_length_exceeded', message: 'this prompt is longer than the context' }, false],
       [{ code: 404, message: 'no endpoint has it' }, false],
       [{ code: 403, message: 'not for this model' }, false],
@@ -654,9 +654,14 @@ test('an error inside a 200 answer counts as the same one with a status would, o
       [{ type: 'invalid_request_error', code: 'model_not_found', message: 'The model `nope` does not exist' }, false],
       [{ code: 503, message: 'no worker is free' }, true],
       [{ type: 'overloaded_error', message: 'busy' }, true],
+      // The number stands beside the error.
+      ['this request was refused', false, { status: 400 }],
+      [{ message: 'this request was refused' }, false, { code: 422 }],
+      [true, false, { status: 413, message: 'this request is too large' }],
+      ['no worker is free', true, { status: 503 }],
     ]) {
       r.gateway.breakers.reset();
-      r.up.mode[id] = { error };
+      r.up.mode[id] = { error, ...beside };
       const before = r.up.hits[id] || 0;
       for (let i = 0; i < 2; i++) await send();
       assert.equal(r.up.hits[id], before + 2, way);
@@ -761,6 +766,25 @@ test('a request longer than a command line is a 400 of its own and no failure of
   assert.equal((await r.ask('cli/m', { body: { messages } })).status, 400, 'it was the probe');
   fs.rmSync(path.join(r.dir, 'bad'));
   assert.equal((await r.ask('cli/m')).status, 200, 'and neither made the pause longer nor kept the probe\'s place');
+});
+
+test('an environment too long for any process is a failure of the CLI\'s own setup: no request is told that it is too long', async (t) => {
+  const r = await rig(t, {
+    more: (dir, source) => {
+      const bin = path.join(dir, 'fake-cli');
+      fs.writeFileSync(bin, '#!/bin/sh\necho fine\n', { mode: 0o700 });
+      return { adapters: { a: source('a'), b: source('b'), cli: { kind: 'cli', bin, args: ['{prompt}'], parser: 'raw', cwd: dir, models: ['m'], env: { FAKE_LONG: 'x'.repeat(4_000_000) } } }, aliases: { long: ['cli/m', 'b/m'] } };
+    },
+  });
+  for (let i = 1; i <= 2; i++) {
+    const x = await r.ask('cli/m');
+    assert.equal(x.status, 500, x.text.slice(0, 300));
+    assert.match(x.json.error.message, /the environment of fake-cli is longer than a process can be given \(E2BIG\)/);
+    assert.ok(x.text.length < 1000, 'the value is not in it');
+    assert.equal(x.json.error.code, null);
+    assert.equal(failuresOf(r, 'cli'), i);
+  }
+  assert.equal((await r.ask('long')).json.choices[0].message.content, 'from b');
 });
 
 test('a client that leaves in the middle of an answer is no failure, whatever the stopped CLI says last', async (t) => {
