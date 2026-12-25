@@ -991,8 +991,8 @@ place can be read half written; the rest is taken at the next request, so replac
 you can. The key in use also stays while the config cannot be read, or while the newest entry of the source
 is refused, for whatever field: a changed key is taken for the entry the source runs with and no other.
 Correct the entry, and the key is taken at the next request. When a key changes together with the address it
-is for, save the config first, or put the new key in a new file: a key that is written first is the old
-entry's until the config is saved. `{env:…}`, `{exec:…}` and `apiKeyEnv` are read at load only: no command
+is for, put the new key in a new file and name that file in the entry with the new address: the two then
+change in one save. With one file for both, a request that comes between the two writes pairs the old with the new. `{env:…}`, `{exec:…}` and `apiKeyEnv` are read at load only: no command
 runs because a file changed. A config that is saved while such a command runs is read again before the next
 request.
 

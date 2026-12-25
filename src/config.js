@@ -189,10 +189,6 @@ export function configExists() {
   return fs.existsSync(configPath());
 }
 
-/**
- * `mint: false` is for commands that only read (`key list`, `key who-can`): they say there
- * is no key rather than writing one into the config.
- */
 /** What a file's `stat` says of its content, as one text to compare with an earlier one. */
 export const stampOf = (st) => `${st.ino}:${st.size}:${st.mtimeMs}`;
 
@@ -217,6 +213,10 @@ export function configMoved(cfg) {
   return typeof cfg?._stamp === 'string' && configStamp(cfg._path) !== cfg._stamp;
 }
 
+/**
+ * `mint: false` is for commands that only read (`key list`, `key who-can`): they say there
+ * is no key rather than writing one into the config.
+ */
 export function loadConfig({ path: customPath = null, file = null, mint = true } = {}) {
   const p = customPath || file || configPath();
   if (!fs.existsSync(p)) return structuredClone(DEFAULTS);

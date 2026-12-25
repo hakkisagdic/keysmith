@@ -181,7 +181,6 @@ export class HttpAdapter {
     this.limiter = null; // set by the gateway when a catalogue is configured
     this.modelMap = cfg.modelMap && typeof cfg.modelMap === 'object' && !Array.isArray(cfg.modelMap) ? cfg.modelMap : {};
     this._apiKey = cfg._apiKey ?? null;
-    this._before = null; // `{ key, headers }`, what `takeKey` replaced: a request already on its way may still carry them
     this.renewKey = null; // set by the gateway: `(refusedKey) => a newer key, or null` (src/live-keys.js)
     this.signIn = null; // what its owner runs to sign in again, when keysmith knows it
     this.keyHeld = null; // why the newer key in its file is not taken (Gateway.refreshKeys)
@@ -406,7 +405,6 @@ export class HttpAdapter {
 
   /** Use another key (and the headers resolved with it) from the next request on: nothing the old one was told holds. */
   takeKey(key, headers) {
-    this._before = { key: this._apiKey, headers: this.headers };
     this._apiKey = key;
     this.headers = headers;
     this.loginRefused = this.outOfCredit = null;
@@ -420,20 +418,9 @@ export class HttpAdapter {
     return this.signIn ? `the provider refuses this sign-in; sign in again (${this.signIn})` : 'the provider refuses this key';
   }
 
-  /** The key of this adapter's own that a request's `headers` carry, and the header it is in; null when there is none. */
-  _sentKey(headers) {
-    const [name, prefix] = this.wire === 'anthropic' ? ['x-api-key', ''] : ['authorization', 'Bearer '];
-    const key = [this._apiKey, this._before?.key].find((k) => k && headers?.[name] === prefix + k);
-    return key ? { key, name, prefix } : null;
-  }
-
-  /** A request's `headers` with what this adapter put in them as it has it now: the key, and the headers that changed with it. */
-  _withNewKey(headers, { name, prefix }) {
-    const out = { ...headers };
-    for (const [h, value] of Object.entries(this.headers)) {
-      if (h in out && out[h] === this._before?.headers[h]) out[h] = value;
-    }
-    return { ...out, [name]: prefix + this._apiKey };
+  /** Whether a request's `headers` carry `key`, this adapter's own at the time they were made. */
+  _carries(headers, key) {
+    return !!key && (this.wire === 'anthropic' ? headers['x-api-key'] === key : headers.authorization === `Bearer ${key}`);
   }
 
   /** A newer key than the refused one, or null; also null after `waitMs`. Throws, as `fetch` does, once `signal` aborts. */
@@ -458,21 +445,27 @@ export class HttpAdapter {
   /**
    * `fetch` with this source's own key. A 401 is asked once more when a newer key is there, or its
    * client can renew it; one that stands is remembered in `loginRefused` until the source answers.
+   * `opts.headers` is a function that makes the request's headers. It is called for each request that is
+   * sent, so the key and the headers of one request are always those the source has at that moment, together.
+   * Headers that are given as an object are sent once.
    * `send` sends one request in place of `fetch`, and does so for each. `callersKey`: the request names the
    * caller's own credential, so a 401 says nothing of this source's. `renewWaitMs`: how long a renewal is
    * waited for; it goes on without the request.
    */
   async _fetchWithKey(url, opts, { send = null, callersKey = false, renewWaitMs = 0 } = {}) {
-    const ask = async (headers) => {
+    const again = typeof opts.headers === 'function';
+    let own = null; // this source's key, when the request sent last carries it
+    const ask = async () => {
+      const headers = again ? opts.headers() : opts.headers;
+      own = this._carries(headers, this._apiKey) ? this._apiKey : null;
       const o = { ...opts, headers };
       return send ? send(o) : fetch(url, o);
     };
-    let res = await ask(opts.headers);
+    let res = await ask();
     if (callersKey) return res;
-    const own = res.status === 401 && this.renewKey ? this._sentKey(opts.headers) : null;
-    if (own && (await this._renewed(own.key, opts.signal, renewWaitMs))) {
+    if (res.status === 401 && again && own && this.renewKey && (await this._renewed(own, opts.signal, renewWaitMs))) {
       await res.body?.cancel().catch(() => {});
-      res = await ask(this._withNewKey(opts.headers, own));
+      res = await ask();
     }
     if (res.status === 401) this.loginRefused = { at: Date.now(), status: 401 };
     else if (res.ok) this.loginRefused = null;
@@ -576,7 +569,7 @@ export class HttpAdapter {
     const modelsPath = this.wire === 'traycer' ? '/api/traycer/models' : '/models';
     let res;
     try {
-      res = await this._fetchWithKey(this.route(modelsPath), { headers: { ...this.authHeaders(), ...this.headers }, signal: AbortSignal.timeout(20_000) }, { renewWaitMs: LIST_RENEW_WAIT_MS });
+      res = await this._fetchWithKey(this.route(modelsPath), { headers: () => ({ ...this.authHeaders(), ...this.headers }), signal: AbortSignal.timeout(20_000) }, { renewWaitMs: LIST_RENEW_WAIT_MS });
     } catch (e) {
       throw new LlmError(`${this.id}: ${e.message}`, { status: 502, provider: this.id, retriable: true });
     }
@@ -777,7 +770,7 @@ export class HttpAdapter {
     const payload = { ...withoutEffortIfSet(this.paramsFor(upstream), outgoing), ...outgoing, model: upstream };
     const admitted = this.ollama ? await this.ollama.admit(upstream, payload, { signal, waitMs: this.timeoutMs }) : null;
     const res = await this._relayFetch(this.route('/chat/completions'), {
-      headers: { 'content-type': 'application/json', ...this.authHeaders(), ...this.headers },
+      headers: () => ({ 'content-type': 'application/json', ...this.authHeaders(), ...this.headers }),
       body: JSON.stringify(payload),
     }, { signal, stream: body.stream === true, sent });
     noteRateLimits(this.id, upstream, res.headers, { status: res.status });
@@ -874,7 +867,7 @@ export class HttpAdapter {
     this.assertModelAllowed(body.model, upstream);
     const allowed = pickMessagesRelayFields(body);
     const res = await this._relayFetch(this.route('/messages'), {
-      headers: this._anthropicRelayHeaders(beta),
+      headers: () => this._anthropicRelayHeaders(beta),
       // The client's own fields win over `modelParams`, as on the chat relay.
       body: JSON.stringify(this._cached({ ...this.paramsFor(upstream), ...allowed, model: upstream }, upstream)),
     }, { signal, stream: body.stream === true, sent });
@@ -1028,14 +1021,14 @@ export class HttpAdapter {
           ? '/messages'
           : '/chat/completions';
     const extraHeaders = isTraycer && isAnthropic ? { 'anthropic-version': '2023-06-01' } : {};
-    const requestHeaders = {
+    const requestHeaders = () => ({
       'content-type': 'application/json',
       accept: 'text/event-stream',
       ...this.authHeaders({ traceparent: trace?.traceparent, tracestate: trace?.tracestate, idempotencyKey }),
       ...extraHeaders,
       ...this.headers,
       ...(withMedia ? this.mediaHeaders : {}),
-    };
+    });
     const admitted = this.ollama ? await this.ollama.admit(effectiveModel, payload, { signal, waitMs: timeoutMs || this.timeoutMs }) : null;
     // The same request on every attempt: the body is built once, before retry can happen.
     const requestBody = JSON.stringify(isAnthropic && !isTraycer ? this._cached(payload, effectiveModel) : payload);

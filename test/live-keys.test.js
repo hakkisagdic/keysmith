@@ -8,6 +8,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import './own-data.js';
 import { batchAdapter } from '../src/batch.js';
 import { configMoved, loadConfig, saveConfig } from '../src/config.js';
 import { Gateway } from '../src/gateway.js';
@@ -68,6 +69,7 @@ async function fixture(t, { token = FIRST, renews = undefined, renewSeconds = 0,
       up[isList ? 'lists' : 'chats']++;
       up.seen.push(req.headers.authorization);
       up.heard.push(req.headers);
+      if (!isList && up.silent) return up.silent(); // no answer at all
       if (isList && up.list === 'hang') return req.socket.destroy();
       if (isList && up.list === 'down') return res.writeHead(503).end('{}');
       const refused = req.headers.authorization !== `Bearer ${up.accepts}`;
@@ -439,7 +441,7 @@ test('a renewal that takes long holds neither the model list nor a client that l
   const adapter = gateway.adapters.get('traycer');
   const sent = { requests: 0 };
   const gone = new AbortController();
-  const asked = adapter._meteredFetch(adapter.route('/x'), { method: 'POST', headers: adapter.authHeaders(), signal: gone.signal }, { sent });
+  const asked = adapter._meteredFetch(adapter.route('/x'), { method: 'POST', headers: () => adapter.authHeaders(), signal: gone.signal }, { sent });
   const t0 = Date.now();
   while (!ran().length) await new Promise((r) => setTimeout(r, 10));
   gone.abort(new Error('client left'));
@@ -776,4 +778,152 @@ test('a key that is held back is said where the refused sign-in is shown', async
   assert.equal((await chat()).status, 200);
   assert.deepEqual((await models('?refresh')).errors, []);
   assert.doesNotMatch(gateway.adapters.get('traycer').signInHint, /config/);
+});
+
+/**
+ * Every way a request reaches an HTTP source: the source's wire, and what the client asks. The address, the
+ * key and the headers of one request come from one state of its source, whatever changes while it is on its way.
+ */
+const text = [{ role: 'user', content: 'hello' }];
+const WAYS = {
+  'a translated answer': ['openai', '/v1/chat/completions', { messages: text }],
+  'a translated answer, streamed': ['openai', '/v1/chat/completions', { messages: text, stream: true }],
+  'a chat relay with tools': ['openai', '/v1/chat/completions', { messages: text, tools: [{ type: 'function', function: { name: 'f', parameters: { type: 'object' } } }] }],
+  'a chat relay with tools, streamed': ['openai', '/v1/chat/completions', { messages: text, stream: true, tools: [{ type: 'function', function: { name: 'f', parameters: { type: 'object' } } }] }],
+  'a Messages relay': ['anthropic', '/v1/messages', { max_tokens: 9, messages: text, tools: [{ name: 'f', input_schema: { type: 'object' } }] }],
+  'a Messages relay, streamed': ['anthropic', '/v1/messages', { max_tokens: 9, stream: true, messages: text, tools: [{ name: 'f', input_schema: { type: 'object' } }] }],
+  'a translated Anthropic answer': ['anthropic', '/v1/chat/completions', { messages: text }],
+  responses: ['uhp', '/v1/responses', { input: 'hello' }],
+  'Traycer’s own wire': ['traycer', '/v1/chat/completions', { messages: text }],
+  embeddings: ['openai', '/v1/embeddings', { input: 'hello' }],
+  'the model list': ['openai', '/v1/models?refresh', null],
+};
+/** `[key, account header]` of the requests an upstream heard. */
+const setsOf = (heard) => heard.map((h) => [h['x-api-key'] ?? h.authorization?.replace('Bearer ', ''), h['x-org']]);
+
+async function twoFiles(t, { wire, org = 'org-one', ...rest }) {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-sets-')), 'org');
+  t.after(() => fs.rmSync(path.dirname(file), { recursive: true, force: true }));
+  if (org) fs.writeFileSync(file, org);
+  const f = await fixture(t, { adapter: { wire, headers: { 'x-org': `{file:${file}}` }, ...rest } });
+  const go = async (route, body, model = 'traycer/gpt-6') => {
+    const res = await fetch(f.url + route, body && { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model, ...body }) });
+    await res.text();
+  };
+  return { ...f, file, go, writeOrg: (value) => fs.writeFileSync(file, value) };
+}
+
+for (const [way, [wire, route, body]] of Object.entries(WAYS)) {
+  test(`${way}: a request asked again carries the key and the headers of one state of its source`, async (t) => {
+    const changes = {
+      'the header, then the key, each seen on its own': ['org-one', ({ gateway, write, writeOrg }) => {
+        writeOrg('org-two');
+        gateway.refreshKeys();
+        write(SECOND);
+      }],
+      'the header twice, then the key': ['org-one', ({ gateway, write, writeOrg }) => {
+        for (const org of ['org-1.5', 'org-two']) {
+          writeOrg(org);
+          gateway.refreshKeys();
+        }
+        write(SECOND);
+      }],
+      'a header whose file was not there before': [null, ({ write, writeOrg }) => {
+        writeOrg('org-two');
+        write(SECOND);
+      }],
+      'both seen before the refusal arrives': ['org-one', ({ gateway, write, writeOrg }) => {
+        writeOrg('org-two');
+        write(SECOND);
+        gateway.refreshKeys();
+      }],
+    };
+    for (const [name, [org, change]] of Object.entries(changes)) {
+      await t.test(name, async (t) => {
+        const f = await twoFiles(t, { wire, org });
+        await f.models();
+        f.up.heard.length = 0;
+        f.up.accepts = SECOND;
+        f.up.onRefusal = () => {
+          f.up.onRefusal = null;
+          change(f);
+        };
+        await f.go(route, body);
+        assert.deepEqual(setsOf(f.up.heard), [[FIRST, org ?? undefined], [SECOND, 'org-two']]);
+      });
+    }
+  });
+}
+
+test('a request asked again because the source was silent carries one state of it too', async (t) => {
+  const f = await twoFiles(t, { wire: 'openai', timeoutMs: 300, timeoutRetries: 1 });
+  await f.models();
+  f.up.heard.length = 0;
+  f.up.silent = () => {
+    f.up.silent = null;
+    f.writeOrg('org-two');
+    f.gateway.refreshKeys();
+    f.write(SECOND);
+    f.gateway.refreshKeys();
+    f.up.accepts = SECOND;
+  };
+  await f.go('/v1/chat/completions', { messages: text });
+  assert.deepEqual(setsOf(f.up.heard), [[FIRST, 'org-one'], [SECOND, 'org-two']]);
+});
+
+test('a request that goes on to a second source sends each address its own key and headers, also when that source moves meanwhile', async (t) => {
+  for (const moves of [false, true]) {
+    await t.test(moves ? 'the second source moves' : 'its key changes', async (t) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-legs-'));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const put = (name, value) => fs.writeFileSync(path.join(dir, name), value);
+      const heard = { a: [], b: [], c: [] };
+      let onFirst;
+      const urls = {};
+      for (const id of Object.keys(heard)) {
+        urls[id] = await listen(t, http.createServer((req, res) => {
+          req.resume().on('end', () => {
+            if (req.url.endsWith('/models')) return res.writeHead(200, { 'content-type': 'application/json' }).end('{"data":[{"id":"m"}]}');
+            heard[id].push(req.headers);
+            if (id === 'a') {
+              onFirst();
+              return res.writeHead(500).end('{}');
+            }
+            if (id === 'b' && req.headers.authorization === 'Bearer b-1') return res.writeHead(401).end('{}');
+            res.writeHead(200, { 'content-type': 'text/event-stream' });
+            res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+          });
+        }));
+      }
+      for (const id of ['a', 'b']) {
+        put(`${id}-key`, `${id}-1`);
+        put(`${id}-org`, `${id}-org-1`);
+      }
+      const source = (id, url) => ({ kind: 'http', wire: 'openai', baseUrl: url, apiKey: `{file:${path.join(dir, `${id}-key`)}}`, headers: { 'x-org': `{file:${path.join(dir, `${id}-org`)}}` } });
+      const file = path.join(dir, 'config.json');
+      const save = (b) => fs.writeFileSync(file, JSON.stringify({ auth: { enabled: false }, adapters: { a: source('a', urls.a), b: source('b', b) }, aliases: { both: ['a/m', 'b/m'] } }));
+      save(urls.b);
+      const cfg = loadConfig({ path: file });
+      const url = await listen(t, createServer(new Gateway(cfg), cfg));
+      onFirst = () => {
+        if (moves) save(urls.c);
+        put('b-org', 'b-org-2');
+        if (moves) put('b-key', 'c-1');
+        else put('b-key', 'b-2');
+      };
+      await ask(url, 'both');
+      await ask(url, 'both');
+      const unique = (list) => [...new Set(setsOf(list).map(String))];
+      assert.deepEqual(unique(heard.a), ['a-1,a-org-1']);
+      assert.deepEqual(unique(heard.b), moves ? ['b-1,b-org-1'] : ['b-1,b-org-1', 'b-2,b-org-2']);
+      assert.deepEqual(unique(heard.c), moves ? ['c-1,b-org-2'] : []);
+    });
+  }
+});
+
+test('a source whose own headers name another credential is not asked again over its key', async (t) => {
+  const { chat, ran, up } = await fixture(t, { renews: SECOND, adapter: { headers: { authorization: 'Bearer of-its-own' } } });
+  assert.equal((await chat()).status, 401);
+  assert.equal(up.chats, 1);
+  assert.deepEqual(ran(), []);
 });

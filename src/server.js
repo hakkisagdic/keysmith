@@ -2359,7 +2359,7 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
     // locally), and its 429/cooldown only holds a source that names catalogue limits.
     r = await adapter._meteredFetch(`${adapter.baseUrl}/embeddings`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', ...adapter.authHeaders(), ...adapter.headers },
+      headers: () => ({ 'content-type': 'application/json', ...adapter.authHeaders(), ...adapter.headers }),
       body: JSON.stringify({ ...body, model: sent }),
       signal: AbortSignal.timeout(adapter.timeoutMs),
     }, { cooldownNeedsLimits: true, sent: leg.sent, callersKey: !!body.api_key });
