@@ -39,7 +39,7 @@ export function requestEffort(body, face) {
   const found = [];
   const take = (where, v) => {
     if (v === undefined || v === null) return;
-    if (typeof v !== 'string' || !/^[a-z0-9_-]{1,32}$/i.test(v)) throw invalid(`${where} must be the name of an effort level, like "high"`);
+    if (!isLevel(v)) throw invalid(`${where} must be the name of an effort level, like "high"`);
     found.push([where, v]);
   };
   if (face === 'anthropic') {
@@ -57,6 +57,21 @@ export function requestEffort(body, face) {
   return found.length ? found[0][1] : null;
 }
 
+const isLevel = (v) => typeof v === 'string' && /^[a-z0-9_-]{1,32}$/i.test(v);
+
+/** The levels an entry lists. One the config declares can hold anything: what is no level's name is left out (`effortProblems` names the entry). */
+export function effortsOf(m) {
+  return Array.isArray(m?.efforts) ? m.efforts.filter(isLevel) : [];
+}
+
+/** The declared models (an adapter's `models`: a list, or a map by id) whose `efforts` is not what it must be, one line for each. */
+export function effortProblems(id, models) {
+  const entries = Array.isArray(models) ? models.map((m) => [m?.id, m]) : Object.entries(models && typeof models === 'object' ? models : {});
+  return entries
+    .filter(([, m]) => m?.efforts != null && !(Array.isArray(m.efforts) && m.efforts.every(isLevel)))
+    .map(([model]) => `adapters.${id}.models ${JSON.stringify(model ?? null)}: efforts must be a list of level names, like ["low", "high"]; what is not is left out`);
+}
+
 /** The catalogue entry of `model`: by its id, or by the model an alias of the CLI's resolves to (Claude Code's `sonnet` → claude-sonnet-5-5). */
 export function catalogueEntry(list, model) {
   if (!Array.isArray(list) || !model) return null;
@@ -70,7 +85,7 @@ export function catalogueEntry(list, model) {
 export function effortSuffix(list, model) {
   if (!model || catalogueEntry(list, model)) return null;
   for (const m of Array.isArray(list) ? list : []) {
-    for (const level of m?.efforts || []) {
+    for (const level of effortsOf(m)) {
       for (const id of [m.id, m.resolved].filter(Boolean)) if (model === `${id}-${level}`) return { base: id, level };
     }
   }
@@ -79,7 +94,7 @@ export function effortSuffix(list, model) {
 
 /** The effort-suffixed ids a catalogue entry adds to a listing, one per level, none that the catalogue lists already. */
 export function suffixedIds(list, m) {
-  return (m?.efforts || []).map((level) => ({ id: `${m.id}-${level}`, level })).filter((x) => !catalogueEntry(list, x.id));
+  return effortsOf(m).map((level) => ({ id: `${m.id}-${level}`, level })).filter((x) => !catalogueEntry(list, x.id));
 }
 
 /**
@@ -114,8 +129,9 @@ export async function resolveEffort(adapter, model, effort) {
   if (!level) return { model: base, effort: null };
   const entry = catalogueEntry(list, base);
   if (!entry) throw invalid(`effort "${level}": "${base || '(the adapter\'s default model)'}" is not in ${adapter.id}'s catalogue, so the efforts it takes are not known — name a model the catalogue lists (GET /v1/models)`, adapter.id);
-  if (!entry.efforts?.length) throw invalid(`effort "${level}": ${adapter.id}'s catalogue lists no effort levels for ${base}, so it takes none`, adapter.id);
-  if (!entry.efforts.includes(level)) throw invalid(`effort "${level}" is not one ${base} takes on ${adapter.id}: ${entry.efforts.join(', ')} (its catalogue)`, adapter.id);
+  const efforts = effortsOf(entry);
+  if (!efforts.length) throw invalid(`effort "${level}": ${adapter.id}'s catalogue lists no effort levels for ${base}, so it takes none`, adapter.id);
+  if (!efforts.includes(level)) throw invalid(`effort "${level}" is not one ${base} takes on ${adapter.id}: ${efforts.join(', ')} (its catalogue)`, adapter.id);
   return { model: base, effort: level };
 }
 

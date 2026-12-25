@@ -15,7 +15,7 @@ import { CatalogueLimiter, accountClosedError, catalogueSettings, loadCatalogue,
 import { ClosedSources, closedSourceError } from './closed-sources.js';
 import { CreditGuard, creditGuardError } from './credit-guard.js';
 import { QuotaHint, sourceVerdict } from './quota-view.js';
-import { CircuitBreakerRegistry, failureStatus, isOddModelName, isSourceFailure, MAX_MODEL_NAME, resolveBreakerConfig, retryAfterMs, stoppedSourceError } from './circuit-breaker.js';
+import { CircuitBreakerRegistry, failedHere, failureStatus, isOddModelName, isSourceFailure, MAX_MODEL_NAME, resolveBreakerConfig, retryAfterMs, sourceFailure, stoppedSourceError } from './circuit-breaker.js';
 import { StoppedSources, stoppedSourcesFile } from './stopped-sources.js';
 import { Notifier, resolveNotifyConfig } from './notify.js';
 import { LegLatency, latencyOrder, orderText, resolveRoutingOrder } from './leg-latency.js';
@@ -23,7 +23,7 @@ import { mergeReports, rowFields, sumUsage, unknownUsage, usageOf, usageOfEvent 
 import { checkPromptCache } from './prompt-cache.js';
 import { MAX_STRUCTURED_CHARS, enforceStructuredOutput, prependStructuredInstruction } from './structured-output.js';
 import { DRIVERS } from './bridge/drivers.js';
-import { resolveEffort, suffixedIds } from './effort.js';
+import { effortProblems, effortsOf, resolveEffort, suffixedIds } from './effort.js';
 import { credentialAccount, execAccountMigrationWarnings, hostOf, isExecCredentialAdapter, matchPrice, pricesNaming } from './usage.js';
 import { spendCapMessage, spendRefusal } from './spend-guard.js';
 import {
@@ -314,6 +314,7 @@ export class Gateway {
     registerSecrets(headerSecrets(prepared.headers));
     registerSecrets(headerSecrets(prepared.mediaHeaders));
     prepared._fetchMedia = this.cfg.fetchMedia !== false;
+    for (const problem of effortProblems(id, prepared.models)) this.log(problem);
     const kind = kindOf(prepared);
     if (kind === 'cli') return new CliAdapter(id, prepared);
     if (kind === 'decision') return new DecisionAdapter(id, prepared);
@@ -1260,7 +1261,7 @@ export class Gateway {
               maxOutput: m.maxOutput || null,
               priority: a.priority,
               note: m.note || null,
-              ...(m.efforts && a.takesEffort ? { efforts: m.efforts } : {}),
+              ...(a.takesEffort && effortsOf(m).length ? { efforts: effortsOf(m) } : {}),
               ...extra,
               ...more,
             },
@@ -2423,8 +2424,9 @@ export class Gateway {
    * already, which is no second failure). Frees a half-open probe either way. `model`: what the source
    * was asked for.
    */
-  _breakerNote(run, adapter, err, signal, state = null, model = '') {
+  _breakerNote(run, adapter, e, signal, state = null, model = '') {
     if (!this.breakers?.active || !adapter) return;
+    const err = sourceFailure(e);
     if (state) state.breakerNoted = true;
     const odd = isOddModelName(model) && !this.#listsModel(adapter, model);
     if ((odd && model.length > MAX_MODEL_NAME) || !isSourceFailure(err, signal?.aborted, odd) || (err?.accountRefusal && this.catalogue?.groupClosedUntil(adapter.id))) {
@@ -2451,10 +2453,12 @@ export class Gateway {
     const started = this.now();
     let finished = false;
     // A request the upstream calls malformed says nothing about how the leg is doing: `ok` null.
-    return (err, ok = !err || (REQUEST_FAULTS.has(err.inAnswer ? err.status : err.upstreamStatus ?? err.status) ? null : false)) => {
+    return (e, told) => {
       if (finished) return;
       finished = true;
-      if (!signal?.aborted && !err?.localFailure && !err?.clientError && !err?.scopeDenied) {
+      const err = sourceFailure(e);
+      const ok = told !== undefined ? told : !err || (REQUEST_FAULTS.has(err.inAnswer ? err.status : err.upstreamStatus ?? err.status) ? null : false);
+      if (!signal?.aborted && !failedHere(err)) {
         const at = this.now();
         this.#legLatency.record(`${adapter.id}/${model}`, at - started, { ok, at });
       }

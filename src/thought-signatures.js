@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { answerTyper, isSse } from './answer-type.js';
 
 /**
  * Gemini thought signatures, carried across clients that drop them.
@@ -139,11 +140,13 @@ export class ThoughtSignatures {
    * is the request the response answers: the conversation before the calls it holds. An SSE
    * stream is read event by event, so a call is stored as soon as its arguments are whole —
    * before the client has the chunk that completes it; a JSON body is read whole at the end,
-   * up to `maxBodyBytes`.
+   * up to `maxBodyBytes`. Without a `contentType` the answer's first bytes and `stream`, whether one
+   * was asked for, say which of the two it is.
    */
-  observe(contentType, { caller = '', messages = [], maxBodyBytes = 32 * 1024 * 1024 } = {}) {
+  observe(contentType, { caller = '', messages = [], stream = false, maxBodyBytes = 32 * 1024 * 1024 } = {}) {
     const decoder = new TextDecoder();
-    const sse = /text\/event-stream/i.test(String(contentType || ''));
+    const typeOf = answerTyper(contentType, stream);
+    let type = typeOf();
     let convo = null; // the request's conversation, hashed once a call is stored
     let buf = '';
     let size = 0;
@@ -225,7 +228,12 @@ export class ThoughtSignatures {
       push: (chunk) => {
         if (overflow) return;
         const text = typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
-        if (sse) {
+        type ??= typeOf(text);
+        if (type === null) {
+          buf += text; // not known yet
+          return;
+        }
+        if (isSse(type)) {
           buf += text;
           drainEvents(false);
           if (buf.length > maxBodyBytes) overflow = true; // one event this big is not a chat chunk
@@ -242,7 +250,7 @@ export class ThoughtSignatures {
       end: () => {
         if (overflow) return;
         buf += decoder.decode();
-        if (sse) drainEvents(true);
+        if (isSse(type)) drainEvents(true);
         else if (buf.trim()) take(buf, true);
         buf = '';
         for (const slot of slots.values()) store(slot, true);

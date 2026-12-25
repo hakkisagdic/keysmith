@@ -1,3 +1,4 @@
+import { sourceFailure } from '../circuit-breaker.js';
 import { mergeReports, unknownUsage, usageOfEvent } from '../leg-usage.js';
 import { LlmError, eventError } from '../util.js';
 import { emulate, renderPrompt } from './emulate.js';
@@ -255,6 +256,7 @@ export async function* toolEvents(
   let fallback = pick.fallback || null;
   let carried = null;
   let again = [];
+  let failure = null; // what the source failed with in the native turn
   if (pick.engine === 'uhp') {
     if (state) state.mode = 'uhp';
     const held = [];
@@ -309,6 +311,8 @@ export async function* toolEvents(
       carried = told ?? (refusedHere ? null : silentTurn(adapter, 'uhp'));
       // EMULATE asks the same source again: the usage row counts what was sent before it as its `retries`.
       if (carried) again = Array(1 + (e?.retries || 0)).fill({ type: 'retry', reason: fallback, message: 'native UHP tools failed before any call' });
+      // A source that only does not know native tools answered, and did not fail.
+      if (fallback !== 'uhp_tools_ignored') failure = sourceFailure(e);
       log(`${adapter.id}/${model}: native UHP tools failed before any call (${fallback}: ${String(e?.message || e).slice(0, 160)}); this request runs as EMULATE`);
     }
   }
@@ -358,7 +362,7 @@ export async function* toolEvents(
     }
   }
   if (state) state.mode = 'emulate';
-  yield* withMode(emulate(adapter, { model, effort, spec, messages, signal, carried, again, sent }), 'emulate', fallback);
+  yield* withMode(emulate(adapter, { model, effort, spec, messages, signal, carried, again, failure, sent }), 'emulate', fallback);
 }
 
 /** `tool_mode` in front of the first event that is part of the answer (or its end); a failure marked with the engine's mode. */

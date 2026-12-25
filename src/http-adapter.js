@@ -1,5 +1,7 @@
 import { LlmError, REQUEST_FAULTS } from './util.js';
 import { ThoughtSignatures, limitsFrom } from './thought-signatures.js';
+import { readAnswerType } from './answer-type.js';
+import { callerLeft, watchRequest } from './request-left.js';
 import { redactSecrets } from './redact.js';
 import { checkMedia, hasMedia, upstreamMessages } from './media.js';
 import { checkMaxTools } from './tools/router.js';
@@ -454,14 +456,14 @@ export class HttpAdapter {
   /**
    * `fetch` with this source's own key. A 401 is asked once more when a newer key is there, or its
    * client can renew it; one that stands is remembered in `loginRefused` until the source answers.
-   * `before` runs ahead of every request sent. `callersKey`: the request names the caller's own
-   * credential, so a 401 says nothing of this source's. `renewWaitMs`: how long a renewal is waited for;
-   * it goes on without the request.
+   * `send` sends one request in place of `fetch`, and does so for each. `callersKey`: the request names the
+   * caller's own credential, so a 401 says nothing of this source's. `renewWaitMs`: how long a renewal is
+   * waited for; it goes on without the request.
    */
-  async _fetchWithKey(url, opts, { before = null, callersKey = false, renewWaitMs = 0 } = {}) {
+  async _fetchWithKey(url, opts, { send = null, callersKey = false, renewWaitMs = 0 } = {}) {
     const ask = async (headers) => {
-      before?.();
-      return fetch(url, { ...opts, headers });
+      const o = { ...opts, headers };
+      return send ? send(o) : fetch(url, o);
     };
     let res = await ask(opts.headers);
     if (callersKey) return res;
@@ -713,18 +715,36 @@ export class HttpAdapter {
    * admit per request, a retry included) and an upstream 429 starts that source's cooldown.
    * Model listings and `/messages/count_tokens` are free and call `fetch` directly.
    * `sent`: the count of the leg that asks (`{ requests }`). It goes up here and nowhere else, once
-   * the request is let through, so the leg's row says what the catalogue counted. `callersKey`:
-   * the request names the caller's own credential.
+   * the request is let through, so the leg's row says what the catalogue counted. `caller`: the signal of who
+   * asked. A request it aborts while the connection is still being set up never left: both counts take it back,
+   * and the failure is marked `notAsked`. One that our own time limit ends there stays counted: the source did
+   * not take the connection in time. That limit can come in through `caller` too (the classifier's, `callerLeft`).
+   * `callersKey`: the request names the caller's own credential. The request sent again after a 401
+   * is counted and taken back like the first, but it is never `notAsked`: the source answered the first.
    */
-  async _meteredFetch(url, opts, { cooldownNeedsLimits = false, sent = null, callersKey = false } = {}) {
-    const admit = () => {
+  async _meteredFetch(url, opts, { cooldownNeedsLimits = false, sent = null, caller = null, callersKey = false } = {}) {
+    let answered = false;
+    const send = async (o) => {
+      o.signal?.throwIfAborted(); // as `fetch` would, before anything is counted: nothing leaves this machine
+      let admitted = null;
       if (this.limiter) {
-        const d = this.limiter.admit(this.id, { cooldownNeedsLimits });
-        if (!d.ok) throw d.accountClosed ? accountClosedError(this.id, { own: true }) : catalogueLimitError(this.id, d);
+        admitted = this.limiter.admit(this.id, { cooldownNeedsLimits });
+        if (!admitted.ok) throw admitted.accountClosed ? accountClosedError(this.id, { own: true }) : catalogueLimitError(this.id, admitted);
       }
       if (sent) sent.requests++;
+      const request = watchRequest();
+      try {
+        const res = await request.run(async () => await fetch(url, o));
+        answered = true;
+        return res;
+      } catch (e) {
+        if (!callerLeft(caller) || !request.neverLeft()) throw e;
+        if (sent) sent.requests--;
+        this.limiter?.takeBack(this.id, admitted);
+        throw Object.assign(new LlmError(`${this.id}: ${e?.message || 'client disconnected'}`, { status: 499, provider: this.id }), answered ? {} : { notAsked: true });
+      }
     };
-    const res = await this._fetchWithKey(url, opts, { before: admit, callersKey });
+    const res = await this._fetchWithKey(url, opts, { send, callersKey });
     if (!callersKey && res.status === 402) this.outOfCredit = { at: Date.now(), status: 402 };
     else if (!callersKey && res.ok) this.outOfCredit = null;
     if (res.status === 429 && this.limiter) {
@@ -759,9 +779,9 @@ export class HttpAdapter {
       body: JSON.stringify(payload),
     }, { signal, stream: body.stream === true, sent });
     noteRateLimits(this.id, upstream, res.headers, { status: res.status });
-    if (admitted && res.ok && res.body) return refuseCutRelay(this.id, res, (usage) => this.ollama.cut(upstream, admitted, usage));
+    if (admitted && res.ok && res.body) return refuseCutRelay(this.id, res, !!body.stream, (usage) => this.ollama.cut(upstream, admitted, usage));
     if (!this.thoughtSignatures || !res.ok || !res.body) return res;
-    const seen = this.thoughtSignatures.observe(res.headers.get('content-type'), { caller, messages: outgoing.messages });
+    const seen = this.thoughtSignatures.observe(res.headers.get('content-type'), { caller, messages: outgoing.messages, stream: !!body.stream });
     return watchBody(res, {
       // Read first, pass on second: the signature is stored before the client holds the
       // chunk, so its next request cannot outrun it.
@@ -788,7 +808,7 @@ export class HttpAdapter {
     const { signal: reqSignal, clock, clear } = this._relayLimits(signal, stream);
     let res;
     try {
-      res = await this._meteredFetch(url, { method: 'POST', headers, body, signal: reqSignal }, { cooldownNeedsLimits: true, sent });
+      res = await this._meteredFetch(url, { method: 'POST', headers, body, signal: reqSignal }, { cooldownNeedsLimits: true, sent, caller: signal });
     } catch (e) {
       clear();
       throw e;
@@ -1027,8 +1047,8 @@ export class HttpAdapter {
       let upstreamAnswered = false;
       const controller = new AbortController();
       const onAbort = () => {
-        clientAborted = true;
-        controller.abort(new Error('client disconnected'));
+        clientAborted = true; // or the limit of the one who asked is over (the classifier's): not asked again either
+        controller.abort(callerLeft(signal) ? new Error('client disconnected') : signal.reason);
       };
       if (signal?.aborted) onAbort();
       else signal?.addEventListener('abort', onAbort, { once: true });
@@ -1063,12 +1083,12 @@ export class HttpAdapter {
             headers: requestHeaders,
             body: requestBody,
             signal: controller.signal,
-          }, { sent });
+          }, { sent, caller: signal });
         } catch (e) {
           cleanup();
           if (e instanceof LlmError) throw e;
           if (clock.kind) throw timeoutFailure();
-          const timeout = /abort|timeout/i.test(e.message ?? '');
+          const timeout = e.ownLimit || /abort|timeout/i.test(e.message ?? '');
           throw new LlmError(`${this.id}: ${e.message}`, { status: timeout ? 504 : 502, provider: this.id, retriable: true });
         }
         noteRateLimits(this.id, effectiveModel, res.headers, { status: res.status });
@@ -1143,6 +1163,7 @@ export class HttpAdapter {
     // `timeoutRetries` extra attempts, and only while nothing has reached the caller yet. The `retry` event of
     // one, for the usage row, comes with its first event: before that this source's limits can still refuse it.
     const again = [];
+    let timedOut = null; // the last attempt that was sent and stayed silent
     for (let attemptNo = 0; ; attemptNo++) {
       try {
         for await (const evt of attempt.call(this)) {
@@ -1156,12 +1177,13 @@ export class HttpAdapter {
         if (e?.silentBudget && !clientAborted && !signal?.aborted && attemptNo < this.timeoutRetries) {
           process.stderr.write(`keysmith: adapter "${this.id}": upstream silent on attempt ${attemptNo + 1}, retrying (${e.message})\n`);
           again.push({ type: 'retry', reason: 'timeout', message: e.message });
+          timedOut = e;
           continue;
         }
         if (attemptNo > 0 && e && typeof e === 'object') {
-          // An attempt that the limits refused was not sent; those before it were, and what they spent is not known.
-          const refused = Boolean(e.localLimit || e.accountClosed);
-          if (refused) e.usage = unknownUsage(`${this.id} did not answer within its time limit`);
+          // An attempt that the limits refused, or whose caller left first, was not sent; those before it were, and what they spent is not known.
+          const refused = Boolean(e.localLimit || e.accountClosed || e.notAsked);
+          if (refused) Object.assign(e, { usage: unknownUsage(`${this.id} did not answer within its time limit`), sourceError: timedOut });
           const retries = attemptNo - (refused ? 1 : 0);
           if (retries) e.retries = retries;
         }
@@ -1174,17 +1196,19 @@ export class HttpAdapter {
 /**
  * An Ollama relay's answer, passed on unless `cutBy(usage)` says that it answers a cut prompt. A
  * JSON body is a 400 before anything went out, so the route can move on; a stream, whose text
- * is already with the client, gets an error in place of the event that names its usage.
+ * is already with the client, gets an error in place of the event that names its usage. An answer
+ * without a `content-type` is passed on without one.
  */
-async function refuseCutRelay(id, res, cutBy) {
+async function refuseCutRelay(id, res, stream, cutBy) {
   const refusal = { type: 'invalid_request_error', code: 'context_length_exceeded' };
   const usageIn = (json) => (json?.usage ? fromProvider(json.usage, { dialect: 'openai' }) : null);
   const kept = { status: res.status, statusText: res.statusText, headers: res.headers };
-  if (!/text\/event-stream/i.test(res.headers.get('content-type') || '')) {
-    const text = await res.text();
-    const usage = usageIn(bodyJson(text));
+  const { sse, body: answer } = await readAnswerType(res, stream);
+  if (!sse) {
+    const bytes = await new Response(answer).arrayBuffer();
+    const usage = usageIn(bodyJson(new TextDecoder().decode(bytes)));
     const why = usage && (await cutBy(usage));
-    if (!why) return new Response(text, kept);
+    if (!why) return new Response(bytes, kept); // a string would add a type of its own
     throw Object.assign(new LlmError(why, { ...refusal, status: 400, provider: id }), { usage, legTooSmall: true });
   }
   const decoder = new TextDecoder();
@@ -1197,7 +1221,7 @@ async function refuseCutRelay(id, res, cutBy) {
     const why = usage && (await cutBy(usage));
     return encoder.encode((why ? `data: ${JSON.stringify({ error: { message: why, param: null, ...refusal }, usage: json.usage })}` : block) + tail);
   };
-  const body = res.body.pipeThrough(new TransformStream({
+  const body = answer.pipeThrough(new TransformStream({
     async transform(chunk, out) {
       buf += decoder.decode(chunk, { stream: true });
       for (let m; (m = /\r?\n\r?\n/.exec(buf)); buf = buf.slice(m.index + m[0].length)) out.enqueue(await event(buf.slice(0, m.index), m[0]));
@@ -1366,14 +1390,10 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
   const functionCalls = new Map();
   const resultedCalls = new Set();
 
-  for await (const data of sseEvents(res.body)) {
-    if (data === '[DONE]') break;
-    let d;
-    try {
-      d = JSON.parse(data);
-    } catch {
-      continue;
-    }
+  for await (const frame of sseFrames(res.body)) {
+    if (frame.data === '[DONE]') break;
+    const d = typedFrame(frame);
+    if (!d) continue;
     const type = d.type;
     if (type === 'response.created' || type === 'response.in_progress') {
       const resp = d.response;
@@ -1490,6 +1510,11 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
     yield { type: 'tool_call', id: cid, name: fc.name, arguments: rawArgs, args };
   }
   yield { type: 'done', finishReason: clientCalls.length ? 'tool_calls' : 'stop' };
+}
+
+/** The error a frame (or a JSON body) carries: its `error`, or the frame itself when that is the error object. Null for any other. */
+export function frameError(d) {
+  return d?.error || (d?.type === 'error' || d?.object === 'error' ? d : null);
 }
 
 /**
@@ -1744,7 +1769,8 @@ async function* parseOpenaiStream(body, { reportsCost = false } = {}) {
     if (choice?.finish_reason) finishReason = choice.finish_reason;
     // Redacted here, at the source: a provider that rejects its key mid-stream quotes it, and
     // this message is written to clients, logs and the usage log further on.
-    if (d.error) yield streamError(typeof d.error === 'string' ? d.error : d.error.message || JSON.stringify(d.error), d.error);
+    const failed = frameError(d);
+    if (failed) yield streamError(typeof failed === 'string' ? failed : failed.message || JSON.stringify(failed), failed);
   }
   yield { type: 'done', finishReason };
 }
@@ -1761,13 +1787,9 @@ function anthropicFinish(stopReason) {
 
 async function* parseAnthropicStream(body, { reportsCost = false } = {}) {
   let finishReason = 'stop';
-  for await (const data of sseEvents(body)) {
-    let d;
-    try {
-      d = JSON.parse(data);
-    } catch {
-      continue;
-    }
+  for await (const frame of sseFrames(body)) {
+    const d = typedFrame(frame);
+    if (!d) continue;
     switch (d.type) {
       case 'content_block_delta':
         if (d.delta?.type === 'text_delta' && d.delta.text) yield { type: 'delta', text: d.delta.text };
@@ -1810,32 +1832,61 @@ async function* parseAnthropicStream(body, { reportsCost = false } = {}) {
   yield { type: 'done', finishReason };
 }
 
-/** Server-Sent Events -> the `data:` payload of each event (or a single JSON body when a stub answers without SSE). */
+/**
+ * A frame of a wire whose events name themselves in `type` (Anthropic, UHP) as its object, null for one that is none.
+ * An error is often not the wire's own (a proxy's): the line `event: error` says it, whatever `type` the data has
+ * (the error's own, `overloaded_error`), or an `error` in data without a type. It gets the type `error`. One that has
+ * no `error` is the error itself, and one told in words becomes an object with a `message`.
+ */
+function typedFrame({ event, data }) {
+  let d;
+  try {
+    d = JSON.parse(data);
+  } catch {
+    if (event !== 'error') return null;
+    d = data;
+  }
+  const object = d && typeof d === 'object' ? d : null;
+  const named = event === 'error' || object?.type === 'error';
+  if (object?.type && !named) return object;
+  const error = object?.error || (named ? d ?? data : null);
+  if (!error && !named) return object;
+  return { ...object, type: 'error', error: typeof error === 'object' ? error : { message: String(error) } };
+}
+
+/** The value of `field` in one event's lines, which end in LF or CRLF. */
+const sseField = (block, field) => block.split(/\r?\n/).filter((l) => l.startsWith(`${field}:`)).map((l) => l.slice(field.length + 1).replace(/^ /, '')).join('\n');
+const sseFrame = (block) => ({ event: sseField(block, 'event').trim(), data: sseField(block, 'data') });
+
+/** Server-Sent Events -> the `data:` payload of each event (`sseFrames`). */
 export async function* sseEvents(body) {
+  for await (const { data } of sseFrames(body)) yield data;
+}
+
+/**
+ * Server-Sent Events -> `{ event, data }` of each event with data (or a single JSON body when a stub answers without SSE).
+ * A last event without its blank line is read too: it can be the error that ended the stream.
+ */
+async function* sseFrames(body) {
   if (!body) return;
   const decoder = new TextDecoder();
   let buf = '';
   let yielded = false;
   for await (const chunk of iterate(body)) {
     buf += decoder.decode(chunk, { stream: true });
-    let i;
-    while ((i = buf.indexOf('\n\n')) >= 0) {
-      const block = buf.slice(0, i);
-      buf = buf.slice(i + 2);
-      const data = block
-        .split('\n')
-        .filter((l) => l.startsWith('data:'))
-        .map((l) => l.slice(5).replace(/^ /, ''))
-        .join('\n');
-      if (data.trim()) {
+    for (let m; (m = /\r?\n\r?\n/.exec(buf)); ) {
+      const frame = sseFrame(buf.slice(0, m.index));
+      buf = buf.slice(m.index + m[0].length);
+      if (frame.data.trim()) {
         yielded = true;
-        yield data;
+        yield frame;
       }
     }
   }
   buf += decoder.decode();
   const tail = buf.trim();
-  if (!yielded && tail.startsWith('{')) yield tail;
+  const last = !yielded && tail.startsWith('{') ? { event: '', data: tail } : sseFrame(tail);
+  if (last.data.trim()) yield last;
 }
 
 export function upstreamIdFromHeaders(headers) {

@@ -228,7 +228,9 @@ export function correction(reason) {
  * spent all the same, so the error carries it: `usage` (every run added up, `carried` included)
  * and `retries` (how many times the source was asked again), for the usage row that reports it. A run
  * counts, and its `retry` event comes, once it was let through: an HTTP source's own limits can refuse
- * it. `again`: a `retry` event for each request an engine before this one sent for the same turn.
+ * it. `again`: a `retry` event for each request an engine before this one sent for the same turn. `failure`: what
+ * the source failed with there. When this engine is refused before it sends anything, that is all the source did,
+ * and the error carries it (`sourceError`, src/circuit-breaker.js).
  * `sent`: the leg's count of requests, for the adapter: an HTTP one raises it for each it lets through.
  */
 export async function* emulate(adapter, opts = {}) {
@@ -246,6 +248,7 @@ export async function* emulate(adapter, opts = {}) {
         spent.run = mergeReports(spent.run, e.usage);
         endRun(adapter, spent);
       }
+      if (opts.failure && spent.asked === (opts.again?.length || 0) && !e.sourceBroken) e.sourceError ??= opts.failure;
       if (spent.said) e.usage = spent.usage; // null, nothing said, when no run reported anything
       if (spent.asked > 1) e.retries = spent.asked - 1;
     }

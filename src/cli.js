@@ -48,6 +48,9 @@ function helpText() {
   keysmith uninstall-service         remove those launchd agents or systemd units
   keysmith chat <model> <prompt>     one-shot request against your own gateway
   keysmith doctor [--probe-models]   is each adapter actually alive, and at what cost
+                                     --probe-models sends a real request to every model listed (none to an explicit-only
+                                     adapter): they spend quota or money and are in the usage log; a running gateway
+                                     counts them in its limits only after a restart
   keysmith tunnel <status|setup|run> cloudflared: named tunnel first, quick as fallback
   keysmith usage [--by d1[,d2]] [--since t] [--until t] [--format table|csv|json] [--tail N]
                                      [--status ok|error|limited|blocked|denied] [--tag T] [--key fp:<8 hex>]
@@ -1779,7 +1782,7 @@ async function cmdRoute(flags) {
  * `keysmith chat` talks to the gateway object directly, not through the server that writes usage
  * rows, so it records its own: a metered request made here counts toward the spend caps like any other.
  */
-function recordChat(usage, gateway, model, started, { status = 'ok', legs = {}, error = null, isLocalOnlyAlias = () => false } = {}) {
+function recordChat(usage, gateway, model, started, { status = 'ok', legs = {}, error = null, isLocalOnlyAlias = () => false, client = 'keysmith-chat' } = {}) {
   try {
     // The leg that answered, and those that failed before it: an alias's first leg is only the one asked first.
     const { _leg, _legs, requests, usage: used = null, upstreamId, failure } = legs;
@@ -1795,7 +1798,7 @@ function recordChat(usage, gateway, model, started, { status = 'ok', legs = {}, 
       ...(upstreamId ? { upstreamId } : {}),
       ...(failure ? { failure } : {}),
       stream: false,
-      client: 'keysmith-chat',
+      client,
       adapter: leg.adapter ?? null,
       kind: leg.kind ?? null,
       ...(leg.host ? { host: leg.host } : {}),
@@ -1808,11 +1811,28 @@ function recordChat(usage, gateway, model, started, { status = 'ok', legs = {}, 
   } catch { /* a usage row never fails the chat */ }
 }
 
+/** One request through the gateway object, not streamed, with its usage row, answered or not. */
+async function collectRecorded({ gateway, usage }, model, messages, client) {
+  const [{ isLocalOnlyAlias }, { errorMarks, keepLegs, legsEntry }] = await Promise.all([import('./config.js'), import('./server.js')]);
+  const meta = {};
+  const started = Date.now();
+  let res;
+  try {
+    res = await gateway.collect({ model, messages });
+  } catch (e) {
+    recordChat(usage, gateway, model, started, { status: 'error', legs: errorMarks(e, meta), error: e?.message, isLocalOnlyAlias, client });
+    throw e;
+  }
+  keepLegs(meta, res);
+  recordChat(usage, gateway, model, started, { legs: legsEntry(meta), isLocalOnlyAlias, client });
+  return res;
+}
+
 async function cmdChat(flags) {
   const [model, ...prompt] = flags._;
   if (!model || !prompt.length) fail('usage: keysmith chat <adapter/model> "prompt"  [--stream]');
   const cfg = await loadOrFail();
-  const [{ gateway, usage }, { isLocalOnlyAlias }, { errorMarks, keepLegs, legsEntry, noteLeg }] = await Promise.all([
+  const [{ gateway, usage }, { isLocalOnlyAlias }, { errorMarks, legsEntry, noteLeg }] = await Promise.all([
     buildGateway(cfg),
     import('./config.js'),
     import('./server.js'),
@@ -1821,15 +1841,7 @@ async function cmdChat(flags) {
   const messages = [{ role: 'user', content: prompt.join(' ') }];
   const started = Date.now();
   if (!flags.stream) {
-    let res;
-    try {
-      res = await gateway.collect({ model, messages });
-    } catch (e) {
-      recordChat(usage, gateway, model, started, { status: 'error', legs: errorMarks(e, meta), error: e?.message, isLocalOnlyAlias });
-      throw e;
-    }
-    keepLegs(meta, res);
-    recordChat(usage, gateway, model, started, { legs: legsEntry(meta), isLocalOnlyAlias });
+    const res = await collectRecorded({ gateway, usage }, model, messages, 'keysmith-chat');
     out(`${res.text.trim()}\n\n— ${model}, ${((Date.now() - started) / 1000).toFixed(1)}s`);
     await gateway.settleClassifierCalls();
     return;
@@ -1879,6 +1891,7 @@ async function cmdDoctor(flags) {
     { dataPolicyError },
     { matchesClientRetryText },
     { catalogueLimitLines, catalogueSettings, loadCatalogue },
+    { effortProblems },
   ] = await Promise.all([
     buildGateway(cfg),
     import('./secret-guard.js'),
@@ -1897,6 +1910,7 @@ async function cmdDoctor(flags) {
     import('./config.js'),
     import('./retry-text.js'),
     import('./catalogue.js'),
+    import('./effort.js'),
   ]);
   const rows = [];
   out(`keysmith ${PKG.version} — config ${rel(configPath())}\n`);
@@ -1931,6 +1945,7 @@ async function cmdDoctor(flags) {
         return adapterRows;
       }
       adapterRows.push([id, 'dataPolicy', policy === undefined ? 'unknown' : JSON.stringify(policy)]);
+      for (const p of effortProblems(id, raw?.models)) adapterRows.push([id, 'efforts warning', p]);
       const adapter = gateway.adapters.get(id);
       if (!adapter) {
         adapterRows.push([id, 'load error', gateway.loadError(id) || 'did not construct']);
@@ -1969,7 +1984,8 @@ async function cmdDoctor(flags) {
           if (ver?.warning) adapterRows.push([id, 'version warning', ver.warning]);
           return adapterRows;
         }
-        adapterRows.push([id, models.length ? 'ok' : 'no models', `${bin} · ${models.length} models · parser ${adapter.parser}${tag}`]);
+        if (!adapter.declaredModels && !adapter.modelsFrom) adapterRows.push([id, 'no model list', `${bin} · none declared, which is allowed: it answers ${id}/<model> · parser ${adapter.parser}${tag}`]);
+        else adapterRows.push([id, models.length ? 'ok' : 'no models', `${bin} · ${models.length} models · parser ${adapter.parser}${tag}`]);
         if (wsCheck?.warning) adapterRows.push([id, 'workspace warning', wsCheck.warning]);
         if (ver?.warning) adapterRows.push([id, 'version warning', ver.warning]);
         return adapterRows;
@@ -2024,7 +2040,7 @@ async function cmdDoctor(flags) {
   for (const [id, state, detail] of rows) {
     // '!' rather than '✗': the route still answers, because the next leg in the chain picks it
     // up. What is broken is the ordering you asked for, and the money you think you are saving.
-    out(`  ${state === 'ok' ? '✓' : state.endsWith(' warning') ? '!' : ['disabled', 'closed', 'dataPolicy', 'circuit breaker'].includes(state) ? '·' : '✗'} ${id.padEnd(w)}  ${state.padEnd(16)} ${detail}`);
+    out(`  ${state === 'ok' ? '✓' : state.endsWith(' warning') ? '!' : ['disabled', 'closed', 'dataPolicy', 'circuit breaker', 'no model list'].includes(state) ? '·' : '✗'} ${id.padEnd(w)}  ${state.padEnd(16)} ${detail}`);
   }
 
   if (!Object.keys(cfg.adapters || {}).length) out('  · no adapter attached: keysmith add <profile> attaches one (keysmith adapters lists them)');
@@ -2092,12 +2108,13 @@ async function cmdDoctor(flags) {
       }
       const t0 = Date.now();
       try {
-        const { text } = await gateway.collect({ model: m.id, messages: [{ role: 'user', content: 'Reply with exactly: OK' }] });
+        const { text } = await collectRecorded({ gateway, usage }, m.id, [{ role: 'user', content: 'Reply with exactly: OK' }], 'keysmith-doctor');
         out(`  ✓ ${m.id.padEnd(42)} ${((Date.now() - t0) / 1000).toFixed(1)}s  ${truncate(text, 30)}`);
       } catch (e) {
         out(`  ✗ ${m.id.padEnd(42)} ${truncate(e.message, 70)}`);
       }
     }
+    await gateway.settleClassifierCalls();
   }
   void log;
 }
@@ -2245,25 +2262,53 @@ async function cmdClose(flags, close) {
   const file = closedSourcesPath();
   const force = flags.force === true;
   let started = false;
+  let stillStopped = null; // why, when its entry is still in the stop file
+  let ended = false; // one line says that its stop ended, once nothing else keeps it shut
   if (!close) {
-    const { clearStopped } = await import('./stopped-sources.js');
+    const { clearStopped, StoppedSources } = await import('./stopped-sources.js');
+    const stopFile = stoppedSourcesPath();
+    let failed = null;
     try {
-      const stop = clearStopped(stoppedSourcesPath(), name, { force });
+      const stop = clearStopped(stopFile, name, { force });
       started = stop.result || stop.replaced;
-      if (stop.replaced) warn(`! ${rel(stoppedSourcesPath())} was broken and has been replaced: no source is stopped any more`);
-      else if (started) out(`${name} is not stopped any more: it is asked from the next request on`);
+      if (stop.replaced) warn(`! ${rel(stopFile)} was broken and has been replaced: no source is stopped any more`);
+      else ended = started;
     } catch (e) {
-      // A broken stop file stops nothing, so it does not keep the shutoff file from being changed.
-      warn(`! ${e.message}`);
+      failed = e;
     }
-    if (!started && (started = await resetLiveStop(name))) out(`${name} is not stopped any more: it is asked from the next request on`);
+    if (!started && (started = await resetLiveStop(name))) ended = true;
+    if (failed) {
+      // Read after the reset: the running gateway may have taken the entry out itself.
+      const { problem, stopped } = new StoppedSources({ file: stopFile }).read();
+      // A broken stop file stops nothing, so it does not keep the shutoff file from being changed.
+      if (problem) warn(`! ${failed.message}`);
+      else if (stopped.has(name)) stillStopped = `${rel(stopFile)} could not be written (${failed.code || failed.message})`;
+    }
   }
-  const res = close ? closeSource(file, name, { reason: flags.reason, force }) : openSource(file, name, { force });
+  let res;
+  try {
+    res = close ? closeSource(file, name, { reason: flags.reason, force }) : openSource(file, name, { force });
+  } catch (e) {
+    if (close) throw e;
+    const { ClosedSources } = await import('./closed-sources.js');
+    const { problem, closed } = new ClosedSources({ file }).read();
+    const shut = closed.has(name);
+    if (shut || problem) {
+      if (stillStopped) warn(ended ? `! the running gateway ended the stop of ${name}, but a restart stops it again: ${stillStopped}` : `! ${name} is still stopped${shut ? ' too' : ''}: ${stillStopped}`);
+      else if (ended) warn(`! the stop of ${name} has ended, but the shutoff file could not be changed`);
+      if (!shut) throw e;
+      fail(`${name} is still closed: ${rel(file)} could not be written (${e.code || e.message})`);
+    }
+    res = { result: false }; // the name is not in it, so there was nothing to write
+  }
   if (res.replaced) warn(`! ${rel(file)} was broken and has been replaced: the entries it held are lost${res.backup ? ` (a copy: ${rel(res.backup)})` : ' (it could not be copied)'} — close again whatever else has to stay closed`);
   if (!close) {
-    if (!res.result && !res.replaced && started) return;
-    if (!res.result && !res.replaced) fail(`"${name}" is not in ${rel(file)} — keysmith closed lists what is`);
-    return out(`${name} is not closed any more (${rel(file)})`);
+    const opened = res.result || res.replaced;
+    if (ended && !stillStopped) out(`${name} is not stopped any more: it is asked from the next request on`);
+    if (opened) out(`${name} is not closed any more (${rel(file)})`);
+    if (stillStopped) fail(ended ? `the running gateway asks ${name} again, but a restart stops it again: ${stillStopped}` : `${name} is still stopped: ${stillStopped}`);
+    if (!opened && !started) fail(`"${name}" is not in ${rel(file)} — keysmith closed lists what is`);
+    return;
   }
   out(`${name} is closed (${rel(file)}): refused from the next request on — keysmith open ${name} takes it back`);
   let cfg = null;

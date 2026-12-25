@@ -26,6 +26,7 @@ import { flattenMessages } from './util.js';
 import { RESERVED_MCP_REASON, isReservedMcpName } from './keys.js';
 import { orderText } from './leg-latency.js';
 import { mergeReports, usageOfEvent } from './leg-usage.js';
+import { ownLimitError } from './request-left.js';
 
 export const TIER_ORDER = Object.freeze(['simple', 'medium', 'complex']);
 export const ALL_TIERS = Object.freeze(['simple', 'medium', 'complex', 'congested']);
@@ -811,8 +812,9 @@ export async function classifyPrompt({
   // `finish` is a function declaration below: the timer can only fire after this call has returned.
   const timer = setTimeout(() => {
     timedOut = true;
-    ac.abort();
-    rejectDeadline(Object.assign(new Error(`classifier timed out after ${timeoutMs}ms`), { code: 'ETIMEDOUT', status: 504 }));
+    const late = ownLimitError(`classifier timed out after ${timeoutMs}ms`);
+    ac.abort(late); // with the reason: without one the adapter takes it for a caller who left
+    rejectDeadline(late);
     // An adapter that does not stop on abort still gets its row (without token counts) at the deadline.
     finish();
   }, timeoutMs);
@@ -841,8 +843,9 @@ export async function classifyPrompt({
           label: failed || result.reason === 'classifier_invalid' ? null : result.label,
           error: failed ? result.error : call.error && !timedOut ? call.error?.message || String(call.error) : null,
           usage: call.usage,
-          // Refused here, before the source heard of it (a catalogue limit, a closed account).
-          ...(['localLimit', 'accountClosed', 'notAsked'].some((k) => call.error?.[k]) ? { notAsked: true } : {}),
+          // Refused here, before the source heard of it (a catalogue limit, a closed account). Not when an attempt
+          // before the refused one was sent: the source may have worked on it, and what it used is unknown.
+          ...(!sent?.requests && !call.usage && ['localLimit', 'accountClosed', 'notAsked'].some((k) => call.error?.[k]) ? { notAsked: true } : {}),
           ...(sent ? { requests: sent.requests } : {}),
           classifyMs: result.classifyMs,
           ms: Math.max(0, Date.now() - t0),

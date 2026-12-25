@@ -314,12 +314,17 @@ source it ends on, `failedLegs[].requests` for each one before it. The number go
 limits let a request through, so every request counts, whatever came of it: a second one after a silent
 timeout (`timeoutRetries`), each question of EMULATE, and EMULATE after native UHP tools failed. A request
 that keysmith refused before that (`modelsOnly`, `freeOnly`, a picture it cannot read, a tool prompt over
-`maxPromptChars`, a limit) is not in it, and a source that was sent nothing has 0. `retries` is for the
-reader of the log; the day is not counted from it. A row that an older keysmith wrote has no `requests`:
-each source that was asked counts once, and once more for each of its `retries`. What leaves no
-row is not counted: `keysmith doctor --probe-models`, and a request still open when the gateway was
-stopped. A row counts on the day it is written: a request let through at 23:59 and finished at 00:01 is
-one of the new day after a restart.
+`maxPromptChars`, a limit), or that the caller had given up on by then, is not in it, and a source
+that was sent nothing has 0. A request that the caller gave up on while its connection was still being set up
+is taken back from the number and from the limits of the day it was counted on. One that a time limit of
+keysmith's own ended there (`timeoutMs`, a classifier's `classifierTimeoutMs`) stays in both: the source did
+not take the connection in time. `retries` is for the reader of the log; the day is not counted from it. A
+row that an older keysmith wrote has no `requests`: each source that was asked counts once, and once
+more for each of its `retries`. What leaves no row is not counted: a request still open when the
+gateway was stopped. Each probe of `keysmith doctor --probe-models` leaves one (client
+`keysmith-doctor`). A gateway that runs meanwhile does not see the rows of another process (`doctor`,
+`keysmith chat`): they are in its counts only after a restart. A row counts on the day it is written: a
+request let through at 23:59 and finished at 00:01 is one of the new day after a restart.
 
 ### agy as a plain text model
 
@@ -921,7 +926,7 @@ right before the prompt — it would take the prompt as a tool name.
 | `wire` | `openai` | `openai` → `POST {base}/chat/completions`; `anthropic` → `POST {base}/messages` with `x-api-key`; `uhp` → `POST {base}/responses` with `UHP-Version: 2026-10-19` (`harnessrouter` profile); `traycer` → multi-provider Traycer inference gateway (`GET {base}/api/traycer/models` + `POST {base}/inference/{anthropic/messages,openai/responses,{xai,meta,openrouter}/chat/completions}` with `EMULATE` client tools; `traycer` profile). Set it explicitly — the other shape is not guessed from a hostname. |
 | `apiKey` | — | a secret *reference*, see below; `false` for no auth (local servers) |
 | `mediaHeaders` | — | headers sent with a request that carries media up, and with no other: the `copilot` profile's `{"copilot-vision-request": "true"}`, the header Copilot's own clients send with an image (not checked live here). See [Media](#media-images-pdfs-audio-video) |
-| `rawChat` behaviour | automatic | when a request carries `tools`, keysmith forwards the body verbatim to the first matching HTTP candidate (`openai` wire on `/v1/chat/completions`, `anthropic` wire on `/v1/messages`) with no per-leg tool-count limit (up to keysmith's `4096` count-only request ceiling) and streams its answer unchanged, so real `tool_calls` survive. When every candidate refuses, the client gets the refusal with the provider's own status (and `retry-after`) — an earlier leg's 429/503 over a later leg's other refusal |
+| `rawChat` behaviour | automatic | when a request carries `tools`, keysmith forwards the body verbatim to the first matching HTTP candidate (`openai` wire on `/v1/chat/completions`, `anthropic` wire on `/v1/messages`) with no per-leg tool-count limit (up to keysmith's `4096` count-only request ceiling) and streams its answer unchanged, so real `tool_calls` survive. An answer without a `content-type` is JSON for a request that is not streamed; for a streamed one its first line that is not blank decides: a comment (`:`) or the field `data`, `event`, `id` or `retry` is a stream, `{` or `[` is JSON, and anything else (nothing, an HTML page, plain text) is no answer: the next candidate is asked, or the client gets an error. A streamed answer that ends without one event is no answer either, also when its type says it is a stream. A `204`, `205` or `304`, which cannot have a body, is passed on as it is, unless the client's stream is already open: then the next candidate is asked. When every candidate refuses, the client gets the refusal with the provider's own status (and `retry-after`) — an earlier leg's 429/503 over a later leg's other refusal |
 | `maxTools` | `512` (`uhp` / `traycer`) | integer `1`–`4096` capping the tools a keysmith tool engine renders on `uhp` and `traycer` wires (`too_many_tools` passes the leg by when exceeded). Accepted and validated on `openai` and `anthropic` HTTP adapters too (so shared config templates load), where it is ignored because verbatim HTTP relays have no per-leg limit |
 | `thoughtSignatures` | `false` | Gemini 3 (the `google` profile): remember `tool_calls[].extra_content.google.thought_signature` as answers pass through the tool relay, and put it back on a replayed call that lost it — the same call: same gateway key, id, function name and (parsed) arguments, told apart by the conversation before it when that is not enough; a call with no function name gets nothing. `true`, or `{ "maxEntries": 4096, "maxBytes": 16777216, "maxAgeMs": 21600000 }`; in memory, one store per upstream URL shared by every adapter on it (the largest limits win), never logged |
 | `stripModelPrefix` | — | dropped from ids `/models` returns: `"models/"` for Google, whose listing says `models/gemini-3.8-flash` and whose requests take `gemini-3.8-flash`. A key's deny glob holds for both spellings: `google/gemini-4-*` keeps `google/models/gemini-4-argon` out too |
@@ -1190,8 +1195,10 @@ keysmith route explain auto/text "Design a lock-free ring buffer" --json
 
 `keysmith status`, `keysmith doctor` and the operator status page show p50 and p95 in
 milliseconds for each `adapter/model` used for a completion. The figures use up to 100
-completed attempts per leg, including upstream failures. Skipped legs, cache hits and
-classifier calls do not add samples. Legs with no samples have no figures.
+completed attempts per leg, including upstream failures. Skipped legs, cache hits, classifier
+calls and what keysmith itself refused (a limit, a spend cap) do not add samples; a request that was
+sent and timed out does, also when keysmith refused the one after it. Legs with no samples have no
+figures.
 
 The gateway keeps the 256 most recently sampled legs in memory. A restart clears the window;
 the usage log does not refill it. These figures change which leg runs first only with

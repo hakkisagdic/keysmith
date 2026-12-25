@@ -146,8 +146,20 @@ export function isCliRequestFault(message, oddModel = false) {
   return !OUTAGE_TEXT.test(text) && REQUEST_FAULT_TEXTS.some((p) => p.test(text));
 }
 
-/** What marks an error as keysmith's own refusal, an answer that came and could not be used, or the request's fault (`eventError`). */
-const NOT_THE_SOURCE = ['spendCap', 'spendUnpriced', 'scopeDenied', 'clientError', 'toolsNotCarried', 'localFailure', 'invalidOutput', 'localLimit', 'accountClosed', 'notAsked', 'requestFault'];
+/** What marks an error as keysmith's own refusal or failure. */
+const FAILED_HERE = ['spendCap', 'spendUnpriced', 'scopeDenied', 'clientError', 'toolsNotCarried', 'localFailure', 'localLimit', 'accountClosed', 'notAsked'];
+
+/** Whether a leg failed in keysmith and not at its source: it says nothing of the source, neither its health nor its speed. */
+export function failedHere(err) {
+  return !err?.sourceBroken && FAILED_HERE.some((k) => err?.[k]);
+}
+
+/**
+ * The failure that speaks for a leg's source: the error itself, or, when keysmith refused the request that
+ * should have followed a failed one (a timeout, native tools the source refused), that failure
+ * (`sourceError`). The client gets the refusal; the source was asked and failed before it.
+ */
+export const sourceFailure = (err) => err?.sourceError ?? err;
 
 /** The status a failed leg counts with: the provider's own when it gave one, else the error's, else null. */
 export function failureStatus(err) {
@@ -166,7 +178,8 @@ export function failureStatus(err) {
 export function isSourceFailure(err, clientLeft = false, oddModel = false) {
   if (clientLeft) return false;
   if (err?.sourceBroken) return true;
-  if (NOT_THE_SOURCE.some((k) => err?.[k])) return false;
+  // `invalidOutput`: an answer came and could not be used. `requestFault`: the request's fault (`eventError`).
+  if (failedHere(err) || err?.invalidOutput || err?.requestFault) return false;
   const status = failureStatus(err);
   const told = typeof err?.upstreamStatus === 'number';
   if (!told && (status === 500 || status === 503 || (status === 502 && isCliRequestFault(err.message, oddModel)))) return false;

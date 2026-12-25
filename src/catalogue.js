@@ -247,7 +247,25 @@ export class CatalogueLimiter {
     s.minute.push(t);
     s.dayCount += 1;
     this.dailyQuota?.note(adapterId, 'requests', s.dayCount, t, entry);
-    return { ok: true };
+    return { ok: true, counted: { t, day } };
+  }
+
+  /**
+   * Take back what `admit` counted for a request that never left (`admitted`: what it returned), from the day it
+   * was counted on. The daily view holds the present day only, so once that day is over it is not told: told with
+   * the old time, it dropped the rows that other sources have of the new day.
+   */
+  takeBack(adapterId, admitted) {
+    if (!admitted?.counted) return;
+    const { t, day } = admitted.counted;
+    const s = this._st(adapterId);
+    const i = s.minute.indexOf(t);
+    if (i >= 0) s.minute.splice(i, 1);
+    if (s.day !== day || s.dayCount < 1) return; // its day is over
+    s.dayCount -= 1;
+    const entry = this.catalogue.get().get(adapterId);
+    const now = this.now();
+    if (dayOf(now, entry?.dayBoundary) === day) this.dailyQuota?.note(adapterId, 'requests', s.dayCount, now, entry);
   }
 
   _monthTokens(id, s, t) {

@@ -101,6 +101,30 @@ process.stdin.on('end', () => {
   }
 });
 
+test('a broken `efforts` entry in the config is named in the log and left out: the model list, the aliases and the breaker go on', async () => {
+  const cli = (models) => ({ kind: 'cli', bin: process.execPath, args: ['-e', 'process.exit(1)', '--', '{model}', ['--effort', '{effort}'], '{prompt}'], parser: 'raw', models });
+  for (const broken of ['high', 5, true, { low: true }, [5], ['low', null], ['not a level']]) {
+    const logs = [];
+    const g = new Gateway({
+      adapters: { bad: cli([{ id: 'first', efforts: broken }, { id: 'second', efforts: ['low'] }]), good: cli(['m']) },
+      aliases: { route: ['bad/second', 'good/m'] },
+      circuitBreaker: { enabled: true, failureThreshold: 1 },
+    }, { log: (m) => logs.push(m) });
+    const at = JSON.stringify(broken);
+    const named = logs.filter((m) => m.includes('adapters.bad.models "first": efforts must be a list of level names'));
+    assert.equal(named.length, 1, `${at}: ${logs.join('\n')}`);
+    const { models, errors } = await g.listModels();
+    assert.deepEqual(errors, [], at);
+    const ids = models.map((m) => m.id);
+    for (const id of ['bad/first', 'bad/second', 'bad/second-low', 'good/m', 'route']) assert.ok(ids.includes(id), `${at}: ${id} is in ${ids}`);
+    assert.deepEqual(ids.filter((id) => id.startsWith('bad/first-')), Array.isArray(broken) && broken[0] === 'low' ? ['bad/first-low'] : [], at);
+    assert.deepEqual(g.aliasIssues, {}, at);
+    // An odd model name is looked up in the list while a failure is judged (#listsModel).
+    await assert.rejects(g.collect({ model: 'bad/currently-x', messages: [{ role: 'user', content: 'hi' }] }), (e) => e instanceof LlmError, at);
+    await assert.rejects(resolveEffort(g.adapters.get('bad'), 'first', 'high'), (e) => e.status === 400 && /lists no effort levels|is not one/.test(e.message), at);
+  }
+});
+
 test('takesEffort: rejects non-arrays and plain templates, accepts flat and nested {effort} groups', () => {
   assert.equal(takesEffort(null), false);
   assert.equal(takesEffort(undefined), false);
