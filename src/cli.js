@@ -38,6 +38,7 @@ function helpText() {
   keysmith tools <adapter> <mode>    how a CLI takes tool requests, off|emulate|mcp|auto: set <adapter> toolMode <mode>
   keysmith alias [<name> <leg>…]     list aliases, or set one; --prepend/--append/--drop <leg>, --local-only, --allow-explicit-only, --delete
   keysmith route explain <vm|alias> <p> dry-run virtual model or alias routing decision without calling the target
+  keysmith route classes            the task classes: which model and effort an x-keysmith-tag picks
   keysmith adapters                  list profiles and what is attached
   keysmith models [--refresh]        what this gateway exposes, and from where
   keysmith serve [--port N]          run the gateway  (http://127.0.0.1:<port>/v1)
@@ -1023,6 +1024,7 @@ async function cmdModels(flags) {
 async function cmdServe(flags) {
   const cfg = await loadOrFail();
   const [
+    { resolveTaskClasses },
     { authEnabled },
     { createServer, hasTunnelConfigured, isLoopbackHost, LEGACY_MAX_CONCURRENT_WARNING },
     { secureLogFiles },
@@ -1032,6 +1034,7 @@ async function cmdServe(flags) {
     { resolveStructuredConfig },
     { resolveRoutingOrder },
   ] = await Promise.all([
+    import('./task-class.js'),
     import('./keys.js'),
     import('./server.js'),
     import('./logfiles.js'),
@@ -1087,6 +1090,7 @@ async function cmdServe(flags) {
   if (orderResolved.error) warn(`! ${orderResolved.error}`);
   const structuredResolved = resolveStructuredConfig(cfg?.structuredOutput);
   if (structuredResolved.error) warn(`! structuredOutput: ${structuredResolved.error}`);
+  for (const e of resolveTaskClasses(cfg).errors) warn(`! ${e}`);
   if (!process.env.KEYSMITH_VERBOSE || !gateway._warnedExecMigration) {
     for (const w of execAccountMigrationWarnings(cfg, usage, { checkDisk: true })) warn(`! ${w}`);
   }
@@ -1754,11 +1758,14 @@ function noteLiveReload(what) {
 
 async function cmdRoute(flags) {
   const [sub, targetName, ...promptParts] = flags._;
-  if (sub !== 'explain' || !targetName || !promptParts.length) {
-    fail('usage: keysmith route explain <virtual-model|alias> "<prompt>" [--json]');
-  }
-  const prompt = promptParts.join(' ');
+  const usage = 'usage: keysmith route explain <virtual-model|alias> "<prompt>" [--json]\n       keysmith route explain --tag <task class> "<prompt>" [--json]\n       keysmith route classes [--json]';
+  if (sub === 'classes' && targetName === undefined) return cmdRouteClasses(flags);
+  // With --tag the class names the route: every word after "explain" is the prompt.
+  const tagged = flags.tag !== undefined;
+  const prompt = (tagged ? [targetName, ...promptParts] : promptParts).filter((p) => p !== undefined).join(' ');
+  if (sub !== 'explain' || !targetName || !prompt || (tagged && typeof flags.tag !== 'string')) fail(usage);
   const cfg = await loadOrFail();
+  const taskClass = tagged ? (await import('./task-class.js')).taskClassOf(cfg, flags.tag) : null;
   const [{ gateway }, { formatRouteExplain }, { orderMsFrom, resolveRoutingOrder }] = await Promise.all([
     buildGateway(cfg, { deferAdapterChecks: true }),
     import('./gateway.js'),
@@ -1766,14 +1773,29 @@ async function cmdRoute(flags) {
   ]);
   // The samples are the running gateway's; this process has none.
   const legs = resolveRoutingOrder(cfg).order === 'latency' ? await liveLegLatency(cfg, readPid()) : null;
-  const explanation = await gateway.explainRoute(targetName, prompt, { orderMs: orderMsFrom(legs || []) });
+  // A class can name one source, which has no route to explain: where it goes is what it names.
+  const direct = taskClass && !gateway.isVirtualModel(taskClass.model) && !own(cfg.aliases, taskClass.model) ? gateway.resolve(taskClass.model)[0] : null;
+  const explanation = direct
+    ? { kind: 'source', prompt, chosen: direct.target, adapter: direct.adapter.id, model: direct.model, fallbacks: [], dryRun: true }
+    : await gateway.explainRoute(taskClass?.model ?? targetName, prompt, { orderMs: orderMsFrom(legs || []) });
   // The classifier call writes its usage row once its reply has ended.
   await gateway.settleClassifierCalls();
   if (flags.json || flags.format === 'json') {
-    out(JSON.stringify(explanation, null, 2));
+    out(JSON.stringify(taskClass ? { taskClass, ...explanation } : explanation, null, 2));
     return;
   }
-  out(formatRouteExplain(explanation));
+  if (taskClass) out(`class:         ${taskClass.name}  (model ${taskClass.model}, effort ${taskClass.effort || "the request's, or none"})`);
+  out(direct ? `prompt:        ${JSON.stringify(prompt)}\nchosen:        ${direct.target}\nfallbacks:     (none)` : formatRouteExplain(explanation));
+}
+
+/** The task classes of the config: what `x-keysmith-tag` picks (src/task-class.js). */
+async function cmdRouteClasses(flags) {
+  const { formatTaskClasses, resolveTaskClasses } = await import('./task-class.js');
+  const { classes, errors } = resolveTaskClasses(await loadOrFail());
+  if (flags.json || flags.format === 'json') out(JSON.stringify({ classes: Object.fromEntries(classes), errors }, null, 2));
+  else out(formatTaskClasses(classes));
+  for (const e of errors) warn(`! ${e}`);
+  if (errors.length) process.exitCode = 1;
 }
 
 /* -------------------------------------------------------------------------- chat */
@@ -1875,6 +1897,7 @@ async function cmdDoctor(flags) {
   const cfg = await loadOrFail();
   const [
     { gateway, usage, log },
+    { resolveTaskClasses },
     { guardConfig },
     { resolveRoutingOrder },
     { resolveBreakerConfig, stopTime },
@@ -1894,6 +1917,7 @@ async function cmdDoctor(flags) {
     { effortProblems },
   ] = await Promise.all([
     buildGateway(cfg),
+    import('./task-class.js'),
     import('./secret-guard.js'),
     import('./leg-latency.js'),
     import('./circuit-breaker.js'),
@@ -1923,6 +1947,15 @@ async function cmdDoctor(flags) {
   const notifyCfg = resolveNotifyConfig(cfg?.notify);
   if (notifyCfg.error) rows.push(['config', 'config error', notifyCfg.error]);
   else if (notifyCfg.command && !which(notifyCfg.command[0])) rows.push(['config', 'notify warning', 'notify.command names a program that is not found: no notice is sent']);
+  const taskClasses = resolveTaskClasses(cfg);
+  for (const e of taskClasses.errors) rows.push(['config', 'config error', e]);
+  for (const [name, c] of taskClasses.classes) {
+    try {
+      gateway.resolve(c.model);
+    } catch (e) {
+      rows.push(['config', 'task class warning', `taskClasses ${JSON.stringify(name)}: ${redactSecrets(e.message)}`]);
+    }
+  }
   const stopFile = gateway.breakers.file.read();
   if (stopFile.problem) rows.push(['stop file', 'unreadable', `${rel(stoppedSourcesPath())}: ${stopFile.problem}. The sources it held are asked again; it is replaced at the next stop (a copy is kept)`]);
 

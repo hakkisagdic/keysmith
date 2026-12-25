@@ -25,7 +25,7 @@ const FLUSH_MS = 60_000;
 /** Every CLI command, with the subcommands that are features of their own. */
 export const CLI_FEATURES = Object.freeze({
   init: [], add: [], remove: [], set: [], upgrade: [], enable: [], disable: [], close: [], open: [], closed: [], vision: [], tools: [],
-  alias: [], route: ['explain'], adapters: [], models: [], serve: [], start: [], stop: [], 'install-service': [], 'uninstall-service': [],
+  alias: [], route: ['explain', 'classes'], adapters: [], models: [], serve: [], start: [], stop: [], 'install-service': [], 'uninstall-service': [],
   status: [], ui: [], chat: [], doctor: [], tunnel: ['status', 'setup', 'run'], discover: [], config: ['get', 'set', 'unset'],
   price: ['list', 'set'], source: ['list', 'enable', 'disable'], usage: ['record'], quota: [], batch: ['submit', 'status', 'results', 'cancel'],
   key: ['list', 'add', 'scope', 'usage', 'who-can', 'revoke'], spend: ['list', 'set', 'clear'], 'scrub-logs': [], mcp: [],

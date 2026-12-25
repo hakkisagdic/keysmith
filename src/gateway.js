@@ -1957,6 +1957,7 @@ export class Gateway {
     caller = null,
     tools = null,
     effort = null,
+    effortOnHttp = false,
     harnessId = null,
     trace = null,
     holdSpend = null,
@@ -2055,7 +2056,7 @@ export class Gateway {
     }
     for (const s of disabledSkips) this._skipLeg(run, { target: s.target }, s.reason);
     for (const q of quotaSkips) this._skipLeg(run, q.leg, 'quota', q.reason);
-    const args = { messages, maxTokens, maxCompletionTokens, maxOutputTokens, temperature, includeReasoning, signal, effort, harnessId, trace, structured: tools ? null : structured };
+    const args = { messages, maxTokens, maxCompletionTokens, maxOutputTokens, temperature, includeReasoning, signal, effort, effortOnHttp, harnessId, trace, structured: tools ? null : structured };
     try {
       if (tools) return yield* this._toolRoute(model, chain, args, run, tools);
       yield* this._failover(chain, args, run, null);
@@ -2146,7 +2147,7 @@ export class Gateway {
             : this.checkTarget(adapter.id, planned.model, run.scope);
           if (!d.ok) throw scopeError(d.reason, adapter.id);
         }
-        const legEffort = planned.effort || (adapter.wire === 'uhp' || adapter.wire === 'traycer' ? args.effort : null);
+        const legEffort = planned.effort || httpEffort(adapter, args);
         const legMessages = args.structured ? prependStructuredInstruction(args.messages, args.structured) : args.messages;
         const spendEst = this.estimateTokens(adapter, planned.model, args.structured ? { ...args, messages: legMessages } : args, null);
         releaseSpend = this.reserveSpend(adapter, planned.model, run.scope, spendEst);
@@ -2807,7 +2808,7 @@ export class Gateway {
             const d = this.checkTarget(leg.adapter.id, planned.model, run.scope);
             if (!d.ok) throw scopeError(d.reason, leg.adapter.id);
           }
-          const legEffort = planned.effort || (leg.adapter.wire === 'uhp' || leg.adapter.wire === 'traycer' ? args.effort : null);
+          const legEffort = planned.effort || httpEffort(leg.adapter, args);
           releaseSpend = this.reserveSpend(leg.adapter, planned.model, run.scope, this.estimateTokens(leg.adapter, planned.model, args, tools));
           run.holdSpend(releaseSpend);
           st.asked = !args.signal?.aborted;
@@ -2919,7 +2920,7 @@ export class Gateway {
             : this.checkTarget(leg.adapter.id, planned.model, run.scope);
           if (!d.ok) throw scopeError(d.reason, leg.adapter.id);
         }
-        const legEffort = planned.effort || (leg.adapter.wire === 'uhp' || leg.adapter.wire === 'traycer' ? args.effort : null);
+        const legEffort = planned.effort || httpEffort(leg.adapter, args);
         releaseSpend = this.reserveSpend(leg.adapter, planned.model, run.scope, this.estimateTokens(leg.adapter, planned.model, args, tools));
         run.holdSpend(releaseSpend);
         // A bridge session is the model's at an effort, whichever way the request spelled it: an
@@ -3139,6 +3140,15 @@ function recordVirtualFallback(virtualState, leg, err) {
 async function effortPlan(leg, effort) {
   if (leg.adapter.kind !== 'cli') return { model: leg.model, effort: null };
   return resolveEffort(leg.adapter, leg.model, effort);
+}
+
+/**
+ * The effort an HTTP leg is sent when keysmith writes its body: always on the uhp and traycer wires,
+ * on the others only for a request of a task class (`effortOnHttp`, src/task-class.js) — without
+ * one a client's effort is not sent there, as before.
+ */
+function httpEffort({ kind, wire }, { effort, effortOnHttp }) {
+  return kind === 'http' && (effortOnHttp || wire === 'uhp' || wire === 'traycer') ? effort : null;
 }
 
 /** A leg's events with its effort in front (`{ type: 'effort', effort }`, or `ignored` and why), for the usage row. */

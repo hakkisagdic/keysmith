@@ -57,7 +57,7 @@ export function requestEffort(body, face) {
   return found.length ? found[0][1] : null;
 }
 
-const isLevel = (v) => typeof v === 'string' && /^[a-z0-9_-]{1,32}$/i.test(v);
+export const isLevel = (v) => typeof v === 'string' && /^[a-z0-9_-]{1,32}$/i.test(v);
 
 /** The levels an entry lists. One the config declares can hold anything: what is no level's name is left out (`effortProblems` names the entry). */
 export function effortsOf(m) {
