@@ -31,11 +31,12 @@ jobs:
           node-version: '22'
           registry-url: https://registry.npmjs.org
       - name: Upgrade npm (Trusted Publishing needs 11.5.1 or newer)
-        run: npm install -g npm@latest
+        run: npm install -g npm@11
       - name: The tag is the version in package.json
         run: |
           version="$(node -p "require('./package.json').version")"
           test "v$version" = "$GITHUB_REF_NAME" || { echo "::error::package.json has $version, the tag is $GITHUB_REF_NAME"; exit 1; }
+          case "$version" in *-*) echo "::error::$version is a pre-release; this workflow would publish it as latest"; exit 1 ;; esac
       - run: git fetch --no-tags origin +refs/heads/main:refs/heads/main
       - run: npm ci
       - run: npm test
@@ -51,5 +52,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          npm pack
-          gh release create "$GITHUB_REF_NAME" ./*.tgz --generate-notes --verify-tag
+          tarball="$(npm pack | tail -n 1)"
+          gh release create "$GITHUB_REF_NAME" "./$tarball" --generate-notes --verify-tag
