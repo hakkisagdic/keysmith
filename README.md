@@ -29,6 +29,10 @@ node src/cli.js doctor               # is each adapter actually alive, and what 
 node src/cli.js serve --tunnel       # http://127.0.0.1:8787/v1 (+ Cloudflare tunnel)
 ```
 
+npm: once 0.2.0 is published, `npm install -g keysmith-api` installs the same thing; the command is
+`keysmith` (`keysmith init` instead of `node src/cli.js init`). Do not install the npm package named
+`keysmith`: it is somebody else's and has nothing to do with this project.
+
 Point anything at it:
 
 ```bash

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
 ### Changed
 
 - **Breaking:** drop Node 20 (end of life since April 2026): `engines.node` is now `>=22` in `package.json` and its `package-lock.json` root mirror, CI runs Node 22 and 24, and the README names Node 22+.

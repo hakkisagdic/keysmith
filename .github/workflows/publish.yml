@@ -1,0 +1,56 @@
+# Tag push (vX.Y.Z) -> test -> npm publish -> GitHub Release with the tarball.
+# One workflow: a release made with the default token does not trigger another one.
+#
+# No npm token: npm trusts this workflow through OIDC (Trusted Publishing). One-time setup on npmjs.com:
+#   1. npm accepts a Trusted Publisher only for a package that exists, so the first version may have to be
+#      published by hand by the owner, from the commit that gets the tag: npm publish --access public
+#   2. Package keysmith-api -> Settings -> Trusted Publisher -> GitHub Actions:
+#      user hakkisagdic, repository keysmith, workflow publish.yml
+#   3. Push the tag. A version that is already on npm is not published again; its GitHub Release is still made.
+name: publish
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write   # gh release create
+  id-token: write   # npm Trusted Publishing (OIDC)
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # Full history and a local main: two tests diff against main (see ci.yml).
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: https://registry.npmjs.org
+      - name: Upgrade npm (Trusted Publishing needs 11.5.1 or newer)
+        run: npm install -g npm@11
+      - name: The tag is the version in package.json
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "::error::package.json has $version, the tag is $GITHUB_REF_NAME"; exit 1; }
+          case "$version" in *-*) echo "::error::$version is a pre-release; this workflow would publish it as latest"; exit 1 ;; esac
+      - run: git fetch --no-tags origin +refs/heads/main:refs/heads/main
+      - run: npm ci
+      - run: npm test
+      - name: Publish to npm
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if [ "$(npm view "keysmith-api@$version" version 2>/dev/null)" = "$version" ]; then
+            echo "::notice::keysmith-api@$version is already on npm"
+          else
+            npm publish --provenance --access public
+          fi
+      - name: Create the GitHub Release with the tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tarball="$(npm pack | tail -n 1)"
+          gh release create "$GITHUB_REF_NAME" "./$tarball" --generate-notes --verify-tag

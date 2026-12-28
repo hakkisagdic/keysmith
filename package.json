@@ -1,6 +1,6 @@
 {
   "name": "keysmith-api",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Forge an OpenAI-compatible API key out of any coding CLI. Bridges Command Code, opencode, Qoder CLI, GitHub Copilot, evren, Ollama & friends behind one /v1 endpoint, with failover, streaming and Cloudflare tunnel support.",
   "type": "module",
   "license": "MIT",
@@ -31,12 +31,17 @@
     "type": "git",
     "url": "git+https://github.com/hakkisagdic/keysmith.git"
   },
+  "homepage": "https://github.com/hakkisagdic/keysmith#readme",
+  "bugs": {
+    "url": "https://github.com/hakkisagdic/keysmith/issues"
+  },
   "files": [
     "src",
     "examples",
     "README.md",
     "LICENSE",
-    "docs"
+    "docs",
+    "!docs/is"
   ],
   "dependencies": {},
   "devDependencies": {
