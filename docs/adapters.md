@@ -992,7 +992,8 @@ you can. The key in use also stays while the config cannot be read, or while the
 is refused, for whatever field: a changed key is taken for the entry the source runs with and no other.
 Correct the entry, and the key is taken at the next request. When a key changes together with the address it
 is for, put the new key in a new file and name that file in the entry with the new address: the two then
-change in one save. With one file for both, a request that comes between the two writes pairs the old with the new. `{env:…}`, `{exec:…}` and `apiKeyEnv` are read at load only: no command
+change in one save. With one file for both, a request that comes between the two writes pairs the old with the new. The same goes for
+a key and a header with its account that are in two files. `{env:…}`, `{exec:…}` and `apiKeyEnv` are read at load only: no command
 runs because a file changed. A config that is saved while such a command runs is read again before the next
 request.
 
@@ -1041,7 +1042,10 @@ renews the sign-in (a model list waits for it 3 seconds at most). No config fiel
 the source answers again: `login-refused` in the panel, `unauthorized` in `doctor`, and the reason
 under `keysmith.errors` in `/v1/models`; for Traycer it says to run `traycer login`. A stop or an
 open breaker that a `401` or `402` caused ends its pause when the key changes: the next request is
-its probe.
+its probe. A key, a header or an address that is changed in the config itself does the same, except for a
+source that never loaded: that one still waits for its probe. A
+request that was on its way while the key changed in its file, and is answered `402`, `403` or `429`, is sent
+once more with the new one; what the old one was refused for never holds the new one back.
 
 A `402` to a model request is shown the same way (`no-credit` in the panel, a line in
 `keysmith.errors`) until one is answered: Traycer's free plan lists its models and answers none
@@ -1114,7 +1118,9 @@ curl -s localhost:8787/v1/chat/completions -H "authorization: Bearer $KEY" -H 'c
   an `auto/*` virtual model, or `<adapter>/<model>`. It takes the
   place of the request's `model`, on `/v1/chat/completions`, `/v1/messages`, `/v1/responses` and
   `/v1/messages/count_tokens`. Everything after that is as if the client had named it: a key's
-  scope, the caps, failover.
+  scope, the caps, failover. An `x-harness-id` or a `backend` beside it does not change it. A class may
+  name a source that is `explicitOnly` or `unsafeTools`: its table entry is what names it, for every request
+  with that tag. `keysmith doctor` and `keysmith route explain --tag` say so.
 - `effort` is used when the request chose none itself. It goes out in the spelling of the API
   (`reasoning_effort`, `reasoning.effort`, `output_config.effort`), to CLI sources and to HTTP ones,
   and wins over an effort in `modelParams`. A request that set a thinking budget

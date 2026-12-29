@@ -1789,8 +1789,11 @@ async function cmdRoute(flags) {
     return;
   }
   if (taskClass) out(`class:         ${taskClass.name}  (model ${taskClass.model}, effort ${taskClass.effort || "the request's, or none"})`);
-  out(direct ? `prompt:        ${JSON.stringify(prompt)}\nchosen:        ${direct.target}\nfallbacks:     (none)` : formatRouteExplain(explanation));
+  out(direct ? `prompt:        ${JSON.stringify(prompt)}\nchosen:        ${direct.target}${namesExplicitOnly(gateway, taskClass.model, direct) ? `  (${direct.adapter.unsafeTools ? 'unsafeTools' : 'explicit-only'}: this class names it for every request with its tag)` : ''}\nfallbacks:     (none)` : formatRouteExplain(explanation));
 }
+
+/** Whether a task class sends every request with its tag to a source that answers only who names it. An alias opted in itself. */
+const namesExplicitOnly = (gateway, model, leg) => !!leg?.adapter.explicitOnly && !gateway.isVirtualModel(model) && !own(gateway.cfg.aliases, model);
 
 /** The task classes of the config: what `x-keysmith-tag` picks (src/task-class.js). */
 async function cmdRouteClasses(flags) {
@@ -1959,7 +1962,8 @@ async function cmdDoctor(flags) {
   for (const e of taskClasses.errors) rows.push(['config', 'config error', e]);
   for (const [name, c] of taskClasses.classes) {
     try {
-      gateway.resolve(c.model);
+      const [first] = gateway.resolve(c.model);
+      if (namesExplicitOnly(gateway, c.model, first)) rows.push(['config', 'task class note', `taskClasses ${JSON.stringify(name)}: ${first.adapter.id} is ${first.adapter.unsafeTools ? 'unsafeTools' : 'explicit-only'}, and every request with this tag goes to it, whatever model it names`]);
     } catch (e) {
       rows.push(['config', 'task class warning', `taskClasses ${JSON.stringify(name)}: ${redactSecrets(e.message)}`]);
     }

@@ -1582,7 +1582,7 @@ function guardRequestBody(body, { guard = 'off', req, res, route, gateway = null
   const harnessId = req ? extractHarnessId(req, body) : null;
   const safeHarness = harnessId && clean(harnessId) ? harnessId : null;
   const safeBackend = typeof body?.backend === 'string' && clean(body.backend) ? body.backend : null;
-  const requested = rawModel && gateway ? resolveRequestedModel(gateway, rawModel, { harnessId: safeHarness, backend: safeBackend, scope }) : rawModel;
+  const requested = rawModel && gateway ? resolveRequestedModel(gateway, rawModel, { harnessId: safeHarness, backend: safeBackend, scope, taskClass: req?._taskClass }) : rawModel;
   const stream = !!body?.stream;
   const via = route && route !== '/v1/chat/completions' ? route : null;
   const errJson = JSON.stringify(errorBody(blockMessage, 'invalid_request_error', 400, null, faceFromRoute(route)));
@@ -1627,7 +1627,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
   const messages = openaiMessages(body);
   if (!messages.length) throw new LlmError('messages is empty', { status: 400 });
   const harnessId = extractHarnessId(req, body);
-  const requested = resolveRequestedModel(gateway, body.model, { harnessId, backend: body.backend, scope });
+  const requested = resolveRequestedModel(gateway, body.model, { harnessId, backend: body.backend, scope, taskClass: req._taskClass });
   const upstreamHarness = dataPolicies.length ? null : upstreamHarnessId(gateway, requested, harnessId, scope);
   const stream = !!body.stream;
   const session = sessionFrom(req, body);
@@ -1689,7 +1689,8 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
     // called and holdSpend reserves nothing. meter() already counted the request.
     // A failed collect throws before anything is stored.
     const cacheable = !!(responseCache && !dataPolicies.length && tools == null && !session && (body.temperature === 0 || wantsResponseCache(req)));
-    const cacheModel = upstreamHarness ? `${requested}\0${upstreamHarness}` : requested;
+    // An effort goes to an HTTP source only on a request of a task class, so the same body answers differently with one.
+    const cacheModel = [requested, ...(upstreamHarness ? [upstreamHarness] : []), ...(req._taskClass ? ['', 'class'] : [])].join('\0');
     const cacheBody = cacheable && cacheModel !== body.model ? { ...body, model: cacheModel } : body;
     const cacheKey = cacheable ? keyFor({ callerHash: caller, body: cacheBody }) : null;
     const cacheGeneration = responseCache?.generation;
@@ -1839,7 +1840,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
   const stream = !!body.stream;
   const session = sessionFrom(req, body);
   const harnessId = extractHarnessId(req, body);
-  const requested = resolveRequestedModel(gateway, body.model, { harnessId, backend: body.backend, scope });
+  const requested = resolveRequestedModel(gateway, body.model, { harnessId, backend: body.backend, scope, taskClass: req._taskClass });
   const upstreamHarness = dataPolicies.length ? null : upstreamHarnessId(gateway, requested, harnessId, scope);
   const trace = extractW3cTrace(req, res);
   const meta = track(res, requested, stream, t0, '/v1/messages');
@@ -1976,7 +1977,7 @@ async function handleCountTokens(req, res, gateway, { usage, scope = null, keyPo
     throw new LlmError('missing or invalid "messages" (expected array)', { status: 400, type: 'invalid_request_error' });
   }
   const harnessId = extractHarnessId(req, body);
-  const requested = resolveRequestedModel(gateway, body.model, { harnessId, backend: body.backend, scope });
+  const requested = resolveRequestedModel(gateway, body.model, { harnessId, backend: body.backend, scope, taskClass: req._taskClass });
   const legs = dataPolicies.length && gateway.isVirtualModel(requested)
     ? gateway.resolveLocalRoute(requested, { scope, messages: anthropicMessages(body), hasTools: !!body.tools?.length })
     : gateway.resolve(requested, { scope });
@@ -2092,7 +2093,7 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
   const stream = !!effectiveBody.stream;
   const session = sessionFrom(req, effectiveBody) || prev?.session || null;
   const harnessId = extractHarnessId(req, effectiveBody) || prev?.harnessId || null;
-  const requestedModel = resolveRequestedModel(gateway, effectiveBody.model, { harnessId, backend: effectiveBody.backend, scope });
+  const requestedModel = resolveRequestedModel(gateway, effectiveBody.model, { harnessId, backend: effectiveBody.backend, scope, taskClass: req._taskClass });
   const upstreamHarness = dataPolicies.length ? null : upstreamHarnessId(gateway, requestedModel, harnessId, scope);
   effectiveBody = { ...effectiveBody, model: requestedModel };
 
@@ -3007,10 +3008,11 @@ function extractHarnessId(req, body) {
 
 /**
  * Resolve a request's model string when UHP `metadata.harness_id`, `x-harness-id`, or `backend`
- * is specified alongside or instead of `model`.
+ * is specified alongside or instead of `model`. The model of a task class is a whole route: neither is put before it.
  */
-function resolveRequestedModel(gateway, rawModel, { harnessId = null, backend = null, scope = null } = {}) {
+function resolveRequestedModel(gateway, rawModel, { harnessId = null, backend = null, scope = null, taskClass = null } = {}) {
   const model = typeof rawModel === 'string' ? rawModel.trim() : '';
+  if (taskClass) return model;
   if (harnessId) {
     if (gateway.adapters.has(harnessId)) {
       if (!model) return harnessId;

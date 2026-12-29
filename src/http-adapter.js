@@ -448,8 +448,9 @@ export class HttpAdapter {
    * `opts.headers` is a function that makes the request's headers. It is called for each request that is
    * sent, so the key and the headers of one request are always those the source has at that moment, together.
    * Headers that are given as an object are sent once.
-   * A 402 is asked once more when the source got another key or header while the request was on its way: it is
-   * the old account that has no credit.
+   * A 402, 403 or 429 is asked once more when the source got another key or header while the request was on
+   * its way: it is the old account that has no credit, no access or no quota. So is a 401 for a source whose
+   * only credential is in its `headers`.
    * `send` sends one request in place of `fetch`, and does so for each. `callersKey`: the request names the
    * caller's own credential, so a 401 says nothing of this source's. `renewWaitMs`: how long a renewal is
    * waited for; it goes on without the request.
@@ -457,18 +458,18 @@ export class HttpAdapter {
   async _fetchWithKey(url, opts, { send = null, callersKey = false, renewWaitMs = 0 } = {}) {
     const again = typeof opts.headers === 'function';
     let own = null; // this source's key, when the request sent last carries it
-    let headersThen = null;
+    let then = null;
     const ask = async () => {
       const headers = again ? opts.headers() : opts.headers;
       own = this._carries(headers, this._apiKey) ? this._apiKey : null;
-      headersThen = this.headers;
+      then = { key: this._apiKey, headers: this.headers };
       const o = { ...opts, headers };
       return send ? send(o) : fetch(url, o);
     };
     let res = await ask();
     if (callersKey) return res;
-    const stale = again && own && (res.status === 401 ? this.renewKey && (await this._renewed(own, opts.signal, renewWaitMs))
-      : res.status === 402 && (own !== this._apiKey || headersThen !== this.headers));
+    const stale = again && (res.status === 401 && own ? this.renewKey && (await this._renewed(own, opts.signal, renewWaitMs))
+      : [401, 402, 403, 429].includes(res.status) && (then.key !== this._apiKey || then.headers !== this.headers));
     if (stale) {
       await res.body?.cancel().catch(() => {});
       res = await ask();
@@ -872,10 +873,14 @@ export class HttpAdapter {
     const upstream = this.upstreamModel(body.model);
     this.assertModelAllowed(body.model, upstream);
     const allowed = pickMessagesRelayFields(body);
+    const params = this.paramsFor(upstream);
+    // Its fields are apart: an effort beside a `format` from `modelParams` takes nothing out of it, as in `complete`.
+    const both = [params, allowed].every((p) => p.output_config && typeof p.output_config === 'object' && !Array.isArray(p.output_config));
+    const outputConfig = both ? { output_config: { ...params.output_config, ...allowed.output_config } } : {};
     const res = await this._relayFetch(this.route('/messages'), {
       headers: () => this._anthropicRelayHeaders(beta),
       // The client's own fields win over `modelParams`, as on the chat relay.
-      body: JSON.stringify(this._cached({ ...this.paramsFor(upstream), ...allowed, model: upstream }, upstream)),
+      body: JSON.stringify(this._cached({ ...params, ...allowed, ...outputConfig, model: upstream }, upstream)),
     }, { signal, stream: body.stream === true, sent });
     noteRateLimits(this.id, upstream, res.headers, { status: res.status });
     return res;

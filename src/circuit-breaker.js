@@ -276,7 +276,7 @@ export class CircuitBreakerRegistry {
   _state(id) {
     let s = this.states.get(id);
     if (!s) {
-      s = { state: 'closed', failures: 0, openUntil: 0, probe: false, probeId: 0, probeAt: 0, lastFailureAt: 0, lastStatus: null, trips: 0, stop: null };
+      s = { state: 'closed', failures: 0, openUntil: 0, probe: false, probeId: 0, oldProbe: 0, probeAt: 0, lastFailureAt: 0, lastStatus: null, trips: 0, stop: null };
       this.states.set(id, s);
     }
     return s;
@@ -452,6 +452,7 @@ export class CircuitBreakerRegistry {
       s.probe = true;
       s.probeAt = this.now();
       s.probeId = ticket.probe = ++this.probes;
+      s.oldProbe = 0;
       return { allow: true, enabled: true, blocked: false, state: 'half-open', retryAfterMs: 0, endsAt: 0, probe: true, ticket };
     }
     return { allow: true, ...p, ticket };
@@ -478,7 +479,9 @@ export class CircuitBreakerRegistry {
     if (!this.settingsFor(id)) return;
     this._sync();
     const s = this.states.get(id);
-    if (!s || this._isLate(id, s, ticket)) return;
+    // A probe that was out when the key changed was asked again with the new one, so its answer opens the source.
+    const oldProbe = !!s?.stop && !!s.oldProbe && ticket?.probe === s.oldProbe;
+    if (!s || (this._isLate(id, s, ticket) && !oldProbe)) return;
     if (s.stop) {
       this.warn(`circuit breaker: ${id} answered its probe and is asked again`);
       this._tell('source_recovered', id, s);
@@ -552,14 +555,16 @@ export class CircuitBreakerRegistry {
   /**
    * `id` has another key: what the old one was refused for says nothing of it. A breaker or a stop that a
    * refused key made (the last status was 401 or 402, or `anyStatus`: its key could not be read) ends its
-   * pause, so that the next request is its probe. One made by an outage of the source stays.
+   * pause, so that the next request is its probe. One made by an outage of the source stays. `rebuilt`: the source
+   * is another instance now, and a probe that is out is never asked again with the new key.
    */
-  keyChanged(id, { anyStatus = false } = {}) {
+  keyChanged(id, { anyStatus = false, rebuilt = false } = {}) {
     this._sync();
     const s = this.states.get(id);
     if (!s || s.state === 'closed' || !(anyStatus || [401, 402].includes(s.lastStatus))) return;
     s.openUntil = this.now();
-    s.probe = false; // one that is out was sent with the old key
+    if (s.probe && !rebuilt) s.oldProbe = s.probeId;
+    s.probe = false; // one that is out was sent with the old key: how it fails says nothing of the new one
     s.probeId = 0;
     if (!s.stop) return;
     s.stop.until = s.openUntil;

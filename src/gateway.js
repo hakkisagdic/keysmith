@@ -43,7 +43,7 @@ import {
   validateVirtualModels,
 } from './virtual-models.js';
 import { kindOf, own } from './util.js';
-import { RENEW_GAP_MS, keyStamp, readKeyFiles, readsSecret, renewerOf, runRenewer, runsCommand } from './live-keys.js';
+import { RENEW_GAP_MS, keyStamp, otherAccount, readKeyFiles, readsSecret, renewerOf, runRenewer, runsCommand } from './live-keys.js';
 
 export { kindOf, own };
 
@@ -325,7 +325,8 @@ export class Gateway {
       if (cli) {
         // Its secrets are read when a run starts; what their files look like now belongs to this entry, if the config still stands.
         const files = adapter._envStamp();
-        adapter._envHeld = { digest: null, stamp: this.configMoved() ? 'unknown' : files };
+        // Without a file there is nothing to hold: `{env:…}` does not change while keysmith runs.
+        adapter._envHeld = { digest: null, stamp: files && this.configMoved() ? 'unknown' : files };
       }
       if (stamp) this._keyWatch.set(id, { raw, stamp });
       else this._keyWatch.delete(id);
@@ -408,6 +409,12 @@ export class Gateway {
     }
   }
 
+  /** Whether the source was built anew, over another account or address, while a request was with this instance of it. */
+  _accountLeft(adapter) {
+    const now = this.adapters.get(adapter.id);
+    return !!now && now !== adapter && otherAccount(now, adapter);
+  }
+
   /** Whether the config in use is the newest one, after a look at its file. */
   _configKnown() {
     return (this.syncConfig ? this.syncConfig() : !this.configMoved()) && !this._adaptersRefused;
@@ -445,7 +452,7 @@ export class Gateway {
       delete this.loadErrors[id];
       this._brokenKeys.delete(id);
       this._reloadBreaker(this.cfg, this.log); // the entry's own circuitBreaker
-      this.breakers.keyChanged(id, { anyStatus: true });
+      this.breakers.keyChanged(id, { anyStatus: true, rebuilt: true });
       this.catalogue?.accountChanged(id);
       this.onSourceLoaded?.();
       this.log(`adapter ${name} loaded: its key can be read now`);
@@ -597,7 +604,13 @@ export class Gateway {
     }
 
     for (const { id, adapter, fields, added, cacheOnly } of updates) {
+      const live = this.adapters.get(id);
       if (!cacheOnly) this.adapters.set(id, adapter);
+      if (live && otherAccount(live, adapter)) {
+        // Another key alone says nothing of an outage of the source; another address does.
+        this.breakers.keyChanged(id, { rebuilt: true, anyStatus: live.baseUrl !== adapter.baseUrl || adapter.kind === 'cli' });
+        this.catalogue?.accountChanged(id);
+      }
       const unsafe = !cacheOnly && adapter.unsafeTools && !adapter.disabled ? '; unsafeTools enabled (direct requests only)' : '';
       const cache = adapter.promptCache && adapter.wire !== 'anthropic' ? '; promptCache requires the anthropic wire' : '';
       const change = cacheOnly ? 'updated' : added ? 'added' : 'rebuilt';
@@ -665,7 +678,7 @@ export class Gateway {
         res = await adapter.probe();
       } catch (e) {
         // A check that cannot run (a secret in its `env` that is not there now) is said; it stops neither the others nor the start.
-        res = { versionWarning: `could not be checked: ${e.message}` };
+        res = { versionWarning: `could not be checked: ${e.message}`, workspaceWarning: adapter.checkWorkspaceFiles?.().warning };
       }
       if (res.workspaceWarning) {
         const line = `adapter "${adapter.id}": ${res.workspaceWarning}`;
@@ -2599,7 +2612,7 @@ export class Gateway {
     const err = sourceFailure(e);
     if (state) state.breakerNoted = true;
     const odd = isOddModelName(model) && !this.#listsModel(adapter, model);
-    if ((odd && model.length > MAX_MODEL_NAME) || !isSourceFailure(err, signal?.aborted, odd) || (err?.accountRefusal && this.catalogue?.groupClosedUntil(adapter.id))) {
+    if (this._accountLeft(adapter) || (odd && model.length > MAX_MODEL_NAME) || !isSourceFailure(err, signal?.aborted, odd) || (err?.accountRefusal && this.catalogue?.groupClosedUntil(adapter.id))) {
       this.breakers.release(adapter.id, run.tickets.get(adapter.id));
       return;
     }
@@ -2800,7 +2813,7 @@ export class Gateway {
    * without a group is served as today; a directly named source keeps its own refusal either way.
    */
   _noteAccountRefusal(adapter, err) {
-    if (!this.catalogue || !adapter || !err?.accountRefusal) return false;
+    if (!this.catalogue || !adapter || !err?.accountRefusal || this._accountLeft(adapter)) return false;
     const until = this.catalogue.noteAccountRefusal(adapter.id, err.upstreamStatus ?? err.status, err.retryAfter);
     if (!until) return false;
     err.accountClosedGroup = true;

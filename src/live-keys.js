@@ -15,6 +15,7 @@
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import { which } from './cli-adapter.js';
 import { expand, resolveSecret } from './config.js';
 import { agentCleanEnv } from './util.js';
@@ -71,6 +72,12 @@ export function stampOfRefs(refs) {
     })
     .join('\n');
 }
+
+/**
+ * Whether two instances of one source ask another account, or another address: what the one was refused for
+ * then says nothing of the other. Of a CLI it is in its `env`, compared as it is written.
+ */
+export const otherAccount = (a, b) => ['_apiKey', 'headers', 'baseUrl', 'env'].some((k) => !isDeepStrictEqual(a[k] ?? null, b[k] ?? null));
 
 /**
  * What the files behind an adapter's references hold now: `{ key, headers, missing }`. Only files are read:

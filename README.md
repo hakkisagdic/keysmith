@@ -759,8 +759,8 @@ hand-written adapter one too.
 
 Two marks keep an adapter out of routes it was not asked for by name:
 
-- **`explicitOnly: true`** — the adapter answers a request that names it (`claude/sonnet`)
-  and nothing else: never a general alias leg (`keysmith alias` refuses it unless the alias
+- **`explicitOnly: true`** — the adapter answers a request that names it (`claude/sonnet`), or whose
+  [task class](docs/adapters.md#task-classes-taskclasses) does, and nothing else: never a general alias leg (`keysmith alias` refuses it unless the alias
   opts in with `--allow-explicit-only`; a hand-edited leg without opt-in is skipped and named
   in `doctor`, `/v1/models` and the routes endpoint), never probed by `doctor --probe-models`.
   For an adapter that spends something you keep for yourself; the `claude` profile ships it,

@@ -201,11 +201,14 @@ test('a refused run writes no workspace file of its old entry', async (t) => {
 
 test('a start is not ended by the check of a CLI whose secret cannot be told to be its own', async (t) => {
   const { gateway, save, write } = await fixture(t);
-  gateway.adapters.get('tool').verifiedVersion = '1.0.0';
+  const tool = gateway.adapters.get('tool');
+  tool.verifiedVersion = '1.0.0';
+  tool.checkWorkspaceFiles = () => ({ stale: ['a'], missing: [], warning: 'workspaceFiles out of date' });
   save('{');
   write(SECOND);
   const warnings = await gateway.checkAdapters();
   assert.match(warnings.join('\n'), /adapter "tool": could not be checked/);
+  assert.match(warnings.join('\n'), /adapter "tool": workspaceFiles out of date/, 'what was found before it is said too');
 });
 
 test('the files of an opencode bridge session go when it ends, also after its entry was replaced', async (t) => {

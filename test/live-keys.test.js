@@ -79,7 +79,7 @@ async function fixture(t, { token = FIRST, renews = undefined, renewSeconds = 0,
         up.onChat();
         up.credit = true;
         if (up.next) up.accepts = up.next;
-        return res.writeHead(402).end('{"error":{"message":"You have no inference credits."}}');
+        return res.writeHead(up.refusal ?? 402).end('{"error":{"message":"You have no inference credits."}}');
       }
       if (!isList && up.credit === false) return res.writeHead(402).end('{"error":{"message":"You have no inference credits."}}');
       res.writeHead(200, { 'content-type': isList ? 'application/json' : 'text/event-stream' });
@@ -963,11 +963,164 @@ test('a 402 for the old key, after the source got another one, is asked again wi
   }
 });
 
-test('a new key opens a source that the catalogue closed over the account of the old one', async (t) => {
+for (const refusal of [401, 402, 403, 429]) {
+  test(`a ${refusal} for the old credential is asked again with the new one, also when a header alone holds it`, async (t) => {
+    const f = await fixture(t);
+    const inHeader = { wire: 'openai', apiKey: false, headers: { authorization: '{file:~/bearer}' } };
+    for (const [name, entry, put] of [
+      ['key', { wire: 'openai' }, (value) => f.write(value)],
+      ['header', inHeader, (value) => fs.writeFileSync(path.join(process.env.HOME, 'bearer'), `Bearer ${value}`)],
+    ]) {
+      put(FIRST);
+      f.gateway.reloadRouting({ ...f.gateway.cfg, adapters: { traycer: { ...f.cfg.adapters.traycer, apiKey: '{json:~/.traycer/cli/credentials#token}', headers: {}, ...entry } } });
+      Object.assign(f.up, { accepts: FIRST, refusal, seen: [] });
+      f.up.onChat = () => {
+        f.up.onChat = null;
+        put(SECOND);
+        f.up.next = SECOND;
+        f.gateway.refreshKeys();
+      };
+      assert.equal((await f.chat()).status, 200, name);
+      assert.deepEqual(f.up.seen, [`Bearer ${FIRST}`, `Bearer ${SECOND}`], name);
+    }
+  });
+}
+
+/** A catalogue that closes `traycer` over a refused account, for the fixture's config. */
+function catalogueOf(t) {
   const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-catalogue-')), 'catalogue.json');
   t.after(() => fs.rmSync(path.dirname(file), { recursive: true, force: true }));
   fs.writeFileSync(file, JSON.stringify({ version: 1, sources: [{ id: 'traycer', reach: { keysmith: 'traycer' }, group: 'g', limits: {}, models: [] }] }));
-  const { chat, up, write } = await fixture(t, { config: { catalogue: file } });
+  return file;
+}
+const reload = ({ gateway }, change) => gateway.reloadRouting({ ...gateway.cfg, adapters: { traycer: { ...gateway.cfg.adapters.traycer, ...change } } });
+
+test('a key changed in the config itself opens a source that was closed or stopped over the account of the old one', async (t) => {
+  for (const [name, config] of [['closed', { catalogue: catalogueOf(t) }], ['stopped', { circuitBreaker: { enabled: true, stopAfter: 1 } }]]) {
+    await t.test(name, async (t) => {
+      const f = await fixture(t, { config, adapter: { apiKey: FIRST } });
+      f.up.credit = false;
+      await f.chat();
+      f.up.credit = true;
+      const { chats } = f.up;
+      reload(f, { timeoutMs: 9_000 });
+      assert.notEqual((await f.chat()).status, 200);
+      assert.equal(f.up.chats, chats, 'the same account: refused here');
+      f.up.accepts = SECOND;
+      reload(f, { apiKey: SECOND });
+      assert.equal((await f.chat()).status, 200);
+    });
+  }
+});
+
+test('an outage outlasts another key in the config, not another address', async (t) => {
+  const f = await fixture(t, { config: { circuitBreaker: { enabled: true, stopAfter: 1 } } });
+  f.gateway.breakers.recordFailure('traycer', { status: 502 });
+  reload(f, { apiKey: SECOND });
+  assert.equal(f.gateway.breakers.peek('traycer').blocked, true);
+  reload(f, { baseUrl: 'http://127.0.0.1:9/new' });
+  assert.equal(f.gateway.breakers.peek('traycer').blocked, false);
+});
+
+test('a source refused over its account is asked again when its header, or a CLI\'s env, is another one in the config', async (t) => {
+  const f = await fixture(t, { config: { circuitBreaker: { enabled: true, stopAfter: 1 } } });
+  const { breakers } = f.gateway;
+  const cli = { kind: 'cli', bin: 'sh', args: ['-c', 'echo hi'], models: ['m'], env: { ORG: 'one' } };
+  for (const [entry, same, other] of [[{ headers: { 'x-org': 'one' } }, { timeoutMs: 9_000 }, { headers: { 'x-org': 'two' } }], [cli, { timeoutMs: 9_000 }, { env: { ORG: 'two' } }]]) {
+    f.gateway.reloadRouting({ ...f.gateway.cfg, adapters: { traycer: entry === cli ? cli : { ...f.cfg.adapters.traycer, ...entry } } });
+    breakers.reset('traycer');
+    breakers.recordFailure('traycer', { status: 402 });
+    reload(f, same);
+    assert.equal(breakers.peek('traycer').blocked, true, JSON.stringify(entry));
+    // A probe that is out with the instance before is never asked again with the new account.
+    f.clock.now += 3 * 3_600_000;
+    const { ticket } = breakers.check('traycer');
+    reload(f, other);
+    assert.equal(breakers.peek('traycer').blocked, false, JSON.stringify(entry));
+    breakers.recordSuccess('traycer', ticket);
+    assert.equal(breakers.peek('traycer').stopped, true);
+  }
+});
+
+test('a refusal that arrives after its source was built anew over another account holds nothing back', async (t) => {
+  for (const [name, config] of [['catalogue', { catalogue: catalogueOf(t) }], ['breaker', { circuitBreaker: { enabled: true, stopAfter: 1 } }]]) {
+    for (const [change, status] of [[{ apiKey: SECOND }, 200], [{ timeoutMs: 9_000 }, 'refused']]) {
+      await t.test(`${name}, ${Object.keys(change)[0]}`, async (t) => {
+        const f = await fixture(t, { config, adapter: { apiKey: FIRST } });
+        f.up.onChat = () => {
+          f.up.onChat = null;
+          f.up.next = change.apiKey;
+          reload(f, change);
+        };
+        assert.notEqual((await f.chat()).status, 200);
+        const { chats } = f.up;
+        const next = await f.chat();
+        if (status === 200) assert.equal(next.status, 200);
+        else assert.equal(f.up.chats, chats, 'the same account: refused here');
+      });
+    }
+  }
+});
+
+test('a probe whose key changed on its way opens the source with the new one at once; one that fails counts for nothing', async (t) => {
+  const f = await fixture(t, { config: { circuitBreaker: { enabled: true, stopAfter: 1 } } });
+  const { breakers } = f.gateway;
+  f.up.accepts = SECOND;
+  assert.equal((await f.chat()).status, 401);
+  f.clock.now += 3 * 3_600_000;
+  f.up.onRefusal = () => {
+    f.up.onRefusal = null;
+    f.write(SECOND);
+    f.gateway.refreshKeys();
+  };
+  assert.equal((await f.chat()).status, 200);
+  assert.equal(breakers.peek('traycer').state, 'closed');
+
+  breakers.recordFailure('traycer', { status: 401 });
+  f.clock.now += 3 * 3_600_000;
+  const { ticket } = breakers.check('traycer');
+  breakers.keyChanged('traycer');
+  breakers.recordFailure('traycer', { status: 401, ticket });
+  assert.equal(breakers.peek('traycer').blocked, false, 'the next request is the probe of the new key');
+  const later = breakers.check('traycer').ticket;
+  breakers.recordSuccess('traycer', ticket);
+  assert.equal(breakers.peek('traycer').stopped, true, 'an older probe says nothing once a newer one is out');
+  breakers.recordSuccess('traycer', later);
+  assert.equal(breakers.peek('traycer').state, 'closed');
+});
+
+test('a source that the catalogue closed is asked again when a waiting entry of it loads', async (t) => {
+  const f = await fixture(t, { config: { catalogue: catalogueOf(t) } });
+  f.up.credit = false;
+  await f.chat();
+  f.up.credit = true;
+  const other = `${f.credentials}.other`;
+  reload(f, { apiKey: `{file:${other}}` });
+  assert.equal((await f.chat()).status, 402);
+  f.up.accepts = SECOND;
+  fs.writeFileSync(other, SECOND);
+  assert.equal((await f.chat()).status, 200);
+});
+
+test('a config that another writer changes right after it was saved shows as a change', async (t) => {
+  const { cfg, save } = await withConfigFile(t);
+  const loaded = loadConfig({ path: cfg._path });
+  saveConfig(loaded);
+  assert.equal(configMoved(loaded), false);
+  const { renameSync } = fs;
+  t.after(() => { fs.renameSync = renameSync; });
+  fs.renameSync = (from, to) => {
+    renameSync(from, to);
+    fs.appendFileSync(to, '\n');
+  };
+  saveConfig(loaded);
+  fs.renameSync = renameSync;
+  assert.equal(configMoved(loaded), true);
+  assert.ok(save);
+});
+
+test('a new key opens a source that the catalogue closed over the account of the old one', async (t) => {
+  const { chat, up, write } = await fixture(t, { config: { catalogue: catalogueOf(t) } });
   up.credit = false;
   assert.notEqual((await chat()).status, 200);
   up.credit = true;
@@ -983,11 +1136,15 @@ test('a config that breaks while the gateway starts keeps out only the sources w
   const { cfg, credentials, entry, moved, save } = await withConfigFile(t);
   const breaks = { ...moved, apiKey: `{exec:echo '{' > '${cfg._path}'; echo tok-slow}` };
   const cli = { kind: 'cli', bin: 'sh', args: ['-c', 'echo hi'], models: ['m'], env: { KEY: entry.apiKey } };
-  save(several({ breaks, traycer: entry, literal: { ...entry, apiKey: 'sk-of-its-own' }, open: { ...entry, apiKey: false }, cli }));
+  process.env.KS_LIVE_OWN = 'from-the-environment';
+  t.after(() => { delete process.env.KS_LIVE_OWN; });
+  const fromEnv = { ...cli, env: { KEY: '{env:KS_LIVE_OWN}' } };
+  save(several({ breaks, traycer: entry, literal: { ...entry, apiKey: 'sk-of-its-own' }, open: { ...entry, apiKey: false }, cli, fromEnv }));
   const gateway = new Gateway(loadConfig({ path: cfg._path }));
-  assert.deepEqual([...gateway.adapters.keys()], ['literal', 'open', 'cli']);
+  assert.deepEqual([...gateway.adapters.keys()], ['literal', 'open', 'cli', 'fromEnv']);
   // What the CLI's key file holds now may be for another entry.
   assert.throws(() => gateway.adapters.get('cli')._resolvedEnv(), /config entry/);
+  assert.deepEqual(gateway.adapters.get('fromEnv')._resolvedEnv(), { KEY: 'from-the-environment' });
   assert.ok(fs.existsSync(credentials));
 });
 

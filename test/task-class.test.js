@@ -51,8 +51,9 @@ before(async () => {
     auth: { enabled: true, keys: [KEY, { key: NARROW, allow: ['small/*', 'alias:cheap'] }] },
     adapters: {
       small: { kind: 'http', wire: 'openai', baseUrl, apiKey: false, models: ['s', 'c'], modelParams: { c: { reasoning_effort: 'high', top_p: 0.5 } } },
-      claude: { kind: 'http', wire: 'anthropic', baseUrl, apiKey: false, models: ['mid', 'big'] },
+      claude: { kind: 'http', wire: 'anthropic', baseUrl, apiKey: false, models: ['mid', 'big'], modelParams: { mid: { output_config: { format: { type: 'json_schema' } } } } },
     },
+    cache: { enabled: true },
     aliases: { cheap: ['small/s'], code: ['small/c'] },
     taskClasses,
   };
@@ -69,9 +70,9 @@ after(async () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-async function ask(route, tag, body, key = KEY) {
+async function ask(route, tag, body, key = KEY, headers = {}) {
   got.length = 0;
-  const res = await fetch(base + route, { method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', ...(tag ? { 'x-keysmith-tag': tag } : {}) }, body: JSON.stringify(body) });
+  const res = await fetch(base + route, { method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', ...(tag ? { 'x-keysmith-tag': tag } : {}), ...headers }, body: JSON.stringify(body) });
   return { status: res.status, taskClass: res.headers.get('x-keysmith-class'), text: await res.text(), sent: got.map((g) => g.body) };
 }
 const effortOf = (b) => b.reasoning_effort ?? b.output_config?.effort ?? null;
@@ -158,6 +159,37 @@ test('no label, a label that is no class, a label that names an object\'s own pr
   assert.equal(applyTaskClass(body, 'code', {}, 'openai').body, body);
 });
 
+test('an answer kept from a request without a class is not given to one with it, nor the other way round', async () => {
+  for (const [first, second] of [[null, 'summarize'], ['summarize', null]]) {
+    const body = { model: 'cheap', temperature: 0, messages: [{ role: 'user', content: `after ${first}` }], reasoning_effort: 'low' };
+    assert.equal(effortOf((await ask('/v1/chat/completions', first, body)).sent[0]), first && 'low');
+    assert.equal(effortOf((await ask('/v1/chat/completions', second, body)).sent[0] ?? {}), second && 'low');
+    assert.deepEqual((await ask('/v1/chat/completions', second, body)).sent, [], 'its own answer is kept');
+  }
+});
+
+test('a harness id or a backend beside the tag does not change the class\'s model', async () => {
+  for (const [route, extra] of [['/v1/chat/completions', { messages }], ['/v1/messages', { max_tokens: 9, messages }], ['/v1/messages/count_tokens', { messages }], ['/v1/responses', { input: 'hello' }]]) {
+    for (const [body, headers] of [[{}, { 'x-harness-id': 'small' }], [{ metadata: { harness_id: 'small' } }, {}], [{ backend: 'small' }, {}]]) {
+      const r = await ask(route, 'plan', { model: 'any', ...extra, ...body }, KEY, headers);
+      assert.equal(r.status, 200, r.text);
+      assert.deepEqual([r.taskClass, r.sent[0].model], ['plan', 'big'], `${route} ${JSON.stringify([body, headers])}`);
+    }
+    // A bare name is the one a backend would be put before.
+    if (route.includes('chat')) assert.equal((await ask(route, 'summarize', { model: 'any', ...extra, backend: 'claude' })).sent[0].model, 's');
+  }
+});
+
+test('an effort on the Messages face takes no other field of output_config out of modelParams', async () => {
+  for (const tools of [undefined, [{ name: 'f', input_schema: { type: 'object' } }]]) {
+    const r = await ask('/v1/messages', 'review-light', { model: 'any', max_tokens: 9, messages, tools });
+    assert.equal(r.status, 200, r.text);
+    assert.deepEqual(r.sent[0].output_config, { format: { type: 'json_schema' }, effort: 'medium' });
+  }
+  const own = await ask('/v1/messages', null, { model: 'claude/mid', max_tokens: 9, messages, output_config: { format: { type: 'mine' } }, tools: [{ name: 'f', input_schema: { type: 'object' } }] });
+  assert.deepEqual(own.sent[0].output_config, { format: { type: 'mine' } }, 'the client\'s own field wins');
+});
+
 test('a key reaches a class only when its scope reaches the class\'s model', async () => {
   assert.equal((await ask('/v1/chat/completions', 'summarize', { model: 'claude/big', messages }, NARROW)).status, 200);
   const r = await ask('/v1/chat/completions', 'plan', { model: 'small/s', messages }, NARROW);
@@ -196,4 +228,15 @@ test('the CLI: route classes, route explain --tag, doctor', async () => {
   const doctor = (await runCli(['doctor'], { env })).stdout;
   assert.match(doctor, /config error.*taskClasses "bad": model must name/);
   assert.match(doctor, /task class warning.*taskClasses "lost".*nowhere/);
+  assert.doesNotMatch(doctor, /task class note/);
+
+  // A source that answers only who names it: the table is what names it, and that is said.
+  const claude = { ...cfg.adapters.claude, explicitOnly: true };
+  fs.writeFileSync(file, JSON.stringify({ ...cfg, auth: { enabled: false }, adapters: { ...cfg.adapters, claude }, aliases: { ...cfg.aliases, pool: ['claude/big'] }, aliasPolicy: { pool: { allowExplicitOnly: true } }, taskClasses: { ...taskClasses, pooled: { model: 'pool' } } }), { mode: 0o600 });
+  const said = (await runCli(['doctor'], { env })).stdout;
+  assert.match(said, /task class note.*taskClasses "plan": claude is explicit-only/);
+  assert.doesNotMatch(said, /task class note.*"code"/);
+  assert.doesNotMatch(said, /taskClasses "pooled"/, 'its alias opted in');
+  assert.match((await runCli(['route', 'explain', '--tag', 'plan', 'x'], { env })).stdout, /^chosen: +claude\/big  \(explicit-only/m);
+  assert.match((await runCli(['route', 'explain', '--tag', 'code', 'x'], { env })).stdout, /^chosen: +small\/c$/m);
 });
