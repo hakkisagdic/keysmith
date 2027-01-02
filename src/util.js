@@ -365,9 +365,38 @@ export const REQUEST_FAULTS = new Set([400, 413, 422]);
  * and is no answer to this request (a prompt Ollama cut, src/ollama-context.js); a leg with a longer
  * context may still give one.
  */
+const CREDENTIALS = Symbol('credentials');
+
+/** Mark `target` (a response, error, or event) with the adapter's `credentials` counter that sent the attempt. */
+export function markCredentials(target, version) {
+  if (target && typeof target === 'object' && typeof version === 'number') {
+    Object.defineProperty(target, CREDENTIALS, { value: version, configurable: true, writable: true });
+  }
+  return target;
+}
+
+/** Copy the recorded attempt credentials mark from `from` onto `to`, when present. */
+export function carryCredentials(to, from) {
+  const version = from && typeof from === 'object' ? from[CREDENTIALS] : undefined;
+  return version === undefined ? to : markCredentials(to, version);
+}
+
+/**
+ * Whether an attempt's credentials are still the ones `adapter` uses now: false when the adapter
+ * was replaced over another account or address (`accountLeft`), or when `attempt` (a numeric
+ * `credentials` stamp or a marked response, error, or event) was sent with an older `credentials`
+ * counter than `adapter.credentials`.
+ */
+export function sameCredentials(adapter, attempt = null) {
+  if (!adapter) return false;
+  if (adapter.accountLeft?.()) return false;
+  const sent = typeof attempt === 'number' ? attempt : attempt?.[CREDENTIALS];
+  return sent === undefined || sent === adapter.credentials;
+}
+
 export function eventError(evt, provider, status = evt.status || (evt.requestFault ? 400 : 502)) {
   const err = Object.assign(new LlmError(redactSecrets(evt.message), { status, provider }), { inAnswer: true });
   if (evt.requestFault) err.requestFault = true;
   if (evt.upstreamStatus) err.upstreamStatus = evt.upstreamStatus;
-  return evt.discard ? Object.assign(err, { type: 'invalid_request_error', code: evt.code, legTooSmall: true }) : err;
+  return carryCredentials(evt.discard ? Object.assign(err, { type: 'invalid_request_error', code: evt.code, legTooSmall: true }) : err, evt);
 }

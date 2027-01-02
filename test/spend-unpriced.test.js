@@ -668,7 +668,7 @@ const NETWORK_CALL_SPECS = [
   { file: 'src/http-adapter.js', call: '._meteredFetch(', anchor: 'await this._meteredFetch(url', model: true, by: 'K1/K7', helper: '._relayFetch(' },
   { file: 'src/http-adapter.js', call: '._relayFetch(', anchor: "route('/chat/completions')", model: true, by: 'K1/K7' },
   { file: 'src/http-adapter.js', call: '._relayFetch(', anchor: "route('/messages')", model: true, by: 'K7' },
-  { file: 'src/http-adapter.js', call: 'fetch(', anchor: "route('/messages/count_tokens')", free: 'token count' },
+  { file: 'src/http-adapter.js', call: '._fetchWithKey(', anchor: "route('/messages/count_tokens')", free: 'token count' },
   { file: 'src/http-adapter.js', call: '._fetchWithKey(', anchor: 'route(modelsPath)', free: 'model list read' },
   { file: 'src/http-adapter.js', call: 'fetch(', anchor: "route('/harnesses')", free: 'harness list read' },
   { file: 'src/http-adapter.js', call: '._meteredFetch(', anchor: 'route(endpoint)', model: true, by: 'K11' },

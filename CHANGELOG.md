@@ -4,11 +4,10 @@
 
 ### Fixed
 
-- A key, a header or an address that is changed in the config itself opens a source that the catalogue closed, or the circuit breaker stopped, over the account of the old one, as a changed key file already did (`src/gateway.js`). A refusal that arrives after the change says nothing of the new account.
-- A request that is answered `403` or `429` while the key of its source changes in its file is sent once more with the new one, as a `402` was; also for a source whose only credential is in its `headers`, and there for a `401` too (`src/http-adapter.js`).
-- A probe of a stopped source whose key changes on its way opens the source when the new key is answered (`src/circuit-breaker.js`): the requests beside it are no longer refused until the next one.
+- An attempt remembers the credentials it was sent with (`sameCredentials`, `src/util.js`, `src/http-adapter.js`, `src/gateway.js`, `src/server.js`): a request answered `401`, `402`, `403` or `429` after a key or header file changed is retried once with the new credentials (`/v1/messages/count_tokens` included), and any answer arriving for credentials no longer in use (after a key, header or config change) goes to its caller as it is and changes no shared state of the source.
+- Changing credentials or address (in files or config) invalidates earlier breaker outcomes, forgets partial account-status failures (`401`, `402`, `403`, `429`), ends the pause of an open breaker or stop such a status made, and clears a catalogue account refusal or cooldown; `reset` and closing a breaker on `recordSuccess` also make earlier failures late (`src/circuit-breaker.js`, `src/catalogue.js`, `src/gateway.js`).
 - A CLI source that reads only `{env:…}` references answers when the config breaks while the gateway starts, and a version check that fails no longer hides an outdated workspace file (`src/gateway.js`).
-- Task classes: the response cache keeps the answer of a request with a class apart from the same request without one; an `x-harness-id` or a `backend` no longer changes the class's model; an effort takes no other field of `output_config` out of `modelParams` on `/v1/messages`; and `keysmith doctor` and `keysmith route explain --tag` say when a class names an `explicitOnly` or `unsafeTools` source.
+- Task classes: the response cache keeps the answer of a request with a class apart from the same request without one; an `x-harness-id` or a `backend` no longer changes the class's model or rides upstream; an effort takes no other field of `output_config` out of `modelParams` on `/v1/messages`; and `keysmith doctor` and `keysmith route explain --tag` say when a class names an `explicitOnly` or `unsafeTools` source.
 
 ## [0.2.0] - 2026-12-28
 

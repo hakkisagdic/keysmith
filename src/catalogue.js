@@ -331,12 +331,15 @@ export class CatalogueLimiter {
     return s.accountClosedUntil;
   }
 
-  /** The source has another key: what its provider refused the account of the old one for no longer holds it back. */
+  /** The source has another key: what its provider refused or paused the old account for no longer holds it back. */
   accountChanged(adapterId) {
     const s = this.state.get(adapterId);
-    if (!s || s.accountClosedUntil <= this.now()) return;
+    if (!s) return;
+    const t = this.now();
+    const had = s.accountClosedUntil > t || s.cooldownUntil > t;
     s.accountClosedUntil = 0;
-    try { this.log(`catalogue: source ${adapterId} has a new key, it is asked again`); } catch {}
+    s.cooldownUntil = 0;
+    if (had) try { this.log(`catalogue: source ${adapterId} has a new key, it is asked again`); } catch {}
   }
 
   /** The open group refusal of `adapterId`'s group as a stamp, or 0 when the group is open. */

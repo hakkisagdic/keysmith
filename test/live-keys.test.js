@@ -14,6 +14,7 @@ import { configMoved, loadConfig, saveConfig } from '../src/config.js';
 import { Gateway } from '../src/gateway.js';
 import { HttpAdapter } from '../src/http-adapter.js';
 import { registerTools } from '../src/mcp-read.js';
+import { readRateLimits, resetRateLimitsCache } from '../src/ratelimits.js';
 import { createServer } from '../src/server.js';
 import { sourcesJson, statusJson } from '../src/ui/screens-read.js';
 
@@ -1366,5 +1367,586 @@ test('a 401 retries when headers changed or renewKey is absent, and stale retrie
         assert.equal(adapter.outOfCredit, null, 'outOfCredit must not be recorded for newer credentials');
       });
     }
+  }
+});
+
+test('a 401 when only headers changed via takeKey skips the renewer and retries once with the new headers', async (t) => {
+  let renewCalls = 0;
+  const seen = [];
+  let adapter;
+  const upUrl = await listen(t, http.createServer((req, res) => {
+    req.resume().on('end', () => {
+      seen.push([req.headers.authorization, req.headers['x-org']]);
+      if (seen.length === 1) {
+        adapter.takeKey(adapter._apiKey, { 'x-org': 'org-two' });
+        return res.writeHead(401).end('{"error":{"message":"wrong org"}}');
+      }
+      res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}');
+    });
+  }));
+  adapter = new HttpAdapter('a', { wire: 'openai', baseUrl: upUrl, _apiKey: FIRST, headers: { 'x-org': 'org-one' } });
+  adapter.renewKey = async () => {
+    renewCalls++;
+    return null;
+  };
+  const res = await adapter._fetchWithKey(`${upUrl}/x`, { headers: () => ({ ...adapter.authHeaders(), ...adapter.headers }) });
+  assert.equal(res.status, 200);
+  assert.equal(renewCalls, 0, 'renewKey must not run when headers already changed');
+  assert.deepEqual(seen, [[`Bearer ${FIRST}`, 'org-one'], [`Bearer ${FIRST}`, 'org-two']]);
+
+  // Same end-to-end with a real Traycer renewer configured: header-only change does not spawn `traycer whoami`.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-hdr-norenew-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const orgFile = path.join(dir, 'org');
+  fs.writeFileSync(orgFile, 'org-one');
+  const f = await fixture(t, { renews: SECOND, adapter: { headers: { 'x-org': `{file:${orgFile}}` } } });
+  await f.models();
+  f.up.heard.length = 0;
+  let firstAttempt = true;
+  f.up.onRefusal = () => {
+    if (!firstAttempt) return;
+    firstAttempt = false;
+    fs.writeFileSync(orgFile, 'org-two');
+    f.gateway.refreshKeys();
+    f.up.accepts = FIRST;
+  };
+  f.up.accepts = 'force-first-401';
+  const r = await f.chat();
+  assert.equal(r.status, 200);
+  assert.deepEqual(f.ran(), [], 'external renewer must not run when headers already changed');
+  assert.deepEqual(f.up.heard.slice(-2).map((h) => h['x-org']), ['org-one', 'org-two']);
+});
+
+test('rawCountTokens retries once on 401/402/403/429 after key or header change and skips stale rate-limit notes', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-ct-'));
+  const prevRl = process.env.KEYSMITH_RATELIMITS_FILE;
+  const rlFile = path.join(dir, 'ratelimits.json');
+  process.env.KEYSMITH_RATELIMITS_FILE = rlFile;
+  resetRateLimitsCache();
+  t.after(() => {
+    if (prevRl === undefined) delete process.env.KEYSMITH_RATELIMITS_FILE;
+    else process.env.KEYSMITH_RATELIMITS_FILE = prevRl;
+    resetRateLimitsCache();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  for (const status of [401, 402, 403, 429]) {
+    for (const what of ['key', 'header']) {
+      await t.test(`retry ${status} (${what})`, async (t) => {
+        const keyFile = path.join(dir, `key-${status}-${what}`);
+        const orgFile = path.join(dir, `org-${status}-${what}`);
+        fs.writeFileSync(keyFile, FIRST);
+        fs.writeFileSync(orgFile, 'org-one');
+        const seen = [];
+        let gateway;
+        const upUrl = await listen(t, http.createServer((req, res) => {
+          req.resume().on('end', () => {
+            seen.push([req.headers['x-api-key'], req.headers['x-org']]);
+            if (seen.length === 1) {
+              if (what === 'key') fs.writeFileSync(keyFile, SECOND);
+              else fs.writeFileSync(orgFile, 'org-two');
+              gateway.refreshKeys();
+              return res.writeHead(status, { 'x-ratelimit-remaining-requests': '0' }).end('{"error":{"message":"stale"}}');
+            }
+            res.writeHead(200, { 'content-type': 'application/json', 'x-ratelimit-remaining-requests': '99' }).end('{"input_tokens":7}');
+          });
+        }));
+        const cfg = {
+          auth: { enabled: false },
+          adapters: { ct: { kind: 'http', wire: 'anthropic', baseUrl: upUrl, apiKey: `{file:${keyFile}}`, headers: { 'x-org': `{file:${orgFile}}` }, models: ['m'] } },
+        };
+        gateway = new Gateway(cfg, { log: () => {} });
+        const url = await listen(t, createServer(gateway, cfg, { log: () => {} }));
+        const res = await fetch(`${url}/v1/messages/count_tokens`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'ct/m', messages: [{ role: 'user', content: 'hi' }] }),
+        });
+        assert.equal(res.status, 200);
+        assert.deepEqual(seen, [[FIRST, 'org-one'], what === 'key' ? [SECOND, 'org-one'] : [FIRST, 'org-two']]);
+        assert.equal(readRateLimits(rlFile).ct?.remaining_requests, 99);
+      });
+    }
+  }
+
+  // Adapter replaced while count_tokens is in flight: no retry and no rate-limit note recorded.
+  await t.test('replaced adapter skips noteRateLimits on count_tokens', async (t) => {
+    const rlReplaced = path.join(dir, 'ratelimits-replaced.json');
+    process.env.KEYSMITH_RATELIMITS_FILE = rlReplaced;
+    resetRateLimitsCache();
+    let gateway;
+    let calls = 0;
+    const upUrl = await listen(t, http.createServer((req, res) => {
+      req.resume().on('end', () => {
+        calls++;
+        gateway.reloadRouting({ ...gateway.cfg, adapters: { ct: { ...gateway.cfg.adapters.ct, apiKey: SECOND } } });
+        res.writeHead(200, { 'content-type': 'application/json', 'x-ratelimit-remaining-requests': '1' }).end('{"input_tokens":5}');
+      });
+    }));
+    const cfg = {
+      auth: { enabled: false },
+      adapters: { ct: { kind: 'http', wire: 'anthropic', baseUrl: upUrl, apiKey: FIRST, models: ['m'] } },
+    };
+    gateway = new Gateway(cfg, { log: () => {} });
+    const url = await listen(t, createServer(gateway, cfg, { log: () => {} }));
+    const res = await fetch(`${url}/v1/messages/count_tokens`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'ct/m', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(calls, 1);
+    assert.equal(readRateLimits(rlReplaced).ct, undefined, 'stale count_tokens must not write rate-limit notes');
+  });
+});
+
+/** Shared table helper for testing the one rule across all answer kinds and all credential changes. */
+async function tableRig(t, { answer, change, handlerMode = 'chat', seedBreaker = false } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-table-'));
+  const prevRl = process.env.KEYSMITH_RATELIMITS_FILE;
+  const rlFile = path.join(dir, 'ratelimits.json');
+  process.env.KEYSMITH_RATELIMITS_FILE = rlFile;
+  resetRateLimitsCache();
+  t.after(() => {
+    if (prevRl === undefined) delete process.env.KEYSMITH_RATELIMITS_FILE;
+    else process.env.KEYSMITH_RATELIMITS_FILE = prevRl;
+    resetRateLimitsCache();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const keyFile = path.join(dir, 'key');
+  const orgFile = path.join(dir, 'org');
+  const catFile = path.join(dir, 'catalogue.json');
+  fs.writeFileSync(keyFile, FIRST);
+  fs.writeFileSync(orgFile, 'org-one');
+  fs.writeFileSync(catFile, JSON.stringify({
+    version: 1,
+    sources: [{ id: 'src', reach: { keysmith: 'src' }, group: 'g', limits: { requestsPerMinute: 100 }, models: [] }],
+  }));
+
+  const errorBody = (code) => {
+    if (code === 402) return JSON.stringify({ error: { message: 'You have no inference credits.' } });
+    if (code === 403) return JSON.stringify({ error: { message: 'Account suspended: insufficient balance.' } });
+    if (code === 429) return JSON.stringify({ error: { message: 'You exceeded your current quota, please check your plan and billing details.' } });
+    return JSON.stringify({ error: { message: `upstream ${code}` } });
+  };
+  const okSse = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`;
+  const okModels = JSON.stringify({ data: [{ id: 'm' }] });
+  const rlHeaders = (remaining) => ({
+    'x-ratelimit-limit-requests': '100',
+    'x-ratelimit-remaining-requests': String(remaining),
+  });
+
+  let gateway;
+  let calls = 0;
+  let clock = Date.now();
+  let adapterAfterChange = null;
+  let releaseBody = null;
+
+  const rotate = (what, keyVal, orgVal) => {
+    if (what === 'key') {
+      fs.writeFileSync(keyFile, keyVal);
+      gateway.refreshKeys();
+    } else if (what === 'header') {
+      fs.writeFileSync(orgFile, orgVal);
+      gateway.refreshKeys();
+    } else if (what === 'replaced') {
+      gateway.reloadRouting({ ...gateway.cfg, adapters: { src: { ...gateway.cfg.adapters.src, apiKey: keyVal } } });
+    }
+    adapterAfterChange = gateway.adapters.get('src');
+    if (answer === 200 && seedBreaker) {
+      // Seed shared state on the NEW credentials so a stale 200 proves it does NOT clear or close any of it.
+      adapterAfterChange.loginRefused = { at: clock, status: 401 };
+      adapterAfterChange.outOfCredit = { at: clock, status: 402 };
+      adapterAfterChange._modelsFailed = { at: clock, err: new Error('new-cred-models-failed') };
+      gateway.breakers.recordFailure('src', { status: 500, ticket: gateway.breakers.check('src').ticket });
+    }
+  };
+
+  const writeAnswer = (req, res, kind, { holdBody = false } = {}) => {
+    const isModels = req.url.endsWith('/models');
+    if (kind === 'network') {
+      if (holdBody) {
+        res.writeHead(200, { 'content-type': isModels ? 'application/json' : 'text/event-stream', ...rlHeaders(11) });
+        res.flushHeaders();
+        releaseBody = () => req.socket.destroy();
+        return;
+      }
+      return req.socket.destroy();
+    }
+    if (kind === 200) {
+      res.writeHead(200, { 'content-type': isModels ? 'application/json' : 'text/event-stream', ...rlHeaders(11) });
+      if (holdBody) {
+        res.flushHeaders();
+        releaseBody = () => res.end(isModels ? okModels : okSse);
+        return;
+      }
+      return res.end(isModels ? okModels : okSse);
+    }
+    const headers = { 'content-type': 'application/json', ...rlHeaders(0), ...(kind === 429 ? { 'retry-after': '60' } : {}) };
+    res.writeHead(kind, headers);
+    if (holdBody) {
+      res.flushHeaders();
+      releaseBody = () => res.end(errorBody(kind));
+      return;
+    }
+    res.end(errorBody(kind));
+  };
+
+  const upUrl = await listen(t, http.createServer((req, res) => {
+    req.resume().on('end', () => {
+      calls++;
+      if (change === 'none') return writeAnswer(req, res, answer);
+      if (change === 'during-retry') {
+        if (calls === 1) {
+          rotate('key', SECOND, 'org-two');
+          return res.writeHead(401, { 'content-type': 'application/json' }).end(errorBody(401));
+        }
+        rotate('key', THIRD, 'org-three');
+        return writeAnswer(req, res, answer);
+      }
+      if (change === 'during-body') {
+        writeAnswer(req, res, answer, { holdBody: true });
+        return;
+      }
+      // change is 'key', 'header', or 'replaced'
+      if (calls === 1) {
+        rotate(change, SECOND, 'org-two');
+        return writeAnswer(req, res, answer);
+      }
+      // For key/header in-flight on 401/402/403/429, _fetchWithKey retries once with new credentials:
+      // on the retry, answer 200 (the new credentials work!) so we verify the first stale refusal changed nothing.
+      return writeAnswer(req, res, 200);
+    });
+  }));
+
+  if (change === 'during-body') {
+    // Event-ordered body hold: wait until fetch() resolves headers (while credentials are still FIRST),
+    // then rotate credentials the moment the body read starts and release the upstream body.
+    const realFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = realFetch; });
+    globalThis.fetch = async (u, o) => {
+      const res = await realFetch(u, o);
+      if (String(u).startsWith(upUrl) && releaseBody) {
+        const trigger = () => {
+          const finish = releaseBody;
+          if (!finish) return;
+          releaseBody = null;
+          rotate('key', SECOND, 'org-two');
+          finish();
+        };
+        const origText = res.text.bind(res);
+        const origJson = res.json.bind(res);
+        res.text = () => {
+          trigger();
+          return origText();
+        };
+        res.json = () => {
+          trigger();
+          return origJson();
+        };
+        if (res.body && typeof res.body.pipeThrough === 'function') {
+          const origPipe = res.body.pipeThrough.bind(res.body);
+          res.body.pipeThrough = (...args) => {
+            trigger();
+            return origPipe(...args);
+          };
+        }
+      }
+      return res;
+    };
+  }
+
+  const cfg = {
+    auth: { enabled: false },
+    catalogue: catFile,
+    circuitBreaker: { enabled: true, failureThreshold: 1, cooldownMs: 60_000, stopAfter: 1, stopMs: 60_000 },
+    adapters: {
+      src: {
+        kind: 'http',
+        wire: 'openai',
+        baseUrl: upUrl,
+        apiKey: `{file:${keyFile}}`,
+        headers: { 'x-org': `{file:${orgFile}}` },
+        timeoutRetries: 0,
+        ...(handlerMode === 'models' ? {} : { models: ['m'] }),
+      },
+    },
+  };
+  gateway = new Gateway(cfg, { log: () => {}, now: () => clock });
+  const url = await listen(t, createServer(gateway, cfg, { log: () => {}, now: () => clock }));
+  const chat = async (extra = {}) => {
+    const res = await fetch(`${url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'src/m', messages: [{ role: 'user', content: 'hi' }], ...extra }),
+    });
+    return { status: res.status, text: await res.text() };
+  };
+  const models = async () => gateway.adapters.get('src').models();
+  const state = () => {
+    const a = gateway.adapters.get('src');
+    const b = gateway.breakers.peek('src');
+    const snap = gateway.breakers.snapshot().find((x) => x.adapter === 'src') || null;
+    const rl = readRateLimits(rlFile).src || null;
+    const cat = gateway.catalogue.state.get('src') || null;
+    return {
+      adapter: a,
+      breakerState: b.state,
+      breakerStopped: !!b.stopped,
+      breakerFailures: snap?.consecutiveFailures ?? 0,
+      loginRefused: a.loginRefused,
+      outOfCredit: a.outOfCredit,
+      cooldownUntil: cat?.cooldownUntil ?? 0,
+      groupClosedUntil: gateway.catalogue.groupClosedUntil('src'),
+      rateLimits: rl,
+      modelsFailed: a._modelsFailed,
+    };
+  };
+  return { chat, models, state, gateway, getCalls: () => calls, rlFile };
+}
+
+test('table: every answer x every credential change leaves NO shared state of the new credentials changed', async (t) => {
+  const answers = [200, 401, 402, 403, 429, 500, 'network'];
+  const changes = ['key', 'header', 'replaced', 'during-retry', 'during-body'];
+  const retriedStatuses = new Set([401, 402, 403, 429]);
+
+  for (const answer of answers) {
+    for (const change of changes) {
+      await t.test(`chat: answer=${answer}, change=${change}`, async (t) => {
+        const retriedWithNew = (change === 'key' || change === 'header') && retriedStatuses.has(answer);
+        const rig = await tableRig(t, { answer, change, seedBreaker: !retriedWithNew });
+        const r = await rig.chat();
+        const s = rig.state();
+        if (retriedWithNew) {
+          // Single retry succeeded with the new credentials: caller got 200 and old refusal left no error state.
+          assert.equal(r.status, 200);
+          assert.equal(rig.getCalls(), 2);
+          assert.equal(s.breakerState, 'closed');
+          assert.equal(s.breakerStopped, false);
+          assert.equal(s.breakerFailures, 0);
+          assert.equal(s.loginRefused, null);
+          assert.equal(s.outOfCredit, null);
+          assert.equal(s.cooldownUntil, 0);
+          assert.equal(s.groupClosedUntil, 0);
+          assert.equal(s.rateLimits?.remaining_requests, 11, 'only the new credentials rate-limit headers are recorded');
+        } else if (answer === 200) {
+          assert.equal(r.status, 200);
+          assert.equal(s.breakerStopped, true, 'stale 200 must not close/recover new credentials breaker');
+          assert.notEqual(s.loginRefused, null, 'stale 200 must not clear new credentials loginRefused');
+          assert.notEqual(s.outOfCredit, null, 'stale 200 must not clear new credentials outOfCredit');
+          assert.notEqual(s.modelsFailed, null, 'stale 200 must not clear new credentials _modelsFailed');
+          if (change !== 'during-body') {
+            assert.equal(s.rateLimits, null, 'stale 200 must not write rate-limit notes');
+          }
+        } else {
+          assert.notEqual(r.status, 200, 'stale failure goes to caller as it is');
+          assert.equal(s.breakerState, 'closed', 'no breaker failure or open');
+          assert.equal(s.breakerStopped, false, 'no breaker stop');
+          assert.equal(s.breakerFailures, 0, 'no breaker failure count');
+          assert.equal(s.loginRefused, null, 'no loginRefused');
+          assert.equal(s.outOfCredit, null, 'no outOfCredit');
+          assert.equal(s.cooldownUntil, 0, 'no limiter pause');
+          assert.equal(s.groupClosedUntil, 0, 'no catalogue refusal');
+          if (!(change === 'during-body' && answer === 'network')) {
+            assert.equal(s.rateLimits, null, 'no rate-limit notes');
+          }
+          assert.equal(s.modelsFailed, null, 'no _modelsFailed');
+        }
+      });
+
+      // _listModels() throws immediately on non-ok headers without reading an error body, so during-body applies only when a body is read (200 / mid-body network drop).
+      if (change === 'during-body' && answer !== 200 && answer !== 'network') continue;
+      await t.test(`models: answer=${answer}, change=${change}`, async (t) => {
+        const retriedWithNew = (change === 'key' || change === 'header') && retriedStatuses.has(answer);
+        const rig = await tableRig(t, { answer, change, handlerMode: 'models', seedBreaker: !retriedWithNew });
+        if (retriedWithNew || answer === 200) {
+          const list = await rig.models();
+          assert.equal(list.length, 1);
+          const s = rig.state();
+          if (answer === 200) {
+            assert.notEqual(s.modelsFailed, null, 'stale 200 models() must not clear _modelsFailed of new credentials');
+          } else {
+            assert.equal(s.modelsFailed, null);
+            assert.equal(s.loginRefused, null);
+          }
+        } else {
+          await assert.rejects(rig.models());
+          const s = rig.state();
+          assert.equal(s.modelsFailed, null, 'stale models() failure must not set _modelsFailed');
+          assert.equal(s.loginRefused, null, 'stale models() 401 must not set loginRefused');
+        }
+      });
+    }
+  }
+
+  // Static-header request with in-flight key or header change (no retry): stale refusal goes to caller and changes nothing.
+  for (const answer of [200, 401, 402, 403, 429, 500, 'network']) {
+    for (const what of ['key', 'header']) {
+      await t.test(`static-headers: answer=${answer}, change=${what}`, async (t) => {
+        let adapter;
+        let noted429 = 0;
+        const upUrl = await listen(t, http.createServer((req, res) => {
+          req.resume().on('end', () => {
+            if (what === 'key') adapter.takeKey(SECOND, adapter.headers);
+            else adapter.takeKey(adapter._apiKey, { 'x-org': 'org-two' });
+            if (answer === 'network') return req.socket.destroy();
+            if (answer === 200) {
+              adapter.loginRefused = { at: 1, status: 401 };
+              adapter.outOfCredit = { at: 1, status: 402 };
+              return res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}');
+            }
+            res.writeHead(answer, { 'content-type': 'application/json', ...(answer === 429 ? { 'retry-after': '60' } : {}) }).end('{}');
+          });
+        }));
+        adapter = new HttpAdapter('a', { wire: 'openai', baseUrl: upUrl, _apiKey: FIRST, headers: { 'x-org': 'org-one' } });
+        adapter.limiter = { admit: () => ({ ok: true }), noteUpstream429: () => { noted429++; } };
+        const req = () => adapter._meteredFetch(`${upUrl}/x`, { headers: { ...adapter.authHeaders(), ...adapter.headers } });
+        if (answer === 'network') {
+          await assert.rejects(req);
+          assert.equal(adapter.loginRefused, null);
+          assert.equal(adapter.outOfCredit, null);
+          assert.equal(noted429, 0);
+        } else {
+          const res = await req();
+          assert.equal(res.status, answer);
+          if (answer === 200) {
+            assert.notEqual(adapter.loginRefused, null, 'stale 200 must not clear loginRefused');
+            assert.notEqual(adapter.outOfCredit, null, 'stale 200 must not clear outOfCredit');
+          } else {
+            assert.equal(adapter.loginRefused, null);
+            assert.equal(adapter.outOfCredit, null);
+            assert.equal(noted429, 0);
+          }
+        }
+      });
+    }
+  }
+
+  // Relays (rawChat, rawMessages) and embeddings: stale answer after in-place key rotation during retry changes no shared state.
+  for (const [label, route, wire, body] of [
+    ['rawChat', '/v1/chat/completions', 'openai', { model: 'src/m', messages: [{ role: 'user', content: 'hi' }], tools: [{ type: 'function', function: { name: 'f', parameters: { type: 'object' } } }] }],
+    ['rawMessages', '/v1/messages', 'anthropic', { model: 'src/m', max_tokens: 9, messages: [{ role: 'user', content: 'hi' }], tools: [{ name: 'f', input_schema: { type: 'object' } }] }],
+    ['embeddings', '/v1/embeddings', 'openai', { model: 'src/m', input: 'hi' }],
+  ]) {
+    await t.test(`stale 402 during retry on ${label} changes no shared state`, async (t) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-relay-'));
+      const prevRl = process.env.KEYSMITH_RATELIMITS_FILE;
+      const rlFile = path.join(dir, 'ratelimits.json');
+      process.env.KEYSMITH_RATELIMITS_FILE = rlFile;
+      resetRateLimitsCache();
+      t.after(() => {
+        if (prevRl === undefined) delete process.env.KEYSMITH_RATELIMITS_FILE;
+        else process.env.KEYSMITH_RATELIMITS_FILE = prevRl;
+        resetRateLimitsCache();
+        fs.rmSync(dir, { recursive: true, force: true });
+      });
+      const keyFile = path.join(dir, 'key');
+      const catFile = path.join(dir, 'catalogue.json');
+      fs.writeFileSync(keyFile, FIRST);
+      fs.writeFileSync(catFile, JSON.stringify({ version: 1, sources: [{ id: 'src', reach: { keysmith: 'src' }, group: 'g', limits: { requestsPerMinute: 100 }, models: [] }] }));
+      let gateway;
+      let calls = 0;
+      const upUrl = await listen(t, http.createServer((req, res) => {
+        req.resume().on('end', () => {
+          calls++;
+          if (calls === 1) {
+            fs.writeFileSync(keyFile, SECOND);
+            gateway.refreshKeys();
+            return res.writeHead(401, { 'content-type': 'application/json' }).end('{"error":{"message":"bad key"}}');
+          }
+          fs.writeFileSync(keyFile, THIRD);
+          gateway.refreshKeys();
+          res.writeHead(402, { 'content-type': 'application/json', 'x-ratelimit-remaining-requests': '0' }).end('{"error":{"message":"You have no inference credits."}}');
+        });
+      }));
+      const cfg = {
+        auth: { enabled: false },
+        catalogue: catFile,
+        circuitBreaker: { enabled: true, failureThreshold: 1, stopAfter: 1 },
+        adapters: { src: { kind: 'http', wire, baseUrl: upUrl, apiKey: `{file:${keyFile}}`, models: ['m'] } },
+      };
+      gateway = new Gateway(cfg, { log: () => {} });
+      const url = await listen(t, createServer(gateway, cfg, { log: () => {} }));
+      const res = await fetch(`${url}${route}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      assert.equal(res.status, 402);
+      assert.equal(calls, 2);
+      const a = gateway.adapters.get('src');
+      assert.equal(a.outOfCredit, null, `${label}: no outOfCredit`);
+      assert.equal(gateway.catalogue.groupClosedUntil('src'), 0, `${label}: no catalogue refusal`);
+      assert.equal(gateway.breakers.peek('src').state, 'closed', `${label}: no breaker failure`);
+      assert.equal(readRateLimits(rlFile).src, undefined, `${label}: no rate-limit note`);
+    });
+  }
+});
+
+test('table: without a credential change, every answer still has its normal shared-state effect', async (t) => {
+  for (const answer of [200, 401, 402, 403, 429, 500, 'network']) {
+    await t.test(`chat without change: answer=${answer}`, async (t) => {
+      const rig = await tableRig(t, { answer, change: 'none' });
+      const a = rig.gateway.adapters.get('src');
+      if (answer === 200) {
+        a.loginRefused = { at: 1, status: 401 };
+        a.outOfCredit = { at: 1, status: 402 };
+        rig.gateway.breakers.recordFailure('src', { status: 500, ticket: rig.gateway.breakers.check('src').ticket });
+        // Advance past pause so the 200 request probes and closes the breaker.
+        rig.gateway.breakers.states.get('src').openUntil = 0;
+        rig.gateway.breakers.states.get('src').stop.until = 0;
+      }
+      const r = await rig.chat();
+      const s = rig.state();
+      if (answer === 200) {
+        assert.equal(r.status, 200);
+        assert.equal(s.breakerState, 'closed');
+        assert.equal(s.breakerStopped, false);
+        assert.equal(s.loginRefused, null);
+        assert.equal(s.outOfCredit, null);
+        assert.equal(s.rateLimits?.remaining_requests, 11);
+      } else if (answer === 401) {
+        assert.equal(r.status, 401);
+        assert.notEqual(s.loginRefused, null);
+        assert.equal(s.breakerStopped, true);
+        assert.equal(s.rateLimits?.remaining_requests, 0);
+      } else if (answer === 402) {
+        assert.equal(r.status, 402);
+        assert.notEqual(s.outOfCredit, null);
+        assert.ok(s.groupClosedUntil > 0);
+        assert.equal(s.breakerStopped, true);
+        assert.equal(s.rateLimits?.remaining_requests, 0);
+      } else if (answer === 403) {
+        assert.equal(r.status, 403);
+        assert.ok(s.groupClosedUntil > 0);
+        assert.equal(s.breakerState, 'closed', '403 does not count as breaker failure');
+        assert.equal(s.rateLimits?.remaining_requests, 0);
+      } else if (answer === 429) {
+        assert.equal(r.status, 429);
+        assert.ok(s.cooldownUntil > 0);
+        assert.ok(s.groupClosedUntil > 0);
+        assert.equal(s.breakerStopped, true);
+        assert.equal(s.rateLimits?.remaining_requests, 0);
+      } else if (answer === 500) {
+        assert.equal(r.status, 502);
+        assert.equal(s.breakerStopped, true);
+        assert.equal(s.rateLimits?.remaining_requests, 0);
+      } else if (answer === 'network') {
+        assert.equal(r.status, 502);
+        assert.equal(s.breakerStopped, true);
+      }
+    });
+
+    await t.test(`models without change: answer=${answer}`, async (t) => {
+      const rig = await tableRig(t, { answer, change: 'none', handlerMode: 'models' });
+      const a = rig.gateway.adapters.get('src');
+      if (answer === 200) {
+        a._modelsFailed = { at: 1, err: new Error('prior') };
+        const list = await rig.models();
+        assert.equal(list.length, 1);
+        assert.equal(a._modelsFailed, null);
+      } else {
+        await assert.rejects(rig.models());
+        assert.notEqual(a._modelsFailed, null, `answer=${answer} records _modelsFailed`);
+        if (answer === 401) assert.notEqual(a.loginRefused, null);
+      }
+    });
   }
 });

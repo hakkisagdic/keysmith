@@ -97,6 +97,9 @@ export function stopSettings(config, id) {
   return s.enabled === true && s.stopAfter > 0 ? s : null;
 }
 
+/** Account-level statuses that say nothing about the source once its credentials change. */
+const ACCOUNT_STATUSES = [401, 402, 403, 429];
+
 /**
  * Whether a status the source answered with is a failure of its own: it could not answer, or it refused
  * the source's own key (401) or account (402), which fails for every caller. Not a 403: providers also
@@ -492,7 +495,10 @@ export class CircuitBreakerRegistry {
       s.stop = null;
       this._bump(id);
       this._save(id);
-    } else if (s.state !== 'closed') this.log(`circuit breaker: ${id} closed again`);
+    } else if (s.state !== 'closed') {
+      this.log(`circuit breaker: ${id} closed again`);
+      this._bump(id);
+    }
     s.state = 'closed';
     s.failures = 0;
     s.openUntil = 0;
@@ -560,21 +566,38 @@ export class CircuitBreakerRegistry {
   }
 
   /**
-   * `id` has another key: what the old one was refused for says nothing of it. A breaker or a stop that a
-   * refused key made (the last status was 401 or 402, or `anyStatus`: its key could not be read) ends its
-   * pause, so that the next request is its probe. One made by an outage of the source stays. `rebuilt`: the source
-   * is another instance now, and a probe that is out is never asked again with the new key.
+   * `id` has other credentials: answers of before are late from now on, partial failures counted from
+   * account statuses (401, 402, 403, 429) are forgotten, an open breaker or a stop that such a status
+   * made (or `anyStatus`: its key could not be read, or its address changed) ends its pause so the next
+   * request is its probe, and any earlier saved `oldProbe` can no longer close or recover anything.
+   * Failures that say nothing about the account (5xx, network) keep what they did. `rebuilt`: the source
+   * is another instance now, so a probe that is out is never asked again with the new key.
    */
   keyChanged(id, { anyStatus = false, rebuilt = false } = {}) {
     this._sync();
+    this._bump(id);
     const s = this.states.get(id);
-    if (!s || s.state === 'closed' || !(anyStatus || [401, 402].includes(s.lastStatus))) return;
+    if (!s) return;
+    const prevProbe = s.probe && !rebuilt ? s.probeId : 0;
+    s.oldProbe = 0;
+    if (!(anyStatus || ACCOUNT_STATUSES.includes(s.lastStatus))) {
+      s.probe = false;
+      s.probeId = 0;
+      if (s.state === 'half-open' && this.now() < s.openUntil) s.state = 'open';
+      return;
+    }
+    if (s.state === 'closed') {
+      s.failures = 0;
+      s.lastStatus = null;
+      s.lastFailureAt = 0;
+      return;
+    }
     s.openUntil = this.now();
-    // The adapter retries a request at most once, so after a rebuild or a second key change an earlier probe may have used a superseded key.
-    s.oldProbe = s.probe && !rebuilt ? s.probeId : 0;
+    // The adapter retries a request at most once, so only a probe currently in flight on this same instance
+    // (not after a rebuild or a second key change) may still answer with the new credentials and close the breaker.
+    s.oldProbe = prevProbe;
     s.probe = false; // one that is out was sent with the old key: how it fails says nothing of the new one
     s.probeId = 0;
-    this._bump(id);
     if (!s.stop) return;
     s.stop.until = s.openUntil;
     this._save(id);
@@ -610,12 +633,18 @@ export class CircuitBreakerRegistry {
   reset(id = null) {
     this._sync();
     let n = 0;
+    let bumped = false;
     for (const [k, s] of [...this.states]) {
       if (id && k !== id) continue;
       if (s.state !== 'closed') n++;
       if (s.stop) this._lift(k);
-      else this.states.delete(k);
+      else {
+        this.states.delete(k);
+        this._bump(k);
+      }
+      if (k === id) bumped = true;
     }
+    if (id && !bumped) this._bump(id);
     return n;
   }
 }

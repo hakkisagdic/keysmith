@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { HttpAdapter, checkHttpAdapterPolicy } from './http-adapter.js';
 import { CliAdapter, adapterPaused, leftBefore, which } from './cli-adapter.js';
 import { HTTP_PROFILES, SOURCE_FACTS, isLoopbackUrl, relayProfileFor } from './profiles.js';
-import { LlmError, REQUEST_FAULTS, eventError, firstSlot, routeError, truncate } from './util.js';
+import { LlmError, REQUEST_FAULTS, carryCredentials, eventError, firstSlot, routeError, sameCredentials, truncate } from './util.js';
 import { CONFIG_MOVED, aliasAllowsExplicitOnly, aliasLegs, aliasPolicyOf, configStamp, dataPolicyError, isLocalOnlyAlias, resolveSecret } from './config.js';
 import { dataPolicyAllows, dataPolicyRefusal } from './data-policy.js';
 import { headerSecrets, redactSecrets, registerSecrets } from './redact.js';
@@ -347,8 +347,16 @@ export class Gateway {
     registerSecrets(headerSecrets(prepared.mediaHeaders));
     prepared._fetchMedia = this.cfg.fetchMedia !== false;
     for (const problem of effortProblems(id, prepared.models)) this.log(problem);
+    const left = (a) => () => {
+      const now = this.adapters.get(a.id);
+      return !!now && now !== a && otherAccount(now, a);
+    };
     const kind = kindOf(prepared);
-    if (kind === 'cli') return new CliAdapter(id, prepared);
+    if (kind === 'cli') {
+      const adapter = new CliAdapter(id, prepared);
+      adapter.accountLeft = left(adapter);
+      return adapter;
+    }
     if (kind === 'decision') return new DecisionAdapter(id, prepared);
     if (reloading) {
       const baseUrl = prepared.baseUrl;
@@ -361,7 +369,8 @@ export class Gateway {
     adapter.limiter = this.catalogue;
     adapter.signIn = renewerOf(raw)?.signIn ?? null;
     adapter.renewKey = (refused) => this._renewKey(adapter, raw, refused);
-    adapter.accountLeft = () => this._accountLeft(adapter);
+    adapter.refreshKeys = () => this.refreshKeys();
+    adapter.accountLeft = left(adapter);
     return adapter;
   }
 
@@ -408,12 +417,6 @@ export class Gateway {
       waiting.stamp = stamp;
       if (!runsCommand(waiting.raw)) this._loadWaiting(id, waiting.raw);
     }
-  }
-
-  /** Whether the source was built anew, over another account or address, while a request was with this instance of it. */
-  _accountLeft(adapter) {
-    const now = this.adapters.get(adapter.id);
-    return !!now && now !== adapter && otherAccount(now, adapter);
   }
 
   /** Whether the config in use is the newest one, after a look at its file. */
@@ -748,9 +751,10 @@ export class Gateway {
     if (refused) throw refused;
     if (callersKey || !this.breakers.active || !this.breakers.peek(adapter.id).stopped) return () => {};
     const { ticket } = this.breakers.check(adapter.id);
-    return (err) => {
+    return (err, outcome = err) => {
       if (err) this._breakerNote({ tickets: new Map([[adapter.id, ticket]]) }, adapter, err, null);
-      else this.breakers.recordSuccess(adapter.id, ticket);
+      else if (sameCredentials(adapter, outcome)) this.breakers.recordSuccess(adapter.id, ticket);
+      else this.breakers.release(adapter.id, ticket);
     };
   }
 
@@ -1813,7 +1817,7 @@ export class Gateway {
         noteSourceTokens(this.catalogue, { ...row, ...rowFields({ own: { usage } }) });
         // A classifier refused for its account closes the group through the same function the
         // legs use, so the request walks past the closed accounts as medium.
-        if (r.refusal) this._noteAccountRefusal(adapter, { accountRefusal: true, ...r.refusal });
+        if (r.refusal) this._noteAccountRefusal(adapter, carryCredentials({ accountRefusal: true, ...r.refusal }, r.refusal));
         this.usage?.record(row);
       },
     };
@@ -2613,7 +2617,7 @@ export class Gateway {
     const err = sourceFailure(e);
     if (state) state.breakerNoted = true;
     const odd = isOddModelName(model) && !this.#listsModel(adapter, model);
-    if (this._accountLeft(adapter) || (odd && model.length > MAX_MODEL_NAME) || !isSourceFailure(err, signal?.aborted, odd) || (err?.accountRefusal && this.catalogue?.groupClosedUntil(adapter.id))) {
+    if (!sameCredentials(adapter, err) || (odd && model.length > MAX_MODEL_NAME) || !isSourceFailure(err, signal?.aborted, odd) || (err?.accountRefusal && this.catalogue?.groupClosedUntil(adapter.id))) {
       this.breakers.release(adapter.id, run.tickets.get(adapter.id));
       return;
     }
@@ -2630,7 +2634,8 @@ export class Gateway {
   /** How a relayed answer ended: `true`, or the `error` event of one that failed after it had started. */
   _relayNoted(run, { adapter, model }, relayed, signal) {
     if (relayed.type === 'error') this._breakerNote(run, adapter, eventError(relayed, adapter.id), signal, null, model);
-    else this.breakers.recordSuccess(adapter.id, run.tickets.get(adapter.id));
+    else if (sameCredentials(adapter, relayed)) this.breakers.recordSuccess(adapter.id, run.tickets.get(adapter.id));
+    else this.breakers.release(adapter.id, run.tickets.get(adapter.id));
   }
 
   #startLegLatency({ adapter, model }, signal) {
@@ -2676,6 +2681,7 @@ export class Gateway {
     let seen = null;
     let seenUpstreamId = null;
     let answered = false; // the `done` came, and nothing failed after it
+    let outcome = null; // the terminal event, carrying the attempt's credentials mark
     let finishLatency = () => {};
     try {
       if (run.virtualState) {
@@ -2692,7 +2698,10 @@ export class Gateway {
       finishLatency = this.#startLegLatency({ adapter, model: upstreamModel }, run.signal);
       for await (const evt of events) {
         // Streaming faces can stop iterating at the terminal event without draining the generator.
-        if (evt.type === 'done' || evt.type === 'error') answered = evt.type === 'done';
+        if (evt.type === 'done' || evt.type === 'error') {
+          answered = evt.type === 'done';
+          outcome = evt;
+        }
         if (evt.type === 'done' || evt.type === 'error') finishLatency(null, evt.type === 'done' || (evt.requestFault || REQUEST_FAULTS.has(evt.status) ? null : false));
         seen = mergeReports(seen, usageOfEvent(evt));
         if (evt.type === 'upstream' && evt.upstreamId) seenUpstreamId = evt.upstreamId;
@@ -2797,7 +2806,8 @@ export class Gateway {
       // half-open probe is freed, never left holding the adapter shut.
       if (!state.breakerNoted && answered) {
         state.breakerNoted = true;
-        this.breakers.recordSuccess(adapter.id, run.tickets.get(adapter.id));
+        if (sameCredentials(adapter, outcome)) this.breakers.recordSuccess(adapter.id, run.tickets.get(adapter.id));
+        else this.breakers.release(adapter.id, run.tickets.get(adapter.id));
       } else if (!state.breakerNoted) this.breakers.release(adapter.id, run.tickets.get(adapter.id));
     }
     if (effort) yield effort;
@@ -2814,7 +2824,7 @@ export class Gateway {
    * without a group is served as today; a directly named source keeps its own refusal either way.
    */
   _noteAccountRefusal(adapter, err) {
-    if (!this.catalogue || !adapter || !err?.accountRefusal || this._accountLeft(adapter)) return false;
+    if (!this.catalogue || !adapter || !err?.accountRefusal || !sameCredentials(adapter, err)) return false;
     const until = this.catalogue.noteAccountRefusal(adapter.id, err.upstreamStatus ?? err.status, err.retryAfter);
     if (!until) return false;
     err.accountClosedGroup = true;
@@ -3436,7 +3446,7 @@ function legError({ adapter, model, sent }, e, relayed = false) {
   }
   for (const k of ['answered', 'upstreamId', 'notAsked']) if (e?.[k] && !err[k]) err[k] = e[k];
   err.leg = { ...(e?.leg || legMetaOf(adapter, model)), ...(sent ? { sent } : {}) };
-  return err;
+  return carryCredentials(err, e);
 }
 
 /**

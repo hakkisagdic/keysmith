@@ -240,3 +240,74 @@ test('the CLI: route classes, route explain --tag, doctor', async () => {
   assert.match((await runCli(['route', 'explain', '--tag', 'plan', 'x'], { env })).stdout, /^chosen: +claude\/big  \(explicit-only/m);
   assert.match((await runCli(['route', 'explain', '--tag', 'code', 'x'], { env })).stdout, /^chosen: +small\/c$/m);
 });
+
+test('a non-local harness id beside a task class tag is not forwarded upstream on chat, messages, or responses', async (t) => {
+  const seen = [];
+  const uhpUp = http.createServer(async (req, res) => {
+    let raw = '';
+    for await (const c of req) raw += c;
+    seen.push({ url: req.url, headers: req.headers, body: JSON.parse(raw || '{}') });
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(
+      `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'ok' })}\n\n` +
+      `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_1', status: 'completed', usage: { input_tokens: 2, output_tokens: 1 } } })}\n\n`,
+    );
+  });
+  await new Promise((r) => uhpUp.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => { uhpUp.closeAllConnections?.(); uhpUp.close(r); }));
+  const uhpCfg = {
+    auth: { enabled: false },
+    adapters: {
+      fed: { kind: 'http', wire: 'uhp', baseUrl: `http://127.0.0.1:${uhpUp.address().port}/v1`, apiKey: false, models: ['m'] },
+    },
+    taskClasses: { routed: { model: 'fed/m' } },
+  };
+  const gw = new Gateway(uhpCfg, { log: () => {} });
+  const srv = createServer(gw, uhpCfg, { log: () => {} });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  t.after(async () => {
+    await gw.close();
+    await new Promise((r) => { srv.closeAllConnections?.(); srv.close(r); });
+  });
+  const url = `http://127.0.0.1:${srv.address().port}`;
+  const call = async (route, tag, body, headers = {}) => {
+    seen.length = 0;
+    const res = await fetch(url + route, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...(tag ? { 'x-keysmith-tag': tag } : {}), ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    return { status: res.status, text, json: JSON.parse(text), sent: seen[0] };
+  };
+
+  // Baseline without a task class: a non-local harness id IS forwarded upstream to UHP.
+  const baseline = await call('/v1/chat/completions', null, { model: 'fed/m', messages }, { 'x-harness-id': 'remote-harness' });
+  assert.equal(baseline.status, 200, baseline.text);
+  assert.equal(baseline.sent.body.metadata?.harness_id, 'remote-harness');
+
+  // With a task class tag: caller's harness id (header or metadata) is NOT forwarded upstream on chat, messages, or responses.
+  for (const [route, baseBody] of [
+    ['/v1/chat/completions', { model: 'any', messages }],
+    ['/v1/messages', { model: 'any', max_tokens: 9, messages }],
+    ['/v1/responses', { model: 'any', input: 'hello' }],
+    ['/v1/responses', { model: 'any', input: 'hello', tools: [{ type: 'function', name: 'f', parameters: { type: 'object', properties: {} } }] }],
+  ]) {
+    for (const [extraBody, extraHeaders] of [
+      [{}, { 'x-harness-id': 'remote-harness' }],
+      [{ metadata: { harness_id: 'remote-harness' } }, {}],
+    ]) {
+      const r = await call(route, 'routed', { ...baseBody, ...extraBody }, extraHeaders);
+      assert.equal(r.status, 200, `${route}: ${r.text}`);
+      assert.equal(r.sent.body.metadata?.harness_id, undefined, `${route} ${JSON.stringify([extraBody, extraHeaders])} must not forward harness_id`);
+    }
+  }
+
+  // Responses with previous_response_id carrying a stored harnessId: a follow-up with a task class still drops it.
+  const first = await call('/v1/responses', null, { model: 'fed/m', input: 'turn 1' }, { 'x-harness-id': 'remote-harness' });
+  assert.equal(first.status, 200, first.text);
+  assert.equal(first.sent.body.metadata?.harness_id, 'remote-harness');
+  const follow = await call('/v1/responses', 'routed', { model: 'any', previous_response_id: first.json.id, input: 'turn 2' });
+  assert.equal(follow.status, 200, follow.text);
+  assert.equal(follow.sent.body.metadata?.harness_id, undefined, 'previous_response_id harnessId must not leak upstream under a task class');
+});

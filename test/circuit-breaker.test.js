@@ -229,3 +229,131 @@ test('keyChanged on an open or half-open breaker invalidates old-key outcomes an
   reg.keyChanged('b', { anyStatus: true, rebuilt: true });
   assert.equal(reg.peek('b').blocked, false, 'different address ends the outage pause');
 });
+
+test('keyChanged bumps epoch in every state, forgets partial account failures, and keeps outage failures', () => {
+  const { reg } = rig({ enabled: true, failureThreshold: 2, cooldownMs: 30_000, stopAfter: 3, stopMs: 60_000 });
+
+  // No prior state (!s): pre-change ticket is invalidated by keyChanged.
+  const pre = reg.check('fresh').ticket;
+  reg.keyChanged('fresh');
+  reg.recordFailure('fresh', { status: 401, ticket: pre });
+  assert.equal(reg.snapshot().find((x) => x.adapter === 'fresh'), undefined, 'late failure before any state must not count');
+
+  // Closed state with partial failures from account statuses (401, 402, 403, 429): forgotten and pre-change ticket invalidated.
+  for (const status of [401, 402, 403, 429]) {
+    const id = `acct-${status}`;
+    const t1 = reg.check(id).ticket;
+    const t2 = reg.check(id).ticket;
+    reg.recordFailure(id, { status, ticket: t1 });
+    assert.equal(reg.peek(id).state, 'closed');
+    assert.equal(reg.snapshot().find((x) => x.adapter === id).consecutiveFailures, 1);
+
+    reg.keyChanged(id);
+    assert.equal(reg.snapshot().find((x) => x.adapter === id).consecutiveFailures, 0, `${status} partial failure must be forgotten`);
+    reg.recordFailure(id, { status, ticket: t2 });
+    assert.equal(reg.snapshot().find((x) => x.adapter === id).consecutiveFailures, 0, `late ${status} from before keyChanged must not count`);
+    // One fresh failure after keyChanged should not immediately open (threshold is 2).
+    reg.recordFailure(id, { status: 500, ticket: reg.check(id).ticket });
+    assert.equal(reg.peek(id).state, 'closed', `${status} partial failure must not combine with new-key failure to open`);
+  }
+
+  // Closed state with outage failures (500, 502, null): partial count stays, while pre-change tickets are still late.
+  for (const status of [500, 502, null]) {
+    const id = `outage-${status ?? 'net'}`;
+    const t1 = reg.check(id).ticket;
+    const t2 = reg.check(id).ticket;
+    reg.recordFailure(id, { status, ticket: t1 });
+    reg.keyChanged(id);
+    assert.equal(reg.snapshot().find((x) => x.adapter === id).consecutiveFailures, 1, `outage ${status} failure keeps its count`);
+    reg.recordFailure(id, { status, ticket: t2 });
+    assert.equal(reg.snapshot().find((x) => x.adapter === id).consecutiveFailures, 1, `late outage ${status} from before keyChanged is ignored`);
+    reg.recordFailure(id, { status, ticket: reg.check(id).ticket });
+    assert.equal(reg.peek(id).state, 'open', `fresh outage ${status} reaches threshold`);
+  }
+});
+
+test('keyChanged ends 429 open/stop pauses and always clears oldProbe even on non-account statuses', () => {
+  const { clock, reg } = rig({ enabled: true, failureThreshold: 1, cooldownMs: 30_000, stopAfter: 2, stopMs: 60_000 });
+
+  // Open on 429 -> keyChanged ends pause and invalidates late 429s.
+  const tOpen = reg.check('r429').ticket;
+  const tLate = reg.check('r429').ticket;
+  reg.recordFailure('r429', { status: 429, retryAfterMs: 60_000, ticket: tOpen });
+  assert.equal(reg.peek('r429').blocked, true);
+  reg.keyChanged('r429');
+  assert.equal(reg.peek('r429').blocked, false, '429 open pause ends on keyChanged');
+  reg.recordFailure('r429', { status: 429, ticket: tLate });
+  assert.equal(reg.peek('r429').blocked, false, 'late 429 does not re-open or stop');
+
+  // Stopped on 429 -> keyChanged ends stop pause.
+  const p = reg.check('r429').ticket;
+  reg.recordFailure('r429', { status: 429, ticket: p });
+  assert.equal(reg.peek('r429').stopped, true);
+  assert.equal(reg.peek('r429').blocked, true);
+  reg.keyChanged('r429');
+  assert.equal(reg.peek('r429').blocked, false, '429 stop pause ends on keyChanged');
+
+  // Prior keyChanged({ anyStatus: true }) on a 500 or null stop stored oldProbe;
+  // a later keyChanged({ rebuilt: true }) or default keyChanged() must clear oldProbe.
+  for (const [id, status, second] of [
+    ['old500-rebuilt', 500, { rebuilt: true }],
+    ['old500-second', 500, {}],
+    ['oldnull-rebuilt', null, { rebuilt: true }],
+  ]) {
+    reg.recordFailure(id, { status });
+    reg.recordFailure(id, { status });
+    assert.equal(reg.peek(id).stopped, true);
+    clock.t += 60_000;
+    const p1 = reg.check(id).ticket;
+    reg.keyChanged(id, { anyStatus: true });
+    reg.keyChanged(id, second);
+    reg.recordSuccess(id, p1);
+    assert.equal(reg.peek(id).stopped, true, `${id}: earlier oldProbe must not recover after subsequent keyChanged`);
+  }
+
+  // An in-flight probe on a 502 breaker is invalidated and freed on keyChanged without shortening the outage pause.
+  reg.recordFailure('outage-probe', { status: 502 });
+  clock.t += 30_000;
+  const p502 = reg.check('outage-probe').ticket;
+  assert.equal(reg.peek('outage-probe').blocked, true);
+  reg.keyChanged('outage-probe');
+  reg.recordSuccess('outage-probe', p502);
+  assert.notEqual(reg.peek('outage-probe').state, 'closed', 'old-key probe must not close 502 breaker');
+  reg.recordFailure('outage-probe', { status: 502, ticket: p502 });
+  assert.equal(reg.peek('outage-probe').blocked, false, 'invalidated 502 probe must not wedge probe slot or re-open');
+});
+
+test('reset and closing a non-stopped breaker on recordSuccess make earlier in-flight failures late', () => {
+  const { clock, reg } = rig({ enabled: true, failureThreshold: 1, cooldownMs: 30_000 });
+
+  // Non-stopped open breaker: reset bumps epoch so pre-reset failure cannot re-open it.
+  const preReset = reg.check('a').ticket;
+  reg.recordFailure('a', { status: 503, ticket: reg.check('a').ticket });
+  assert.equal(reg.peek('a').state, 'open');
+  assert.equal(reg.reset('a'), 1);
+  reg.recordFailure('a', { status: 503, ticket: preReset });
+  assert.equal(reg.peek('a').state, 'closed', 'pre-reset failure must not re-open reset breaker');
+  assert.equal(reg.snapshot().find((x) => x.adapter === 'a'), undefined);
+
+  // Non-stopped half-open breaker: reset bumps epoch so pre-reset probe failure is ignored.
+  reg.recordFailure('b', { status: 503, ticket: reg.check('b').ticket });
+  clock.t += 30_000;
+  const preResetHalf = reg.check('b').ticket;
+  assert.equal(reg.reset('b'), 1);
+  reg.recordFailure('b', { status: 503, ticket: preResetHalf });
+  assert.equal(reg.peek('b').state, 'closed', 'pre-reset half-open failure must not re-open reset breaker');
+
+  // Non-stopped breaker closed by recordSuccess: slow pre-outage failure is late and does not re-open it.
+  const slow = reg.check('c').ticket;
+  reg.recordFailure('c', { status: 503, ticket: reg.check('c').ticket });
+  assert.equal(reg.peek('c').state, 'open');
+  clock.t += 30_000;
+  const probe = reg.check('c').ticket;
+  reg.recordSuccess('c', probe);
+  assert.equal(reg.peek('c').state, 'closed');
+  reg.recordFailure('c', { status: 503, ticket: slow });
+  assert.equal(reg.peek('c').state, 'closed', 'slow failure from before breaker closed must not immediately re-open it');
+  // A fresh failure after closing still opens normally.
+  reg.recordFailure('c', { status: 503, ticket: reg.check('c').ticket });
+  assert.equal(reg.peek('c').state, 'open');
+});

@@ -1,7 +1,7 @@
 import { mergeReports, sumUsage, unknownUsage, usageOf, usageOfEvent } from '../leg-usage.js';
 import { usageEvent } from '../parsers.js';
 import { randomBytes } from 'node:crypto';
-import { LlmError, PROMPT_TOO_LONG, eventError, truncate } from '../util.js';
+import { LlmError, PROMPT_TOO_LONG, carryCredentials, eventError, truncate } from '../util.js';
 import { validateCall } from './jsonschema.js';
 import { isPlainObject } from './model.js';
 
@@ -295,9 +295,11 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
       let cutAfterText = false;
       let endedAtToolCall = false;
       let repeats = 0;
+      let lastDone = null;
       const errors = [];
       for await (const evt of run.events) {
         yield* spent.again.splice(0);
+        if (evt.type === 'done') lastDone = evt;
         if (evt.type === 'delta') {
           if (!cut) reply += evt.text;
         } else if (evt.type === 'reasoning') {
@@ -386,14 +388,14 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
       const parserFailure = errors.find((e) => e.code !== 'tool_denied');
       if (parserFailure) throw eventError(parserFailure, adapter.id, 502);
       if (outcome.code !== 0 && !(endedAtToolCall && outcome.killed)) {
-        throw new LlmError(`${adapter.id} exited ${outcome.code}: ${truncate(outcome.stderr || 'no output', 300)}`, {
+        throw carryCredentials(new LlmError(`${adapter.id} exited ${outcome.code}: ${truncate(outcome.stderr || 'no output', 300)}`, {
           status: outcome.killed ? 504 : 502, provider: adapter.id, retriable: !!outcome.killed,
-        });
+        }), outcome);
       }
       if (reply.trim()) {
         const parsed = parseReply(reply, spec);
         if (parsed.ok) {
-          yield* answer(parsed, spent.usage);
+          yield* answer(parsed, spent.usage, lastDone);
           return;
         }
         reason = parsed.reason;
@@ -420,12 +422,12 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
   }
 }
 
-function* answer(parsed, usage) {
+function* answer(parsed, usage, source = null) {
   if (parsed.calls) {
     for (const c of parsed.calls) yield { type: 'tool_call', name: c.name, arguments: JSON.stringify(c.args), args: c.args };
   } else if (parsed.final) {
     yield { type: 'delta', text: parsed.final };
   }
   yield usageEvent(usage);
-  yield { type: 'done', finishReason: parsed.calls ? 'tool_calls' : 'stop' };
+  yield carryCredentials({ type: 'done', finishReason: parsed.calls ? 'tool_calls' : 'stop' }, source);
 }

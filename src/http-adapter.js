@@ -1,4 +1,5 @@
-import { LlmError, REQUEST_FAULTS } from './util.js';
+import { isDeepStrictEqual } from 'node:util';
+import { LlmError, REQUEST_FAULTS, carryCredentials, markCredentials, sameCredentials } from './util.js';
 import { ThoughtSignatures, limitsFrom } from './thought-signatures.js';
 import { readAnswerType } from './answer-type.js';
 import { callerLeft, watchRequest } from './request-left.js';
@@ -113,7 +114,7 @@ function watchBody(res, { onChunk, onDone = () => {}, onEnd = () => {} }) {
       cancel: onEnd,
     }),
   );
-  return new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
+  return carryCredentials(new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers }), res);
 }
 
 /**
@@ -181,7 +182,9 @@ export class HttpAdapter {
     this.limiter = null; // set by the gateway when a catalogue is configured
     this.modelMap = cfg.modelMap && typeof cfg.modelMap === 'object' && !Array.isArray(cfg.modelMap) ? cfg.modelMap : {};
     this._apiKey = cfg._apiKey ?? null;
+    this.credentials = 0; // raised by takeKey whenever the key or a header really changes
     this.renewKey = null; // set by the gateway: `(refusedKey) => a newer key, or null` (src/live-keys.js)
+    this.refreshKeys = null; // set by the gateway: re-read changed key/header files without running a renewer
     this.accountLeft = null; // set by the gateway: whether this instance was replaced over another account or address
     this.signIn = null; // what its owner runs to sign in again, when keysmith knows it
     this.keyHeld = null; // why the newer key in its file is not taken (Gateway.refreshKeys)
@@ -369,14 +372,14 @@ export class HttpAdapter {
       } catch (e) {
         const isTimeout = e instanceof LlmError && e.status === 504;
         if (killed || isTimeout) {
-          resolveDone({ code: 1, killed: true, stderr: stopReason || e?.message || 'timeout', retries: e?.retries });
+          resolveDone(carryCredentials({ code: 1, killed: true, stderr: stopReason || e?.message || 'timeout', retries: e?.retries }, e));
         } else if (e instanceof LlmError) {
           // A refusal (this source's own cooldown, the upstream's 429) keeps its status and
           // retry-after, as it does on a plain completion: the engine throws it as it is.
           resolveDone({ code: 1, killed: false, stderr: e.message, abortError: e });
         } else {
-          yield { type: 'error', message: e?.message || String(e) };
-          resolveDone({ code: 1, killed: false, stderr: e?.message || String(e) });
+          yield carryCredentials({ type: 'error', message: e?.message || String(e) }, e);
+          resolveDone(carryCredentials({ code: 1, killed: false, stderr: e?.message || String(e) }, e));
         }
       } finally {
         signal?.removeEventListener('abort', onAbort);
@@ -406,11 +409,14 @@ export class HttpAdapter {
 
   /** Use another key (and the headers resolved with it) from the next request on: nothing the old one was told holds. */
   takeKey(key, headers) {
+    if (key === this._apiKey && isDeepStrictEqual(headers, this.headers)) return false;
     this._apiKey = key;
     this.headers = headers;
+    this.credentials++;
     this.loginRefused = this.outOfCredit = null;
     this._modelsFailed = null;
     if (this._modelCache) this._modelCache = { ...this._modelCache, at: 0 };
+    return true;
   }
 
   /** What a refused key means for its owner, for a message. */
@@ -459,24 +465,33 @@ export class HttpAdapter {
   async _fetchWithKey(url, opts, { send = null, callersKey = false, renewWaitMs = 0 } = {}) {
     const again = typeof opts.headers === 'function';
     let own = null; // this source's key, when the request sent last carries it
-    let then = null;
-    const changed = () => then.key !== this._apiKey || then.headers !== this.headers;
     const ask = async () => {
       const headers = again ? opts.headers() : opts.headers;
       own = this._carries(headers, this._apiKey) ? this._apiKey : null;
-      then = { key: this._apiKey, headers: this.headers };
+      const attempt = this.credentials;
       const o = { ...opts, headers };
-      return send ? send(o) : fetch(url, o);
+      try {
+        return markCredentials(await (send ? send(o) : fetch(url, o)), attempt);
+      } catch (e) {
+        throw markCredentials(e, attempt);
+      }
     };
     let res = await ask();
     if (callersKey) return res;
-    const renewed = again && res.status === 401 && own && this.renewKey ? await this._renewed(own, opts.signal, renewWaitMs) : null;
-    const stale = again && [401, 402, 403, 429].includes(res.status) && (renewed || changed());
+    const renewed = again && res.status === 401 && own && this.renewKey && sameCredentials(this, res)
+      ? await this._renewed(own, opts.signal, renewWaitMs)
+      : null;
+    // If credentials already rotated in memory (e.g. a header file changed first), skip the external renewer
+    // above, but still pick up any key/header file written on disk before sending the single retry.
+    if (again && [401, 402, 403, 429].includes(res.status) && !sameCredentials(this, res) && sameCredentials(this)) {
+      this.refreshKeys?.();
+    }
+    const stale = again && [401, 402, 403, 429].includes(res.status) && sameCredentials(this) && (renewed || !sameCredentials(this, res));
     if (stale) {
       await res.body?.cancel().catch(() => {});
       res = await ask();
     }
-    if (!changed()) {
+    if (sameCredentials(this, res)) {
       if (res.status === 401) this.loginRefused = { at: Date.now(), status: 401 };
       else if (res.ok) this.loginRefused = null;
     }
@@ -561,11 +576,13 @@ export class HttpAdapter {
     if (failed && this._lastModels && Date.now() - failed.at < MODELS_RETRY_MS) throw failed.err;
     try {
       const list = await this._listModels();
-      this._modelsFailed = null;
-      this._lastModels = this._modelCache = { at: Date.now(), list };
+      if (sameCredentials(this, list)) {
+        this._modelsFailed = null;
+        this._lastModels = this._modelCache = { at: Date.now(), list };
+      }
       return list;
     } catch (err) {
-      this._modelsFailed = { at: Date.now(), err };
+      if (sameCredentials(this, err)) this._modelsFailed = { at: Date.now(), err };
       throw err;
     }
   }
@@ -582,14 +599,14 @@ export class HttpAdapter {
     try {
       res = await this._fetchWithKey(this.route(modelsPath), { headers: () => ({ ...this.authHeaders(), ...this.headers }), signal: AbortSignal.timeout(20_000) }, { renewWaitMs: LIST_RENEW_WAIT_MS });
     } catch (e) {
-      throw new LlmError(`${this.id}: ${e.message}`, { status: 502, provider: this.id, retriable: true });
+      throw carryCredentials(new LlmError(`${this.id}: ${e.message}`, { status: 502, provider: this.id, retriable: true }), e);
     }
-    if (!res.ok) throw new LlmError(`${this.id}: ${modelsPath} returned ${res.status}${res.status === 401 ? `: ${this.signInHint}` : ''}`, { status: 502, provider: this.id });
+    if (!res.ok) throw carryCredentials(new LlmError(`${this.id}: ${modelsPath} returned ${res.status}${res.status === 401 ? `: ${this.signInHint}` : ''}`, { status: 502, provider: this.id }), res);
     const body = await res.json().catch(() => null);
-    if (!body) throw new LlmError(`${this.id}: ${modelsPath} returned no JSON`, { status: 502, provider: this.id });
+    if (!body) throw carryCredentials(new LlmError(`${this.id}: ${modelsPath} returned no JSON`, { status: 502, provider: this.id }), res);
     // A 200 without any list (an error told in it) is no empty catalogue: it takes no models away.
     if (this._lastModels && ![body, body.data, body.models].some(Array.isArray) && !body.backends) {
-      throw new LlmError(`${this.id}: ${modelsPath} returned no model list`, { status: 502, provider: this.id });
+      throw carryCredentials(new LlmError(`${this.id}: ${modelsPath} returned no model list`, { status: 502, provider: this.id }), res);
     }
     const strip = (id) => (this.stripModelPrefix && typeof id === 'string' && id.startsWith(this.stripModelPrefix) ? id.slice(this.stripModelPrefix.length) : id);
     const fetched = [];
@@ -632,8 +649,8 @@ export class HttpAdapter {
           ...(defaultEffort ? { defaultEffort } : {}),
         });
       }
-      this._traycerModels = map;
-      return fetched;
+      if (sameCredentials(this, res)) this._traycerModels = map;
+      return carryCredentials(fetched, res);
     }
     if (body.backends && typeof body.backends === 'object' && !Array.isArray(body.backends)) {
       for (const m of body.data || body.models || []) {
@@ -688,7 +705,7 @@ export class HttpAdapter {
       } catch {}
       if (!fetched.length && this.defaultModel) push({ id: this.defaultModel, name: this.defaultModel });
     }
-    return fetched;
+    return carryCredentials(fetched, res);
   }
 
   /** `models` accepts a string array, an object array, or an id->details map. */
@@ -730,10 +747,8 @@ export class HttpAdapter {
    */
   async _meteredFetch(url, opts, { cooldownNeedsLimits = false, sent = null, caller = null, callersKey = false } = {}) {
     let answered = false;
-    let then = null;
     const send = async (o) => {
       o.signal?.throwIfAborted(); // as `fetch` would, before anything is counted: nothing leaves this machine
-      then = { key: this._apiKey, headers: this.headers };
       let admitted = null;
       if (this.limiter) {
         admitted = this.limiter.admit(this.id, { cooldownNeedsLimits });
@@ -753,13 +768,14 @@ export class HttpAdapter {
       }
     };
     const res = await this._fetchWithKey(url, opts, { send, callersKey });
-    const same = !!then && then.key === this._apiKey && then.headers === this.headers;
-    if (!callersKey && same) {
-      if (res.status === 402) this.outOfCredit = { at: Date.now(), status: 402 };
-      else if (res.ok) this.outOfCredit = null;
-    }
-    if (res.status === 429 && this.limiter && same && !this.accountLeft?.()) {
-      this.limiter.noteUpstream429(this.id, res.headers?.get?.('retry-after'), { onlyWithLimits: cooldownNeedsLimits });
+    if (sameCredentials(this, res)) {
+      if (!callersKey) {
+        if (res.status === 402) this.outOfCredit = { at: Date.now(), status: 402 };
+        else if (res.ok) this.outOfCredit = null;
+      }
+      if (res.status === 429 && this.limiter) {
+        this.limiter.noteUpstream429(this.id, res.headers?.get?.('retry-after'), { onlyWithLimits: cooldownNeedsLimits });
+      }
     }
     return res;
   }
@@ -789,7 +805,7 @@ export class HttpAdapter {
       headers: () => ({ 'content-type': 'application/json', ...this.authHeaders(), ...this.headers }),
       body: JSON.stringify(payload),
     }, { signal, stream: body.stream === true, sent });
-    noteRateLimits(this.id, upstream, res.headers, { status: res.status });
+    if (sameCredentials(this, res)) noteRateLimits(this.id, upstream, res.headers, { status: res.status });
     if (admitted && res.ok && res.body) return refuseCutRelay(this.id, res, !!body.stream, (usage) => this.ollama.cut(upstream, admitted, usage));
     if (!this.thoughtSignatures || !res.ok || !res.body) return res;
     const seen = this.thoughtSignatures.observe(res.headers.get('content-type'), { caller, messages: outgoing.messages, stream: !!body.stream });
@@ -891,7 +907,7 @@ export class HttpAdapter {
       // The client's own fields win over `modelParams`, as on the chat relay.
       body: JSON.stringify(this._cached({ ...params, ...allowed, ...outputConfig, model: upstream }, upstream)),
     }, { signal, stream: body.stream === true, sent });
-    noteRateLimits(this.id, upstream, res.headers, { status: res.status });
+    if (sameCredentials(this, res)) noteRateLimits(this.id, upstream, res.headers, { status: res.status });
     return res;
   }
 
@@ -906,21 +922,25 @@ export class HttpAdapter {
     const upstream = this.upstreamModel(body.model);
     this.assertModelAllowed(body.model, upstream);
     const allowed = pickCountTokensFields(body);
-    const headers = this._anthropicRelayHeaders(beta);
     const { signal: reqSignal, clear } = this._relayLimits(signal);
+    let res;
     try {
-      const res = await fetch(this.route('/messages/count_tokens'), {
+      res = await this._fetchWithKey(this.route('/messages/count_tokens'), {
         method: 'POST',
-        headers,
+        headers: () => this._anthropicRelayHeaders(beta),
         body: JSON.stringify({ ...allowed, model: upstream }),
         signal: reqSignal,
       });
-      noteRateLimits(this.id, upstream, res.headers, { status: res.status });
-      return res;
     } catch (e) {
       clear();
       throw e;
     }
+    if (sameCredentials(this, res)) noteRateLimits(this.id, upstream, res.headers, { status: res.status });
+    if (!res.body) {
+      clear();
+      return res;
+    }
+    return watchBody(res, { onChunk() {}, onEnd: clear });
   }
 
   async *complete({
@@ -1091,8 +1111,8 @@ export class HttpAdapter {
         return err;
       };
 
+      let res = null;
       try {
-        let res;
         try {
           res = await this._meteredFetch(this.route(endpoint), {
             method: 'POST',
@@ -1103,16 +1123,17 @@ export class HttpAdapter {
         } catch (e) {
           cleanup();
           if (e instanceof LlmError) throw e;
-          if (clock.kind) throw timeoutFailure();
+          if (clock.kind) throw carryCredentials(timeoutFailure(), e);
           const timeout = e.ownLimit || /abort|timeout/i.test(e.message ?? '');
-          throw new LlmError(`${this.id}: ${e.message}`, { status: timeout ? 504 : 502, provider: this.id, retriable: true });
+          throw carryCredentials(new LlmError(`${this.id}: ${e.message}`, { status: timeout ? 504 : 502, provider: this.id, retriable: true }), e);
         }
-        noteRateLimits(this.id, effectiveModel, res.headers, { status: res.status });
         if (!res.ok) {
           const text = await res.text().catch(() => '');
           cleanup();
+          if (sameCredentials(this, res)) noteRateLimits(this.id, effectiveModel, res.headers, { status: res.status });
           throw upstreamError(this.id, res, text, { catalogue: this.limiter?.catalogue, withUsage: true, reportsCost: this.reportsCost });
         }
+        if (sameCredentials(this, res)) noteRateLimits(this.id, effectiveModel, res.headers, { status: res.status });
         // Reset the idle clock on every upstream chunk too, so a comment or a keepalive is
         // traffic, not silence (a chunk can carry no complete event).
         const ct = res.headers?.get?.('content-type') || '';
@@ -1129,7 +1150,7 @@ export class HttpAdapter {
           : res.body;
         let upstreamId = upstreamIdFromHeaders(res.headers);
         const events = isUhp
-          ? parseUhpStream({ headers: res.headers, body: bodyStream, json: () => res.json() }, { expectTools: !!(tools && tools.length), adapter: this })
+          ? parseUhpStream(carryCredentials({ headers: res.headers, body: bodyStream, json: () => res.json() }, res), { expectTools: !!(tools && tools.length), adapter: this })
           : isAnthropic
             ? parseAnthropicStream(bodyStream, { reportsCost: this.reportsCost })
             : parseOpenaiStream(bodyStream, { reportsCost: this.reportsCost });
@@ -1152,7 +1173,7 @@ export class HttpAdapter {
           if (evt.type === 'usage' || evt.type === 'usage_unknown') sawUsage = true;
           if (admitted && evt.type === 'usage') cut ||= await this.ollama.cut(effectiveModel, admitted, evt.usage);
           if (cut && evt.type === 'done') {
-            yield { type: 'error', message: cut, status: 400, code: 'context_length_exceeded', discard: true };
+            yield carryCredentials({ type: 'error', message: cut, status: 400, code: 'context_length_exceeded', discard: true }, res);
             return;
           }
           clock.note();
@@ -1161,15 +1182,15 @@ export class HttpAdapter {
             sawUsage = true;
             yield { type: 'usage_unknown', reason: `${this.id} has streamUsage false: the streamed answer carries no token counts` };
           }
-          yield evt;
+          yield evt.type === 'done' || evt.type === 'error' ? carryCredentials(evt, res) : evt;
         }
       } catch (e) {
         // Our own limit ended the body read: a typed 504 that names which limit fired and its
         // milliseconds, never the raw abort reason a reader happens to see.
-        if (clock.kind && !(e instanceof LlmError)) throw timeoutFailure();
+        const err = clock.kind && !(e instanceof LlmError) ? timeoutFailure() : e;
         // An answer that had begun is an answer, even when it broke: the row counts.
-        if (upstreamAnswered && e && typeof e === 'object' && !e.answered) e.answered = true;
-        throw e;
+        if (upstreamAnswered && err && typeof err === 'object' && !err.answered) err.answered = true;
+        throw carryCredentials(err, res);
       } finally {
         cleanup();
         controller.abort(new Error('stream drained'));
@@ -1224,8 +1245,8 @@ async function refuseCutRelay(id, res, stream, cutBy) {
     const bytes = await new Response(answer).arrayBuffer();
     const usage = usageIn(bodyJson(new TextDecoder().decode(bytes)));
     const why = usage && (await cutBy(usage));
-    if (!why) return new Response(bytes, kept); // a string would add a type of its own
-    throw Object.assign(new LlmError(why, { ...refusal, status: 400, provider: id }), { usage, legTooSmall: true });
+    if (!why) return carryCredentials(new Response(bytes, kept), res); // a string would add a type of its own
+    throw carryCredentials(Object.assign(new LlmError(why, { ...refusal, status: 400, provider: id }), { usage, legTooSmall: true }), res);
   }
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
@@ -1247,7 +1268,7 @@ async function refuseCutRelay(id, res, stream, cutBy) {
       if (buf) out.enqueue(await event(buf, ''));
     },
   }));
-  return new Response(body, kept);
+  return carryCredentials(new Response(body, kept), res);
 }
 
 /**
@@ -1395,7 +1416,7 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
       yield { type: 'done', finishReason: 'stop' };
       return;
     }
-    yield* eventsFromUhpResponse(body, { expectTools, adapter });
+    yield* eventsFromUhpResponse(body, { expectTools, adapter, res });
     return;
   }
 
@@ -1415,7 +1436,7 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
       const resp = d.response;
       const ignored = resp?.metadata?.ignored_fields;
       if (Array.isArray(ignored) && ignored.includes('tools')) {
-        if (adapter) adapter._uhpToolsIgnored = true;
+        if (adapter && sameCredentials(adapter, res)) adapter._uhpToolsIgnored = true;
         if (expectTools) {
           const usage = fromProvider(resp?.usage || d.usage, { dialect: 'openai', reportsCost });
           const err = new LlmError(`${adapterId}: upstream ignored tools field`, { status: 502, provider: adapter?.id });
@@ -1560,12 +1581,12 @@ export function streamError(message, err, ...beside) {
   return { type: 'error', message: redactSecrets(message), ...(about ? { requestFault: true } : {}), ...(number >= 400 ? { upstreamStatus: number } : {}) };
 }
 
-function* eventsFromUhpResponse(resp, { expectTools = false, adapter = null } = {}) {
+function* eventsFromUhpResponse(resp, { expectTools = false, adapter = null, res = null } = {}) {
   const adapterId = adapter?.id || 'uhp';
   const reportsCost = adapter?.reportsCost === true;
   const ignored = resp?.metadata?.ignored_fields;
   if (Array.isArray(ignored) && ignored.includes('tools')) {
-    if (adapter) adapter._uhpToolsIgnored = true;
+    if (adapter && sameCredentials(adapter, res)) adapter._uhpToolsIgnored = true;
     if (expectTools) {
       const usage = fromProvider(resp?.usage, { dialect: 'openai', reportsCost });
       const err = new LlmError(`${adapterId}: upstream ignored tools field`, { status: 502, provider: adapter?.id });
@@ -1978,7 +1999,7 @@ export function upstreamError(id, res, text, { keepStatus = false, catalogue = n
   if (upstreamId) err.upstreamId = upstreamId;
   const usage = withUsage ? refusalUsage(text, reportsCost) : null;
   if (usage) err.usage = usage;
-  return err;
+  return carryCredentials(err, res);
 }
 
 /** The usage a refusal's body reported, beside its error or in it: a JSON body (Google's is a one-element array) or an event stream. */

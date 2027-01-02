@@ -22,7 +22,7 @@
 import crypto from 'node:crypto';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
-import { flattenMessages } from './util.js';
+import { carryCredentials, flattenMessages } from './util.js';
 import { RESERVED_MCP_REASON, isReservedMcpName } from './keys.js';
 import { orderText } from './leg-latency.js';
 import { mergeReports, usageOfEvent } from './leg-usage.js';
@@ -948,7 +948,7 @@ export async function classifyPrompt({
       promptHash,
       settled,
       ...(err?.accountRefusal
-        ? { refusal: { status: err.upstreamStatus ?? err.status, upstreamStatus: err.upstreamStatus, retryAfter: err.retryAfter } }
+        ? { refusal: carryCredentials({ status: err.upstreamStatus ?? err.status, upstreamStatus: err.upstreamStatus, retryAfter: err.retryAfter }, err) }
         : {}),
     };
     return result;

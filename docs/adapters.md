@@ -1040,12 +1040,12 @@ the `traycer` profile's own reference (`~/.traycer/cli/credentials`), whose toke
 keysmith first runs `traycer whoami` (at most once in 5 minutes; its output is not read), which
 renews the sign-in (a model list waits for it 3 seconds at most). No config field names a program to run here. A `401` that stands is shown until
 the source answers again: `login-refused` in the panel, `unauthorized` in `doctor`, and the reason
-under `keysmith.errors` in `/v1/models`; for Traycer it says to run `traycer login`. A stop or an
-open breaker that a `401` or `402` caused ends its pause when the key changes: the next request is
-its probe. A key, a header or an address that is changed in the config itself does the same, except for a
-source that never loaded: that one still waits for its probe. A
-request that was on its way while the key changed in its file, and is answered `402`, `403` or `429`, is sent
-once more with the new one; what the old one was refused for never holds the new one back.
+under `keysmith.errors` in `/v1/models`; for Traycer it says to run `traycer login`. A stop, an open
+breaker or partial failures caused by an account status (`401`, `402`, `403` or `429`) clear or end
+their pause when the source's credentials or address change (in its files or in the config, except a
+source that never loaded, which still waits for its probe). A request whose credentials changed in
+flight is retried once with the new ones on `401`, `402`, `403` or `429`; any answer that arrives for
+credentials no longer in use goes to its caller as it is and changes no shared state of the source.
 
 A `402` to a model request is shown the same way (`no-credit` in the panel, a line in
 `keysmith.errors`) until one is answered: Traycer's free plan lists its models and answers none

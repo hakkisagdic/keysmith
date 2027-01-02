@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { LlmError, eventError, truncate } from './util.js';
+import { LlmError, carryCredentials, eventError, sameCredentials, truncate } from './util.js';
 import {
   chatId,
   openaiMessages,
@@ -1628,7 +1628,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
   if (!messages.length) throw new LlmError('messages is empty', { status: 400 });
   const harnessId = extractHarnessId(req, body);
   const requested = resolveRequestedModel(gateway, body.model, { harnessId, backend: body.backend, scope, taskClass: req._taskClass });
-  const upstreamHarness = dataPolicies.length ? null : upstreamHarnessId(gateway, requested, harnessId, scope);
+  const upstreamHarness = dataPolicies.length || req._taskClass ? null : upstreamHarnessId(gateway, requested, harnessId, scope);
   const stream = !!body.stream;
   const session = sessionFrom(req, body);
   const trace = extractW3cTrace(req, res);
@@ -1841,7 +1841,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
   const session = sessionFrom(req, body);
   const harnessId = extractHarnessId(req, body);
   const requested = resolveRequestedModel(gateway, body.model, { harnessId, backend: body.backend, scope, taskClass: req._taskClass });
-  const upstreamHarness = dataPolicies.length ? null : upstreamHarnessId(gateway, requested, harnessId, scope);
+  const upstreamHarness = dataPolicies.length || req._taskClass ? null : upstreamHarnessId(gateway, requested, harnessId, scope);
   const trace = extractW3cTrace(req, res);
   const meta = track(res, requested, stream, t0, '/v1/messages');
   if (scope && !dataPolicies.length) meta.skipped = gateway.resolve(requested, { scope }).skipped;
@@ -2094,7 +2094,7 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
   const session = sessionFrom(req, effectiveBody) || prev?.session || null;
   const harnessId = extractHarnessId(req, effectiveBody) || prev?.harnessId || null;
   const requestedModel = resolveRequestedModel(gateway, effectiveBody.model, { harnessId, backend: effectiveBody.backend, scope, taskClass: req._taskClass });
-  const upstreamHarness = dataPolicies.length ? null : upstreamHarnessId(gateway, requestedModel, harnessId, scope);
+  const upstreamHarness = dataPolicies.length || req._taskClass ? null : upstreamHarnessId(gateway, requestedModel, harnessId, scope);
   effectiveBody = { ...effectiveBody, model: requestedModel };
 
   const meta = track(res, requestedModel, stream, t0, '/v1/responses');
@@ -2126,7 +2126,7 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
         instructions: effectiveBody.instructions || null,
         model: requestedModel,
         session: sid || session || null,
-        harnessId,
+        harnessId: req._taskClass ? null : harnessId,
         caller,
       });
     }
@@ -2248,7 +2248,7 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
  * the bridge's session).
  */
 async function responsesWithTools(req, res, gateway, body, { usage, caller, holdMs, keepaliveMs, scope, dataPolicies, id, created, stream, session, meta, t0, effort = null, harnessId = null, trace = null, onStore = null, holdSpend = null }) {
-  const upstreamHarness = dataPolicies.length ? null : upstreamHarnessId(gateway, body.model, harnessId, scope);
+  const upstreamHarness = dataPolicies.length || req._taskClass ? null : upstreamHarnessId(gateway, body.model, harnessId, scope);
   const out = { mode: null };
   const tools = { spec: responsesToolSpec(body), messages: responsesToolMessages(body), face: 'responses', state: out, caller, relay: null };
   const messages = responsesMessages(body);
@@ -2380,8 +2380,8 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
       body: JSON.stringify({ ...body, model: sent }),
       signal: AbortSignal.timeout(adapter.timeoutMs),
     }, { cooldownNeedsLimits: true, sent: leg.sent, callersKey: !!body.api_key });
-    noteRateLimits(adapterId, sent || upstreamModel || null, r.headers, { status: r.status });
     text = await r.text();
+    if (sameCredentials(adapter, r)) noteRateLimits(adapterId, sent || upstreamModel || null, r.headers, { status: r.status });
   } catch (e) {
     releaseSpend();
     probed(e);
@@ -2389,14 +2389,14 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
     if (leg.sent.requests) meta.leg = leg;
     throw e;
   }
-  probed(r.ok ? null : { upstreamStatus: r.status, retryAfter: r.headers?.get?.('retry-after') });
+  probed(r.ok ? null : carryCredentials({ upstreamStatus: r.status, retryAfter: r.headers?.get?.('retry-after') }, r), r);
   const upstreamId = upstreamIdFromHeaders(r.headers);
   if (!r.ok) {
-    gateway._noteAccountRefusal(adapter, {
+    gateway._noteAccountRefusal(adapter, carryCredentials({
       accountRefusal: isAccountRefusal(r.status, text),
       upstreamStatus: r.status,
       retryAfter: r.headers?.get?.('retry-after'),
-    });
+    }, r));
   }
   meta.done = true;
   res.writeHead(r.status, { 'content-type': 'application/json' });
@@ -2598,9 +2598,9 @@ async function relayLeg({ adapter, model, sent }, { body, req, res, out, usage, 
       ...marks({ retries }),
     };
     record(usage, { ...row, status: 'error', ...(answered ? { answered: true } : {}), error: redactSecrets(e.message || String(e)) });
-    return { type: 'error', message: e.message || String(e) };
+    return carryCredentials({ type: 'error', message: e.message || String(e) }, upstream);
   }
-  if (sse && body?.stream && !hasEvent(rawText)) throw noEvent(res, out.face, adapter, rawText, upstreamId);
+  if (sse && body?.stream && !hasEvent(rawText)) throw carryCredentials(noEvent(res, out.face, adapter, rawText, upstreamId), upstream);
   res.end();
   const row = {
     model: requested,
@@ -2615,7 +2615,7 @@ async function relayLeg({ adapter, model, sent }, { body, req, res, out, usage, 
   // A provider can answer 200 and then put its error inside the stream: the row says so.
   const relayedError = extractRelayedError(rawText);
   record(usage, relayedError ? { ...row, status: 'error', answered: true, error: relayedError.message } : { ...row, status: 'ok' });
-  return relayedError || true;
+  return carryCredentials(relayedError || { ok: true }, upstream);
 }
 
 /**
@@ -2684,15 +2684,15 @@ async function relayMessagesLeg({ adapter, model, sent }, { body, req, res, out,
     log(`passthrough via ${adapter.id} failed after it had started answering: ${e.message}`);
     endBrokenRelay(res, e, { sse, answered, anthropic: true });
     row('error', { ...(answered ? { answered: true } : {}), error: redactSecrets(e.message || String(e)) });
-    return { type: 'error', message: e.message || String(e) };
+    return carryCredentials({ type: 'error', message: e.message || String(e) }, upstream);
   }
-  if (sse && body?.stream && !hasEvent(rawText)) throw noEvent(res, out.face, adapter, rawText, upstreamId);
+  if (sse && body?.stream && !hasEvent(rawText)) throw carryCredentials(noEvent(res, out.face, adapter, rawText, upstreamId), upstream);
   res.end();
   // A provider can answer 200 and then send an `error` event inside the stream: the row says so.
   const relayedError = extractRelayedError(rawText);
   if (relayedError) row('error', { answered: true, error: relayedError.message });
   else row('ok');
-  return relayedError || true;
+  return carryCredentials(relayedError || { ok: true }, upstream);
 }
 
 /**
@@ -2883,7 +2883,7 @@ function relayBodiless(upstream, { adapter, model, sent }, { body, req, res, out
     ...legsEntry({ leg: legMetaOf(adapter, model, sent), upstreamId: upstreamIdFromHeaders(upstream.headers), usage: null, failed: out.failed }),
     ...marks({ retries: (out.failed || []).reduce((n, f) => n + (f.retries || 0), 0) }),
   });
-  return true;
+  return carryCredentials({ ok: true }, upstream);
 }
 
 /**
