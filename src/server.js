@@ -2534,7 +2534,7 @@ async function relayLeg({ adapter, model, sent }, { body, req, res, out, usage, 
   if (open) {
     // The hold ended while the upstream was asked: its answer carries on in the open stream,
     // when it is SSE (and the face, lazy, still wrote nothing but comments).
-    if (!sse || !out.face || out.face.wroteData) await dropAnswer(adapter, answer, sse);
+    if (!sse || !out.face || out.face.wroteData) await dropAnswer(adapter, answer, sse, upstream);
     out.face.detach();
   } else {
     res.writeHead(upstream.status, { 'content-type': type, 'x-keysmith-mode': 'passthrough' });
@@ -2617,7 +2617,7 @@ async function relayLeg({ adapter, model, sent }, { body, req, res, out, usage, 
     via: 'passthrough',
     client: req.headers['user-agent'],
     toolMode: 'passthrough',
-    ...legsEntry({ leg, upstreamId, usage: spent(), failed: out.failed }),
+    ...legsEntry({ leg, upstreamId, usage: spent(), failed: out.failed, adapter, attempt: upstream }),
     ...marks({ retries }),
   };
   // A provider can answer 200 and then put its error inside the stream: the row says so.
@@ -2654,7 +2654,7 @@ async function relayMessagesLeg({ adapter, model, sent }, { body, req, res, out,
   if (!type) await refuseNoStream(adapter, answer, upstream);
   const open = res.headersSent;
   if (open) {
-    if (!sse || !out.face || out.face.wroteData) await dropAnswer(adapter, answer, sse);
+    if (!sse || !out.face || out.face.wroteData) await dropAnswer(adapter, answer, sse, upstream);
     out.face.detach();
   } else {
     res.writeHead(upstream.status, { 'content-type': type, 'x-keysmith-mode': 'passthrough' });
@@ -2865,10 +2865,10 @@ function cannotRelay(id, why) {
 }
 
 /** Drop an answer that cannot go on in the open stream. Its source worked on it, and what it says of that is not read: unknown, not zero. */
-async function dropAnswer(adapter, answer, sse) {
+async function dropAnswer(adapter, answer, sse, upstream) {
   await answer?.cancel?.().catch(() => {});
   const err = cannotRelay(adapter.id, sse ? 'with another leg\'s frames in it' : 'and the upstream answered without SSE');
-  throw Object.assign(err, { usage: unknownUsage(`the answer of ${adapter.id} was dropped and was not read`) });
+  throw carryCredentials(Object.assign(err, { usage: unknownUsage(`the answer of ${adapter.id} was dropped and was not read`) }), upstream);
 }
 
 /**
@@ -2876,7 +2876,7 @@ async function dropAnswer(adapter, answer, sse) {
  * failure of its source. A stream that is open has its status already: there the route moves on.
  */
 function relayBodiless(upstream, { adapter, model, sent }, { body, req, res, out, usage, t0, requested }) {
-  if (res.headersSent) throw cannotRelay(adapter.id, `and the upstream answered ${upstream.status}, without a body`);
+  if (res.headersSent) throw carryCredentials(cannotRelay(adapter.id, `and the upstream answered ${upstream.status}, without a body`), upstream);
   const type = upstream.headers.get('content-type');
   res.writeHead(upstream.status, { ...(type ? { 'content-type': type } : {}), 'x-keysmith-mode': 'passthrough' });
   res.end();
@@ -3093,10 +3093,9 @@ function extractW3cTrace(req, res) {
 export function noteLeg(meta, evt) {
   if (evt.type === 'leg') {
     meta.leg = evt.leg;
-    if (evt[LEG_SOURCE]) {
-      meta.adapter = evt[LEG_SOURCE].adapter;
-      if (evt[LEG_SOURCE].attempt) meta.attempt = evt[LEG_SOURCE].attempt;
-    }
+    // Another leg is at work: nothing of the one before it stays.
+    meta.adapter = evt[LEG_SOURCE]?.adapter ?? null;
+    meta.attempt = evt[LEG_SOURCE]?.attempt ?? null;
   } else if (evt.type === 'upstream') meta.upstreamId = evt.upstreamId || meta.upstreamId;
   else if (evt.type === 'failed_legs') meta.failed = evt.failedLegs;
   else if (evt.type === 'usage' || evt.type === 'usage_unknown') meta.usage = mergeReports(meta.usage, usageOfEvent(evt));

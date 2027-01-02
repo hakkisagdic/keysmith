@@ -96,6 +96,15 @@ function createStreamClock({ budgetMs, idleMs, maxMs, abort }) {
   return clock;
 }
 
+/** `res` marked with `attempt`; an answer that is no JSON fails `json()` with the mark too. */
+function markJson(res, attempt) {
+  const readJson = res.json?.bind(res);
+  if (readJson && Object.isExtensible(res)) {
+    Object.defineProperty(res, 'json', { value: () => readJson().catch((e) => { throw markCredentials(e, attempt); }), configurable: true, writable: true });
+  }
+  return markCredentials(res, attempt);
+}
+
 /**
  * `res` marked with `attempt`, with its body wrapped once so every read error (`text()`,
  * `arrayBuffer()`, `json()`, iteration, `pipeThrough()`) carries `attempt` too, keeping
@@ -105,7 +114,7 @@ function markResponse(res, attempt) {
   if (!res || typeof res !== 'object') return res;
   const upstream = res.body;
   if (!upstream || typeof upstream.getReader !== 'function' || upstream.locked || res.status < 200 || res.status > 599 || [204, 205, 304].includes(res.status)) {
-    return markCredentials(res, attempt);
+    return markJson(res, attempt);
   }
   let reader = null;
   let cancelled = false;
@@ -131,7 +140,7 @@ function markResponse(res, attempt) {
   );
   const wrapped = new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
   if (res.url) Object.defineProperty(wrapped, 'url', { value: res.url, configurable: true });
-  return markCredentials(wrapped, attempt);
+  return markJson(wrapped, attempt);
 }
 
 /**
@@ -1235,7 +1244,7 @@ export class HttpAdapter {
         const err = clock.kind && !(e instanceof LlmError) ? carryCredentials(timeoutFailure(), e) : e;
         // An answer that had begun is an answer, even when it broke: the row counts.
         if (upstreamAnswered && err && typeof err === 'object' && !err.answered) err.answered = true;
-        throw err;
+        throw carryCredentials(err, res);
       } finally {
         cleanup();
         controller.abort(new Error('stream drained'));

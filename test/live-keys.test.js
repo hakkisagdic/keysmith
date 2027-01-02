@@ -11,11 +11,11 @@ import { test } from 'node:test';
 import './own-data.js';
 import { batchAdapter } from '../src/batch.js';
 import { configMoved, loadConfig, saveConfig } from '../src/config.js';
-import { Gateway } from '../src/gateway.js';
+import { Gateway, LEG_SOURCE } from '../src/gateway.js';
 import { HttpAdapter } from '../src/http-adapter.js';
 import { registerTools } from '../src/mcp-read.js';
 import { readRateLimits, resetRateLimitsCache } from '../src/ratelimits.js';
-import { createServer } from '../src/server.js';
+import { createServer, noteLeg } from '../src/server.js';
 import { sourcesJson, statusJson } from '../src/ui/screens-read.js';
 import { markCredentials, sameCredentials } from '../src/util.js';
 
@@ -2579,4 +2579,55 @@ test('adapter removed on reload counts as left and adding the same id again star
   // The re-added adapter serves requests normally.
   mode = 'normal';
   assert.equal((await chat()).status, 200);
+});
+
+test('a tool request passed through: an answer to the old key counts no tokens for the new one, a fresh one does', async (t) => {
+  for (const stale of [true, false]) {
+    await t.test(stale ? 'stale' : 'fresh', async (t) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-relay-'));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const catFile = path.join(dir, 'catalogue.json');
+      fs.writeFileSync(catFile, JSON.stringify({
+        version: 1,
+        sources: [{ id: 'src', reach: { keysmith: 'src' }, group: 'g', limits: { tokensPerDay: 100_000 }, models: [] }],
+      }));
+      let gateway;
+      const upUrl = await listen(t, http.createServer((req, res) => {
+        req.resume().on('end', () => {
+          if (stale) gateway.adapters.get('src').takeKey(SECOND, gateway.adapters.get('src').headers);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 20, completion_tokens: 5, total_tokens: 25 } }));
+        });
+      }));
+      const cfg = {
+        auth: { enabled: false },
+        catalogue: catFile,
+        adapters: { src: { kind: 'http', wire: 'openai', baseUrl: upUrl, apiKey: FIRST, models: ['m'] } },
+      };
+      gateway = new Gateway(cfg, { log: () => {} });
+      const url = await listen(t, createServer(gateway, cfg, { log: () => {} }));
+      const res = await fetch(`${url}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'src/m', messages: [{ role: 'user', content: 'hi' }], tools: [{ type: 'function', function: { name: 'f', parameters: { type: 'object' } } }] }),
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('x-keysmith-mode'), 'passthrough');
+      await res.text();
+      assert.equal(gateway.catalogue.state.get('src')?.dayTokens ?? 0, stale ? 0 : 25);
+    });
+  }
+});
+
+test('a leg that follows another one takes over its place whole', () => {
+  const meta = {};
+  const a = { id: 'a' };
+  const b = { id: 'b' };
+  const attempt = {};
+  noteLeg(meta, { type: 'leg', leg: { adapter: 'a' }, [LEG_SOURCE]: { adapter: a, attempt } });
+  assert.deepEqual([meta.adapter, meta.attempt], [a, attempt]);
+  noteLeg(meta, { type: 'leg', leg: { adapter: 'b' }, [LEG_SOURCE]: { adapter: b, attempt: null } });
+  assert.deepEqual([meta.adapter, meta.attempt], [b, null]);
+  noteLeg(meta, { type: 'leg', leg: { adapter: 'c' } });
+  assert.deepEqual([meta.adapter, meta.attempt], [null, null]);
 });

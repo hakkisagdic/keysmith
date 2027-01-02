@@ -854,9 +854,10 @@ export async function classifyPrompt({
       }
     } catch (e) {
       if (e?.strictCredentials) throw e;
+    } finally {
+      try { release(); } catch {}
+      resolveSettled();
     }
-    try { release(); } catch {}
-    resolveSettled();
   }
   const decided = new Promise((resolve, reject) => {
     let done = false;

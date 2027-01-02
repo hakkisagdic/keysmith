@@ -358,7 +358,7 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
         yield* spent.again.splice(0);
         endRun(adapter, spent, Math.max(repeats, abortError?.retries || outcome.retries || 0));
       }
-      if (signal?.aborted) throw new LlmError(`adapter "${adapter.id}": client disconnected`, { status: 499, provider: adapter.id });
+      if (signal?.aborted) throw carryCredentials(new LlmError(`adapter "${adapter.id}": client disconnected`, { status: 499, provider: adapter.id }), lastDone || outcome);
       if (abortError instanceof LlmError) throw abortError;
       if (abortError) {
         throw carryCredentials(new LlmError(abortError.message, {
@@ -423,11 +423,12 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
 }
 
 function* answer(parsed, usage, source = null) {
+  const marked = (evt) => carryCredentials(evt, source);
   if (parsed.calls) {
-    for (const c of parsed.calls) yield { type: 'tool_call', name: c.name, arguments: JSON.stringify(c.args), args: c.args };
+    for (const c of parsed.calls) yield marked({ type: 'tool_call', name: c.name, arguments: JSON.stringify(c.args), args: c.args });
   } else if (parsed.final) {
-    yield { type: 'delta', text: parsed.final };
+    yield marked({ type: 'delta', text: parsed.final });
   }
-  yield usageEvent(usage);
-  yield carryCredentials({ type: 'done', finishReason: parsed.calls ? 'tool_calls' : 'stop' }, source);
+  yield marked(usageEvent(usage));
+  yield marked({ type: 'done', finishReason: parsed.calls ? 'tool_calls' : 'stop' });
 }
