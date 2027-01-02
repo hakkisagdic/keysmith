@@ -361,6 +361,7 @@ export class Gateway {
     adapter.limiter = this.catalogue;
     adapter.signIn = renewerOf(raw)?.signIn ?? null;
     adapter.renewKey = (refused) => this._renewKey(adapter, raw, refused);
+    adapter.accountLeft = () => this._accountLeft(adapter);
     return adapter;
   }
 
@@ -2574,7 +2575,7 @@ export class Gateway {
     run.tickets.set(id, v.ticket);
     if (v.allow) return null;
     if (run.breakerPick === id && !v.stopped) {
-      reg.force(id);
+      reg.force(id, v.ticket);
       this.log(`circuit breaker: every leg of this route is shut, asking ${id} (cooldown ends first)`);
       return null;
     }

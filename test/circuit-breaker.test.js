@@ -131,3 +131,101 @@ test('what counts: network errors, timeouts, 5xx, 408, 429, a refused key (401) 
   assert.equal(retryAfterMs(undefined), 0);
   assert.equal(retryAfterMs(new Date(1_005_000).toUTCString(), 1_000_000), 5000);
 });
+
+test('keyChanged clears oldProbe on rebuild or a second key change so earlier probes cannot open the source', () => {
+  const { clock, reg } = rig({ enabled: true, stopAfter: 1, stopMs: 60_000, stopMaxMs: 120_000 });
+  const trip = () => {
+    reg.recordFailure('a', { status: 401 });
+    clock.t += 60_000;
+  };
+
+  // Probe out -> key file changes -> reload rebuilds over another account before a new probe.
+  trip();
+  const p1 = reg.check('a').ticket;
+  reg.keyChanged('a');
+  reg.keyChanged('a', { rebuilt: true });
+  reg.recordSuccess('a', p1);
+  assert.equal(reg.peek('a').stopped, true, 'old instance probe must not open a rebuilt source');
+  assert.equal(reg.peek('a').blocked, false);
+  const p2 = reg.check('a').ticket;
+  reg.recordSuccess('a', p2);
+  assert.equal(reg.peek('a').state, 'closed');
+
+  // Probe out -> two key changes before any new probe: earlier probe must not open the source.
+  trip();
+  const p3 = reg.check('a').ticket;
+  reg.keyChanged('a');
+  reg.keyChanged('a');
+  reg.recordSuccess('a', p3);
+  assert.equal(reg.peek('a').stopped, true, 'probe from before two key changes must not open the source');
+
+  // A newer probe started between two key changes may still open after its single key change, not the earlier one.
+  const p4 = reg.check('a').ticket;
+  reg.keyChanged('a');
+  reg.recordSuccess('a', p3);
+  assert.equal(reg.peek('a').stopped, true);
+  reg.recordSuccess('a', p4);
+  assert.equal(reg.peek('a').state, 'closed');
+});
+
+test('keyChanged on an open or half-open breaker invalidates old-key outcomes and release while keeping outage pauses', () => {
+  const { clock, reg } = rig({ enabled: true, failureThreshold: 1, cooldownMs: 30_000, stopAfter: 2, stopMs: 60_000 });
+  const old1 = reg.check('a').ticket;
+  const old2 = reg.check('a').ticket;
+  const old3 = reg.check('a').ticket;
+  reg.recordFailure('a', { status: 401, ticket: old1 });
+  assert.equal(reg.peek('a').state, 'open');
+  assert.equal(reg.peek('a').stopped, undefined);
+
+  reg.keyChanged('a');
+  assert.equal(reg.peek('a').blocked, false);
+  // Old-key failure must neither re-open nor increment failures into a stop.
+  reg.recordFailure('a', { status: 401, ticket: old2 });
+  assert.equal(reg.peek('a').blocked, false);
+  assert.equal(reg.snapshot().find((x) => x.adapter === 'a').consecutiveFailures, 1);
+  // Old-key success from a non-probe request must not close the breaker of the new key.
+  reg.recordSuccess('a', old3);
+  assert.notEqual(reg.peek('a').state, 'closed');
+
+  // A newer probe is out; old-key release must not clear its probe flag.
+  const newer = reg.check('a').ticket;
+  assert.equal(reg.peek('a').blocked, true);
+  reg.release('a', old2);
+  assert.equal(reg.peek('a').blocked, true, 'late release must not free a newer probe');
+  assert.equal(reg.check('a').allow, false);
+  reg.recordSuccess('a', newer);
+  assert.equal(reg.peek('a').state, 'closed');
+
+  // A half-open probe that is asked again with the new key may still close an open (non-stopped) breaker.
+  reg.recordFailure('a', { status: 402, ticket: reg.check('a').ticket });
+  clock.t += 30_000;
+  const retried = reg.check('a').ticket;
+  reg.keyChanged('a');
+  reg.recordFailure('a', { status: 402, ticket: retried });
+  assert.equal(reg.peek('a').blocked, false, 'failed old-key probe counts as late');
+  reg.recordSuccess('a', retried);
+  assert.equal(reg.peek('a').state, 'closed', 'retried probe closes the breaker');
+
+  // A forced last-resort probe asked again with the new key also closes it, but never after rebuild.
+  reg.recordFailure('a', { status: 401, ticket: reg.check('a').ticket });
+  const forced = reg.check('a');
+  assert.equal(forced.allow, false);
+  reg.force('a', forced.ticket);
+  reg.keyChanged('a');
+  reg.recordSuccess('a', forced.ticket);
+  assert.equal(reg.peek('a').state, 'closed');
+
+  reg.recordFailure('a', { status: 401, ticket: reg.check('a').ticket });
+  clock.t += 30_000;
+  const beforeRebuild = reg.check('a').ticket;
+  reg.keyChanged('a', { rebuilt: true });
+  reg.recordSuccess('a', beforeRebuild);
+  assert.notEqual(reg.peek('a').state, 'closed', 'rebuilt source is not closed by an earlier probe');
+
+  // An outage of the source itself (not 401/402) keeps its pause on a key change.
+  reg.recordFailure('b', { status: 502, ticket: reg.check('b').ticket });
+  reg.keyChanged('b');
+  assert.equal(reg.peek('b').blocked, true, 'outage keeps its cooldown');
+  reg.keyChanged('b', { anyStatus: true, rebuilt: true });
+  assert.equal(reg.peek('b').blocked, false, 'different address ends the outage pause');
+});

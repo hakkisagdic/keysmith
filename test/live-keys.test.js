@@ -12,6 +12,7 @@ import './own-data.js';
 import { batchAdapter } from '../src/batch.js';
 import { configMoved, loadConfig, saveConfig } from '../src/config.js';
 import { Gateway } from '../src/gateway.js';
+import { HttpAdapter } from '../src/http-adapter.js';
 import { registerTools } from '../src/mcp-read.js';
 import { createServer } from '../src/server.js';
 import { sourcesJson, statusJson } from '../src/ui/screens-read.js';
@@ -1160,4 +1161,210 @@ test('a config written in place with its size and its mtime kept is another one'
   fs.utimesSync(cfg._path, at, at);
   assert.deepEqual([fs.statSync(cfg._path).size, fs.statSync(cfg._path).mtimeMs], [size, mtimeMs]);
   assert.equal(configMoved(loaded), true);
+});
+
+test('a late 429 after another account, address, key or header never cools down the new source', async (t) => {
+  const okStream = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`;
+  const otherUp = await listen(t, http.createServer((req, res) => {
+    req.resume().on('end', () => {
+      if (req.url.endsWith('/models')) return res.writeHead(200, { 'content-type': 'application/json' }).end('{"data":[{"id":"gpt-6"}]}');
+      res.writeHead(200, { 'content-type': 'text/event-stream' }).end(okStream);
+    });
+  }));
+  const chatReq = async (url) => {
+    const res = await fetch(`${url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'traycer/gpt-6', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+
+  // Replaced over another account or address via config reload: old 429 must not pause the new instance; same account still does.
+  for (const [label, change, expectStatus] of [
+    ['another key', { apiKey: SECOND }, 200],
+    ['another address', { baseUrl: otherUp }, 200],
+    ['same account', { timeoutMs: 9_000 }, 429],
+  ]) {
+    await t.test(`rebuilt (${label})`, async (t) => {
+      let chats = 0;
+      let onFirst = null;
+      const upUrl = await listen(t, http.createServer((req, res) => {
+        req.resume().on('end', () => {
+          chats++;
+          if (onFirst) {
+            const fn = onFirst;
+            onFirst = null;
+            fn();
+            return res.writeHead(429, { 'retry-after': '60' }).end('{"error":{"message":"rate limit exceeded"}}');
+          }
+          res.writeHead(200, { 'content-type': 'text/event-stream' }).end(okStream);
+        });
+      }));
+      const cfg = {
+        auth: { enabled: false },
+        catalogue: catalogueOf(t),
+        adapters: { traycer: { kind: 'http', wire: 'openai', baseUrl: upUrl, apiKey: FIRST } },
+      };
+      const gateway = new Gateway(cfg);
+      const url = await listen(t, createServer(gateway, cfg));
+      onFirst = () => reload({ gateway }, change);
+      assert.equal((await chatReq(url)).status, 429);
+      const before = chats;
+      const next = await chatReq(url);
+      assert.equal(next.status, expectStatus);
+      if (expectStatus === 429) assert.equal(chats, before, 'same account is cooled down locally');
+    });
+  }
+
+  // takeKey changes key or headers while the retry of a 429 is on its way: max one retry, and no cooldown for the newest credentials.
+  for (const what of ['key', 'header']) {
+    await t.test(`takeKey during retry (${what})`, async (t) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-429-'));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const keyFile = path.join(dir, 'key');
+      const orgFile = path.join(dir, 'org');
+      fs.writeFileSync(keyFile, FIRST);
+      fs.writeFileSync(orgFile, 'org-one');
+      let calls = 0;
+      let gateway;
+      const upUrl = await listen(t, http.createServer((req, res) => {
+        req.resume().on('end', () => {
+          calls++;
+          if (calls === 1) {
+            if (what === 'key') fs.writeFileSync(keyFile, SECOND);
+            else fs.writeFileSync(orgFile, 'org-two');
+            gateway.refreshKeys();
+            return res.writeHead(429, { 'retry-after': '60' }).end('{"error":{"message":"rate limit exceeded"}}');
+          }
+          if (calls === 2) {
+            if (what === 'key') fs.writeFileSync(keyFile, THIRD);
+            else fs.writeFileSync(orgFile, 'org-three');
+            gateway.refreshKeys();
+            return res.writeHead(429, { 'retry-after': '60' }).end('{"error":{"message":"rate limit exceeded"}}');
+          }
+          res.writeHead(200, { 'content-type': 'text/event-stream' }).end(okStream);
+        });
+      }));
+      const cfg = {
+        auth: { enabled: false },
+        catalogue: catalogueOf(t),
+        adapters: { traycer: { kind: 'http', wire: 'openai', baseUrl: upUrl, apiKey: `{file:${keyFile}}`, headers: { 'x-org': `{file:${orgFile}}` } } },
+      };
+      gateway = new Gateway(cfg);
+      const url = await listen(t, createServer(gateway, cfg));
+      assert.equal((await chatReq(url)).status, 429);
+      assert.equal(calls, 2, 'at most one retry per request');
+      assert.equal((await chatReq(url)).status, 200, 'new credentials are not paused by the stale retry 429');
+    });
+  }
+
+  // Static headers (no retry): takeKey changing key or headers while the request is in flight skips noteUpstream429.
+  for (const what of ['key', 'header']) {
+    await t.test(`takeKey during static-header request (${what})`, async (t) => {
+      let noted = 0;
+      let adapter;
+      const upUrl = await listen(t, http.createServer((req, res) => {
+        req.resume().on('end', () => {
+          if (what === 'key') adapter.takeKey(SECOND, adapter.headers);
+          else adapter.takeKey(adapter._apiKey, { 'x-org': 'org-two' });
+          res.writeHead(429, { 'retry-after': '60' }).end('{}');
+        });
+      }));
+      adapter = new HttpAdapter('a', { wire: 'openai', baseUrl: upUrl, _apiKey: FIRST, headers: { 'x-org': 'org-one' } });
+      adapter.limiter = { admit: () => ({ ok: true }), noteUpstream429: () => { noted++; } };
+      const res = await adapter._meteredFetch(`${upUrl}/x`, { headers: { ...adapter.authHeaders(), ...adapter.headers } });
+      assert.equal(res.status, 429);
+      assert.equal(noted, 0);
+    });
+  }
+});
+
+test('a 401 retries when headers changed or renewKey is absent, and stale retries never mark loginRefused or outOfCredit', async (t) => {
+  // 401 with own key set, renewKey present, and only headers changed via takeKey while the request was on its way.
+  await t.test('401 retries when only headers changed', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-hdr401-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const orgFile = path.join(dir, 'org');
+    fs.writeFileSync(orgFile, 'org-one');
+    const seen = [];
+    let gateway;
+    const upUrl = await listen(t, http.createServer((req, res) => {
+      req.resume().on('end', () => {
+        seen.push([req.headers.authorization, req.headers['x-org']]);
+        if (req.headers['x-org'] !== 'org-two') {
+          fs.writeFileSync(orgFile, 'org-two');
+          gateway.refreshKeys();
+          return res.writeHead(401).end('{"error":{"message":"wrong org"}}');
+        }
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+      });
+    }));
+    const cfg = { auth: { enabled: false }, adapters: { a: { kind: 'http', wire: 'openai', baseUrl: upUrl, apiKey: FIRST, headers: { 'x-org': `{file:${orgFile}}` } } } };
+    gateway = new Gateway(cfg);
+    const url = await listen(t, createServer(gateway, cfg));
+    const res = await fetch(`${url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'a/m', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(res.status, 200);
+    assert.deepEqual(seen, [[`Bearer ${FIRST}`, 'org-one'], [`Bearer ${FIRST}`, 'org-two']]);
+    assert.equal(gateway.adapters.get('a').loginRefused, null);
+  });
+
+  // 401 with own key set and renewKey null: retries when key or headers changed via takeKey.
+  for (const what of ['key', 'header']) {
+    await t.test(`401 with renewKey null (${what})`, async (t) => {
+      const seen = [];
+      let adapter;
+      const upUrl = await listen(t, http.createServer((req, res) => {
+        req.resume().on('end', () => {
+          seen.push([req.headers.authorization, req.headers['x-org']]);
+          if (seen.length === 1) {
+            if (what === 'key') adapter.takeKey(SECOND, adapter.headers);
+            else adapter.takeKey(adapter._apiKey, { 'x-org': 'org-two' });
+            return res.writeHead(401).end('{}');
+          }
+          res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}');
+        });
+      }));
+      adapter = new HttpAdapter('a', { wire: 'openai', baseUrl: upUrl, _apiKey: FIRST, headers: { 'x-org': 'org-one' } });
+      assert.equal(adapter.renewKey, null);
+      const res = await adapter._fetchWithKey(`${upUrl}/x`, { headers: () => ({ ...adapter.authHeaders(), ...adapter.headers }) });
+      assert.equal(res.status, 200);
+      assert.deepEqual(seen, [[`Bearer ${FIRST}`, 'org-one'], what === 'key' ? [`Bearer ${SECOND}`, 'org-one'] : [`Bearer ${FIRST}`, 'org-two']]);
+      assert.equal(adapter.loginRefused, null);
+    });
+  }
+
+  // Key or headers change while the retry is on its way: max one retry, neither loginRefused nor outOfCredit recorded for the new ones.
+  for (const status of [401, 402]) {
+    for (const what of ['key', 'header']) {
+      await t.test(`stale retry ${status} (${what})`, async (t) => {
+        const seen = [];
+        let adapter;
+        const upUrl = await listen(t, http.createServer((req, res) => {
+          req.resume().on('end', () => {
+            seen.push([req.headers.authorization, req.headers['x-org']]);
+            if (seen.length === 1) {
+              if (what === 'key') adapter.takeKey(SECOND, adapter.headers);
+              else adapter.takeKey(adapter._apiKey, { 'x-org': 'org-two' });
+            } else if (seen.length === 2) {
+              if (what === 'key') adapter.takeKey(THIRD, adapter.headers);
+              else adapter.takeKey(adapter._apiKey, { 'x-org': 'org-three' });
+            }
+            res.writeHead(status).end('{}');
+          });
+        }));
+        adapter = new HttpAdapter('a', { wire: 'openai', baseUrl: upUrl, _apiKey: FIRST, headers: { 'x-org': 'org-one' } });
+        const res = await adapter._meteredFetch(`${upUrl}/x`, { headers: () => ({ ...adapter.authHeaders(), ...adapter.headers }) });
+        assert.equal(res.status, status);
+        assert.equal(seen.length, 2, 'never more than one retry per request');
+        assert.equal(adapter.loginRefused, null, 'loginRefused must not be recorded for newer credentials');
+        assert.equal(adapter.outOfCredit, null, 'outOfCredit must not be recorded for newer credentials');
+      });
+    }
+  }
 });

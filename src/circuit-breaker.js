@@ -315,7 +315,7 @@ export class CircuitBreakerRegistry {
         this._bump(id);
         this.log(`circuit breaker: ${id} is stopped (from the stop file)`);
       } else if (!s.stop.persisted || s.stop.until === e.until) continue;
-      Object.assign(s, { state: 'open', failures: e.failures, lastStatus: e.lastStatus, openUntil: e.until, probe: false, stop: { at: e.at, until: e.until, pauseMs: e.pauseMs, persisted: true } });
+      Object.assign(s, { state: 'open', failures: e.failures, lastStatus: e.lastStatus, openUntil: e.until, probe: false, probeId: 0, oldProbe: 0, stop: { at: e.at, until: e.until, pauseMs: e.pauseMs, persisted: true } });
     }
     for (const [id, s] of [...this.states]) {
       if (!s.stop?.persisted || read.stopped.has(id)) continue;
@@ -368,6 +368,8 @@ export class CircuitBreakerRegistry {
     s.state = 'open';
     s.openUntil = s.stop.until;
     s.probe = false;
+    s.probeId = 0;
+    s.oldProbe = 0;
     this._bump(id);
     this._save(id);
     this.warn(`! circuit breaker: ${id} is stopped after ${s.failures} failure(s) in a row${s.lastStatus ? ` (last status ${s.lastStatus})` : ''}: not asked before ${stopTime(s.stop.until)}, unless keysmith open ${id}`);
@@ -459,28 +461,30 @@ export class CircuitBreakerRegistry {
   }
 
   /** Send to `id` although it is blocked (the route's last resort): it becomes the probe. Never a stopped one. */
-  force(id) {
+  force(id, ticket = null) {
     if (!this.settingsFor(id)) return;
     const s = this.states.get(id);
     if (!s || s.state === 'closed' || s.stop) return;
     s.state = 'half-open';
     s.probe = true;
     s.probeAt = this.now();
+    s.probeId = ticket ? (ticket.probe = ++this.probes) : 0;
+    s.oldProbe = 0;
   }
 
   /** The request sent to `id` ended in a way that says nothing (aborted, a client error): free the probe. */
   release(id, ticket = null) {
     const s = this.states.get(id);
     // probeId stays: a leg frees its probe first and reports its failure right after.
-    if (s && !(s.stop && this._isLate(id, s, ticket))) s.probe = false;
+    if (s && !this._isLate(id, s, ticket) && !(s.probeId && ticket && ticket.probe !== s.probeId)) s.probe = false;
   }
 
   recordSuccess(id, ticket = null) {
     if (!this.settingsFor(id)) return;
     this._sync();
     const s = this.states.get(id);
-    // A probe that was out when the key changed was asked again with the new one, so its answer opens the source.
-    const oldProbe = !!s?.stop && !!s.oldProbe && ticket?.probe === s.oldProbe;
+    // A probe that was out when the key changed may have been asked again with the new one, so its answer opens the source.
+    const oldProbe = !!s && s.state !== 'closed' && !!s.oldProbe && ticket?.probe === s.oldProbe;
     if (!s || (this._isLate(id, s, ticket) && !oldProbe)) return;
     if (s.stop) {
       this.warn(`circuit breaker: ${id} answered its probe and is asked again`);
@@ -493,6 +497,8 @@ export class CircuitBreakerRegistry {
     s.failures = 0;
     s.openUntil = 0;
     s.probe = false;
+    s.probeId = 0;
+    s.oldProbe = 0;
   }
 
   /**
@@ -506,6 +512,7 @@ export class CircuitBreakerRegistry {
     if (this._isLate(id, this.states.get(id), ticket)) return;
     const s = this._state(id);
     const t = this.now();
+    s.oldProbe = 0;
     s.lastFailureAt = t;
     s.lastStatus = typeof status === 'number' ? status : null;
     const asked = Math.min(MAX_COOLDOWN_MS, Number.isFinite(ra) ? ra : 0);
@@ -563,9 +570,11 @@ export class CircuitBreakerRegistry {
     const s = this.states.get(id);
     if (!s || s.state === 'closed' || !(anyStatus || [401, 402].includes(s.lastStatus))) return;
     s.openUntil = this.now();
-    if (s.probe && !rebuilt) s.oldProbe = s.probeId;
+    // The adapter retries a request at most once, so after a rebuild or a second key change an earlier probe may have used a superseded key.
+    s.oldProbe = s.probe && !rebuilt ? s.probeId : 0;
     s.probe = false; // one that is out was sent with the old key: how it fails says nothing of the new one
     s.probeId = 0;
+    this._bump(id);
     if (!s.stop) return;
     s.stop.until = s.openUntil;
     this._save(id);

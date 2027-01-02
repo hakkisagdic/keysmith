@@ -182,6 +182,7 @@ export class HttpAdapter {
     this.modelMap = cfg.modelMap && typeof cfg.modelMap === 'object' && !Array.isArray(cfg.modelMap) ? cfg.modelMap : {};
     this._apiKey = cfg._apiKey ?? null;
     this.renewKey = null; // set by the gateway: `(refusedKey) => a newer key, or null` (src/live-keys.js)
+    this.accountLeft = null; // set by the gateway: whether this instance was replaced over another account or address
     this.signIn = null; // what its owner runs to sign in again, when keysmith knows it
     this.keyHeld = null; // why the newer key in its file is not taken (Gateway.refreshKeys)
     this.loginRefused = null; // `{ at, status }` while the provider answers 401 to this source's key
@@ -443,14 +444,14 @@ export class HttpAdapter {
   }
 
   /**
-   * `fetch` with this source's own key. A 401 is asked once more when a newer key is there, or its
-   * client can renew it; one that stands is remembered in `loginRefused` until the source answers.
+   * `fetch` with this source's own key. A 401 is asked once more when a newer key or header is there,
+   * or its client can renew the key; one that stands is remembered in `loginRefused` until the source answers.
    * `opts.headers` is a function that makes the request's headers. It is called for each request that is
    * sent, so the key and the headers of one request are always those the source has at that moment, together.
    * Headers that are given as an object are sent once.
-   * A 402, 403 or 429 is asked once more when the source got another key or header while the request was on
-   * its way: it is the old account that has no credit, no access or no quota. So is a 401 for a source whose
-   * only credential is in its `headers`.
+   * A 401, 402, 403 or 429 is asked once more when the source got another key or header while the request was
+   * on its way: it is the old account that was refused or has no credit, no access or no quota. Never more
+   * than one retry per request; if credentials change while the final attempt is in flight, `loginRefused` is left alone.
    * `send` sends one request in place of `fetch`, and does so for each. `callersKey`: the request names the
    * caller's own credential, so a 401 says nothing of this source's. `renewWaitMs`: how long a renewal is
    * waited for; it goes on without the request.
@@ -459,6 +460,7 @@ export class HttpAdapter {
     const again = typeof opts.headers === 'function';
     let own = null; // this source's key, when the request sent last carries it
     let then = null;
+    const changed = () => then.key !== this._apiKey || then.headers !== this.headers;
     const ask = async () => {
       const headers = again ? opts.headers() : opts.headers;
       own = this._carries(headers, this._apiKey) ? this._apiKey : null;
@@ -468,14 +470,16 @@ export class HttpAdapter {
     };
     let res = await ask();
     if (callersKey) return res;
-    const stale = again && (res.status === 401 && own ? this.renewKey && (await this._renewed(own, opts.signal, renewWaitMs))
-      : [401, 402, 403, 429].includes(res.status) && (then.key !== this._apiKey || then.headers !== this.headers));
+    const renewed = again && res.status === 401 && own && this.renewKey ? await this._renewed(own, opts.signal, renewWaitMs) : null;
+    const stale = again && [401, 402, 403, 429].includes(res.status) && (renewed || changed());
     if (stale) {
       await res.body?.cancel().catch(() => {});
       res = await ask();
     }
-    if (res.status === 401) this.loginRefused = { at: Date.now(), status: 401 };
-    else if (res.ok) this.loginRefused = null;
+    if (!changed()) {
+      if (res.status === 401) this.loginRefused = { at: Date.now(), status: 401 };
+      else if (res.ok) this.loginRefused = null;
+    }
     return res;
   }
 
@@ -726,8 +730,10 @@ export class HttpAdapter {
    */
   async _meteredFetch(url, opts, { cooldownNeedsLimits = false, sent = null, caller = null, callersKey = false } = {}) {
     let answered = false;
+    let then = null;
     const send = async (o) => {
       o.signal?.throwIfAborted(); // as `fetch` would, before anything is counted: nothing leaves this machine
+      then = { key: this._apiKey, headers: this.headers };
       let admitted = null;
       if (this.limiter) {
         admitted = this.limiter.admit(this.id, { cooldownNeedsLimits });
@@ -747,9 +753,12 @@ export class HttpAdapter {
       }
     };
     const res = await this._fetchWithKey(url, opts, { send, callersKey });
-    if (!callersKey && res.status === 402) this.outOfCredit = { at: Date.now(), status: 402 };
-    else if (!callersKey && res.ok) this.outOfCredit = null;
-    if (res.status === 429 && this.limiter) {
+    const same = !!then && then.key === this._apiKey && then.headers === this.headers;
+    if (!callersKey && same) {
+      if (res.status === 402) this.outOfCredit = { at: Date.now(), status: 402 };
+      else if (res.ok) this.outOfCredit = null;
+    }
+    if (res.status === 429 && this.limiter && same && !this.accountLeft?.()) {
       this.limiter.noteUpstream429(this.id, res.headers?.get?.('retry-after'), { onlyWithLimits: cooldownNeedsLimits });
     }
     return res;
