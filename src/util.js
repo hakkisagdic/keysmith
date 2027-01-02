@@ -369,7 +369,7 @@ const CREDENTIALS = Symbol('credentials');
 
 /** Mark `target` (a response, error, or event) with the adapter's `credentials` counter that sent the attempt. */
 export function markCredentials(target, version) {
-  if (target && typeof target === 'object' && typeof version === 'number') {
+  if (target && typeof target === 'object' && typeof version === 'number' && Object.isExtensible(target)) {
     Object.defineProperty(target, CREDENTIALS, { value: version, configurable: true, writable: true });
   }
   return target;
@@ -383,14 +383,25 @@ export function carryCredentials(to, from) {
 
 /**
  * Whether an attempt's credentials are still the ones `adapter` uses now: false when the adapter
- * was replaced over another account or address (`accountLeft`), or when `attempt` (a numeric
+ * was replaced over another account or address or removed (`accountLeft`), or when `attempt` (a numeric
  * `credentials` stamp or a marked response, error, or event) was sent with an older `credentials`
- * counter than `adapter.credentials`.
+ * counter than `adapter.credentials`. With `KEYSMITH_STRICT_CREDENTIALS=1`, passing an unmarked
+ * attempt object for an adapter with numeric `credentials` throws and names the caller.
  */
 export function sameCredentials(adapter, attempt = null) {
   if (!adapter) return false;
-  if (adapter.accountLeft?.()) return false;
   const sent = typeof attempt === 'number' ? attempt : attempt?.[CREDENTIALS];
+  if (
+    process.env.KEYSMITH_STRICT_CREDENTIALS === '1' &&
+    typeof adapter.credentials === 'number' &&
+    attempt !== null &&
+    typeof attempt === 'object' &&
+    sent === undefined
+  ) {
+    const caller = new Error().stack?.split('\n')[2]?.trim() || 'unknown caller';
+    throw Object.assign(new Error(`sameCredentials: unmarked attempt for adapter "${adapter.id ?? ''}" (${caller})`), { strictCredentials: true });
+  }
+  if (adapter.accountLeft?.()) return false;
   return sent === undefined || sent === adapter.credentials;
 }
 

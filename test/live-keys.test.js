@@ -17,6 +17,7 @@ import { registerTools } from '../src/mcp-read.js';
 import { readRateLimits, resetRateLimitsCache } from '../src/ratelimits.js';
 import { createServer } from '../src/server.js';
 import { sourcesJson, statusJson } from '../src/ui/screens-read.js';
+import { markCredentials, sameCredentials } from '../src/util.js';
 
 let sourceTest;
 registerTools((tool) => tool.name === 'keysmith_test' && (sourceTest = tool.handler));
@@ -1530,7 +1531,7 @@ async function tableRig(t, { answer, change, handlerMode = 'chat', seedBreaker =
     if (code === 429) return JSON.stringify({ error: { message: 'You exceeded your current quota, please check your plan and billing details.' } });
     return JSON.stringify({ error: { message: `upstream ${code}` } });
   };
-  const okSse = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`;
+  const okSse = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } })}\n\ndata: [DONE]\n\n`;
   const okModels = JSON.stringify({ data: [{ id: 'm' }] });
   const rlHeaders = (remaining) => ({
     'x-ratelimit-limit-requests': '100',
@@ -1552,14 +1553,20 @@ async function tableRig(t, { answer, change, handlerMode = 'chat', seedBreaker =
       gateway.refreshKeys();
     } else if (what === 'replaced') {
       gateway.reloadRouting({ ...gateway.cfg, adapters: { src: { ...gateway.cfg.adapters.src, apiKey: keyVal } } });
+    } else if (what === 'removed') {
+      gateway.reloadRouting({ ...gateway.cfg, adapters: {} });
     }
-    adapterAfterChange = gateway.adapters.get('src');
+    adapterAfterChange = gateway.adapters.get('src') || null;
     if (answer === 200 && seedBreaker) {
       // Seed shared state on the NEW credentials so a stale 200 proves it does NOT clear or close any of it.
-      adapterAfterChange.loginRefused = { at: clock, status: 401 };
-      adapterAfterChange.outOfCredit = { at: clock, status: 402 };
-      adapterAfterChange._modelsFailed = { at: clock, err: new Error('new-cred-models-failed') };
-      gateway.breakers.recordFailure('src', { status: 500, ticket: gateway.breakers.check('src').ticket });
+      if (adapterAfterChange) {
+        adapterAfterChange.loginRefused = { at: clock, status: 401 };
+        adapterAfterChange.outOfCredit = { at: clock, status: 402 };
+        adapterAfterChange._modelsFailed = { at: clock, err: new Error('new-cred-models-failed') };
+      }
+      if (what !== 'removed') {
+        gateway.breakers.recordFailure('src', { status: 500, ticket: gateway.breakers.check('src').ticket });
+      }
     }
   };
 
@@ -1652,6 +1659,18 @@ async function tableRig(t, { answer, change, handlerMode = 'chat', seedBreaker =
             return origPipe(...args);
           };
         }
+        if (res.body && typeof res.body.getReader === 'function') {
+          const origGetReader = res.body.getReader.bind(res.body);
+          res.body.getReader = (...args) => {
+            const reader = origGetReader(...args);
+            const origRead = reader.read.bind(reader);
+            reader.read = () => {
+              trigger();
+              return origRead();
+            };
+            return reader;
+          };
+        }
       }
       return res;
     };
@@ -1685,22 +1704,25 @@ async function tableRig(t, { answer, change, handlerMode = 'chat', seedBreaker =
   };
   const models = async () => gateway.adapters.get('src').models();
   const state = () => {
-    const a = gateway.adapters.get('src');
+    const a = gateway.adapters.get('src') || null;
     const b = gateway.breakers.peek('src');
     const snap = gateway.breakers.snapshot().find((x) => x.adapter === 'src') || null;
     const rl = readRateLimits(rlFile).src || null;
     const cat = gateway.catalogue.state.get('src') || null;
+    const legLatency = gateway.legLatencySnapshot().legs.find((x) => x.target === 'src/m') || null;
     return {
       adapter: a,
       breakerState: b.state,
       breakerStopped: !!b.stopped,
       breakerFailures: snap?.consecutiveFailures ?? 0,
-      loginRefused: a.loginRefused,
-      outOfCredit: a.outOfCredit,
+      loginRefused: a?.loginRefused ?? null,
+      outOfCredit: a?.outOfCredit ?? null,
       cooldownUntil: cat?.cooldownUntil ?? 0,
       groupClosedUntil: gateway.catalogue.groupClosedUntil('src'),
+      dayTokens: cat?.dayTokens ?? 0,
       rateLimits: rl,
-      modelsFailed: a._modelsFailed,
+      modelsFailed: a?._modelsFailed ?? null,
+      legLatency,
     };
   };
   return { chat, models, state, gateway, getCalls: () => calls, rlFile };
@@ -1708,7 +1730,7 @@ async function tableRig(t, { answer, change, handlerMode = 'chat', seedBreaker =
 
 test('table: every answer x every credential change leaves NO shared state of the new credentials changed', async (t) => {
   const answers = [200, 401, 402, 403, 429, 500, 'network'];
-  const changes = ['key', 'header', 'replaced', 'during-retry', 'during-body'];
+  const changes = ['key', 'header', 'replaced', 'removed', 'during-retry', 'during-body'];
   const retriedStatuses = new Set([401, 402, 403, 429]);
 
   for (const answer of answers) {
@@ -1729,13 +1751,19 @@ test('table: every answer x every credential change leaves NO shared state of th
           assert.equal(s.outOfCredit, null);
           assert.equal(s.cooldownUntil, 0);
           assert.equal(s.groupClosedUntil, 0);
+          assert.equal(s.dayTokens, 15, 'only the new credentials tokens are counted');
           assert.equal(s.rateLimits?.remaining_requests, 11, 'only the new credentials rate-limit headers are recorded');
+          assert.notEqual(s.legLatency, null, 'new credentials answer records leg latency');
         } else if (answer === 200) {
           assert.equal(r.status, 200);
-          assert.equal(s.breakerStopped, true, 'stale 200 must not close/recover new credentials breaker');
-          assert.notEqual(s.loginRefused, null, 'stale 200 must not clear new credentials loginRefused');
-          assert.notEqual(s.outOfCredit, null, 'stale 200 must not clear new credentials outOfCredit');
-          assert.notEqual(s.modelsFailed, null, 'stale 200 must not clear new credentials _modelsFailed');
+          if (change !== 'removed') {
+            assert.equal(s.breakerStopped, true, 'stale 200 must not close/recover new credentials breaker');
+            assert.notEqual(s.loginRefused, null, 'stale 200 must not clear new credentials loginRefused');
+            assert.notEqual(s.outOfCredit, null, 'stale 200 must not clear new credentials outOfCredit');
+            assert.notEqual(s.modelsFailed, null, 'stale 200 must not clear new credentials _modelsFailed');
+          }
+          assert.equal(s.dayTokens, 0, 'stale 200 must not charge limiter tokens');
+          assert.equal(s.legLatency, null, 'stale 200 must not record leg latency');
           if (change !== 'during-body') {
             assert.equal(s.rateLimits, null, 'stale 200 must not write rate-limit notes');
           }
@@ -1748,6 +1776,8 @@ test('table: every answer x every credential change leaves NO shared state of th
           assert.equal(s.outOfCredit, null, 'no outOfCredit');
           assert.equal(s.cooldownUntil, 0, 'no limiter pause');
           assert.equal(s.groupClosedUntil, 0, 'no catalogue refusal');
+          assert.equal(s.dayTokens, 0, 'no limiter tokens');
+          assert.equal(s.legLatency, null, 'stale failure must not record leg latency');
           if (!(change === 'during-body' && answer === 'network')) {
             assert.equal(s.rateLimits, null, 'no rate-limit notes');
           }
@@ -1765,7 +1795,9 @@ test('table: every answer x every credential change leaves NO shared state of th
           assert.equal(list.length, 1);
           const s = rig.state();
           if (answer === 200) {
-            assert.notEqual(s.modelsFailed, null, 'stale 200 models() must not clear _modelsFailed of new credentials');
+            if (change !== 'removed') {
+              assert.notEqual(s.modelsFailed, null, 'stale 200 models() must not clear _modelsFailed of new credentials');
+            }
           } else {
             assert.equal(s.modelsFailed, null);
             assert.equal(s.loginRefused, null);
@@ -1902,6 +1934,8 @@ test('table: without a credential change, every answer still has its normal shar
         assert.equal(s.loginRefused, null);
         assert.equal(s.outOfCredit, null);
         assert.equal(s.rateLimits?.remaining_requests, 11);
+        assert.equal(s.dayTokens, 15);
+        assert.notEqual(s.legLatency, null);
       } else if (answer === 401) {
         assert.equal(r.status, 401);
         assert.notEqual(s.loginRefused, null);
@@ -1949,4 +1983,600 @@ test('table: without a credential change, every answer still has its normal shar
       }
     });
   }
+});
+
+test('mark at source: wrapped response body marks read errors (text, arrayBuffer, json, stream), keeps metadata/cancel/backpressure/abort, and protects refuseCutRelay', async (t) => {
+  for (const mode of ['text', 'arrayBuffer', 'json', 'stream']) {
+    await t.test(`body dropped mid-read (${mode}) carries old credentials mark`, async (t) => {
+      let drop;
+      const upUrl = await listen(t, http.createServer((req, res) => {
+        req.resume().on('end', () => {
+          res.writeHead(200, { 'content-type': 'application/json', 'x-custom': 'kept' });
+          res.write('{"partial":');
+          drop = () => req.socket.destroy();
+        });
+      }));
+      const adapter = new HttpAdapter('a', { wire: 'openai', baseUrl: upUrl, _apiKey: FIRST, headers: { 'x-org': 'org-one' } });
+      const res = await adapter._fetchWithKey(`${upUrl}/v1/data`, { headers: () => ({ ...adapter.authHeaders(), ...adapter.headers }) });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('x-custom'), 'kept');
+      assert.equal(res.url, `${upUrl}/v1/data`);
+      adapter.takeKey(SECOND, adapter.headers);
+      let caught = null;
+      try {
+        const reading = mode === 'stream'
+          ? (async () => { for await (const _ of res.body) {} })()
+          : res[mode]();
+        setTimeout(() => drop?.(), 10);
+        await reading;
+      } catch (e) {
+        caught = e;
+      }
+      assert.notEqual(caught, null, `${mode} must reject on mid-body drop`);
+      assert.equal(sameCredentials(adapter, caught), false, `${mode} error must carry old credentials mark`);
+    });
+  }
+
+  await t.test('cancel propagates upstream, backpressure stays lazy, and abort keeps behavior with mark', async (t) => {
+    let upstreamCancelled = false;
+    let pulls = 0;
+    const adapter = new HttpAdapter('a', { wire: 'openai', baseUrl: 'http://127.0.0.1:9/v1', _apiKey: FIRST });
+    const makeStream = () => new ReadableStream(
+      {
+        pull(c) {
+          pulls++;
+          if (pulls <= 4) c.enqueue(new Uint8Array([pulls]));
+          else c.close();
+        },
+        cancel() {
+          upstreamCancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const res = await adapter._fetchWithKey('http://127.0.0.1:9/v1/x', { headers: () => adapter.authHeaders() }, {
+      send: async () => new Response(makeStream(), { status: 200, statusText: 'OK', headers: { 'x-k': 'v' } }),
+    });
+    assert.equal(res.statusText, 'OK');
+    assert.equal(res.headers.get('x-k'), 'v');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(pulls, 0, 'wrapped body must not eagerly pull upstream before consumer reads');
+    const reader = res.body.getReader();
+    const first = await reader.read();
+    assert.deepEqual([...first.value], [1]);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(pulls, 1, 'backpressure must hold upstream to one pulled chunk');
+    await reader.cancel('done');
+    assert.equal(upstreamCancelled, true, 'cancelling wrapped body must cancel upstream body');
+
+    // Aborted mid-body request still rejects with abort reason and carries credentials mark.
+    const upUrl = await listen(t, http.createServer((req, res) => {
+      req.resume().on('end', () => {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.write('start');
+      });
+    }));
+    const ac = new AbortController();
+    const res2 = await adapter._fetchWithKey(`${upUrl}/hang`, { headers: () => adapter.authHeaders(), signal: ac.signal });
+    adapter.takeKey(SECOND, adapter.headers);
+    const reading = res2.text();
+    setTimeout(() => ac.abort(new Error('stopped mid-body')), 15);
+    const err = await reading.then(() => null, (e) => e);
+    assert.notEqual(err, null);
+    assert.match(err.message, /stopped mid-body/);
+    assert.equal(sameCredentials(adapter, err), false, 'mid-body abort error must carry old credentials mark');
+  });
+
+  await t.test('non-streaming refuseCutRelay arrayBuffer mid-body drop after takeKey does not trip new breaker', async (t) => {
+    let dropBody;
+    const upUrl = await listen(t, http.createServer((req, res) => {
+      req.resume().on('end', () => {
+        if (req.url === '/api/show') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ model_info: { 'llama.context_length': 8192 } }));
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.write('{"id":"x","choices":[{"message":{"content":"half');
+        dropBody = () => req.socket.destroy();
+      });
+    }));
+    const cfg = {
+      auth: { enabled: false },
+      circuitBreaker: { enabled: true, failureThreshold: 1, stopAfter: 1 },
+      adapters: {
+        ollama: { kind: 'http', wire: 'openai', baseUrl: `${upUrl}/v1`, apiKey: FIRST, models: ['m'], modelCheck: false },
+      },
+    };
+    const gateway = new Gateway(cfg, { log: () => {} });
+    const url = await listen(t, createServer(gateway, cfg, { log: () => {} }));
+    const adapter = gateway.adapters.get('ollama');
+    const reqP = fetch(`${url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'ollama/m',
+        stream: false,
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ type: 'function', function: { name: 'f', parameters: { type: 'object' } } }],
+      }),
+    });
+    while (!dropBody) await new Promise((r) => setTimeout(r, 5));
+    adapter.takeKey(SECOND, adapter.headers);
+    dropBody();
+    const res = await reqP;
+    assert.notEqual(res.status, 200);
+    assert.equal(gateway.breakers.peek('ollama').state, 'closed', 'mid-body arrayBuffer drop in refuseCutRelay must not trip new credentials breaker');
+    assert.equal(!!gateway.breakers.peek('ollama').stopped, false);
+  });
+});
+
+test('strict mode: KEYSMITH_STRICT_CREDENTIALS=1 throws naming caller on unmarked attempt objects, allows no-attempt calls', async (t) => {
+  const prev = process.env.KEYSMITH_STRICT_CREDENTIALS;
+  t.after(() => {
+    if (prev === undefined) delete process.env.KEYSMITH_STRICT_CREDENTIALS;
+    else process.env.KEYSMITH_STRICT_CREDENTIALS = prev;
+  });
+  const adapter = new HttpAdapter('strict-src', { wire: 'openai', baseUrl: 'http://127.0.0.1:9/v1', _apiKey: FIRST });
+  function namedCallerCheck() {
+    return sameCredentials(adapter, { ok: true });
+  }
+  process.env.KEYSMITH_STRICT_CREDENTIALS = '1';
+  assert.throws(namedCallerCheck, /namedCallerCheck/, 'strict mode must throw and name the caller');
+  assert.equal(sameCredentials(adapter), true, 'calls without an attempt stay allowed');
+  assert.equal(sameCredentials(adapter, markCredentials({ ok: true }, adapter.credentials)), true, 'marked attempt passes');
+  assert.equal(sameCredentials({ id: 'cli' }, { ok: true }), true, 'non-numeric credentials adapter is allowed');
+  delete process.env.KEYSMITH_STRICT_CREDENTIALS;
+  assert.equal(namedCallerCheck(), true, 'without env var it behaves as before');
+});
+
+test('emulated tool call ended early on tool event keeps old credentials mark, emulateRun marks abortError outcome, and takeKey resets _uhpToolsIgnored', async (t) => {
+  await t.test('early-stopped emulated tool call does not close new credentials breaker', async (t) => {
+    const upUrl = await listen(t, http.createServer((req, res) => {
+      req.resume().on('end', () => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(`data: ${JSON.stringify({ type: 'response.output_text.delta', delta: '{"final":"stale-ok"}' })}\n\n`);
+        // Keep stream open so emulate.js run.stop() aborts HttpAdapter.complete mid-stream (no `done` event).
+      });
+    }));
+    const cfg = {
+      auth: { enabled: false },
+      circuitBreaker: { enabled: true, failureThreshold: 1, stopAfter: 1 },
+      adapters: {
+        u: { kind: 'http', wire: 'uhp', toolMode: 'emulate', baseUrl: `${upUrl}/responses`, apiKey: FIRST, models: ['m'] },
+      },
+    };
+    const gateway = new Gateway(cfg, { log: () => {} });
+    // Stop 'u' before the request and let its pause expire so this emulated request is the half-open probe.
+    gateway.breakers.recordFailure('u', { status: 500, ticket: gateway.breakers.check('u').ticket });
+    gateway.breakers.states.get('u').openUntil = 0;
+    gateway.breakers.states.get('u').stop.until = 0;
+    const adapter = gateway.adapters.get('u');
+    adapter.stopAtToolCall = true;
+    const origComplete = adapter.complete.bind(adapter);
+    adapter.complete = async function* (opts) {
+      for await (const evt of origComplete(opts)) {
+        yield evt;
+        if (evt.type === 'delta') {
+          adapter.takeKey(SECOND, adapter.headers);
+          yield { type: 'tool', name: 'bash' };
+        }
+      }
+    };
+    const url = await listen(t, createServer(gateway, cfg, { log: () => {} }));
+    const res = await fetch(`${url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'u/m',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ type: 'function', function: { name: 'f', parameters: { type: 'object' } } }],
+      }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(gateway.breakers.peek('u').stopped, true, 'early-stopped stale emulated answer must not close new credentials breaker');
+  });
+
+  await t.test('emulateRun copies credentials mark onto abortError outcome and takeKey clears _uhpToolsIgnored', async (t) => {
+    const upUrl = await listen(t, http.createServer((req, res) => {
+      req.resume().on('end', () => {
+        res.writeHead(500, { 'content-type': 'application/json' }).end('{"error":{"message":"boom"}}');
+      });
+    }));
+    const adapter = new HttpAdapter('u', { wire: 'uhp', toolMode: 'auto', baseUrl: `${upUrl}/responses`, _apiKey: FIRST, models: ['m'] });
+    adapter._uhpToolsIgnored = true;
+    const run = adapter.emulateRun({ text: 'hi', model: 'm' });
+    for await (const _ of run.events) {}
+    const outcome = await run.done;
+    assert.ok(outcome.abortError);
+    adapter.takeKey(SECOND, adapter.headers);
+    assert.equal(adapter._uhpToolsIgnored, false, 'takeKey must clear _uhpToolsIgnored');
+    assert.equal(sameCredentials(adapter, outcome), false, 'emulateRun abortError outcome must carry attempt credentials mark');
+  });
+});
+
+test('single in-flight request picks up key or header file changed on disk on 401/402/403/429 with at most one retry and no renewer', async (t) => {
+  for (const status of [401, 402, 403, 429]) {
+    for (const what of ['key', 'header']) {
+      await t.test(`disk change during single request: status=${status}, what=${what}`, async (t) => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-disk1-'));
+        const prevRl = process.env.KEYSMITH_RATELIMITS_FILE;
+        const rlFile = path.join(dir, 'ratelimits.json');
+        process.env.KEYSMITH_RATELIMITS_FILE = rlFile;
+        resetRateLimitsCache();
+        t.after(() => {
+          if (prevRl === undefined) delete process.env.KEYSMITH_RATELIMITS_FILE;
+          else process.env.KEYSMITH_RATELIMITS_FILE = prevRl;
+          resetRateLimitsCache();
+          fs.rmSync(dir, { recursive: true, force: true });
+        });
+        const keyFile = path.join(dir, 'key');
+        const orgFile = path.join(dir, 'org');
+        const catFile = path.join(dir, 'catalogue.json');
+        fs.writeFileSync(keyFile, FIRST);
+        fs.writeFileSync(orgFile, 'org-one');
+        fs.writeFileSync(catFile, JSON.stringify({
+          version: 1,
+          sources: [{ id: 'src', reach: { keysmith: 'src' }, group: 'g', limits: { requestsPerMinute: 100 }, models: [] }],
+        }));
+        const seen = [];
+        let renewRuns = 0;
+        const upUrl = await listen(t, http.createServer((req, res) => {
+          req.resume().on('end', () => {
+            seen.push([req.headers.authorization, req.headers['x-org']]);
+            if (seen.length === 1) {
+              // Change file on disk ONLY — no concurrent request calls gateway.refreshKeys()!
+              if (what === 'key') fs.writeFileSync(keyFile, SECOND);
+              else fs.writeFileSync(orgFile, 'org-two');
+              return res.writeHead(status, {
+                'content-type': 'application/json',
+                'x-ratelimit-remaining-requests': '0',
+                ...(status === 429 ? { 'retry-after': '60' } : {}),
+              }).end('{"error":{"message":"You exceeded your current quota / credit"}}');
+            }
+            res.writeHead(200, { 'content-type': 'text/event-stream', 'x-ratelimit-remaining-requests': '88' });
+            res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+          });
+        }));
+        const cfg = {
+          auth: { enabled: false },
+          catalogue: catFile,
+          circuitBreaker: { enabled: true, failureThreshold: 1, stopAfter: 1 },
+          adapters: {
+            src: { kind: 'http', wire: 'openai', baseUrl: upUrl, apiKey: `{file:${keyFile}}`, headers: { 'x-org': `{file:${orgFile}}` }, models: ['m'] },
+          },
+        };
+        const gateway = new Gateway(cfg, { log: () => {} });
+        const adapter = gateway.adapters.get('src');
+        const origRenew = adapter.renewKey;
+        adapter.renewKey = async (...args) => {
+          renewRuns++;
+          return origRenew(...args);
+        };
+        const url = await listen(t, createServer(gateway, cfg, { log: () => {} }));
+        const res = await fetch(`${url}/v1/chat/completions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'src/m', messages: [{ role: 'user', content: 'hi' }] }),
+        });
+        assert.equal(res.status, 200);
+        assert.equal(renewRuns, 0, 'external renewer must not run when disk file already changed');
+        assert.deepEqual(seen, [
+          [`Bearer ${FIRST}`, 'org-one'],
+          what === 'key' ? [`Bearer ${SECOND}`, 'org-one'] : [`Bearer ${FIRST}`, 'org-two'],
+        ]);
+        assert.equal(adapter.loginRefused, null);
+        assert.equal(adapter.outOfCredit, null);
+        assert.equal(gateway.breakers.peek('src').state, 'closed');
+        assert.equal(gateway.catalogue.groupClosedUntil('src'), 0);
+        assert.equal(gateway.catalogue.state.get('src')?.cooldownUntil ?? 0, 0);
+        assert.equal(readRateLimits(rlFile).src?.remaining_requests, 88);
+      });
+    }
+  }
+
+  await t.test('401 with key only in header file retries once on disk change and never retries twice', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-hdr-only-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const authFile = path.join(dir, 'auth');
+    fs.writeFileSync(authFile, `Bearer ${FIRST}`);
+    const seen = [];
+    const upUrl = await listen(t, http.createServer((req, res) => {
+      req.resume().on('end', () => {
+        seen.push(req.headers.authorization);
+        if (seen.length === 1) fs.writeFileSync(authFile, `Bearer ${SECOND}`);
+        else if (seen.length === 2) fs.writeFileSync(authFile, `Bearer ${THIRD}`);
+        res.writeHead(401, { 'content-type': 'application/json' }).end('{"error":{"message":"bad"}}');
+      });
+    }));
+    const cfg = {
+      auth: { enabled: false },
+      adapters: {
+        src: { kind: 'http', wire: 'openai', baseUrl: upUrl, apiKey: false, headers: { authorization: `{file:${authFile}}` }, models: ['m'] },
+      },
+    };
+    const gateway = new Gateway(cfg, { log: () => {} });
+    const url = await listen(t, createServer(gateway, cfg, { log: () => {} }));
+    const res = await fetch(`${url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'src/m', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    assert.equal(res.status, 401);
+    assert.deepEqual(seen, [`Bearer ${FIRST}`, `Bearer ${SECOND}`], 'at most one retry when disk file changes again');
+  });
+});
+
+test('classifier usage: stale-credentials classifier answer charges no limiter tokens; fresh one still charges', async (t) => {
+  for (const rotate of [true, false]) {
+    await t.test(rotate ? 'rotated in flight -> 0 tokens charged' : 'no rotation -> tokens charged', async (t) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-clf-'));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const keyFile = path.join(dir, 'key');
+      const catFile = path.join(dir, 'catalogue.json');
+      fs.writeFileSync(keyFile, FIRST);
+      fs.writeFileSync(catFile, JSON.stringify({
+        version: 1,
+        sources: [{ id: 'clf', reach: { keysmith: 'clf' }, limits: { tokensPerDay: 100_000 }, models: [] }],
+      }));
+      let gateway;
+      const upUrl = await listen(t, http.createServer((req, res) => {
+        req.resume().on('end', () => {
+          if (rotate && req.headers.authorization === `Bearer ${FIRST}`) {
+            fs.writeFileSync(keyFile, SECOND);
+            gateway.refreshKeys();
+          }
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'simple' }, finish_reason: 'stop' }], usage: { prompt_tokens: 40, completion_tokens: 10, total_tokens: 50 } })}\n\ndata: [DONE]\n\n`);
+        });
+      }));
+      const workerUrl = await listen(t, http.createServer((req, res) => {
+        req.resume().on('end', () => {
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'done' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+        });
+      }));
+      const cfg = {
+        auth: { enabled: false },
+        catalogue: catFile,
+        adapters: {
+          clf: { kind: 'http', wire: 'openai', baseUrl: upUrl, apiKey: `{file:${keyFile}}`, models: ['c'] },
+          work: { kind: 'http', wire: 'openai', baseUrl: workerUrl, apiKey: FIRST, models: ['w'] },
+        },
+        virtualModels: {
+          auto: {
+            classifier: 'clf/c',
+            tiers: { simple: ['work/w'], medium: ['work/w'], complex: ['work/w'] },
+          },
+        },
+      };
+      gateway = new Gateway(cfg, { log: () => {} });
+      const res = await gateway.collect({ model: 'auto', messages: [{ role: 'user', content: 'hello world' }] });
+      assert.equal(res.text, 'done');
+      await gateway.settleClassifierCalls();
+      const st = gateway.catalogue.state.get('clf');
+      assert.equal(st?.dayTokens ?? 0, rotate ? 0 : 50);
+    });
+  }
+});
+
+test('leg latency: stale stream answer, stream error event, and relay answer record nothing in legLatency', async (t) => {
+  for (const kind of ['stream-200', 'stream-error', 'relay-200']) {
+    await t.test(kind, async (t) => {
+      let gateway;
+      const upUrl = await listen(t, http.createServer((req, res) => {
+        req.resume().on('end', () => {
+          const adapter = gateway.adapters.get('src');
+          adapter.takeKey(SECOND, adapter.headers);
+          if (kind === 'stream-error') {
+            res.writeHead(200, { 'content-type': 'text/event-stream' });
+            return res.end(`data: ${JSON.stringify({ error: { message: 'rate limit', code: 429 } })}\n\n`);
+          }
+          if (kind === 'relay-200') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            return res.end(JSON.stringify({ id: 'c1', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] }));
+          }
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+        });
+      }));
+      const cfg = {
+        auth: { enabled: false },
+        adapters: { src: { kind: 'http', wire: 'openai', baseUrl: upUrl, apiKey: FIRST, models: ['m'] } },
+      };
+      gateway = new Gateway(cfg, { log: () => {} });
+      const url = await listen(t, createServer(gateway, cfg, { log: () => {} }));
+      await fetch(`${url}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'src/m',
+          messages: [{ role: 'user', content: 'hi' }],
+          ...(kind === 'relay-200' ? { tools: [{ type: 'function', function: { name: 'f', parameters: { type: 'object' } } }] } : {}),
+        }),
+      });
+      assert.deepEqual(gateway.legLatencySnapshot().legs, [], `${kind}: stale answer must not record leg latency`);
+    });
+  }
+});
+
+test('embeddings: mid-body drop/timeout after takeKey and removed/replaced adapter leave shared state untouched', async (t) => {
+  for (const mode of ['drop', 'timeout']) {
+    await t.test(`embeddings mid-body ${mode} after takeKey does not re-stop or trip new credentials probe`, async (t) => {
+      let drop;
+      const upUrl = await listen(t, http.createServer((req, res) => {
+        req.resume().on('end', () => {
+          res.writeHead(200, { 'content-type': 'application/json', 'x-ratelimit-remaining-requests': '0' });
+          res.write('{"data":[{"embedding":[');
+          drop = () => req.socket.destroy();
+        });
+      }));
+      const cfg = {
+        auth: { enabled: false },
+        circuitBreaker: { enabled: true, failureThreshold: 1, cooldownMs: 60_000, stopAfter: 1, stopMs: 60_000 },
+        adapters: {
+          emb: { kind: 'http', wire: 'openai', baseUrl: upUrl, apiKey: FIRST, models: ['e'], timeoutMs: mode === 'timeout' ? 80 : 5_000 },
+        },
+      };
+      let clock = Date.now();
+      const gateway = new Gateway(cfg, { log: () => {}, now: () => clock });
+      // Stop the adapter, advance past pause so this embeddings request becomes a probe.
+      gateway.breakers.recordFailure('emb', { status: 500, ticket: gateway.breakers.check('emb').ticket });
+      clock += 61_000;
+      const url = await listen(t, createServer(gateway, cfg, { log: () => {}, now: () => clock }));
+      const adapter = gateway.adapters.get('emb');
+      const reqP = fetch(`${url}/v1/embeddings`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'emb/e', input: 'hi' }),
+      });
+      while (!drop) await new Promise((r) => setTimeout(r, 5));
+      // Rotate key while body is being read: a stale mid-body failure must only release the probe,
+      // never call recordFailure and re-stop/block the new credentials for another stopMs.
+      adapter.takeKey(SECOND, adapter.headers);
+      if (mode === 'drop') drop();
+      const res = await reqP;
+      assert.notEqual(res.status, 200);
+      assert.equal(gateway.breakers.peek('emb').blocked, false, `embeddings mid-body ${mode} must not re-stop new credentials`);
+    });
+  }
+
+  await t.test('embeddings after adapter removed or replaced changes no rate limits, catalogue, or breaker', async (t) => {
+    for (const action of ['removed', 'replaced']) {
+      await t.test(action, async (t) => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-emb-'));
+        const prevRl = process.env.KEYSMITH_RATELIMITS_FILE;
+        const rlFile = path.join(dir, 'ratelimits.json');
+        process.env.KEYSMITH_RATELIMITS_FILE = rlFile;
+        resetRateLimitsCache();
+        t.after(() => {
+          if (prevRl === undefined) delete process.env.KEYSMITH_RATELIMITS_FILE;
+          else process.env.KEYSMITH_RATELIMITS_FILE = prevRl;
+          resetRateLimitsCache();
+          fs.rmSync(dir, { recursive: true, force: true });
+        });
+        const catFile = path.join(dir, 'catalogue.json');
+        fs.writeFileSync(catFile, JSON.stringify({
+          version: 1,
+          sources: [{ id: 'emb', reach: { keysmith: 'emb' }, group: 'g', limits: { requestsPerMinute: 100 }, models: [] }],
+        }));
+        let gateway;
+        const upUrl = await listen(t, http.createServer((req, res) => {
+          req.resume().on('end', () => {
+            if (action === 'removed') gateway.reloadRouting({ ...gateway.cfg, adapters: {} });
+            else gateway.reloadRouting({ ...gateway.cfg, adapters: { emb: { ...gateway.cfg.adapters.emb, apiKey: SECOND } } });
+            res.writeHead(200, { 'content-type': 'application/json', 'x-ratelimit-remaining-requests': '2' });
+            res.end(JSON.stringify({ data: [{ embedding: [0.1] }], usage: { prompt_tokens: 25, total_tokens: 25 } }));
+          });
+        }));
+        const cfg = {
+          auth: { enabled: false },
+          catalogue: catFile,
+          adapters: { emb: { kind: 'http', wire: 'openai', baseUrl: upUrl, apiKey: FIRST, models: ['e'] } },
+        };
+        gateway = new Gateway(cfg, { log: () => {} });
+        const url = await listen(t, createServer(gateway, cfg, { log: () => {} }));
+        const res = await fetch(`${url}/v1/embeddings`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'emb/e', input: 'hi' }),
+        });
+        assert.equal(res.status, 200);
+        assert.equal(readRateLimits(rlFile).emb, undefined, `${action}: stale embeddings must not write rate limits`);
+        assert.equal(gateway.catalogue.state.get('emb')?.dayTokens ?? 0, 0, `${action}: stale embeddings must not charge limiter tokens`);
+      });
+    }
+  });
+});
+
+test('adapter removed on reload counts as left and adding the same id again starts clean', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ks-live-rem-'));
+  const prevRl = process.env.KEYSMITH_RATELIMITS_FILE;
+  const rlFile = path.join(dir, 'ratelimits.json');
+  process.env.KEYSMITH_RATELIMITS_FILE = rlFile;
+  resetRateLimitsCache();
+  t.after(() => {
+    if (prevRl === undefined) delete process.env.KEYSMITH_RATELIMITS_FILE;
+    else process.env.KEYSMITH_RATELIMITS_FILE = prevRl;
+    resetRateLimitsCache();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const catFile = path.join(dir, 'catalogue.json');
+  fs.writeFileSync(catFile, JSON.stringify({
+    version: 1,
+    sources: [{ id: 'src', reach: { keysmith: 'src' }, group: 'g', limits: { requestsPerMinute: 100 }, models: [] }],
+  }));
+
+  let releaseLate;
+  let mode = 'normal';
+  const upUrl = await listen(t, http.createServer((req, res) => {
+    req.resume().on('end', () => {
+      if (mode === 'hold-fail') {
+        releaseLate = () => {
+          res.writeHead(402, { 'content-type': 'application/json', 'x-ratelimit-remaining-requests': '0' });
+          res.end('{"error":{"message":"You have no inference credits."}}');
+        };
+        return;
+      }
+      if (mode === 'fail-dirty') {
+        res.writeHead(402, { 'content-type': 'application/json' });
+        return res.end('{"error":{"message":"You have no inference credits."}}');
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+    });
+  }));
+  const entry = { kind: 'http', wire: 'openai', baseUrl: upUrl, apiKey: FIRST, models: ['m'] };
+  const cfg = {
+    auth: { enabled: false },
+    catalogue: catFile,
+    circuitBreaker: { enabled: true, failureThreshold: 1, cooldownMs: 60_000, stopAfter: 1, stopMs: 60_000 },
+    adapters: { src: entry },
+  };
+  const gateway = new Gateway(cfg, { log: () => {} });
+  const url = await listen(t, createServer(gateway, cfg, { log: () => {} }));
+  const chat = () => fetch(`${url}/v1/chat/completions`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'src/m', messages: [{ role: 'user', content: 'hi' }] }),
+  });
+
+  // 1. Seed dirty state (stopped breaker, closed catalogue group, leg latency failure), remove, and re-add: starts clean.
+  mode = 'fail-dirty';
+  assert.equal((await chat()).status, 402);
+  assert.equal(gateway.breakers.peek('src').stopped, true);
+  assert.ok(gateway.catalogue.groupClosedUntil('src') > 0);
+  assert.equal(gateway.legLatencySnapshot().legs.length, 1);
+
+  const firstAdapter = gateway.adapters.get('src');
+  gateway.reloadRouting({ ...gateway.cfg, adapters: {} });
+  assert.equal(firstAdapter.accountLeft(), true, 'removed adapter must count as left');
+
+  // Re-add the same id (even with the same key): must start clean!
+  gateway.reloadRouting({ ...gateway.cfg, adapters: { src: entry } });
+  assert.equal(firstAdapter.accountLeft(), true, 'removed adapter stays left even after same id is re-added with same key');
+  assert.equal(gateway.breakers.peek('src').state, 'closed', 're-added adapter starts with closed breaker');
+  assert.equal(!!gateway.breakers.peek('src').stopped, false, 're-added adapter starts not stopped');
+  assert.equal(gateway.catalogue.groupClosedUntil('src'), 0, 're-added adapter starts with open catalogue group');
+  assert.equal(gateway.catalogue.state.get('src')?.cooldownUntil ?? 0, 0, 're-added adapter starts without cooldown');
+  assert.deepEqual(gateway.legLatencySnapshot().legs, [], 're-added adapter starts with clean legLatency');
+
+  // 2. Late 402 from a removed adapter arriving AFTER the same id was added back changes NOTHING on the new adapter.
+  const secondAdapter = gateway.adapters.get('src');
+  mode = 'hold-fail';
+  const inflight = chat();
+  while (!releaseLate) await new Promise((r) => setTimeout(r, 5));
+  gateway.reloadRouting({ ...gateway.cfg, adapters: {} });
+  assert.equal(secondAdapter.accountLeft(), true);
+  gateway.reloadRouting({ ...gateway.cfg, adapters: { src: entry } });
+  releaseLate();
+  assert.equal((await inflight).status, 402);
+  assert.equal(gateway.breakers.peek('src').state, 'closed');
+  assert.equal(!!gateway.breakers.peek('src').stopped, false);
+  assert.equal(gateway.catalogue.groupClosedUntil('src'), 0);
+  assert.equal(readRateLimits(rlFile).src, undefined);
+  assert.deepEqual(gateway.legLatencySnapshot().legs, []);
+
+  // The re-added adapter serves requests normally.
+  mode = 'normal';
+  assert.equal((await chat()).status, 200);
 });

@@ -88,6 +88,14 @@ export class LegLatency {
     window.answers = [];
   }
 
+  /** Forget every recorded leg of `id` (e.g. when the adapter was removed on reload). */
+  clearAdapter(id) {
+    const prefix = `${id}/`;
+    for (const target of [...this.#legs.keys()]) {
+      if (target.startsWith(prefix)) this.#legs.delete(target);
+    }
+  }
+
   /** With `orderAt` (a time), each leg also carries `order`: what orderMs() says of it then. */
   snapshot({ orderAt = null } = {}) {
     const legs = [];

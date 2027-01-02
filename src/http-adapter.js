@@ -97,6 +97,44 @@ function createStreamClock({ budgetMs, idleMs, maxMs, abort }) {
 }
 
 /**
+ * `res` marked with `attempt`, with its body wrapped once so every read error (`text()`,
+ * `arrayBuffer()`, `json()`, iteration, `pipeThrough()`) carries `attempt` too, keeping
+ * status, headers, statusText and `url`, backpressure (`highWaterMark: 0`) and upstream cancel.
+ */
+function markResponse(res, attempt) {
+  if (!res || typeof res !== 'object') return res;
+  const upstream = res.body;
+  if (!upstream || typeof upstream.getReader !== 'function' || upstream.locked || res.status < 200 || res.status > 599 || [204, 205, 304].includes(res.status)) {
+    return markCredentials(res, attempt);
+  }
+  let reader = null;
+  let cancelled = false;
+  const body = new ReadableStream(
+    {
+      async pull(controller) {
+        try {
+          if (!reader) reader = upstream.getReader();
+          const { done, value } = await reader.read();
+          if (cancelled) return;
+          if (done) controller.close();
+          else controller.enqueue(value);
+        } catch (e) {
+          if (!cancelled) controller.error(markCredentials(e, attempt));
+        }
+      },
+      cancel(reason) {
+        cancelled = true;
+        return reader ? reader.cancel(reason) : upstream.cancel(reason);
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  const wrapped = new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
+  if (res.url) Object.defineProperty(wrapped, 'url', { value: res.url, configurable: true });
+  return markCredentials(wrapped, attempt);
+}
+
+/**
  * `res` with every chunk of its body shown to `onChunk` before it is passed on unchanged.
  * `onDone` runs when the body ended by itself, `onEnd` on every end: done, broken or dropped.
  */
@@ -114,7 +152,9 @@ function watchBody(res, { onChunk, onDone = () => {}, onEnd = () => {} }) {
       cancel: onEnd,
     }),
   );
-  return carryCredentials(new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers }), res);
+  const wrapped = new Response(body, { status: res.status, statusText: res.statusText, headers: res.headers });
+  if (res.url) Object.defineProperty(wrapped, 'url', { value: res.url, configurable: true });
+  return carryCredentials(wrapped, res);
 }
 
 /**
@@ -365,10 +405,12 @@ export class HttpAdapter {
           timeoutMs,
           sent,
         });
+        let lastEvt = null;
         for await (const evt of stream) {
+          lastEvt = evt;
           yield evt;
         }
-        resolveDone({ code: 0, killed, stderr: stopReason });
+        resolveDone(carryCredentials({ code: 0, killed, stderr: stopReason }, lastEvt));
       } catch (e) {
         const isTimeout = e instanceof LlmError && e.status === 504;
         if (killed || isTimeout) {
@@ -376,7 +418,7 @@ export class HttpAdapter {
         } else if (e instanceof LlmError) {
           // A refusal (this source's own cooldown, the upstream's 429) keeps its status and
           // retry-after, as it does on a plain completion: the engine throws it as it is.
-          resolveDone({ code: 1, killed: false, stderr: e.message, abortError: e });
+          resolveDone(carryCredentials({ code: 1, killed: false, stderr: e.message, abortError: e }, e));
         } else {
           yield carryCredentials({ type: 'error', message: e?.message || String(e) }, e);
           resolveDone(carryCredentials({ code: 1, killed: false, stderr: e?.message || String(e) }, e));
@@ -416,6 +458,7 @@ export class HttpAdapter {
     this.loginRefused = this.outOfCredit = null;
     this._modelsFailed = null;
     if (this._modelCache) this._modelCache = { ...this._modelCache, at: 0 };
+    if (this._uhpToolsIgnored) this._uhpToolsIgnored = false;
     return true;
   }
 
@@ -471,22 +514,24 @@ export class HttpAdapter {
       const attempt = this.credentials;
       const o = { ...opts, headers };
       try {
-        return markCredentials(await (send ? send(o) : fetch(url, o)), attempt);
+        return markResponse(await (send ? send(o) : fetch(url, o)), attempt);
       } catch (e) {
         throw markCredentials(e, attempt);
       }
     };
     let res = await ask();
     if (callersKey) return res;
-    const renewed = again && res.status === 401 && own && this.renewKey && sameCredentials(this, res)
-      ? await this._renewed(own, opts.signal, renewWaitMs)
-      : null;
-    // If credentials already rotated in memory (e.g. a header file changed first), skip the external renewer
-    // above, but still pick up any key/header file written on disk before sending the single retry.
-    if (again && [401, 402, 403, 429].includes(res.status) && !sameCredentials(this, res) && sameCredentials(this)) {
+    const retryStatus = again && [401, 402, 403, 429].includes(res.status);
+    // Pick up any key or header file written on disk while this request was on its way (whether
+    // credentials are still the same in memory or another file changed first) before deciding
+    // whether to run an external renewer or send the single retry.
+    if (retryStatus && sameCredentials(this)) {
       this.refreshKeys?.();
     }
-    const stale = again && [401, 402, 403, 429].includes(res.status) && sameCredentials(this) && (renewed || !sameCredentials(this, res));
+    const renewed = retryStatus && res.status === 401 && own && this.renewKey && sameCredentials(this, res)
+      ? await this._renewed(own, opts.signal, renewWaitMs)
+      : null;
+    const stale = retryStatus && sameCredentials(this) && (renewed || !sameCredentials(this, res));
     if (stale) {
       await res.body?.cancel().catch(() => {});
       res = await ask();
@@ -1180,17 +1225,17 @@ export class HttpAdapter {
           if (evt.type === 'reasoning' && !includeReasoning) continue;
           if (evt.type === 'done' && !this.streamUsage && !isUhp && !isAnthropic && !sawUsage) {
             sawUsage = true;
-            yield { type: 'usage_unknown', reason: `${this.id} has streamUsage false: the streamed answer carries no token counts` };
+            yield carryCredentials({ type: 'usage_unknown', reason: `${this.id} has streamUsage false: the streamed answer carries no token counts` }, res);
           }
-          yield evt.type === 'done' || evt.type === 'error' ? carryCredentials(evt, res) : evt;
+          yield carryCredentials(evt, res);
         }
       } catch (e) {
         // Our own limit ended the body read: a typed 504 that names which limit fired and its
         // milliseconds, never the raw abort reason a reader happens to see.
-        const err = clock.kind && !(e instanceof LlmError) ? timeoutFailure() : e;
+        const err = clock.kind && !(e instanceof LlmError) ? carryCredentials(timeoutFailure(), e) : e;
         // An answer that had begun is an answer, even when it broke: the row counts.
         if (upstreamAnswered && err && typeof err === 'object' && !err.answered) err.answered = true;
-        throw carryCredentials(err, res);
+        throw err;
       } finally {
         cleanup();
         controller.abort(new Error('stream drained'));
@@ -1442,7 +1487,7 @@ async function* parseUhpStream(res, { expectTools = false, adapter = null } = {}
           const err = new LlmError(`${adapterId}: upstream ignored tools field`, { status: 502, provider: adapter?.id });
           err.fallbackReason = 'uhp_tools_ignored';
           if (usage) err.usage = usage;
-          throw err;
+          throw carryCredentials(err, res);
         }
       }
       if (resp?.id && !sessionSent) {
@@ -1592,7 +1637,7 @@ function* eventsFromUhpResponse(resp, { expectTools = false, adapter = null, res
       const err = new LlmError(`${adapterId}: upstream ignored tools field`, { status: 502, provider: adapter?.id });
       err.fallbackReason = 'uhp_tools_ignored';
       if (usage) err.usage = usage;
-      throw err;
+      throw carryCredentials(err, res);
     }
   }
   if (resp.id) yield { type: 'session', id: resp.id };

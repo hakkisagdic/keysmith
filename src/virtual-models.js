@@ -822,7 +822,7 @@ export async function classifyPrompt({
 
   // One read of the reply, to its end: `decided` resolves with the text as soon as it holds a
   // label (or at its end), and the read goes on for the token counts. The row is written once.
-  const call = { out: '', usage: null, error: null, decidedMs: null };
+  const call = { out: '', usage: null, error: null, decidedMs: null, source: null };
   const sent = adapter.kind === 'http' ? { requests: 0 } : null; // as a leg's (countedLeg, src/gateway.js)
   let resolveSettled;
   const settled = new Promise((r) => (resolveSettled = r));
@@ -837,7 +837,7 @@ export async function classifyPrompt({
     try {
       if (meter?.record) {
         const failed = result.reason === 'classifier_timeout' || result.reason === 'classifier_error';
-        meter.record({
+        meter.record(carryCredentials({
           status: failed ? 'error' : 'ok',
           reason: result.reason,
           label: failed || result.reason === 'classifier_invalid' ? null : result.label,
@@ -850,9 +850,11 @@ export async function classifyPrompt({
           classifyMs: result.classifyMs,
           ms: Math.max(0, Date.now() - t0),
           ...(result.refusal ? { refusal: result.refusal } : {}),
-        });
+        }, call.source || call.error));
       }
-    } catch {}
+    } catch (e) {
+      if (e?.strictCredentials) throw e;
+    }
     try { release(); } catch {}
     resolveSettled();
   }
@@ -883,13 +885,14 @@ export async function classifyPrompt({
           sent,
         });
         for await (const ev of iter) {
+          call.source = ev;
           if (ev.type === 'delta' && typeof ev.text === 'string') {
             call.out += ev.text;
             if (parseClassifierLabel(call.out)) decide(resolve, call.out);
           } else if (ev.type === 'usage' || ev.type === 'usage_unknown') {
             call.usage = mergeReports(call.usage, usageOfEvent(ev));
           } else if (ev.type === 'error') {
-            throw new Error(ev.message || 'classifier error');
+            throw carryCredentials(new Error(ev.message || 'classifier error'), ev);
           } else if (ev.type === 'done') {
             break;
           }

@@ -23,13 +23,13 @@ import { hasEvent, isBodiless, readAnswerType, withoutMark } from './answer-type
 import { toolPath } from './tools/router.js';
 import { configStamp, isLocalOnlyAlias, stampOf } from './config.js';
 import { dataPolicyAllows, dataPolicyRefusal, readDataPolicy } from './data-policy.js';
-import { failureOf, legMetaOf, scopeError } from './gateway.js';
+import { LEG_SOURCE, failureOf, legMetaOf, scopeError } from './gateway.js';
 import { handleDecision, handleDecisionModels } from './decision-route.js';
 import { authEnabled, describeScope, hashKey, isKeyExpired, parseKeys, scopeAllowsMcp, scopeWarnings, targetDecision } from './keys.js';
 import { createMcpHttpHandler, mcpHttpEnabled } from './mcp-http.js';
 import { batchEnabled, pendingKeyBatchUsd } from './batch.js';
 import { createBatchHandler, isBatchRoute } from './batch-http.js';
-import { DailyQuota, MinuteLimiter, overCapMessage, overMinuteMessage, overTokensMessage, rowTokens } from './quota.js';
+import { DailyQuota, MinuteLimiter, overCapMessage, overMinuteMessage, overTokensMessage, rowTokens, sourceTokens } from './quota.js';
 import { isAccountRefusal, noteSourceTokens } from './catalogue.js';
 import { requestEffort } from './effort.js';
 import { applyTaskClass } from './task-class.js';
@@ -451,7 +451,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
         // Count toward the source BEFORE the row hits the log: a day-boundary re-seed reads the
         // log, so a request admitted before midnight and answered after it must not be counted
         // in both the seed and the answer. The source count does not depend on the log being on.
-        if (row) noteSourceTokens(gateway?.catalogue, row);
+        if (row) noteVerifiedSourceTokens(gateway?.catalogue, row, entry);
         if (row) {
           try {
             usage?.record(row);
@@ -468,6 +468,7 @@ export function createServer(gateway, cfg, { usage, log: write = () => {}, logRo
           }
         }
       } catch (e) {
+        if (e?.strictCredentials) throw e;
         // The answer, or the refusal still to be sent, never depends on its usage row.
         log(`usage row not written: ${truncate(e?.message || String(e), 200)}`);
       } finally {
@@ -1805,6 +1806,7 @@ async function handleChat(req, res, gateway, { usage, log, caller = '', holdMs =
     } else if (evt.type === 'session') {
       sid = evt.id;
     } else if (evt.type === 'error') {
+      meta.attempt = evt;
       errMessage = redactSecrets(evt.message);
       errCode = codeOf(evt);
     } else if (evt.type === 'done') {
@@ -1945,7 +1947,7 @@ async function handleAnthropic(req, res, gateway, { usage, log, caller = '', hol
     else if (evt.type === 'delta') face.text(evt.text);
     else if (evt.type === 'tool_call') face.toolCall(faceCall(evt, 'anthropic'));
     else if (evt.type === 'tool_mode') [toolMode, fallback, bridge] = [evt.mode || null, evt.fallback || null, evt.bridge || null];
-    else if (evt.type === 'error') [errMessage, errCode] = [redactSecrets(evt.message), codeOf(evt)]; // written to the client below
+    else if (evt.type === 'error') { meta.attempt = evt; [errMessage, errCode] = [redactSecrets(evt.message), codeOf(evt)]; } // written to the client below
     else if (evt.type === 'done') {
       finishReason = evt.finishReason || null;
       break;
@@ -2217,7 +2219,7 @@ async function handleResponses(req, res, gateway, { usage, log, caller = '', hol
       full += evt.text;
       face.text(evt.text);
     } else if (evt.type === 'tool_call') throw noResponsesToolCalls();
-    else if (evt.type === 'error') [errMessage, errCode] = [redactSecrets(evt.message), codeOf(evt)]; // written to the client below
+    else if (evt.type === 'error') { meta.attempt = evt; [errMessage, errCode] = [redactSecrets(evt.message), codeOf(evt)]; } // written to the client below
     else if (evt.type === 'done') {
       finishReason = evt.finishReason || null;
       break;
@@ -2304,7 +2306,7 @@ async function responsesWithTools(req, res, gateway, body, { usage, caller, hold
     else if (evt.type === 'delta') face.text(evt.text);
     else if (evt.type === 'tool_call') face.toolCall(faceCall(evt, 'responses'));
     else if (evt.type === 'tool_mode') [toolMode, fallback, bridge] = [evt.mode || null, evt.fallback || null, evt.bridge || null];
-    else if (evt.type === 'error') [errMessage, errCode] = [redactSecrets(evt.message), codeOf(evt)]; // written to the client below
+    else if (evt.type === 'error') { meta.attempt = evt; [errMessage, errCode] = [redactSecrets(evt.message), codeOf(evt)]; } // written to the client below
     else if (evt.type === 'done') {
       finishReason = evt.finishReason || null;
       break;
@@ -2386,7 +2388,11 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
     releaseSpend();
     probed(e);
     // Refused here, its source heard nothing of it; any other failure is a leg that was asked.
-    if (leg.sent.requests) meta.leg = leg;
+    if (leg.sent.requests) {
+      meta.leg = leg;
+      meta.adapter = adapter;
+      meta.attempt = e;
+    }
     throw e;
   }
   probed(r.ok ? null : carryCredentials({ upstreamStatus: r.status, retryAfter: r.headers?.get?.('retry-after') }, r), r);
@@ -2413,6 +2419,7 @@ async function handleEmbeddings(req, res, gateway, { usage, scope = null, keyPol
       client: req.headers['user-agent'],
       via: '/v1/embeddings',
       _leg: leg,
+      _source: { adapter, attempt: r },
       requests: leg.sent.requests,
       ...(upstreamId ? { upstreamId } : {}),
       ...(r.ok ? {} : { error: `${adapterId} ${r.status}` }),
@@ -2478,9 +2485,10 @@ function clientGone(res) {
 
 /**
  * One HTTP leg of a tool request's route: the client's body to the upstream, byte for byte both
- * ways (gateway._toolRoute calls it, in the route's order). `true` once the upstream's answer went
- * out, or the `error` event of one that broke or is an error; a refusal before that is thrown, and
- * the route moves on. So is a stream that ended without an event (`noEvent`), whatever comments it had.
+ * ways (gateway._toolRoute calls it, in the route's order). `{ ok: true }` (marked with the
+ * attempt's credentials) once the upstream's answer went out, or the `error` event of one that
+ * broke or is an error; a refusal before that is thrown, and the route moves on. So is a stream
+ * that ended without an event (`noEvent`), whatever comments it had.
  *
  * A streamed request's headers may already be out when the walk gets here (held(): an earlier
  * leg, a CLI working on its answer, took longer than limits.streamHoldMs). As long as the client
@@ -2521,7 +2529,7 @@ async function relayLeg({ adapter, model, sent }, { body, req, res, out, usage, 
   // How the answer is read and how it ends (`endBrokenRelay`) go by this type too. The hold can end while the
   // first bytes of an answer without one are awaited, so whether the stream is open is asked after it.
   const { type, sse, body: answer } = await readAnswerType(upstream, !!body?.stream);
-  if (!type) await refuseNoStream(adapter, answer);
+  if (!type) await refuseNoStream(adapter, answer, upstream);
   const open = res.headersSent;
   if (open) {
     // The hold ended while the upstream was asked: its answer carries on in the open stream,
@@ -2594,7 +2602,7 @@ async function relayLeg({ adapter, model, sent }, { body, req, res, out, usage, 
       via: 'passthrough',
       client: req.headers['user-agent'],
       toolMode: 'passthrough',
-      ...legsEntry({ leg, upstreamId, usage: spent(), failed: out.failed }),
+      ...legsEntry({ leg, upstreamId, usage: spent(), failed: out.failed, adapter, attempt: upstream }),
       ...marks({ retries }),
     };
     record(usage, { ...row, status: 'error', ...(answered ? { answered: true } : {}), error: redactSecrets(e.message || String(e)) });
@@ -2643,7 +2651,7 @@ async function relayMessagesLeg({ adapter, model, sent }, { body, req, res, out,
   // How the answer is read and how it ends (`endBrokenRelay`) go by this type too. The hold can end while the
   // first bytes of an answer without one are awaited, so whether the stream is open is asked after it.
   const { type, sse, body: answer } = await readAnswerType(upstream, !!body?.stream);
-  if (!type) await refuseNoStream(adapter, answer);
+  if (!type) await refuseNoStream(adapter, answer, upstream);
   const open = res.headersSent;
   if (open) {
     if (!sse || !out.face || out.face.wroteData) await dropAnswer(adapter, answer, sse);
@@ -2667,7 +2675,7 @@ async function relayMessagesLeg({ adapter, model, sent }, { body, req, res, out,
       via: 'passthrough',
       client: req.headers['user-agent'] || 'anthropic',
       toolMode: 'passthrough',
-      ...legsEntry({ leg, upstreamId, usage: relayedUsage(rawText, adapter), failed: out.failed }),
+      ...legsEntry({ leg, upstreamId, usage: relayedUsage(rawText, adapter), failed: out.failed, adapter, attempt: upstream }),
       ...marks({ retries }),
       ...extra,
     });
@@ -2880,7 +2888,7 @@ function relayBodiless(upstream, { adapter, model, sent }, { body, req, res, out
     via: 'passthrough',
     client: req.headers['user-agent'] || (adapter.wire === 'anthropic' ? 'anthropic' : undefined),
     toolMode: 'passthrough',
-    ...legsEntry({ leg: legMetaOf(adapter, model, sent), upstreamId: upstreamIdFromHeaders(upstream.headers), usage: null, failed: out.failed }),
+    ...legsEntry({ leg: legMetaOf(adapter, model, sent), upstreamId: upstreamIdFromHeaders(upstream.headers), usage: null, failed: out.failed, adapter, attempt: upstream }),
     ...marks({ retries: (out.failed || []).reduce((n, f) => n + (f.retries || 0), 0) }),
   });
   return carryCredentials({ ok: true }, upstream);
@@ -2899,9 +2907,9 @@ function noStream(id, why) {
  * None of it went out, so the route moves on, with the headers still to choose when they are not out: no reader
  * of a stream could use it, and an error with its own status is something a client acts on.
  */
-async function refuseNoStream(adapter, answer) {
+async function refuseNoStream(adapter, answer, upstream = null) {
   await answer?.cancel?.().catch(() => {});
-  throw noStream(adapter.id, 'a stream was asked for, and the upstream answered without SSE');
+  throw carryCredentials(noStream(adapter.id, 'a stream was asked for, and the upstream answered without SSE'), upstream);
 }
 
 /**
@@ -3083,8 +3091,13 @@ function extractW3cTrace(req, res) {
 
 /** What the gateway says of a request's legs: the one at work, its upstream id and usage, and those that failed before it. */
 export function noteLeg(meta, evt) {
-  if (evt.type === 'leg') meta.leg = evt.leg;
-  else if (evt.type === 'upstream') meta.upstreamId = evt.upstreamId || meta.upstreamId;
+  if (evt.type === 'leg') {
+    meta.leg = evt.leg;
+    if (evt[LEG_SOURCE]) {
+      meta.adapter = evt[LEG_SOURCE].adapter;
+      if (evt[LEG_SOURCE].attempt) meta.attempt = evt[LEG_SOURCE].attempt;
+    }
+  } else if (evt.type === 'upstream') meta.upstreamId = evt.upstreamId || meta.upstreamId;
   else if (evt.type === 'failed_legs') meta.failed = evt.failedLegs;
   else if (evt.type === 'usage' || evt.type === 'usage_unknown') meta.usage = mergeReports(meta.usage, usageOfEvent(evt));
   else return false;
@@ -3092,8 +3105,10 @@ export function noteLeg(meta, evt) {
 }
 
 /** The same, of an answer that gateway.collect() gave whole. */
-export function keepLegs(meta, { leg, upstreamId, usage, failedLegs }) {
-  Object.assign(meta, { leg, upstreamId, usage, failed: failedLegs });
+export function keepLegs(meta, asked) {
+  const { leg, upstreamId, usage, failedLegs } = asked;
+  const src = asked?.[LEG_SOURCE] || leg?.[LEG_SOURCE];
+  Object.assign(meta, { leg, upstreamId, usage, failed: failedLegs, ...(src ? { adapter: src.adapter, attempt: src.attempt } : {}) });
 }
 
 /**
@@ -3102,11 +3117,12 @@ export function keepLegs(meta, { leg, upstreamId, usage, failedLegs }) {
  * here, before its source heard of it. `requests`: how many the last one's source was sent (an HTTP leg's `sent`,
  * or the number its failure kept).
  */
-export function legsEntry({ leg, upstreamId, usage, failed, asked = true }) {
+export function legsEntry({ leg, upstreamId, usage, failed, asked = true, adapter = null, attempt = null }) {
   const own = asked ? { ...leg, upstreamModel: leg?.upstreamModel || leg?.model, usage } : undefined;
   const requests = leg?.sent ? leg.sent.requests : leg?.requests;
   return {
     ...(leg ? { _leg: leg } : {}),
+    ...(adapter ? { _source: { adapter, attempt } } : {}),
     ...(requests === undefined ? {} : { requests }),
     ...(upstreamId ? { upstreamId } : {}),
     ...(failed?.length ? { _legs: { own, failed } } : usage === undefined ? {} : { usage }),
@@ -3118,18 +3134,47 @@ export function errorMarks(e, meta) {
   const err = e && typeof e === 'object' ? e : {};
   const { last, asked, failed = [] } = err.legs ?? { last: { ...err, failure: failureOf(err) }, failed: meta.failed };
   const leg = last.adapter ? last : err.leg || meta.leg;
+  const src = last?.[LEG_SOURCE] || (meta.adapter ? { adapter: meta.adapter, attempt: meta.attempt || e } : null);
   // A leg that was asked and named no counts is unknown, whether it answered or not. `err.leg` alone proves no asking: a
   // pause, an open breaker or a spend cap names the leg it refused for.
   const wasAsked = err.legs ? asked : last.answered || meta.leg;
   const usage = (err.legs ? last.usage : usageOf(err.usage) ?? meta.usage) ?? (wasAsked ? null : undefined);
   return {
-    ...legsEntry({ leg, upstreamId: last.upstreamId || meta.upstreamId, usage, failed, asked }),
+    ...legsEntry({ leg, upstreamId: last.upstreamId || meta.upstreamId, usage, failed, asked, adapter: src?.adapter, attempt: src?.attempt }),
     ...marks({ retries: failed.reduce((n, f) => n + (f.retries || 0), last.retries || 0), toolMode: last.toolMode || null, fallback: last.fallback || null }),
     // Why the engine failed, as a code (the bridge's: `foreign_tool` for the tripwire): the
     // security event is in the row, not in the gateway log only.
     ...(last.failure ? { failure: last.failure } : {}),
     ...(last.answered ? { answered: true } : {}),
   };
+}
+
+function noteVerifiedSourceTokens(catalogue, row, entry) {
+  if (!catalogue || !row || typeof row !== 'object' || row.status === 'limited') return 0;
+  const charges = sourceTokens(row);
+  if (!charges.size) return 0;
+  const ownSrc = entry?._source || null;
+  const failed = entry?._legs?.failed;
+  if (!Array.isArray(failed) || !failed.length) {
+    if (ownSrc?.adapter && !sameCredentials(ownSrc.adapter, ownSrc.attempt)) return 0;
+    return noteSourceTokens(catalogue, row);
+  }
+  const keptFailed = Array.isArray(row.failedLegs)
+    ? row.failedLegs.filter((f, i) => {
+        const has = sourceTokens({ status: 'error', failedLegs: [f], own: { usage: null } }).size > 0;
+        const src = failed[i]?.[LEG_SOURCE];
+        return !has || !src?.adapter || sameCredentials(src.adapter, src.attempt);
+      })
+    : [];
+  const ownHas = sourceTokens({ ...row, failedLegs: [] }).size > 0;
+  const ownOk = !ownHas || !ownSrc?.adapter || sameCredentials(ownSrc.adapter, ownSrc.attempt);
+  if (!ownOk && !keptFailed.length) return 0;
+  const filtered = {
+    ...row,
+    ...(ownOk ? {} : { adapter: null }),
+    ...(Array.isArray(row.failedLegs) ? { failedLegs: keptFailed } : {}),
+  };
+  return noteSourceTokens(catalogue, filtered);
 }
 
 function record(usage, entry) {
@@ -3142,7 +3187,7 @@ function record(usage, entry) {
  * With auth off there is no key or label, and the row omits them as it always did.
  */
 function stamp(entry, { who, req, res, route, gateway, cfg } = {}) {
-  const { _leg, _legs, virtualRoute, ...rest } = entry;
+  const { _leg, _legs, _source, virtualRoute, ...rest } = entry;
   const v = virtualRoute || res?._keysmith?.virtual || null;
   const leg = _leg || (v?.chosen ? gateway?.resolveLegMeta?.(v.chosen) : null) || gateway?.resolveLegMeta?.(rest.model) || null;
   const adapter = rest.adapter !== undefined ? rest.adapter : (leg?.adapter ?? null);

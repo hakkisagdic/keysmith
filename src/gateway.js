@@ -163,8 +163,20 @@ export class DecisionAdapter {
  * slash separates adapter from model. Adapter ids are config keys and therefore
  * slash-free by construction.
  */
+/** Non-enumerable attachment carrying `{ adapter, attempt }` for shared-state writers (e.g. catalogue token accounting). */
+export const LEG_SOURCE = Symbol('legSource');
+
+function attachLegSource(target, adapter, attempt = null) {
+  if (target && typeof target === 'object' && adapter) {
+    Object.defineProperty(target, LEG_SOURCE, { value: { adapter, attempt }, configurable: true, writable: true });
+  }
+  return target;
+}
+
 export class Gateway {
   #legLatency = new LegLatency();
+  /** Adapter instances removed or replaced over another account: stay left forever, even if their id returns. */
+  #removedAdapters = new WeakSet();
   /** Adapter id -> the requests on it now, waiting ones included (#nextLeg). */
   #requestsOn = new Map();
   /** Aborted by close(): a request still waiting for the first free account of its pool is refused (#nextLeg). */
@@ -348,8 +360,9 @@ export class Gateway {
     prepared._fetchMedia = this.cfg.fetchMedia !== false;
     for (const problem of effortProblems(id, prepared.models)) this.log(problem);
     const left = (a) => () => {
+      if (this.#removedAdapters.has(a)) return true;
       const now = this.adapters.get(a.id);
-      return !!now && now !== a && otherAccount(now, a);
+      return !now || (now !== a && otherAccount(now, a));
     };
     const kind = kindOf(prepared);
     if (kind === 'cli') {
@@ -449,7 +462,9 @@ export class Gateway {
     const name = JSON.stringify(id);
     const live = this.adapters.has(id);
     try {
+      const prev = this.adapters.get(id);
       const adapter = this._buildAdapter(id, raw, { reloading: true });
+      if (prev) this.#removedAdapters.add(prev);
       this.adapters.set(id, adapter);
       (this.cfg.adapters ??= {})[id] = raw;
       this._failedReloadBlocks.delete(id);
@@ -547,10 +562,18 @@ export class Gateway {
     let changed = false;
     for (const id of effective.keys()) {
       if (own(next, id) || typeof previous[id]?.complete === 'function') continue;
+      const gone = this.adapters.get(id);
+      if (gone) this.#removedAdapters.add(gone);
       effective.delete(id);
       this.adapters.delete(id);
+      this._keyWatch.delete(id);
       this._waitingKeys.delete(id);
+      this._brokenKeys.delete(id);
       delete this.loadErrors[id];
+      this.breakers.reset(id);
+      this.catalogue?.accountChanged(id);
+      this.catalogue?.state?.delete(id);
+      this.#legLatency.clearAdapter(id);
       log(`adapter ${JSON.stringify(id)} removed`);
       changed = true;
     }
@@ -611,9 +634,15 @@ export class Gateway {
       const live = this.adapters.get(id);
       if (!cacheOnly) this.adapters.set(id, adapter);
       if (live && otherAccount(live, adapter)) {
+        this.#removedAdapters.add(live);
         // Another key alone says nothing of an outage of the source; another address does.
         this.breakers.keyChanged(id, { rebuilt: true, anyStatus: live.baseUrl !== adapter.baseUrl || adapter.kind === 'cli' });
         this.catalogue?.accountChanged(id);
+      } else if (!live && !cacheOnly && added) {
+        this.breakers.reset(id);
+        this.catalogue?.accountChanged(id);
+        this.catalogue?.state?.delete(id);
+        this.#legLatency.clearAdapter(id);
       }
       const unsafe = !cacheOnly && adapter.unsafeTools && !adapter.disabled ? '; unsafeTools enabled (direct requests only)' : '';
       const cache = adapter.promptCache && adapter.wire !== 'anthropic' ? '; promptCache requires the anthropic wire' : '';
@@ -1813,8 +1842,12 @@ export class Gateway {
           _leg: { adapter: adapter.id, upstreamModel: upstream, costBasis: adapter.costBasis || null },
         };
         // A classifier call counts toward its source's catalogue limits by the same rule as any
-        // other row (noteSourceTokens): a call refused before it answered counts nothing.
-        noteSourceTokens(this.catalogue, { ...row, ...rowFields({ own: { usage } }) });
+        // other row (noteSourceTokens): a call refused before it answered, or whose credentials
+        // are no longer in use, counts nothing.
+        const counts = !r.notAsked && r.status !== 'limited' && (row.status === 'ok' || (usage && !usage.reason));
+        if (counts && sameCredentials(adapter, r)) {
+          noteSourceTokens(this.catalogue, { ...row, ...rowFields({ own: { usage } }) });
+        }
         // A classifier refused for its account closes the group through the same function the
         // legs use, so the request walks past the closed accounts as medium.
         if (r.refusal) this._noteAccountRefusal(adapter, carryCredentials({ accountRefusal: true, ...r.refusal }, r.refusal));
@@ -2617,7 +2650,7 @@ export class Gateway {
     const err = sourceFailure(e);
     if (state) state.breakerNoted = true;
     const odd = isOddModelName(model) && !this.#listsModel(adapter, model);
-    if (!sameCredentials(adapter, err) || (odd && model.length > MAX_MODEL_NAME) || !isSourceFailure(err, signal?.aborted, odd) || (err?.accountRefusal && this.catalogue?.groupClosedUntil(adapter.id))) {
+    if ((odd && model.length > MAX_MODEL_NAME) || !isSourceFailure(err, signal?.aborted, odd) || !sameCredentials(adapter, err) || (err?.accountRefusal && this.catalogue?.groupClosedUntil(adapter.id))) {
       this.breakers.release(adapter.id, run.tickets.get(adapter.id));
       return;
     }
@@ -2631,7 +2664,7 @@ export class Gateway {
     return JSON.stringify([this.cfg.aliases, this.cfg.virtualModels]).includes(JSON.stringify(`${adapter.id}/${model}`));
   }
 
-  /** How a relayed answer ended: `true`, or the `error` event of one that failed after it had started. */
+  /** How a relayed answer ended: `{ ok: true }` marked with the attempt's credentials, or the `error` event of one that failed after it had started. */
   _relayNoted(run, { adapter, model }, relayed, signal) {
     if (relayed.type === 'error') this._breakerNote(run, adapter, eventError(relayed, adapter.id), signal, null, model);
     else if (sameCredentials(adapter, relayed)) this.breakers.recordSuccess(adapter.id, run.tickets.get(adapter.id));
@@ -2642,15 +2675,16 @@ export class Gateway {
     const started = this.now();
     let finished = false;
     // A request the upstream calls malformed says nothing about how the leg is doing: `ok` null.
-    return (e, told) => {
+    return (e, told, attempt = e) => {
       if (finished) return;
       finished = true;
       const err = sourceFailure(e);
+      if (signal?.aborted || failedHere(err)) return;
+      const check = attempt === e ? err : attempt;
+      if (!sameCredentials(adapter, check)) return;
       const ok = told !== undefined ? told : !err || (REQUEST_FAULTS.has(err.inAnswer ? err.status : err.upstreamStatus ?? err.status) ? null : false);
-      if (!signal?.aborted && !failedHere(err)) {
-        const at = this.now();
-        this.#legLatency.record(`${adapter.id}/${model}`, at - started, { ok, at });
-      }
+      const at = this.now();
+      this.#legLatency.record(`${adapter.id}/${model}`, at - started, { ok, at });
     };
   }
 
@@ -2658,7 +2692,7 @@ export class Gateway {
     const finishLatency = this.#startLegLatency(leg, signal);
     try {
       const relayed = await relay(leg);
-      if (relayed) finishLatency(null, relayed.type !== 'error');
+      if (relayed) finishLatency(null, relayed.type !== 'error', relayed);
       return relayed;
     } catch (err) {
       finishLatency(err);
@@ -2694,7 +2728,7 @@ export class Gateway {
         run.onVirtual?.(snap);
         yield { type: 'virtual', virtual: snap };
       }
-      yield { type: 'leg', leg: legMetaOf(adapter, upstreamModel, sent) };
+      yield attachLegSource({ type: 'leg', leg: legMetaOf(adapter, upstreamModel, sent) }, adapter, null);
       finishLatency = this.#startLegLatency({ adapter, model: upstreamModel }, run.signal);
       for await (const evt of events) {
         // Streaming faces can stop iterating at the terminal event without draining the generator.
@@ -2702,7 +2736,7 @@ export class Gateway {
           answered = evt.type === 'done';
           outcome = evt;
         }
-        if (evt.type === 'done' || evt.type === 'error') finishLatency(null, evt.type === 'done' || (evt.requestFault || REQUEST_FAULTS.has(evt.status) ? null : false));
+        if (evt.type === 'done' || evt.type === 'error') finishLatency(null, evt.type === 'done' || (evt.requestFault || REQUEST_FAULTS.has(evt.status) ? null : false), evt);
         seen = mergeReports(seen, usageOfEvent(evt));
         if (evt.type === 'upstream' && evt.upstreamId) seenUpstreamId = evt.upstreamId;
         if (evt.type === 'effort') {
@@ -2728,7 +2762,7 @@ export class Gateway {
             run.onVirtual?.(snap);
             yield { type: 'virtual', virtual: snap };
           }
-          yield { type: 'leg', leg: legMetaOf(adapter, upstreamModel, sent) };
+          yield attachLegSource({ type: 'leg', leg: legMetaOf(adapter, upstreamModel, sent) }, adapter, evt);
         }
         // One rule for both adapter kinds: chain-of-thought is only ever forwarded to
         // a client that asked for it. Providers and CLIs emit it freely; a UI that
@@ -2769,7 +2803,7 @@ export class Gateway {
               yield { type: 'virtual', virtual: snap };
             }
             const { requestFault, upstreamStatus, ...shown } = evt;
-            yield { ...shown, message };
+            yield carryCredentials({ ...shown, message }, evt);
             return;
           }
           throw eventError(evt, adapter.id);
@@ -2787,7 +2821,7 @@ export class Gateway {
         }
         yield evt;
       }
-      finishLatency();
+      finishLatency(null, undefined, outcome);
       // The upstream answered to the end.
       answered = true;
     } catch (e) {
@@ -2842,7 +2876,7 @@ export class Gateway {
    */
   _closeLeg(run, leg, e, asked, relayed = false) {
     const err = legError(leg, e, relayed);
-    run.last = legRecord(err, leg.target || `${leg.adapter.id}/${leg.model}`);
+    run.last = attachLegSource(legRecord(err, leg.target || `${leg.adapter.id}/${leg.model}`), leg.adapter, err);
     const unsent = leg.sent ? !leg.sent.requests : ['localLimit', 'accountClosed', 'notAsked', 'clientError'].some((k) => err[k]);
     const refusedHere = unsent && !run.last.usage && !err.retries;
     if (asked && !refusedHere) run.failed.push(run.last);
@@ -3187,6 +3221,7 @@ export class Gateway {
     let bridge = null;
     let relayed = false;
     let leg = null;
+    let legSource = null;
     let upstreamId = null;
     let virtual = null;
     let structured = null;
@@ -3200,8 +3235,10 @@ export class Gateway {
     };
     for await (const evt of this.complete({ ...opts, onSkip }, { collecting: true })) {
       if (evt.type === 'relayed') relayed = true;
-      else if (evt.type === 'leg') leg = evt.leg;
-      else if (evt.type === 'virtual') virtual = evt.virtual;
+      else if (evt.type === 'leg') {
+        leg = evt.leg;
+        if (evt[LEG_SOURCE]) legSource = evt[LEG_SOURCE];
+      } else if (evt.type === 'virtual') virtual = evt.virtual;
       else if (evt.type === 'structured') structured = { healed: !!evt.healed };
       else if (evt.type === 'failed_legs') failedLegs = evt.failedLegs;
       else if (evt.type === 'upstream' && evt.upstreamId) upstreamId = evt.upstreamId;
@@ -3214,8 +3251,13 @@ export class Gateway {
       else if (evt.type === 'usage' || evt.type === 'usage_unknown') usage = mergeReports(usage, usageOfEvent(evt));
       else if (evt.type === 'effort') effort = evt;
       else if (evt.type === 'session') sessionId = sessionId || evt.id;
-      else if (evt.type === 'error') err = evt;
-      else if (evt.type === 'done') finishReason ??= evt.finishReason || null;
+      else if (evt.type === 'error') {
+        err = evt;
+        if (legSource) legSource = { ...legSource, attempt: evt };
+      } else if (evt.type === 'done') {
+        finishReason ??= evt.finishReason || null;
+        if (legSource && !legSource.attempt) legSource = { ...legSource, attempt: evt };
+      }
     }
     const cliFailure = leg?.kind === 'cli';
     // `discard`: the text is there, and is no answer to this request (a prompt Ollama cut, src/ollama-context.js).
@@ -3226,9 +3268,10 @@ export class Gateway {
       if (upstreamId) e.upstreamId = upstreamId;
       if (virtual) e.virtualRoute = virtual;
       if (skippedLegs.length) e.skippedLegs = skippedLegs;
-      throw withLegs(e, legRecord(e), failedLegs || []);
+      throw withLegs(e, attachLegSource(legRecord(e), legSource?.adapter, e), failedLegs || []);
     }
-    return { text, reasoning, usage, usageReason: usage?.reason ?? null, effort, session: sessionId, retries, cutAt, toolCalls, finishReason, toolMode, fallback, bridge, relayed, leg, upstreamId, ...(structured ? { structured } : {}), ...(failedLegs?.length ? { failedLegs } : {}), ...(virtual ? { virtual } : {}), ...(skippedLegs.length ? { skippedLegs } : {}) };
+    if (leg && legSource) attachLegSource(leg, legSource.adapter, legSource.attempt);
+    return attachLegSource({ text, reasoning, usage, usageReason: usage?.reason ?? null, effort, session: sessionId, retries, cutAt, toolCalls, finishReason, toolMode, fallback, bridge, relayed, leg, upstreamId, ...(structured ? { structured } : {}), ...(failedLegs?.length ? { failedLegs } : {}), ...(virtual ? { virtual } : {}), ...(skippedLegs.length ? { skippedLegs } : {}) }, legSource?.adapter, legSource?.attempt);
   }
 }
 
@@ -3310,8 +3353,10 @@ async function* withStructuredOutput(events, spec, adapterId) {
   let oversized = false;
   const buffered = [];
   const doneEvents = [];
+  let lastEvt = null;
   try {
     for await (const evt of events) {
+      lastEvt = evt;
       seen = mergeReports(seen, usageOfEvent(evt));
       if (evt.type === 'upstream' && evt.upstreamId) seenUpstreamId = evt.upstreamId;
       if (evt.type === 'error') {
@@ -3358,7 +3403,7 @@ async function* withStructuredOutput(events, spec, adapterId) {
     err.fallbackReason = 'invalid_output';
     if (seen) err.usage = seen;
     if (seenUpstreamId) err.upstreamId = seenUpstreamId;
-    throw err;
+    throw carryCredentials(err, doneEvents.at(-1) || lastEvt);
   }
 
   for (const evt of buffered) yield evt;

@@ -273,11 +273,11 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
   adapter.ready();
   const prompt = renderPrompt({ spec, messages, newNonce: make });
   if (prompt.length > adapter.maxPromptChars) {
-    throw new LlmError(`adapter "${adapter.id}": the tool prompt (the conversation, its tool results and the tool schemas) is ${prompt.length} chars, over maxPromptChars=${adapter.maxPromptChars}. Trim history, or raise the cap on this adapter.`, {
+    throw Object.assign(new LlmError(`adapter "${adapter.id}": the tool prompt (the conversation, its tool results and the tool schemas) is ${prompt.length} chars, over maxPromptChars=${adapter.maxPromptChars}. Trim history, or raise the cap on this adapter.`, {
       status: 400,
       provider: adapter.id,
       ...PROMPT_TOO_LONG,
-    });
+    }), { notAsked: true });
   }
   const release = await adapter.acquire(signal);
   try {
@@ -361,14 +361,14 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
       if (signal?.aborted) throw new LlmError(`adapter "${adapter.id}": client disconnected`, { status: 499, provider: adapter.id });
       if (abortError instanceof LlmError) throw abortError;
       if (abortError) {
-        throw new LlmError(abortError.message, {
+        throw carryCredentials(new LlmError(abortError.message, {
           status: abortError.status,
           provider: adapter.id,
           retriable: abortError.retriable,
-        });
+        }), abortError);
       }
       if (outcome.killed && !cut) {
-        throw new LlmError(`${adapter.id} was stopped before its reply was complete: ${truncate(outcome.stderr || 'killed', 300)}`, { status: 504, provider: adapter.id, retriable: true });
+        throw carryCredentials(new LlmError(`${adapter.id} was stopped before its reply was complete: ${truncate(outcome.stderr || 'killed', 300)}`, { status: 504, provider: adapter.id, retriable: true }), outcome);
       }
       const unexpectedOutcome =
         adapter._ownsOpencodeWorkspace && cutErrorType && cutErrorType !== 'DeniedError' && cutErrorType !== 'UnavailableToolError';
@@ -383,7 +383,7 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
         );
         if (cutErrorType) err.toolErrorType = cutErrorType;
         if (cutError) err.toolError = cutError;
-        throw err;
+        throw carryCredentials(err, lastDone || outcome);
       }
       const parserFailure = errors.find((e) => e.code !== 'tool_denied');
       if (parserFailure) throw eventError(parserFailure, adapter.id, 502);
@@ -395,7 +395,7 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
       if (reply.trim()) {
         const parsed = parseReply(reply, spec);
         if (parsed.ok) {
-          yield* answer(parsed, spent.usage, lastDone);
+          yield* answer(parsed, spent.usage, lastDone || outcome);
           return;
         }
         reason = parsed.reason;
@@ -415,7 +415,7 @@ async function* engine(adapter, { model, effort = null, spec, messages, signal, 
       });
       // It did answer: a tool schema nobody can fill is the caller's, so no circuit-breaker count.
       if (reply.trim()) err.invalidOutput = true;
-      throw err;
+      throw carryCredentials(err, lastDone || outcome);
     }
   } finally {
     release();
